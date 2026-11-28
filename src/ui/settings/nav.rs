@@ -124,7 +124,7 @@ pub(in crate::ui) const GROUPS: &[(Option<Text>, &[Entry])] = &[
             entry(Icon::Language, Page::Language, &[]),
             entry(Icon::Folder, Page::Folders, &[]),
             entry(Icon::Screen, Page::Streamer, &[]),
-            entry(Icon::Sliders, Page::Advanced, &[at(Page::Advanced, s2::SEC_IDENTITY), at(Page::Advanced, s2::SEC_DEBUG), at(Page::Advanced, crate::i18n::table::ff::t::TRUSTED_DOMAINS)]),
+            entry(Icon::Sliders, Page::Advanced, &[at(Page::Advanced, s2::SEC_DISPLAY), at(Page::Advanced, s2::SEC_IDENTITY), at(Page::Advanced, s2::SEC_DEBUG), at(Page::Advanced, crate::i18n::table::ff::t::TRUSTED_DOMAINS)]),
         ],
     ),
     (

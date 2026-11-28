@@ -1412,6 +1412,59 @@ par seconde, pris sur le fil qui dessine.
 Contrôle à l'œil : scènes `appel-direct` et `lecteur` de l'aperçu, mêmes
 couleurs qu'avant.
 
+**Lot « cadence » (0.1.51) : démarrage réel, coût du pointeur, limite
+d'images par seconde.**
+
+Démarrage réel, journal `FERROCORD_PERF` sur le compte de l'utilisateur
+(0.1.50, 28 novembre) : fenêtre visible à 0,13 s, historique affiché à
+0,135 s, 128 images en 75 s dont 103 dans les deux premières secondes,
+0,35 s d'images sur le fil d'interface (durées d'horloge : 123 ms pour
+l'application, 223 ms vus par eframe). Le démarrage n'est donc pas ce qui
+avait occupé le fil d'interface une dizaine de secondes pendant la première
+minute d'un lancement précédent.
+
+Ce qui coûte est l'usage : egui redessine toute la fenêtre à chaque image,
+une par rafraîchissement de l'écran tant que le pointeur bouge ou qu'une
+animation tourne. Mesuré sur l'aperçu (`--angle`, pointeur simulé par 1 000
+`WM_MOUSEMOVE` postés par seconde pendant 8 s, cycles lus par
+`QueryThreadCycleTime` et `QueryProcessCycleTime`), en parts d'un cœur :
+
+| Écran | Limite | Fil d'interface | Processus |
+|---|---|---:|---:|
+| 1080p à 239 Hz (Intel), fenêtre agrandie, deux passes | aucune | 22,7 et 22,8 % | 29,9 et 29,9 % |
+| | 120 | 12,9 et 13,2 % | 16,8 et 17,2 % |
+| | 60 | 7,1 et 8,0 % | 9,3 et 10,2 % |
+| 4K à 143 Hz (NVIDIA), fenêtre de 1100 × 720 | aucune | 15,9 % | 22,4 % |
+| | 120 (sans effet à cette cadence) | 16,1 % | 22,6 % |
+| | 60 | 10,1 % | 13,8 % |
+
+- Réglage « Limite d'images par seconde » (Avancés > Affichage ;
+  `local.toml`, `images_par_seconde` : `ecran`, `120` par défaut, `60`). La
+  limite est posée par l'intervalle d'échange d'EGL (`eglSwapInterval`,
+  `rendu::cadence`) : ANGLE présente une image tous les deux, trois ou
+  quatre rafraîchissements. Rien n'est minuté de notre côté : la cadence est
+  une fraction entière de celle de l'écran, sans battement contre lui. Elle
+  ne descend pas sous la limite, à 10 % près : 120 ne change rien à un écran
+  à 144 ou 165 Hz, et donne 119,5 sur un écran à 239 Hz.
+- La cadence de l'écran de la fenêtre est relue deux fois par seconde au
+  plus (changement d'écran ou de mode d'affichage) ; sans changement, il en
+  coûte une lecture d'horloge par image.
+- Sous ANGLE seulement. Avec le pilote OpenGL ou Direct3D 12, la cadence
+  reste celle de l'écran, et la page le dit. Une fenêtre détachée ou
+  l'incrustation gardent la cadence de leur écran (l'intervalle se règle par
+  surface, seule celle de la fenêtre principale est réglée).
+
+Méthode : le temps processeur par fil de Windows (`GetThreadTimes`,
+`TotalProcessorTime`) est échantillonné toutes les 15,6 ms. Pour un travail
+court et répété à la cadence de l'écran, il s'est trompé d'un facteur 4 sur
+ce même scénario (375 ms contre 1 436 ms par cycles). Les lignes `fil.*` du
+journal et `processeur_par_image` du banc s'en servent encore : à lire avec
+prudence dès que la charge suit l'écran. Les durées d'image (`image`,
+`image_eframe`) sont des durées d'horloge et restent justes.
+
+Non vérifié : la fluidité à l'œil sur l'écran à 239 Hz, l'application réelle
+(mesures faites sur l'aperçu), le cas de plusieurs fenêtres.
+
 ### Taille sur disque
 
 | | Ferrocord | Discord | Discord / Ferrocord |

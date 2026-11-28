@@ -68,6 +68,13 @@ pub mod t {
 
         DEV_MODE = "Mode développeur", "Developer mode";
         DEV_MODE_TIP = "Ajoute «\u{a0}Copier l'identifiant\u{a0}» aux menus des serveurs, des salons, des messages et des utilisateurs. Synchronisé avec Discord.", "Adds “Copy ID” to server, channel, message and user menus. Synced with Discord.";
+        SEC_DISPLAY = "Affichage", "Display";
+        FRAME_RATE = "Limite d'images par seconde", "Frame rate limit";
+        FRAME_RATE_TIP = "Sur un écran plus rapide, Ferrocord n'affiche qu'une image tous les deux, trois ou quatre rafraîchissements, sans descendre sous cette cadence\u{a0}: moins de processeur quand la souris bouge ou qu'une animation tourne. Exemple\u{a0}: 120 images par seconde sur un écran à 240\u{a0}Hz. Sans effet si l'écran n'est pas au moins deux fois plus rapide que la limite.", "On a faster display, Ferrocord shows one frame every two, three or four refreshes, without dropping below this rate: less CPU while the mouse moves or an animation runs. Example: 120 frames per second on a 240 Hz display. No effect unless the display is at least twice as fast as the limit.";
+        FRAME_RATE_SCREEN = "Aucune (cadence de l'écran)", "None (display rate)";
+        FRAME_RATE_120 = "120", "120";
+        FRAME_RATE_60 = "60", "60";
+        FRAME_RATE_OTHER = "Avec le rendu en cours (pilote OpenGL), la cadence reste celle de l'écran.", "With the current renderer (OpenGL driver), the rate stays the display's.";
         HW_ACCEL = "Accélération matérielle", "Hardware acceleration";
         HW_ACCEL_TIP = "Ferrocord dessine toujours avec la carte graphique (OpenGL)\u{a0}: il n'y a rien à régler.", "Ferrocord always draws with the graphics card (OpenGL): there's nothing to set.";
         HW_ACCEL_VALUE = "Toujours active (OpenGL)", "Always on (OpenGL)";
@@ -157,5 +164,6 @@ pub mod f {
         image_unreadable(name) = "«\u{a0}{name}\u{a0}» n'est pas une image lisible (10\u{a0}Mo au plus)", "“{name}” isn't a readable image (10 MB at most)";
         local_not_saved(reason) = "Réglages de cet ordinateur non enregistrés\u{a0}: {reason}", "Settings of this computer not saved: {reason}";
         percent(n) = "{n}\u{a0}%", "{n}%";
+        frame_rate_now(hz, fps) = "Écran à {hz}\u{a0}Hz\u{a0}: {fps} images par seconde.", "Display at {hz} Hz: {fps} frames per second.";
     }
 }
