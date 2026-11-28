@@ -20,6 +20,7 @@
 //! sont dans `docs/mesures-d3d.md`.
 
 pub mod angle;
+pub mod cadence;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};

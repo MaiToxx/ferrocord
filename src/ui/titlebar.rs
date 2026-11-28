@@ -70,6 +70,8 @@ pub(super) fn attach(cc: &eframe::CreationContext<'_>) {
         crate::platform::backdrop::set_window(h.hwnd.get());
         // Carte graphique du prochain lancement : celle de l'écran de cette fenêtre.
         crate::rendu::angle::watch_window(h.hwnd.get());
+        // Cadence d'affichage : celle de l'écran de cette fenêtre (lot « cadence »).
+        crate::rendu::cadence::watch_window(h.hwnd.get());
     }
     #[cfg(not(windows))]
     let _ = cc;

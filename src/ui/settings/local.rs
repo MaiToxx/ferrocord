@@ -6,7 +6,7 @@
 use super::{choice, note, section, toggle, value_row, App, Page};
 use crate::i18n::table::s2::{f as sf2, t as s2};
 use crate::machine::{Machine, MachineEvent, Quiet};
-use crate::state::local::{self, Display, Intensity, LocalPrefs, Motion};
+use crate::state::local::{self, Display, FrameRate, Intensity, LocalPrefs, Motion};
 use crate::state::usersettings::schema::Key;
 use crate::state::Store;
 use crate::theme::{FieldMut, Preset, Tokens};
@@ -31,6 +31,8 @@ pub(in crate::ui) struct LocalUi {
     pub(in crate::ui) loaded: bool,
     /// Page « Plugins » et état publié pour `plugins::on` (lot P0).
     pub(in crate::ui) plugins: crate::ui::plugins::PluginsUi,
+    /// Cadence d'affichage en service (lot « cadence »).
+    pace: crate::rendu::cadence::Pace,
 }
 
 impl LocalUi {
@@ -51,7 +53,7 @@ impl LocalUi {
 
 impl Default for LocalUi {
     fn default() -> Self {
-        LocalUi { prefs: LocalPrefs::default(), touched: false, backend: Box::new(Quiet), windows_reduced: None, wheel_lines: None, scroll_applied: None, applied: None, shown: None, before_contrast: None, loaded: false, plugins: Default::default() }
+        LocalUi { prefs: LocalPrefs::default(), touched: false, backend: Box::new(Quiet), windows_reduced: None, wheel_lines: None, scroll_applied: None, applied: None, shown: None, before_contrast: None, loaded: false, plugins: Default::default(), pace: Default::default() }
     }
 }
 
@@ -94,6 +96,7 @@ pub(in crate::ui) fn saturated(mut t: Tokens, percent: u8) -> Tokens {
 
 const MOTIONS: [(Motion, crate::i18n::Text); 3] = [(Motion::System, s2::MOTION_SYSTEM), (Motion::On, s2::MOTION_ON), (Motion::Off, s2::MOTION_OFF)];
 const INTENSITIES: [(Intensity, crate::i18n::Text); 3] = [(Intensity::None, s2::INTENSITY_NONE), (Intensity::Subtle, s2::INTENSITY_SUBTLE), (Intensity::Full, s2::INTENSITY_FULL)];
+const FRAME_RATES: [(FrameRate, crate::i18n::Text); 3] = [(FrameRate::Screen, s2::FRAME_RATE_SCREEN), (FrameRate::Max120, s2::FRAME_RATE_120), (FrameRate::Max60, s2::FRAME_RATE_60)];
 
 impl App {
     /// Branche le vrai disque et lit `local.toml`.
@@ -172,6 +175,9 @@ impl App {
             self.ctx.data_mut(|d| d.insert_temp(display_id(), shown));
             self.ctx.request_repaint();
         }
+        // Cadence d'affichage (lot « cadence ») : rien à faire tant que ni l'écran ni le réglage ne changent.
+        let single = self.ctx.input(|i| i.raw.viewports.len() <= 1);
+        self.local.pace.tick(p.frame_rate.limit(), single);
     }
 
     /// Ligne du journal local (s'il est activé).
@@ -304,10 +310,20 @@ impl App {
         } else {
             note(ui, t, crate::i18n::table::s::t::OFFLINE.get(lang));
         }
+        section(ui, t, s2::SEC_DISPLAY.get(lang));
         value_row(ui, s2::HW_ACCEL.get(lang), s2::HW_ACCEL_TIP.get(lang), s2::HW_ACCEL_VALUE.get(lang));
+        let mut p = self.local.prefs.clone();
+        if let Some(v) = choice(ui, lang, "images-par-seconde", (s2::FRAME_RATE.get(lang), s2::FRAME_RATE_TIP.get(lang)), &FRAME_RATES, Some(p.frame_rate), true) {
+            p.frame_rate = v;
+        }
+        // Ce que la fenêtre fait en ce moment, sur l'écran où elle se trouve.
+        match crate::rendu::cadence::now() {
+            _ if crate::rendu::active() != crate::rendu::Rendu::Angle => note(ui, t, s2::FRAME_RATE_OTHER.get(lang)),
+            (hz, every) if hz > 0 => note(ui, t, &sf2::frame_rate_now(lang, hz, (hz as f32 / every.max(1) as f32).round() as u32)),
+            _ => {}
+        }
 
         section(ui, t, s2::SEC_IDENTITY.get(lang));
-        let mut p = self.local.prefs.clone();
         let available = crate::state::identity_prefs::AVAILABLE;
         if let Some(v) = toggle(ui, s2::DESKTOP_IDENTITY.get(lang), s2::DESKTOP_IDENTITY_TIP.get(lang), Some(p.identity.desktop && available), available) {
             p.identity.desktop = v;

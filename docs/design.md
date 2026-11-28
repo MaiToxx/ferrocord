@@ -544,6 +544,11 @@ de durée ni de courbe.
 - **Réglages.** Accessibilité > « Intensité des animations » (`local.toml`,
   `intensite_animations`) : `aucune` (tout est immédiat), `discrete` (fondus
   seulement), `complete`. « Réduire les animations » vaut `aucune`.
+- **Cadence.** Avancés > « Limite d'images par seconde » (`local.toml`,
+  `images_par_seconde`) : `ecran`, `120` (par défaut), `60`. Sur un écran
+  plus rapide, une image tous les deux, trois ou quatre rafraîchissements
+  (`rendu::cadence`, sous ANGLE) ; mesures dans `docs/mesures.md`, lot
+  « cadence ».
 - **Aperçu.** `preview --scene ecriture | ecriture-deux | ecriture-plusieurs |
   transitions`, avec `--at <ms>` pour capturer à un instant donné.
 

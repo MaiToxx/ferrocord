@@ -59,6 +59,39 @@ impl Intensity {
     }
 }
 
+/// Images par seconde au plus (lot « cadence ») : sur un écran plus rapide, une image
+/// tous les deux, trois ou quatre rafraîchissements (`rendu::cadence`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FrameRate {
+    /// Une image par rafraîchissement de l'écran.
+    Screen,
+    #[default]
+    Max120,
+    Max60,
+}
+
+impl FrameRate {
+    const KEYS: [(FrameRate, &'static str); 3] = [(FrameRate::Screen, "ecran"), (FrameRate::Max120, "120"), (FrameRate::Max60, "60")];
+
+    fn key(self) -> &'static str {
+        Self::KEYS.iter().find(|(m, _)| *m == self).map_or("120", |(_, k)| k)
+    }
+
+    /// Valeur de `local.toml` (`ecran`, `120`, `60`).
+    pub fn of(key: &str) -> Option<FrameRate> {
+        Self::KEYS.iter().find(|(_, k)| *k == key).map(|(m, _)| *m)
+    }
+
+    /// Limite en images par seconde ; `None` : la cadence de l'écran.
+    pub fn limit(self) -> Option<u32> {
+        match self {
+            FrameRate::Screen => None,
+            FrameRate::Max120 => Some(120),
+            FrameRate::Max60 => Some(60),
+        }
+    }
+}
+
 /// Mode streamer : ce qu'il masque ou coupe quand il est actif.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Streamer {
@@ -81,6 +114,8 @@ pub struct LocalPrefs {
     pub motion: Motion,
     /// Intensité des animations de l'interface (aucune, discrète, complète).
     pub intensity: Intensity,
+    /// Images par seconde au plus, quand l'écran va plus vite (120 par défaut).
+    pub frame_rate: FrameRate,
     /// Saturation des couleurs du thème, de 0 à 100 %.
     pub saturation: u8,
     /// Vitesse de défilement à la molette, en % (100 : un cran de 3 lignes = 100 points, comme Discord).
@@ -134,7 +169,7 @@ pub struct LocalPrefs {
 
 impl Default for LocalPrefs {
     fn default() -> Self {
-        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default() }
+        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, frame_rate: FrameRate::Max120, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default() }
     }
 }
 
@@ -168,6 +203,7 @@ impl LocalPrefs {
 
 const K_MOTION: &str = "reduire_animations";
 const K_INTENSITY: &str = "intensite_animations";
+const K_FRAME_RATE: &str = "images_par_seconde";
 const K_SATURATION: &str = "saturation";
 const K_SCROLL: &str = "vitesse_defilement";
 /// Bornes de la vitesse de défilement (%).
@@ -200,11 +236,12 @@ impl LocalPrefs {
         let s = &self.streamer;
         format!(
             "# Réglages de cet ordinateur (Ferrocord) : ils ne partent pas chez Discord.\n\
-             {K_MOTION} = \"{}\"\n{K_INTENSITY} = \"{}\"
+             {K_MOTION} = \"{}\"\n{K_INTENSITY} = \"{}\"\n{K_FRAME_RATE} = \"{}\"
 {K_SATURATION} = {}\n{K_SCROLL} = {}\n{K_UNDERLINE} = {}\n{K_ROLES} = {}\n{K_TOOLTIPS} = {}\n{K_STICKER_HINTS} = {}\n{K_QUEST_PROGRESS} = {}\n{K_DEBUG} = {}\n\n\
              [{S_STREAMER}]\n{K_ON} = {}\n{K_PERSONAL} = {}\n{K_INVITES} = {}\n{K_SOUNDS} = {}\n{K_TOASTS} = {}\n",
             self.motion.key(),
             self.intensity.key(),
+            self.frame_rate.key(),
             self.saturation,
             self.scroll_speed,
             self.underline_links,
@@ -281,6 +318,13 @@ impl LocalPrefs {
                 K_INTENSITY => {
                     if let Some(m) = v.as_str().and_then(Intensity::of) {
                         p.intensity = m;
+                    }
+                }
+                K_FRAME_RATE => {
+                    // Écrit en texte ("120") ; un nombre saisi à la main (120) se lit aussi.
+                    let key = v.as_str().or_else(|| v.as_integer().filter(|i| i.radix() == 10).map(|i| i.as_str()));
+                    if let Some(m) = key.and_then(FrameRate::of) {
+                        p.frame_rate = m;
                     }
                 }
                 K_SATURATION => {
@@ -464,7 +508,7 @@ mod tests {
 
     #[test]
     fn file_round_trip_and_damaged_values() {
-        let mut p = LocalPrefs { motion: Motion::On, intensity: Intensity::Subtle, saturation: 40, scroll_speed: 250, underline_links: true, role_colors: false, instant_tooltips: true, sticker_hints: false, quest_progress: true, debug_log: true, update_manifest: "https://exemple.invalid/m\"a\\j.json".into(), ..Default::default() };
+        let mut p = LocalPrefs { motion: Motion::On, intensity: Intensity::Subtle, frame_rate: FrameRate::Max60, saturation: 40, scroll_speed: 250, underline_links: true, role_colors: false, instant_tooltips: true, sticker_hints: false, quest_progress: true, debug_log: true, update_manifest: "https://exemple.invalid/m\"a\\j.json".into(), ..Default::default() };
         p.streamer.on = true;
         p.streamer.mute_sounds = false;
         assert_eq!(LocalPrefs::parse(&p.to_toml()), Ok(p));
@@ -473,6 +517,12 @@ mod tests {
         let got = LocalPrefs::parse(odd).unwrap();
         assert_eq!((got.saturation, got.motion, got.underline_links, got.streamer.on), (100, Motion::System, false, true));
         assert!(LocalPrefs::parse("saturation = ").is_err());
+        // Cadence d'affichage (lot « cadence ») : 120 par défaut ; texte ou nombre ; valeur inconnue ignorée.
+        assert_eq!(LocalPrefs::default().frame_rate, FrameRate::Max120);
+        for (text, want) in [("\"ecran\"", FrameRate::Screen), ("\"60\"", FrameRate::Max60), ("60", FrameRate::Max60), ("120", FrameRate::Max120), ("90", FrameRate::Max120), ("\"vite\"", FrameRate::Max120), ("0x3c", FrameRate::Max120), ("true", FrameRate::Max120)] {
+            assert_eq!(LocalPrefs::parse(&format!("images_par_seconde = {text}\n")).unwrap().frame_rate, want, "{text}");
+        }
+        assert_eq!((FrameRate::Screen.limit(), FrameRate::Max120.limit(), FrameRate::Max60.limit()), (None, Some(120), Some(60)));
     }
 
     /// Plugins (lot P0) : la section `[plugins]` fait l'aller-retour ; les

@@ -35,6 +35,7 @@
 //!   `comptes-lies`, `facturation`, `apparence`, `texte`, `notifications`,
 //!   `langue`, `dossiers`, `ferrocord`, `raccourcis`, `voix` : périphériques inventés et test du micro, `plugins`, `plugins-reglages` : fenêtre de réglages d'un plugin), réponses du compte fictives ;
 //! - `--hover-none` : la souris est ignorée (aucun survol sur la capture) ;
+//! - `--cadence ecran|120|60` : limite d'images par seconde (réglage « Avancés », lot « cadence ») ;
 //! - `--pointer x,y` : pointeur immobile à cette position (en points), pour un survol ;
 //! - `--notice` : une notification (sur l'écran de connexion : une erreur) au départ ;
 //! - `--profile` : carte de profil d'Alice ouverte (vues `guild` et `dm`) ;
@@ -3769,6 +3770,8 @@ struct Args {
     bench_cpu: Option<u64>,
     /// Pose les bibliothèques d'ANGLE à côté de l'aperçu avant d'ouvrir la fenêtre (`--angle`).
     angle: bool,
+    /// Limite d'images par seconde (`--cadence ecran|120|60`, lot « cadence ») ; sans elle : le réglage par défaut.
+    cadence: Option<ferrocord::state::local::FrameRate>,
     /// Banc d'usage prolongé (`--bench-long <salons visités par tour>`).
     bench_long: Option<usize>,
     scene: Option<Scene>,
@@ -3805,6 +3808,7 @@ fn args() -> Result<Args, String> {
         bench_mem: None,
         bench_cpu: None,
         angle: false,
+        cadence: None,
         bench_long: None,
         scene: None,
         profile: false,
@@ -3872,6 +3876,10 @@ fn args() -> Result<Args, String> {
             "--no-images" => a.no_images = true,
             "--gallery" => a.gallery = Some(it.next().ok_or("--gallery attend icones, composants ou fenetre")?),
             "--sons" => a.sons = Some(it.next().ok_or("--sons attend un dossier")?.into()),
+            "--cadence" => {
+                let v = it.next().ok_or("--cadence attend ecran, 120 ou 60")?;
+                a.cadence = Some(ferrocord::state::local::FrameRate::of(&v).ok_or_else(|| format!("--cadence : valeur inconnue « {v} » (ecran, 120 ou 60)"))?);
+            }
             "--position" => {
                 let v = it.next().ok_or("--position attend x,y")?;
                 let (x, y) = v.split_once(',').ok_or("--position attend x,y")?;
@@ -4699,6 +4707,11 @@ fn main() -> eframe::Result {
                 && !app.open_settings(p)
             {
                 return Err(format!("--settings : page inconnue « {p} »").into());
+            }
+            if let Some(rate) = args.cadence {
+                let mut p = app.local_prefs();
+                p.frame_rate = rate;
+                app.set_local_prefs(p);
             }
             if args.settings_page.as_deref() == Some("ferrocord") {
                 let mut p = app.local_prefs();
