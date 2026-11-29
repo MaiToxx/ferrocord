@@ -218,6 +218,32 @@ pub(super) mod tests {
         assert!(labels(&out, Role::Button).len() >= 3, "{:?}", labels(&out, Role::Button));
     }
 
+    /// Vue d'appel : un clic sur l'avatar d'une personne ouvre son volume et
+    /// « muet pour moi », sans mettre sa tuile en avant ; tout y est nommé.
+    #[test]
+    fn a_tile_avatar_opens_the_persons_volume() {
+        use crate::i18n::table::voice::t as vt;
+        use crate::state::voice::{VoiceEvent, VoiceState};
+        let mut a = main_app();
+        let joined = |user_id: u64| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, ..Default::default() }), session_id: None });
+        a.store.apply(joined(1));
+        a.store.apply(joined(7));
+        a.show_call(None, 50);
+        let out = settle(&mut a);
+        let (volume, mute) = (vt::USER_VOLUME.get(a.lang), vt::LOCAL_MUTE.get(a.lang));
+        // Un seul avatar réglable : celui de l'autre personne, pas le mien.
+        let spots: Vec<String> = labels(&out, Role::Button).into_iter().filter(|l| l.starts_with(volume)).collect();
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert!(labels(&out, Role::Slider).is_empty(), "volet fermé au repos");
+        crate::ui::tests::click(&mut a, &spots[0]);
+        let out = settle(&mut a);
+        assert_eq!(labels(&out, Role::Slider), vec![volume.to_string()], "curseur nommé");
+        assert_eq!(unnamed(&out), Vec::<String>::new(), "volet de volume : éléments sans nom");
+        assert_eq!(a.store.video.focus, None, "le clic sur l'avatar ne met pas la tuile en avant");
+        crate::ui::tests::click(&mut a, mute);
+        assert!(a.local.prefs.voice.user(7).muted, "« muet pour moi » enregistré");
+    }
+
     /// Le contour du clavier n'apparaît qu'en navigation au clavier, aux
     /// couleurs du jeton `focus`.
     #[test]

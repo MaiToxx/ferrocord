@@ -544,6 +544,15 @@ de durée ni de courbe.
 - **Réglages.** Accessibilité > « Intensité des animations » (`local.toml`,
   `intensite_animations`) : `aucune` (tout est immédiat), `discrete` (fondus
   seulement), `complete`. « Réduire les animations » vaut `aucune`.
+- **Volume d'une personne en appel.** Un clic sur son avatar ouvre un petit
+  volet : son nom, le curseur de 0 à 200 % et « Rendre muet (pour moi) ».
+  Vaut pour les avatars du bandeau d'appel d'un MP, pour les tuiles de la
+  vue d'appel (l'avatar, ou le nom quand la caméra occupe la tuile) et pour
+  les lignes de la liste vocale d'un serveur. Le clic droit garde le même
+  contenu. Le volet reste ouvert pendant le réglage et se ferme au clic
+  ailleurs. Jamais sur mon propre avatar.
+- **Appel en cours dans la liste des MP.** Un téléphone vert en fin de
+  ligne (infobulle « Appel en cours »), à gauche de la pastille de mentions.
 - **Cadence.** Avancés > « Limite d'images par seconde » (`local.toml`,
   `images_par_seconde`) : `ecran`, `120` (par défaut), `60`. Sur un écran
   plus rapide, une image tous les deux, trois ou quatre rafraîchissements

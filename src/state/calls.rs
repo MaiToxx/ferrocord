@@ -10,7 +10,9 @@
 //! Tableau de sons : documenté (ressource Soundboard). Envoyer un son exige
 //! d'être connecté au salon, sans sourdine ni micro coupé.
 //!
-//! Rien ne part sans geste de l'utilisateur.
+//! Rien ne part sans geste de l'utilisateur, sauf la question « un appel
+//! est-il déjà en cours ? » (op 13), posée à l'ouverture de la session pour
+//! les conversations privées récentes ([`Store::ask_call`]).
 
 use super::admin::expressions::Sound;
 use super::event::{Cmd, Event};
@@ -26,6 +28,16 @@ pub const MAX_EFFECTS: usize = 16;
 pub const MAX_PLAYS: usize = 16;
 /// Durée d'affichage d'un son joué par quelqu'un (ms).
 pub const EFFECT_SHOWN_MS: i64 = 5_000;
+/// Conversations privées interrogées à l'ouverture d'une session, au plus.
+pub const ASK_AT_READY: usize = 15;
+/// … et seulement celles dont le dernier message a moins d'un jour : un
+/// appel en cours y a laissé le message de son début.
+pub const ASK_RECENT_MS: i64 = 24 * 3600 * 1000;
+/// Écart minimal entre deux demandes pour la même conversation (ms).
+pub const ASK_AGAIN_MS: i64 = 30_000;
+/// Avance tolérée de l'horloge de Discord sur la nôtre (ms) : un dernier
+/// message daté plus loin dans le futur n'est pas « récent », il est faux.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
 
 /// Appel en cours dans un MP ou un groupe.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -163,6 +175,8 @@ pub struct Calls {
     answered: HashSet<u64>,
     /// « Appeler » : faire sonner dès que l'appel existe.
     pending_ring: HashSet<u64>,
+    /// Conversations où j'ai demandé s'il y a un appel, et quand (ms).
+    asked: HashMap<u64, i64>,
     default_sounds: Loadable<Vec<Sound>>,
     guild_sounds_asked: HashSet<u64>,
     effects: VecDeque<EffectSeen>,
@@ -181,6 +195,7 @@ impl Calls {
         self.calls.clear();
         self.answered.clear();
         self.pending_ring.clear();
+        self.asked.clear();
         self.busy.clear();
         self.effects.clear();
     }
@@ -252,6 +267,43 @@ impl Store {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// Demande à Discord s'il y a déjà un appel dans ce MP ou ce groupe
+    /// (« Request Call Connect », op 13) : il répond par CALL_CREATE s'il y en
+    /// a un, par rien sinon. Sans cette question, une session ouverte pendant
+    /// un appel ne l'apprenait qu'à son prochain CALL_UPDATE : ni bandeau ni
+    /// « Rejoindre l'appel », et « Démarrer un appel » faisait sonner tout le
+    /// monde dans un appel déjà en cours (signalé par l'utilisateur, 0.1.51).
+    /// Posée à l'ouverture de la conversation, et à l'ouverture de la session
+    /// pour les plus récentes ([`Store::ask_recent_calls`]). Rend vrai si la
+    /// question part.
+    pub fn ask_call(&mut self, channel_id: u64) -> bool {
+        if self.calls.calls.contains_key(&channel_id) || !self.dms.iter().any(|d| d.id == channel_id) || self.is_official_dm(channel_id) {
+            return false;
+        }
+        let now = self.now();
+        if self.calls.asked.get(&channel_id).is_some_and(|t| now.saturating_sub(*t).abs() < ASK_AGAIN_MS) {
+            return false;
+        }
+        self.calls.asked.insert(channel_id, now);
+        self.push_command(Cmd::CallConnect { channel_id });
+        true
+    }
+
+    /// Session neuve : la conversation ouverte, puis les conversations privées
+    /// les plus récentes ([`ASK_AT_READY`] au plus, [`ASK_RECENT_MS`]). Le
+    /// client officiel reçoit ces appels sans rien demander (capacité
+    /// AUTO_CALL_CONNECT, que Ferrocord n'annonce pas).
+    pub(in crate::state) fn ask_recent_calls(&mut self) {
+        let now = self.now();
+        let fresh = |d: &super::model::Dm| (-CLOCK_SLACK_MS..ASK_RECENT_MS).contains(&now.saturating_sub(snowflake_ms(d.last_message)));
+        let mut recent: Vec<(u64, u64)> = self.dms.iter().filter(|d| fresh(d)).map(|d| (d.last_message, d.id)).collect();
+        recent.sort_unstable_by(|a, b| b.cmp(a));
+        let ids: Vec<u64> = self.channel.into_iter().chain(recent.into_iter().take(ASK_AT_READY).map(|(_, id)| id)).collect();
+        for id in ids {
+            self.ask_call(id);
+        }
     }
 
     /// « Appeler » depuis un MP ou un groupe : rejoindre, puis faire sonner les
@@ -464,6 +516,54 @@ mod tests {
         assert_eq!(s.voice.count(DM), 0);
         assert_eq!(s.voice.count(ROOM), 1);
     }
+    #[test]
+    fn a_running_call_is_asked_for_when_the_conversation_opens() {
+        use crate::state::model::Dm;
+        let ask = |id| Cmd::CallConnect { channel_id: id };
+        let mut s = store();
+        s.dms = vec![Dm::new(DM, "alice".into(), 0), Dm::new(DM + 1, "groupe".into(), 0)];
+        // Ouvrir la conversation pose la question, une fois.
+        s.select_channel(DM);
+        assert_eq!(call_cmds(&mut s).into_iter().filter(|c| matches!(c, Cmd::CallConnect { .. })).collect::<Vec<_>>(), vec![ask(DM)]);
+        s.select_channel(DM + 1);
+        s.select_channel(DM);
+        assert_eq!(call_cmds(&mut s).into_iter().filter(|c| matches!(c, Cmd::CallConnect { .. })).collect::<Vec<_>>(), vec![ask(DM + 1)], "pas redemandé avant trente secondes");
+        // Un salon de serveur, une conversation inconnue : rien.
+        assert!(!s.ask_call(ROOM) && !s.ask_call(999));
+        // Appel connu : plus rien à demander ; terminé, la question peut repartir plus tard.
+        s.calls.asked.clear();
+        s.apply(Event::Calls(CallEvent::Upsert { call: call(vec![]), voice_states: Some(vec![vs(None, DM, ALICE)]) }));
+        assert!(!s.ask_call(DM));
+        assert!(s.calls.call(DM).is_some() && s.incoming_calls().is_empty(), "appel connu, sans sonnerie : il ne me fait pas sonner");
+        s.apply(Event::Calls(CallEvent::Delete { channel_id: DM, unavailable: false }));
+        assert!(s.ask_call(DM));
+        assert_eq!(call_cmds(&mut s), vec![ask(DM)]);
+    }
+
+    #[test]
+    fn a_new_session_asks_the_recent_conversations() {
+        use crate::state::model::Dm;
+        let mut s = store();
+        let now = s.now();
+        // Identifiant d'un message vieux de `ago` millisecondes.
+        let id_at = |ago: i64| ((now - ago - DISCORD_EPOCH as i64) as u64) << 22;
+        let mut dms: Vec<Dm> = (0..20u64).map(|i| Dm::new(100 + i, format!("mp {i}"), id_at(60_000 * (i as i64 + 1)))).collect();
+        dms.push(Dm::new(300, "ancien".into(), id_at(3 * ASK_RECENT_MS)));
+        dms.push(Dm::new(301, "vide".into(), 0));
+        dms.push(Dm::new(302, "daté dans le futur".into(), id_at(-ASK_RECENT_MS)));
+        let me = s.me.clone().unwrap_or_else(|| panic!("moi"));
+        // Conversation ancienne restée ouverte : interrogée quand même, en premier.
+        s.channel = Some(300);
+        s.apply(Event::Ready { me: me.clone(), guilds: Vec::new(), dms: dms.clone() });
+        let asked: Vec<u64> = s.take_commands().into_iter().filter_map(|c| if let Cmd::CallConnect { channel_id } = c { Some(channel_id) } else { None }).collect();
+        let mut want = vec![300];
+        want.extend(100..100 + ASK_AT_READY as u64);
+        assert_eq!(asked, want, "la conversation ouverte, puis les plus récentes d'abord");
+        // Session suivante (READY après une coupure) : tout est redemandé.
+        s.apply(Event::Ready { me, guilds: Vec::new(), dms });
+        assert_eq!(s.take_commands().into_iter().filter(|c| matches!(c, Cmd::CallConnect { .. })).count(), 1 + ASK_AT_READY);
+    }
+
     #[test]
     fn incoming_call_rings_until_answered() {
         let mut s = store();

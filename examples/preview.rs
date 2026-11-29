@@ -3481,7 +3481,7 @@ impl Backend for Offline {
                         self.push(e);
                     }
                 }
-                Cmd::Typing { .. } => {}
+                Cmd::Typing { .. } | Cmd::CallConnect { .. } => {}
                 // « Envoyer un message » : MP créé comme le ferait Discord (CHANNEL_CREATE), puis ouvert.
                 Cmd::OpenDm { user_id } => {
                     self.next_id += 1;

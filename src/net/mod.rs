@@ -415,6 +415,8 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     let (voice_tx, voice_rx) = tmpsc::unbounded_channel();
     // Caméra et directs : à la passerelle aussi (phase 5).
     let (video_tx, video_rx) = tmpsc::unbounded_channel();
+    // Appels déjà en cours (op 13) : à la passerelle.
+    let (call_tx, call_rx) = tmpsc::unbounded_channel();
     // Ma présence (op 3) à la passerelle, sondage des jeux à sa tâche (lot C3).
     let (presence_tx, presence_rx) = tmpsc::unbounded_channel();
     let (scan_tx, scan_rx) = tokio::sync::watch::channel(crate::state::activity::ScanConfig::default());
@@ -425,7 +427,7 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     // Une identité par connexion, la même pour la passerelle et l'API.
     let who = Arc::new(identity::Identity::new(&endpoints.identity, bot));
     let ws_headers = if who.is_desktop() { endpoints.identity.ws_headers() } else { Vec::new() };
-    let subs = gateway::Subs::new(sub_rx, &token).with_voice(voice_rx).with_video(video_rx).with_presence(presence_rx).with_identity(who.clone(), ws_headers).with_health(health.clone());
+    let subs = gateway::Subs::new(sub_rx, &token).with_voice(voice_rx).with_video(video_rx).with_calls(call_rx).with_presence(presence_rx).with_identity(who.clone(), ws_headers).with_health(health.clone());
     let out = Out { tx, wake, people: PeopleHub::default(), watch, interest };
     // Premier événement : le magasin adopte les tables de cette connexion.
     out.send(Event::PeopleHub(out.people.clone()));
@@ -461,6 +463,9 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
                     }
                     Cmd::Video(v) if streamgw::for_gateway(&v) => {
                         let _ = video_tx.send(v);
+                    }
+                    Cmd::CallConnect { channel_id } => {
+                        let _ = call_tx.send(channel_id);
                     }
                     Cmd::Activity(crate::state::activity::ActivityCmd::Presence(p)) => {
                         let _ = presence_tx.send(p);

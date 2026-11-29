@@ -476,8 +476,10 @@ impl App {
             } else {
                 name.clone()
             };
+            // Personne connectée (pas moi) : son avatar ouvre son volume.
+            let adjustable = !person.ringing && Some(person.id) != me;
             let resp = ui.interact(rect, ui.scope_id().with(("bandeau-appel-personne", person.id)), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
+            resp.widget_info(|| egui::WidgetInfo::labeled(if adjustable { egui::Role::Button } else { egui::Role::Image }, true, &label));
             paint_avatar(ui, &self.images, t, rect, &avatar, &name);
             let p = ui.painter();
             if person.ringing {
@@ -498,13 +500,12 @@ impl App {
                 icons::paint(icon, p, Rect::from_center_size(c, Vec2::splat(r * 1.25)), t.colors.danger);
             }
             let resp = super::widgets::tip(resp, t, &label);
-            // Volume et « muet pour moi » d'une personne connectée, au clic droit.
-            if !person.ringing && Some(person.id) != me {
-                resp.context_menu(|ui| {
-                    ui.set_min_width(MENU_WIDTH * 0.8);
-                    ui.label(egui::RichText::new(&name).family(super::fonts::demi()).color(t.colors.text_strong));
-                    self.user_menu_volume(ui, person.id);
-                });
+            // Volume et « muet pour moi » d'une personne connectée : au clic sur
+            // son avatar (demande de l'utilisateur, 0.1.51), et au clic droit.
+            if adjustable {
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                egui::Popup::menu(&resp).id(Id::unique(("ferrocord.bandeau.volume", person.id))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.band_person_menu(ui, t, person.id, &name));
+                resp.context_menu(|ui| self.band_person_menu(ui, t, person.id, &name));
             }
         }
         if extra > 0 {
@@ -513,6 +514,13 @@ impl App {
             p.rect_filled(rect, t.r_avatar(side), t.colors.bg3);
             p.text(rect.center(), egui::Align2::CENTER_CENTER, f::others(lang, extra), super::fonts::medium_font(side * 0.3), t.colors.text);
         }
+    }
+
+    /// Volet d'une personne de l'appel : son nom, son volume, « muet pour moi ».
+    fn band_person_menu(&mut self, ui: &mut egui::Ui, t: &Tokens, user: u64, name: &str) {
+        ui.set_min_width(MENU_WIDTH * 0.8);
+        ui.label(egui::RichText::new(name).family(super::fonts::demi()).color(t.colors.text_strong));
+        self.user_menu_volume(ui, user);
     }
 
     /// Commandes de l'appel où je suis : [micro ⌄ | caméra ⌄] [partage, sons, « … »] [raccrocher].

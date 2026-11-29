@@ -747,6 +747,18 @@ impl App {
         if tools > 0 && (hovered || selected) {
             right -= super::channel_settings::list::row_tools_width(t, tools);
         }
+        // Appel en cours dans ce MP ou ce groupe : téléphone vert en fin de ligne.
+        let calling = dm_row && self.store.calls.call(id).is_some_and(|call| !call.unavailable);
+        if calling {
+            let side = Tokens::icon_side(t.typography.small);
+            let phone = egui::Rect::from_center_size(egui::pos2(right - side / 2.0, rect.center().y), egui::Vec2::splat(side));
+            icons::paint(Icon::Phone, p, phone, c.online);
+            let tip = crate::i18n::table::calls::t::IN_CALL.get(self.lang);
+            let mark = ui.interact(phone, ui.scope_id().with(("appel-en-cours", id)), Sense::hover());
+            mark.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tip));
+            mark.on_hover_text(tip);
+            right = phone.left() - t.spacing.item_x;
+        }
         // MP à deux : plateformes d'où le correspondant est connecté (ordinateur,
         // navigateur, mobile), en fin de ligne (demande de l'utilisateur, 0.1.19).
         if dm_row {

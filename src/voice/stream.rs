@@ -24,8 +24,32 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::mpsc as tmpsc;
 
-/// Écart entre deux images clés forcées de mon partage.
-const KEYFRAME_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// Images clés de rattrapage après l'arrivée de quelqu'un sur mon partage,
+/// comptées depuis son arrivée. La première part tout de suite ; si elle
+/// s'est perdue, ou est partie avant que la personne puisse la recevoir,
+/// celles-ci lui évitent un chargement sans fin.
+///
+/// Jusqu'à la 0.1.51, une image clé partait en plus toutes les dix secondes
+/// pendant tout le partage. Journal d'un partage en 1080p à 60 images/s :
+/// 56 à 293 Ko chacune pour 16 Ko par image ordinaire, soit jusqu'à un tiers
+/// de seconde de débit d'un coup, que ceux qui regardent reçoivent en
+/// retard : un à-coup toutes les dix secondes. Le client officiel n'en
+/// envoie que sur demande (PLI, FIR), et celui qui attend une image clé la
+/// redemande ; l'encodeur en garde une par minute (`video::codec::mf`).
+const CATCH_UP_KEYS: [std::time::Duration; 2] = [std::time::Duration::from_secs(2), std::time::Duration::from_secs(6)];
+
+/// Attend l'instant `when` ; sans instant, n'aboutit jamais.
+async fn at(when: Option<tokio::time::Instant>) {
+    match when {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Instant de la prochaine image clé de rattrapage : `(arrivée, rang)`.
+fn catch_up_due(c: Option<(tokio::time::Instant, usize)>) -> Option<tokio::time::Instant> {
+    c.and_then(|(t, i)| Some(t + *CATCH_UP_KEYS.get(i)?))
+}
 
 /// Ce que je fais de ce direct.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,12 +166,9 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
     // Qualité demandée pas encore partie.
     let mut wants: Option<Vec<(u64, u8)>> = None;
     let mut receiving = Receiving::new(s.opts.video.clone(), s.sink.clone(), net.clone(), s.report.clone());
-    // Image clé régulière de mon partage : une personne dont la demande
-    // d'image clé s'est perdue a une image au bout de ce délai au plus, au
-    // lieu d'un chargement sans fin. Rare : une image clé pèse lourd en
-    // taille source, et l'arrivée d'une personne en demande déjà une.
-    let mut key_tick = tokio::time::interval(KEYFRAME_EVERY);
-    key_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Dernière arrivée sur mon partage et rang de la prochaine image clé de
+    // rattrapage ([`CATCH_UP_KEYS`]) ; rien hors de ces arrivées.
+    let mut catch_up: Option<(tokio::time::Instant, usize)> = None;
     loop {
         tokio::select! {
             m = joined(&mut sound_opening) => {
@@ -174,10 +195,11 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                     p.send(VoiceCtl::SinkWants(w));
                 }
             }
-            _ = key_tick.tick(), if sending.is_some() => {
+            _ = at(catch_up_due(catch_up)), if sending.is_some() => {
                 if let Some(v) = &sending {
                     v.keyframe();
                 }
+                catch_up = catch_up.map(|(t, i)| (t, i + 1)).filter(|c| catch_up_due(Some(*c)).is_some());
             }
             e = net_rx.recv() => match e {
                 Some(NetEvent::Ready { .. }) => {
@@ -229,6 +251,7 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                     crate::sharelog::line(format_args!("direct : quelqu'un arrive"));
                     if let Some(v) = &sending {
                         v.keyframe();
+                        catch_up = Some((tokio::time::Instant::now(), 0));
                     }
                 }
                 Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_)) => {}
