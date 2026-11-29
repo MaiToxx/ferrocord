@@ -41,6 +41,9 @@ pub(super) struct TileView {
     /// personne (identifiant de son auteur et bit `STREAM_AUDIO`), son volume
     /// et son muet. Réglé à part de la voix de la personne.
     pub sound: Option<(u64, crate::state::voice::UserVoice)>,
+    /// Voix d'une autre personne connectée : son identifiant, son volume et
+    /// son muet pour moi, réglables depuis sa tuile.
+    pub voice: Option<(u64, crate::state::voice::UserVoice)>,
 }
 
 impl TileView {
@@ -58,10 +61,23 @@ pub(super) enum TileAct {
     PopOut(Tile),
     Watch(String),
     StopWatching(String),
-    /// Volume du son d'un direct (pour cent) ; `done` : curseur relâché.
+    /// Volume d'une voix ou du son d'un direct (pour cent) ; `done` : curseur relâché.
     Volume { user: u64, volume: u16, done: bool },
-    /// Son d'un direct coupé pour moi.
+    /// Voix, ou son d'un direct, coupé pour moi.
     LocalMute(u64, bool),
+}
+
+/// Largeur minimale du volet de volume d'une personne.
+const VOICE_MENU_WIDTH: f32 = 208.0;
+
+/// Volume et « muet pour moi » d'une personne, dans un volet ou un menu de tuile.
+fn voice_pick(ui: &mut egui::Ui, t: &Tokens, lang: Lang, user: u64, p: crate::state::voice::UserVoice) -> Option<TileAct> {
+    use crate::ui::voice::VoiceAct;
+    match crate::ui::voice::volume_block(ui, t, lang, user, p)? {
+        VoiceAct::Volume { user, volume, done } => Some(TileAct::Volume { user, volume, done }),
+        VoiceAct::LocalMute(user, muted) => Some(TileAct::LocalMute(user, muted)),
+        _ => None,
+    }
 }
 
 /// Texture d'une tuile.
@@ -201,6 +217,9 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     painter.rect_filled(rect, t.r_media(), t.colors.bg3);
     let tex = if v.has_video() { cx.screens.texture(ui.ctx(), cx.sink, &v.tile, rect) } else { None };
     let small = FontId::proportional(t.typography.small);
+    // Où cliquer pour régler la voix de la personne : son avatar, ou son nom
+    // quand sa caméra occupe la tuile.
+    let mut voice_spot = None;
     match tex {
         Some((tid, size)) => {
             // L'image épouse les coins de la tuile au lieu de les recouvrir.
@@ -211,6 +230,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             let side = (rect.height() * 0.38).min(rect.width() * 0.3);
             let a = Rect::from_center_size(rect.center() - vec2(0.0, side * 0.15), Vec2::splat(side));
             paint_avatar(ui, cx.images, t, a, &v.avatar, &v.who);
+            voice_spot = Some(a);
             let note = match v.kind {
                 TileKind::Stream { watching: true, .. } if v.paused => Some(vt::PAUSED),
                 TileKind::Stream { watching: true, .. } if v.connecting => Some(vt::CONNECTING),
@@ -268,6 +288,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
         }
     }
     painter.with_clip_rect(pill.intersect(rect)).galley(pos2(x, pill.center().y - name.size().y / 2.0), name, t.on_media());
+    let voice_spot = voice_spot.unwrap_or(pill);
     // Direct : vignette « EN DIRECT » et spectateurs en haut à gauche.
     if let TileKind::Stream { .. } = v.kind {
         let live = painter.layout_no_wrap(vt::LIVE.get(lang).to_string(), FontId::proportional(t.typography.small), t.colors.on_accent);
@@ -337,10 +358,32 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             act = Some(TileAct::Volume { user, volume, done: !r.dragged() });
         }
     }
+    // Voix d'une personne : volume et « muet pour moi », au clic sur son
+    // avatar (demande de l'utilisateur, 0.1.51).
+    if let Some((user, p)) = v.voice {
+        let spot = ui.interact(voice_spot.intersect(rect), id.with("voix"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let label = format!("{} : {}", crate::i18n::table::voice::t::USER_VOLUME.get(lang), v.who);
+        spot.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let mut picked = None;
+        egui::Popup::menu(&spot).id(id.with("voix-volet")).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(VOICE_MENU_WIDTH);
+            ui.label(egui::RichText::new(&v.who).family(crate::ui::fonts::demi()).color(t.colors.text_strong));
+            crate::ui::menu::separator(ui, t);
+            picked = voice_pick(ui, t, lang, user, p);
+        });
+        act = picked.or(act);
+    }
     // Clic droit : les mêmes gestes, nommés.
-    if v.has_video() || v.sound.is_some() {
+    if v.has_video() || v.sound.is_some() || v.voice.is_some() {
         let mut picked = None;
         resp.context_menu(|ui| {
+            if let Some((user, p)) = v.voice {
+                ui.set_min_width(VOICE_MENU_WIDTH);
+                picked = voice_pick(ui, t, lang, user, p);
+                if v.has_video() {
+                    crate::ui::menu::separator(ui, t);
+                }
+            }
             if let Some((user, p)) = v.sound {
                 ui.label(egui::RichText::new(vt::STREAM_VOLUME.get(lang)).small().color(t.colors.muted));
                 let mut volume = p.volume;

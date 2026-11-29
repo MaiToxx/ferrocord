@@ -1,5 +1,5 @@
-//! Menu d'une personne connectée (clic droit) : volume de 0 à 200 %, muet
-//! pour moi ; pour les modérateurs, muet et sourdine côté serveur,
+//! Menu d'une personne connectée (clic, ou clic droit) : volume de 0 à 200 %,
+//! muet pour moi ; pour les modérateurs, muet et sourdine côté serveur,
 //! déplacement, déconnexion, chacun confirmé avec une raison facultative
 //! (journal d'audit).
 
@@ -16,6 +16,28 @@ pub(super) struct Confirm {
     reason: String,
 }
 
+/// Volume (0 à 200 %) et « muet pour moi » d'une personne : le curseur et la
+/// case, les mêmes partout (menus, tuiles de la vue d'appel, avatars du
+/// bandeau d'appel, liste vocale). Rend le geste fait, à appliquer par
+/// [`App::voice_acts`].
+pub(in crate::ui) fn volume_block(ui: &mut egui::Ui, t: &crate::theme::Tokens, lang: crate::i18n::Lang, user: u64, prefs: crate::state::voice::UserVoice) -> Option<VoiceAct> {
+    let mut act = None;
+    let label = vt::USER_VOLUME.get(lang);
+    ui.label(RichText::new(label).small().color(t.colors.muted));
+    let mut volume = prefs.volume;
+    let r = ui.add(egui::Slider::new(&mut volume, 0..=200).custom_formatter(|v, _| vf::volume(lang, v as u16)));
+    crate::ui::a11y::name(ui.ctx(), r.id, label);
+    if r.changed() || r.drag_stopped() {
+        // Relâché (ou clavier, clic) : enregistré ; pendant le glissé, seulement appliqué.
+        act = Some(VoiceAct::Volume { user, volume, done: !r.dragged() });
+    }
+    let mut muted = prefs.muted;
+    if crate::ui::menu::check(ui, t, vt::LOCAL_MUTE.get(lang), &mut muted) {
+        act = Some(VoiceAct::LocalMute(user, muted));
+    }
+    act
+}
+
 impl App {
     /// Volume d'une personne depuis son menu (lot FF2, F27) : le même curseur
     /// que dans la liste vocale, tant qu'elle est en vocal quelque part.
@@ -26,19 +48,9 @@ impl App {
         let lang = self.lang;
         let t = self.theme.clone();
         let prefs = self.voice_user_prefs(user);
-        let mut acts = Vec::new();
         crate::ui::menu::separator(ui, &t);
-        ui.label(RichText::new(vt::USER_VOLUME.get(lang)).small().color(t.colors.muted));
-        let mut volume = prefs.volume;
-        let r = ui.add(egui::Slider::new(&mut volume, 0..=200).custom_formatter(|v, _| vf::volume(lang, v as u16)));
-        if r.changed() || r.drag_stopped() {
-            acts.push(VoiceAct::Volume { user, volume, done: !r.dragged() });
-        }
-        let mut muted = prefs.muted;
-        if crate::ui::menu::check(ui, &t, vt::LOCAL_MUTE.get(lang), &mut muted) {
-            acts.push(VoiceAct::LocalMute(user, muted));
-        }
-        self.voice_acts(acts);
+        let act = volume_block(ui, &t, lang, user, prefs);
+        self.voice_acts(act.into_iter().collect());
     }
 
     pub(super) fn voice_user_menu(&self, ui: &mut egui::Ui, s: &VoiceState, acts: &mut Vec<VoiceAct>) {
@@ -47,18 +59,7 @@ impl App {
         let user = s.user_id;
         let me = self.store.me.as_ref().is_some_and(|m| m.id == user);
         if !me {
-            let prefs = self.voice_user_prefs(user);
-            ui.label(RichText::new(vt::USER_VOLUME.get(lang)).small().color(t.colors.muted));
-            let mut volume = prefs.volume;
-            let r = ui.add(egui::Slider::new(&mut volume, 0..=200).custom_formatter(|v, _| vf::volume(lang, v as u16)));
-            if r.changed() || r.drag_stopped() {
-                // Relâché (ou clavier, clic) : enregistré ; pendant le glissé, seulement appliqué.
-                acts.push(VoiceAct::Volume { user, volume, done: !r.dragged() });
-            }
-            let mut muted = prefs.muted;
-            if ui.checkbox(&mut muted, vt::LOCAL_MUTE.get(lang)).changed() {
-                acts.push(VoiceAct::LocalMute(user, muted));
-            }
+            acts.extend(volume_block(ui, t, lang, user, self.voice_user_prefs(user)));
         }
         let can = |a: VoiceMod| self.store.voice_can_moderate(user, a);
         let mut picks: Vec<(VoiceMod, crate::i18n::Text)> = Vec::new();

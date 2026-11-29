@@ -154,6 +154,53 @@ fn ringing_shows_waiting_dots_and_answer_buttons() {
     assert_eq!(count(&out, "sonnerie…"), 0);
 }
 
+/// Clic sur l'avatar d'une personne de l'appel : son volume et « muet pour
+/// moi » (demande de l'utilisateur, 0.1.51 ; jusque-là, au clic droit seulement).
+#[test]
+fn clicking_an_avatar_opens_that_persons_volume() {
+    use crate::i18n::table::voice::t as vt;
+    let fr = Lang::Fr;
+    let mut app = app_in_dm();
+    app.store.voice_join_call(MP);
+    app.store.apply(call(Vec::new(), vec![state(1), state(ALICE)]));
+    let out = settle(&mut app);
+    let (volume, mute) = (vt::USER_VOLUME.get(fr), vt::LOCAL_MUTE.get(fr));
+    assert_eq!((count(&out, volume), count(&out, mute)), (0, 0), "volet fermé au repos");
+    let said = must(&out, "Bonjour du MP");
+    // Avatars du bandeau : les grands carrés au-dessus des messages. Le mien
+    // est une image ; celui d'une autre personne, un bouton.
+    let avatar = |role: egui::accesskit::Role| {
+        out.platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter(|(_, n)| n.role() == role)
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .find(|r| (r.width() - r.height()).abs() < 1.0 && r.width() >= 64.0 && r.bottom() < said.top())
+            .unwrap_or_else(|| panic!("avatar ({role:?}) introuvable dans le bandeau"))
+            .center()
+    };
+    let click_at = |app: &mut App, at: egui::Pos2| {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(app, vec![button(false)]);
+        frame(app, Vec::new());
+    };
+    // Mon propre avatar n'ouvre rien : je ne règle pas ma voix.
+    click_at(&mut app, avatar(egui::accesskit::Role::Image));
+    assert_eq!(count(&settle(&mut app), mute), 0);
+    click_at(&mut app, avatar(egui::accesskit::Role::Button));
+    let out = settle(&mut app);
+    assert!(count(&out, volume) >= 1 && count(&out, mute) == 1, "volume et « muet pour moi » d'Alice");
+    click(&mut app, mute);
+    assert!(app.local.prefs.voice.user(ALICE).muted, "« muet pour moi » enregistré");
+    // Un geste dans le volet ne le ferme pas ; un clic ailleurs, si.
+    assert_eq!(count(&settle(&mut app), mute), 1);
+    click(&mut app, &crate::i18n::f::message_dm(fr, "Alice"));
+    assert_eq!(count(&settle(&mut app), mute), 0);
+}
+
 /// Caméra d'un participant : le bandeau s'agrandit, la conversation reste dessous.
 #[test]
 fn video_makes_the_band_taller() {

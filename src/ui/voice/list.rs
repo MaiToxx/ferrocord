@@ -266,6 +266,11 @@ impl App {
         if s.self_stream && s.guild_id.is_some() && self.store.me.as_ref().is_none_or(|m| m.id != s.user_id) {
             self.stream_hover(ui, &resp, s, name, game.as_ref(), acts);
         }
+        // Le même menu au clic qu'au clic droit (volume, « muet pour moi »,
+        // modération) : sur ma propre ligne, il serait vide sans droits.
+        if self.store.me.as_ref().is_none_or(|m| m.id != s.user_id) {
+            egui::Popup::menu(&resp).id(resp.id.with("menu-au-clic")).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.voice_user_menu(ui, s, acts));
+        }
         resp.context_menu(|ui| self.voice_user_menu(ui, s, acts));
     }
 

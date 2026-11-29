@@ -62,6 +62,27 @@ async fn incoming_call_rings_then_decline_stops_my_ringing() {
     assert!(s.client.store.calls.call(DM_ALICE).is_none());
 }
 
+/// Appel commencé avant la connexion : demandé à l'ouverture du MP (op 13),
+/// rendu par CALL_CREATE, il s'affiche sans me faire sonner.
+#[tokio::test]
+async fn a_call_already_running_is_asked_for_when_the_dm_opens() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    assert!(s.client.store.calls.call(DM_ALICE).is_none());
+    s.client.store.select_channel(DM_ALICE);
+    s.client.flush();
+    let p = s.conn.recv_op(13).await;
+    assert_eq!(p["d"], json!({ "channel_id": DM_ALICE.to_string() }));
+    let mut call = d("call_create");
+    call["ringing"] = json!([]);
+    s.conn.dispatch("CALL_CREATE", 30, call).await;
+    s.client.until("appel", |e| matches!(calls(e), Some(CallEvent::Upsert { .. }))).await;
+    assert!(s.client.store.calls.call(DM_ALICE).is_some(), "l'appel en cours est connu");
+    assert!(s.client.store.incoming_calls().is_empty(), "il ne me fait pas sonner");
+    assert_eq!(s.client.store.voice.members(DM_ALICE).map(|v| v.user_id).collect::<Vec<_>>(), vec![ALICE]);
+    // Appel connu : rouvrir le MP ne redemande rien.
+    assert!(!s.client.store.ask_call(DM_ALICE));
+}
+
 #[tokio::test]
 async fn start_call_joins_then_rings_once_the_call_exists() {
     let mut s = connected(USER_TOKEN, "ready_user_classic").await;

@@ -190,10 +190,75 @@ fn tuned_bitrate(base: u32, fps: u32, real: u32, behind: bool) -> u32 {
     (u64::from(base) * u64::from(fps) / u64::from(real)).min(u64::from(base) * 2) as u32
 }
 
-/// Image mise à `w`×`h` (plus proche voisin pour l'I420, bilinéaire pour le BGRA).
+/// Écart de taille, en pixels par côté, sous lequel l'encodeur ouvert est
+/// gardé. Une fenêtre partagée dont la taille bouge d'un ou deux pixels
+/// faisait rouvrir l'encodeur à chaque fois (journal d'un partage en 0.1.50 :
+/// 1920×1078 et 1920×1080 en alternance, neuf fois en cinq minutes, jusqu'à
+/// quatre fois en six secondes). Chaque réouverture coûte une image clé, une
+/// définition réannoncée et une fraction de seconde sans image chez ceux qui
+/// regardent (55 à 67 images parties au lieu de 78 sur ces deux secondes).
+const SIZE_SLACK: u32 = 8;
+
+/// Deux tailles assez proches pour le même encodeur.
+fn close_enough(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) <= SIZE_SLACK && a.1.abs_diff(b.1) <= SIZE_SLACK
+}
+
+/// Plan de `sw`×`sh` (pixels de `px` octets) recadré ou bordé sur place à
+/// `dw`×`dh`, ancré en haut à gauche : colonnes et lignes en trop coupées,
+/// celles qui manquent répètent le bord.
+fn reframe_plane(v: &mut Vec<u8>, (sw, sh): (usize, usize), (dw, dh): (usize, usize), px: usize) -> bool {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || v.len() < sw * sh * px {
+        return false;
+    }
+    let need = dw * dh * px;
+    // Au plus juste : un tampon d'image doublé par `Vec` coûterait huit mégaoctets de trop en 1080p.
+    v.reserve_exact(need.saturating_sub(v.len()));
+    let rows = sh.min(dh);
+    if dw < sw {
+        // Lignes resserrées vers l'avant.
+        for y in 1..rows {
+            v.copy_within(y * sw * px..(y * sw + dw) * px, y * dw * px);
+        }
+        v.truncate(rows * dw * px);
+    } else if dw > sw {
+        // Lignes écartées depuis la dernière, leur dernier pixel répété.
+        v.resize(rows * dw * px, 0);
+        for y in (0..rows).rev() {
+            v.copy_within(y * sw * px..(y + 1) * sw * px, y * dw * px);
+            for x in sw..dw {
+                v.copy_within((y * dw + sw - 1) * px..(y * dw + sw) * px, (y * dw + x) * px);
+            }
+        }
+    } else {
+        v.truncate(rows * dw * px);
+    }
+    for _ in rows..dh {
+        v.extend_from_within((rows - 1) * dw * px..rows * dw * px);
+    }
+    true
+}
+
+/// Image recadrée ou bordée à `w`×`h` sans remise à l'échelle : pour un écart
+/// de quelques pixels, le texte reste net et rien n'est recalculé.
+fn reframed(mut f: Frame, w: u32, h: u32) -> Option<Frame> {
+    let (src, dst) = ((f.width as usize, f.height as usize), (w as usize, h as usize));
+    let half = |(w, h): (usize, usize)| (w.div_ceil(2), h.div_ceil(2));
+    let ok = match &mut f.data {
+        FrameData::Bgra(b) => reframe_plane(b, src, dst, 4),
+        FrameData::I420 { y, u, v } => reframe_plane(y, src, dst, 1) && reframe_plane(u, half(src), half(dst), 1) && reframe_plane(v, half(src), half(dst), 1),
+    };
+    ok.then_some(Frame { width: w, height: h, pts_us: f.pts_us, data: f.data })
+}
+
+/// Image mise à `w`×`h` (plus proche voisin pour l'I420, bilinéaire pour le
+/// BGRA) ; à quelques pixels près, seulement recadrée ([`reframed`]).
 fn scaled(f: Frame, w: u32, h: u32, scaler: &mut crate::video::convert::Scaler) -> Option<Frame> {
     if (f.width, f.height) == (w, h) {
         return Some(f);
+    }
+    if close_enough((f.width, f.height), (w, h)) {
+        return reframed(f, w, h);
     }
     let (sw, sh, dw, dh) = (f.width as usize, f.height as usize, w as usize, h as usize);
     let data = match &f.data {
@@ -343,6 +408,34 @@ const SOFT_LEVEL: usize = 3;
 /// rien redonner, 31,6 dB après 40 images redonnées. Ensuite, une par
 /// seconde.
 const REFINE_SECS: u32 = 2;
+
+/// Silence de la source avant que sa dernière image soit redonnée à
+/// l'encodeur. La minuterie partait une période après la dernière image :
+/// la capture en livre une à peine plus tard (16,74 ms sur un écran à 239 Hz
+/// pour une période de 16,67 ms ; 14 ou 21 ms à 143 Hz) et la minuterie
+/// gagnait la course une fois sur quatre. Journal de partages en 1080p à
+/// 60 images/s (0.1.50) : 78 images parties par seconde au lieu de 60, donc
+/// 10,4 Mb/s pour 8 visés (l'encodeur compte son débit par image), et
+/// l'image suivante de la capture retardée du temps d'encoder le doublon,
+/// d'où un mouvement irrégulier chez ceux qui regardent. Une source qui
+/// bouge livre bien avant ce délai ; une source immobile n'y perd qu'un
+/// dixième de seconde avant d'être affinée.
+const STILL_AFTER: Duration = Duration::from_millis(100);
+
+/// Attente, depuis la dernière image donnée à l'encodeur, avant de lui
+/// redonner la même : `repeats` déjà redonnées, `key` si une image clé est
+/// demandée (servie sans attendre, même si rien ne bouge).
+fn repeat_wait(period: Duration, fps: u32, repeats: u32, key: bool) -> Duration {
+    if key {
+        period
+    } else if repeats == 0 {
+        (period * 4).max(STILL_AFTER)
+    } else if repeats < fps * REFINE_SECS {
+        period
+    } else {
+        Duration::from_secs(1)
+    }
+}
 
 /// Écart minimal entre deux images clés demandées. Chaque spectateur qui
 /// perd des paquets en redemande une ; servies une à une, sans limite, ces
@@ -504,8 +597,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                 if let Some(f) = s.frame.take() {
                     break (f, std::mem::take(&mut s.keyframe), false);
                 }
-                let soon = still.is_some() && (s.keyframe || repeats < fps * REFINE_SECS);
-                let due = last.1 + if soon { period } else { Duration::from_secs(1) };
+                let due = last.1 + if still.is_some() { repeat_wait(period, fps, repeats, s.keyframe) } else { Duration::from_secs(1) };
                 let now = Instant::now();
                 if now >= due {
                     // Sans image depuis une seconde : la source a peut-être disparu.
@@ -528,6 +620,10 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
         last = (frame.pts_us, Instant::now());
         repeats = if repeat { repeats + 1 } else { 0 };
         let mut size = level_size(frame.width, frame.height, enc.level);
+        // À quelques pixels près : l'encodeur ouvert est gardé, l'image y est recadrée.
+        if enc.enc.is_some() && close_enough(size, enc.size) {
+            size = enc.size;
+        }
         if enc.enc.is_none() || size != enc.size {
             loop {
                 let bps = bitrate(size.0, size.1, fps, cfg.screen);
@@ -1024,6 +1120,149 @@ mod tests {
         assert_eq!(tries[0], (3840, false));
         let (tries, _) = share_still(10);
         assert!(tries.len() >= 10 && tries.iter().all(|t| *t == (3840, false)), "{tries:?}");
+    }
+
+    #[test]
+    fn a_moving_source_is_never_doubled() {
+        let period = Duration::from_micros(1_000_000 / 60);
+        // Source qui bouge : la capture livre toutes les 14 à 21 ms selon
+        // l'écran ; la minuterie de l'image redonnée ne doit pas passer devant.
+        assert!(repeat_wait(period, 60, 0, false) >= Duration::from_millis(100));
+        assert!(repeat_wait(Duration::from_millis(200), 5, 0, false) >= Duration::from_millis(800), "cadence lente : quatre périodes");
+        // Source immobile : affinée à la cadence voulue, puis une image par seconde.
+        assert_eq!(repeat_wait(period, 60, 1, false), period);
+        assert_eq!(repeat_wait(period, 60, 60 * REFINE_SECS - 1, false), period);
+        assert_eq!(repeat_wait(period, 60, 60 * REFINE_SECS, false), Duration::from_secs(1));
+        // Image clé demandée : servie sans attendre, où qu'on en soit.
+        assert_eq!(repeat_wait(period, 60, 0, true), period);
+        assert_eq!(repeat_wait(period, 60, 60 * REFINE_SECS, true), period);
+    }
+
+    #[test]
+    fn a_few_pixels_of_difference_keep_the_encoder() {
+        assert!(close_enough((1920, 1078), (1920, 1080)) && close_enough((1920, 1080), (1920, 1078)));
+        assert!(close_enough((1912, 1088), (1920, 1080)));
+        assert!(!close_enough((1920, 1070), (1920, 1080)) && !close_enough((1280, 720), (1920, 1080)));
+        // BGRA : chaque pixel porte sa position, pour suivre lignes et colonnes.
+        let bgra = |w: u32, h: u32| Frame { width: w, height: h, pts_us: 3, data: FrameData::Bgra((0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 0, 255])).collect()) };
+        let at = |f: &Frame, x: u32, y: u32| match &f.data {
+            FrameData::Bgra(b) => (b[((y * f.width + x) * 4) as usize], b[((y * f.width + x) * 4 + 1) as usize]),
+            FrameData::I420 { .. } => panic!("bgra attendu"),
+        };
+        let mut s = crate::video::convert::Scaler::new();
+        // Deux lignes de moins que l'encodeur : la dernière est répétée, rien n'est remis à l'échelle.
+        let out = scaled(bgra(12, 6), 12, 8, &mut s).unwrap_or_else(|| panic!("bordée"));
+        assert!(out.is_consistent() && out.pts_us == 3);
+        assert_eq!((at(&out, 0, 0), at(&out, 11, 5), at(&out, 11, 6), at(&out, 3, 7)), ((0, 0), (11, 5), (11, 5), (3, 5)));
+        // Deux lignes de plus : coupées en bas.
+        let out = scaled(bgra(12, 8), 12, 6, &mut s).unwrap_or_else(|| panic!("coupée"));
+        assert!(out.is_consistent());
+        assert_eq!((at(&out, 0, 0), at(&out, 11, 5)), ((0, 0), (11, 5)));
+        // Colonnes en plus et lignes en moins, puis l'inverse.
+        let out = scaled(bgra(10, 8), 14, 6, &mut s).unwrap_or_else(|| panic!("élargie"));
+        assert!(out.is_consistent());
+        assert_eq!((at(&out, 9, 5), at(&out, 10, 5), at(&out, 13, 0), at(&out, 0, 3)), ((9, 5), (9, 5), (9, 0), (0, 3)));
+        let out = scaled(bgra(14, 6), 10, 8, &mut s).unwrap_or_else(|| panic!("resserrée"));
+        assert!(out.is_consistent());
+        assert_eq!((at(&out, 9, 0), at(&out, 9, 5), at(&out, 9, 7), at(&out, 4, 6)), ((9, 0), (9, 5), (9, 5), (4, 5)));
+        // I420 : les trois plans suivent.
+        let i420 = Frame { width: 8, height: 4, pts_us: 7, data: FrameData::I420 { y: (0..32).collect(), u: (0..8).collect(), v: (8..16).collect() } };
+        let out = scaled(i420, 8, 6, &mut s).unwrap_or_else(|| panic!("i420"));
+        assert!(out.is_consistent() && out.pts_us == 7);
+        match &out.data {
+            FrameData::I420 { y, u, v } => {
+                assert_eq!((&y[24..32], &y[32..40], &y[40..48]), (&y[24..32], &y[24..32], &y[24..32]));
+                assert_eq!((&u[..8], &u[8..12], &v[8..12]), (&(0..8).collect::<Vec<u8>>()[..], &[4u8, 5, 6, 7][..], &[12u8, 13, 14, 15][..]));
+            }
+            FrameData::Bgra(_) => panic!("i420 attendu"),
+        }
+        let short = Frame { width: 8, height: 4, pts_us: 0, data: FrameData::Bgra(vec![0; 8]) };
+        assert!(scaled(short, 8, 6, &mut s).is_none());
+    }
+
+    #[test]
+    fn the_encoder_survives_a_window_that_changes_by_two_pixels() {
+        // Fenêtre partagée dont la hauteur alterne entre 1078 et 1080 : un
+        // seul encodeur ouvert, toutes les images à sa taille.
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let tries = Arc::new(Mutex::new(Vec::new()));
+        struct Win {
+            feed: Mutex<Option<Feed>>,
+            opened: Arc<Mutex<Vec<(u32, u32)>>>,
+            tries: Arc<Mutex<Vec<(u32, bool)>>>,
+        }
+        struct SizedEnc(Arc<Mutex<Vec<(u32, bool)>>>);
+        impl Encoder for SizedEnc {
+            fn encode(&mut self, f: &Frame, key: bool) -> Result<Vec<EncodedFrame>, CodecError> {
+                lock(&self.0).push((f.height, key));
+                Ok(vec![EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: 0, data: vec![0; 100] }])
+            }
+            fn set_bitrate(&mut self, _: u32) {}
+            fn software(&self) -> bool {
+                false
+            }
+        }
+        impl VideoBackend for Win {
+            fn cameras(&self) -> Vec<Source> {
+                Vec::new()
+            }
+            fn open(&self, _: &Source, _: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+                *lock(&self.feed) = Some(on_frame);
+                Ok(Box::new(Alive))
+            }
+            fn encoder(&self, _: Codec, w: u32, h: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+                lock(&self.opened).push((w, h));
+                Some(Box::new(SizedEnc(self.tries.clone())))
+            }
+            fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+                None
+            }
+            fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+                None
+            }
+        }
+        let backend = Arc::new(Win { feed: Mutex::new(None), opened: opened.clone(), tries: tries.clone() });
+        let (net, mut rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("window:1".into()),
+            quality: Quality::FHD_60,
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            report: Arc::new(|_| {}),
+            fail: VideoUp::ShareFailed,
+        });
+        let wait = |ok: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le fil d'envoi ne suit pas");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| lock(&backend.feed).is_some());
+        let heights = [1078u32, 1080, 1078, 1080, 1080, 1078];
+        for (n, h) in heights.into_iter().enumerate() {
+            let frame = Frame { width: 1920, height: h, pts_us: n as u64 * 16_667, data: FrameData::Bgra(vec![0; 1920 * h as usize * 4]) };
+            if let Some(feed) = lock(&backend.feed).as_mut() {
+                feed(frame);
+            }
+            wait(&|| lock(&tries).len() > n);
+        }
+        drop(sending);
+        let mut announced = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let VoiceCtl::VideoState { width, height, .. } = m {
+                announced.push((width, height));
+            }
+        }
+        assert_eq!(*lock(&opened), vec![(1920, 1078)], "un seul encodeur, à la première taille");
+        assert_eq!(announced, vec![(1920, 1078)], "définition annoncée une seule fois");
+        let tries = lock(&tries).clone();
+        assert!(tries.len() >= heights.len() && tries.iter().all(|(h, _)| *h == 1078), "{tries:?}");
+        assert_eq!(tries.iter().filter(|(_, key)| *key).count(), 1, "une seule image clé : la première");
     }
 
     #[test]

@@ -456,7 +456,8 @@ mod tests {
         assert!(crate::ui::tests::find(&out, jt::KW_SEE.get(Lang::Fr)).is_some(), "ligne dans « Pour vous »");
         crate::ui::tests::click(&mut app, jt::KW_CLEAR.get(Lang::Fr));
         assert_eq!(app.keyword_hits(), 0);
-        assert!(net.sent.lock().unwrap().iter().all(|c| matches!(c, Cmd::History { .. } | Cmd::Relations(_))), "le plugin n'envoie rien : {:?}", net.sent.lock().unwrap());
+        // (L'ouverture d'un MP demande s'il y a un appel en cours : pas le plugin.)
+        assert!(net.sent.lock().unwrap().iter().all(|c| matches!(c, Cmd::History { .. } | Cmd::Relations(_) | Cmd::CallConnect { .. })), "le plugin n'envoie rien : {:?}", net.sent.lock().unwrap());
     }
 
     /// Un salon de serveur réglé sur « mentions » ne notifie pas : le mot-clé, si.

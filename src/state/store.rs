@@ -625,6 +625,8 @@ impl Store {
                 self.stickers.clear();
                 // Appels et états vocaux : ceux de la session neuve arrivent ensuite (lot V6).
                 self.calls.session_reset();
+                // Appels déjà en cours : Discord ne les dit que si on les demande.
+                self.ask_recent_calls();
                 let lost = self.refresh_permissions();
                 match self.channel.filter(|c| self.channel_exists(*c) && !self.is_hidden(*c)) {
                     Some(c) => self.ensure_history(c),
@@ -1499,6 +1501,8 @@ impl Store {
         self.ensure_history(id);
         self.chans.entry(id).or_default().last_view = Some(Instant::now());
         self.evict_old_channels();
+        // MP ou groupe : y a-t-il un appel déjà en cours ?
+        self.ask_call(id);
     }
 
     /// Ouvre la liste des messages privés.

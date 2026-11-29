@@ -634,7 +634,7 @@ pub(super) async fn command_task(
             }
             Cmd::Upload(UploadCmd::Cancel { nonce }) => cancels.cancel(nonce),
             // Passerelle, pas REST : aiguillée avant d'arriver ici (`net::connect`).
-            Cmd::Subscribe(_) => {}
+            Cmd::Subscribe(_) | Cmd::CallConnect { .. } => {}
             Cmd::Relations(c) => {
                 tokio::spawn(relations::run(ctx.clone(), c));
             }

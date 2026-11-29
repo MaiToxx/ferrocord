@@ -898,13 +898,30 @@ Reçu de la passerelle : CALL_CREATE / UPDATE / DELETE, VOICE_STATE_UPDATE,
 READY_SUPPLEMENTAL et GUILD_CREATE, STAGE_INSTANCE_*,
 VOICE_CHANNEL_STATUS_UPDATE, VOICE_CHANNEL_EFFECT_SEND.
 
-Pas envoyé : la capacité `AUTO_CALL_CONNECT` (`1 << 12`) ni « Request Call
-Connect » : les appels déjà en cours au moment de la connexion ne sont pas
-vus avant leur prochain CALL_UPDATE. La connexion vocale elle-même (op 4)
-est faite par le lot V4 et câblée par V7 (`Calls::take_join_request`).
+Envoyé depuis la 0.1.52 : « Request Call Connect » (op 13,
+`{"channel_id": "…"}` ; docs.discord.food, « Gateway Events », lu le
+29 novembre 2026). Discord répond par CALL_CREATE s'il y a un appel dans ce
+MP ou ce groupe, par rien sinon. Sans cette question, un appel commencé
+avant l'ouverture de la session n'était vu qu'à son prochain CALL_UPDATE :
+ni bandeau, ni « Rejoindre l'appel », et « Démarrer un appel » faisait
+sonner tout le monde dans un appel déjà en cours (signalé par
+l'utilisateur). La question part :
 
-**Non vérifié sans le vrai compte** : sonnerie acceptée sans en-têtes du
-client officiel, forme réelle de CALL_CREATE (champ `voice_states` présent
+- à l'ouverture d'un MP ou d'un groupe, au plus une fois par 30 s et par
+  conversation, et jamais si l'appel est déjà connu ;
+- après chaque READY, pour la conversation ouverte et pour les
+  conversations privées dont le dernier message a moins d'un jour, les plus
+  récentes d'abord, 15 au plus (un appel en cours a laissé le message de son
+  début) ; le client officiel reçoit ces appels sans rien demander.
+
+Jamais pour un compte bot ni pour le MP du compte système. Toujours pas
+envoyée : la capacité `AUTO_CALL_CONNECT` (`1 << 12`), pour les raisons
+dites plus bas (`capabilities`). La connexion vocale elle-même (op 4) est
+faite par le lot V4 et câblée par V7 (`Calls::take_join_request`).
+
+**Non vérifié sans le vrai compte** : réponse de Discord à l'op 13 (appel
+en cours rendu par CALL_CREATE avec ses `voice_states`), sonnerie acceptée
+sans en-têtes du client officiel, forme réelle de CALL_CREATE (champ `voice_states` présent
 pour un compte utilisateur), `status` des salons vocaux dans GUILD_CREATE.
 
 ## Caméra et directs (phase 5, lot M4) : opcodes non documentés

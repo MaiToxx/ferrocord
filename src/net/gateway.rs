@@ -163,6 +163,9 @@ pub(super) struct Subs {
     /// Vidéo (phase 5) : caméra (dans l'op 4) et directs (ops 18, 19, 20).
     video: Option<tokio::sync::mpsc::UnboundedReceiver<crate::state::video::VideoCmd>>,
     gw_video: super::streamgw::GwVideo,
+    /// Appels déjà en cours (op 13) : conversations privées à interroger.
+    /// Jamais pour un bot (pas d'appels privés, opcode inconnu pour lui).
+    calls: Option<tokio::sync::mpsc::UnboundedReceiver<u64>>,
     /// Ma présence (lot C3) : op 3, au plus une par `games::PRESENCE_GAP`.
     presence_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::state::activity::OwnPresence>>,
     presence: super::games::PresenceGate,
@@ -175,7 +178,7 @@ pub(super) struct Subs {
 
 impl Subs {
     pub(super) fn new(rx: tokio::sync::mpsc::UnboundedReceiver<Subscription>, token: &str) -> Self {
-        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default() }
+        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), calls: None, presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default() }
     }
 
     /// Identité de la connexion et en-têtes d'ouverture du WebSocket (`net::identity`).
@@ -205,6 +208,14 @@ impl Subs {
 
     pub(super) fn with_video(mut self, rx: tokio::sync::mpsc::UnboundedReceiver<crate::state::video::VideoCmd>) -> Self {
         self.video = Some(rx);
+        self
+    }
+
+    /// Compte utilisateur seulement.
+    pub(super) fn with_calls(mut self, rx: tokio::sync::mpsc::UnboundedReceiver<u64>) -> Self {
+        if !self.bot {
+            self.calls = Some(rx);
+        }
         self
     }
 
@@ -738,6 +749,24 @@ where
                         }
                     }
                     None => subs.video = None,
+                }
+                continue;
+            }
+            // Appels déjà en cours (op 13). Hors session établie, la question
+            // est abandonnée : le magasin la repose après le READY.
+            c = async {
+                match subs.calls.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if subs.calls.is_some() => {
+                match c {
+                    Some(channel_id) => {
+                        if *established && gw.queue(super::calls::op13(channel_id)) {
+                            gw.flush().await?;
+                        }
+                    }
+                    None => subs.calls = None,
                 }
                 continue;
             }

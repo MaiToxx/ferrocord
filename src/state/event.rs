@@ -183,6 +183,9 @@ pub enum Cmd {
     Profile(super::profiles::ProfileCmd),
     /// Souscription à la liste des membres (passerelle, op 37).
     Subscribe(super::members::Subscription),
+    /// Y a-t-il déjà un appel dans ce MP ou ce groupe ? (passerelle, op 13 ;
+    /// `state::calls`).
+    CallConnect { channel_id: u64 },
     /// Réglages du compte (`state::usersettings`).
     Account(AccountCmd),
     /// Écriture sociale ou accusé de lecture (toujours après un geste).

@@ -1454,6 +1454,49 @@ animation tourne. Mesuré sur l'aperçu (`--angle`, pointeur simulé par 1 000
   l'incrustation gardent la cadence de leur écran (l'intervalle se règle par
   surface, seule celle de la fenêtre principale est réglée).
 
+**Lot « partage régulier » (0.1.52) : à-coups chez ceux qui regardent un
+partage.**
+
+Signalé par l'utilisateur : ses amis voient des micro-gels sur ses partages
+d'écran. Lu dans `partage.log` (0.1.50, 28 novembre, trois partages d'une
+fenêtre en 1080p à 60 images/s, encodeur Quick Sync, 612 s en tout) :
+
+| | Relevé | Attendu |
+|---|---:|---:|
+| Images parties par seconde (médiane) | 77 | 60 |
+| Débit moyen | 9 439 kb/s | 7 492 kb/s visés |
+| Images clés | 101, soit une toutes les 6 s | 7 demandées par le serveur |
+| Poids d'une image clé | 56 à 293 Ko | 16 Ko par image ordinaire |
+| Encodeur ouvert | 15 fois | 3 fois (une par partage) |
+
+Trois causes, toutes du côté de l'envoi :
+
+- **Images en double.** La dernière image était redonnée à l'encodeur une
+  période (16,67 ms) après la précédente, pour affiner un écran immobile.
+  Or la capture livre l'image suivante à peine plus tard (16,74 ms sur un
+  écran à 239 Hz, 14 ou 21 ms à 143 Hz) : la minuterie gagnait la course une
+  fois sur quatre. D'où 17 doublons par seconde, un débit dépassé d'un quart
+  (l'encodeur compte son débit par image), et l'image suivante de la
+  capture retardée du temps d'encoder le doublon. Maintenant la première
+  redite attend que la source se soit tue un dixième de seconde
+  (`voice::video::repeat_wait`).
+- **Image clé forcée toutes les dix secondes.** Posée en 0.1.23 comme filet
+  de sécurité contre une demande d'image clé perdue (toutes les 3 s, puis 10). Chacune pèse jusqu'à un
+  tiers de seconde de débit et arrive en retard chez ceux qui regardent.
+  Le client officiel n'en envoie que sur demande. Maintenant : une à
+  l'arrivée de quelqu'un, puis deux de rattrapage (2 s et 6 s après), celles
+  que le serveur demande, et celle que l'encodeur place chaque minute.
+- **Encodeur rouvert pour deux pixels.** La fenêtre partagée alternait entre
+  1920×1078 et 1920×1080 ; chaque changement rouvrait l'encodeur (image
+  clé, définition réannoncée, 55 à 67 images parties au lieu de 77 sur les
+  deux secondes). Maintenant un écart de 8 pixels au plus par côté garde
+  l'encodeur : l'image est recadrée ou bordée, pas remise à l'échelle.
+
+Non mesuré après correction sur un vrai partage : les essais couvrent la
+minuterie, le recadrage et un encodeur unique pour une fenêtre qui alterne
+entre deux hauteurs. À relire dans `partage.log` au prochain partage : 60
+images par seconde, le débit visé, et des images clés seulement aux arrivées.
+
 Méthode : le temps processeur par fil de Windows (`GetThreadTimes`,
 `TotalProcessorTime`) est échantillonné toutes les 15,6 ms. Pour un travail
 court et répété à la cadence de l'écran, il s'est trompé d'un facteur 4 sur

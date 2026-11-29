@@ -10,6 +10,7 @@ pub(super) mod icons;
 mod link;
 mod list;
 mod menu;
+pub(in crate::ui) use menu::volume_block;
 mod notes;
 mod panel;
 mod overlay;

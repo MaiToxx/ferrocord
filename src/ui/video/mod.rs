@@ -127,8 +127,11 @@ impl App {
             let key = i.user_id | crate::voice::STREAM_AUDIO;
             (key, self.voice_user_prefs(key))
         });
+        // Voix d'une autre personne connectée : réglable depuis sa tuile.
+        let voice = (person && st.is_some() && self.store.me.as_ref().is_none_or(|m| m.id != i.user_id)).then(|| (i.user_id, self.voice_user_prefs(i.user_id)));
         TileView {
             sound,
+            voice,
             who: name.clone(),
             name: if person { name } else { vf::screen_of(self.lang, name) },
             avatar,
@@ -547,7 +550,7 @@ impl App {
             if toggle_top && !self.video_ui.not_on_top.remove(&tile) {
                 self.video_ui.not_on_top.insert(tile.clone());
             }
-            let acts: Vec<TileAct> = acts.into_iter().filter(|a| matches!(a, TileAct::StopWatching(_))).collect();
+            let acts: Vec<TileAct> = acts.into_iter().filter(|a| matches!(a, TileAct::StopWatching(_) | TileAct::Volume { .. } | TileAct::LocalMute(..))).collect();
             self.tile_acts(acts);
             if closed {
                 self.video_ui.not_on_top.remove(&tile);

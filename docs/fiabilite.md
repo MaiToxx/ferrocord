@@ -202,6 +202,7 @@ garder ajoute une requête atypique. Non tranché par ce lot.
 |---|---|---|---|
 | Souscription au serveur (op 37) | salon affiché, défilement de la liste des membres | un seul serveur à la fois, 250 ms puis 1,5 s entre deux ; aucune rafale au démarrage | inchangé |
 | Membres (op 8, op 14) | — | jamais envoyées | inchangé |
+| Appel déjà en cours (op 13) | ouverture d'un MP ou d'un groupe ; READY | jamais envoyée | **une par conversation et par 30 s** ; après un READY, la conversation ouverte et 15 conversations récentes au plus, par le limiteur commun de la passerelle |
 | Accusé de lecture | bas de la liste visible, fenêtre active | groupé, 3 s après la lecture | inchangé |
 | « Marquer tout comme lu », « Marquer comme lu » d'un dossier de serveurs | commande de la palette, menu du dossier | une requête par serveur et une par conversation, lancées ensemble | **un seul accusé groupé** (par lots de 100) |
 | Saisie (`/typing`) | frappe | au plus une par 8 s et par salon | inchangé |

@@ -172,6 +172,13 @@ fn emoji_of(e: Option<RawEmoji>) -> Option<EffectEmoji> {
     }
 }
 
+/// Paquet de l'op 13 (« Request Call Connect », docs.discord.food, « Gateway
+/// Events », lu le 29 novembre 2026) : demande l'appel déjà en cours d'un MP
+/// ou d'un groupe. Discord répond par CALL_CREATE s'il y en a un.
+pub(super) fn op13(channel_id: u64) -> String {
+    json!({ "op": 13, "d": { "channel_id": channel_id.to_string() } }).to_string()
+}
+
 /// Paquets de la passerelle qui intéressent ce lot.
 #[cfg(test)]
 pub(super) fn decode(kind: &str, d: &str) -> Vec<Event> {
