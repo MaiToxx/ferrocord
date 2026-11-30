@@ -582,12 +582,20 @@ impl App {
                 if let Some(p) = thread_pick {
                     self.apply_thread_pick(p);
                 }
-                let clicked = self.file_row_drop(ui.ctx(), file_row).or(clicked);
+                let dropped = self.file_row_drop(ui.ctx(), file_row);
+                // Choisie à la souris, ou par un fichier déposé sur sa ligne : on
+                // vient y écrire. Activée au clavier, le focus reste sur la
+                // ligne, pour continuer à parcourir la liste.
+                let to_type = dropped.is_some() || ui.input(|i| i.pointer.any_click());
+                let clicked = dropped.or(clicked);
                 // Clic molette, ou Ctrl+clic : dans un onglet d'arrière-plan (lot E2).
                 if let Some(id) = tabbed.or(clicked.filter(|_| self.tab_gesture(ui))) {
                     self.tab_open(crate::state::nav::Place { guild: self.store.guild, channel: Some(id) });
                 } else if let Some(id) = clicked {
                     self.open_channel(id);
+                    if to_type {
+                        self.type_here();
+                    }
                 }
                 if let Some(parent) = toggled {
                     self.threads.toggle(parent);

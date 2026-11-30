@@ -344,6 +344,15 @@ Carte de niveau 1 : fond `bg3`, rayon 8. À gauche, « + » dans un disque
 (qui contient aussi les autocollants). Les bandes d'état (« … écrit », réponse
 en cours, envois) se posent au-dessus, en `small`.
 
+Choisir une conversation pour y écrire donne le clavier à la saisie, sans
+clic de plus : clic sur la ligne d'un salon ou d'un MP (ou fichier déposé
+dessus), « Message » dans la liste d'amis et dans « Actifs en ce moment »,
+« Envoyer un message » d'une carte, d'un profil ou d'un menu, destination du
+sélecteur rapide. Un MP à créer le prend à son arrivée (5 s au plus). Pas
+quand la ligne est activée au clavier ou par un lecteur d'écran (le focus
+reste dans la liste), ni en disposition tactile (le clavier à l'écran
+couvrirait la conversation).
+
 ### Liste des membres
 Fond `bg1`. Sections « EN LIGNE — N » en en-tête de groupe. Lignes de 42 :
 avatar de 32 avec pastille de présence, nom à la couleur du rôle, activité en

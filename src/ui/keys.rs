@@ -256,6 +256,8 @@ impl App {
                 }
             }
         }
+        // Destination choisie au clavier : on y écrit sans passer par la souris.
+        self.type_here();
     }
 
     /// L'endroit existe encore (salon ou serveur pas supprimé entre-temps).
