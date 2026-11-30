@@ -330,6 +330,7 @@ impl App {
         }
         if out.message {
             self.store.message_user(f.user_id);
+            self.type_here();
             closing = true;
         }
         if edit {

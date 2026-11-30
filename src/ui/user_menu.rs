@@ -113,6 +113,7 @@ impl App {
         }
         if menu::item(ui, &t, pt::MENU_MESSAGE.get(lang), Some(Icon::Chat), false).clicked() {
             self.store.message_user(user_id);
+            self.type_here();
         }
         // « Appeler » : seulement quand la conversation existe déjà (l'appel se pose sur elle).
         let dm = self.store.relations.dm_with(user_id).filter(|c| self.store.dms.iter().any(|d| d.id == *c));

@@ -342,6 +342,7 @@ impl App {
         match action {
             Some(Action::Message) => {
                 self.store.message_user(card.user_id);
+                self.type_here();
                 return close(&ctx);
             }
             Some(Action::Send(text)) => {

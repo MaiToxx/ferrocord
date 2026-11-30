@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 /// garde un 10 s : on le renouvelle un peu avant).
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 
+/// Temps laissé à une conversation qu'on vient de choisir pour s'afficher et
+/// prendre le clavier (un MP à créer n'arrive qu'après une requête). Passé
+/// ce délai, la demande est oubliée : le clavier ne bouge plus tout seul.
+const TYPE_SOON: Duration = Duration::from_secs(5);
+
 /// Propositions calculées pour un mot : refaites seulement quand il change.
 struct Cached {
     channel: u64,
@@ -51,6 +56,9 @@ pub(super) struct Composer {
     /// Avance à chaque changement du texte ou du salon : les brouillons
     /// persistants (lot E3) savent ainsi qu'il y a quelque chose à écrire.
     rev: u64,
+    /// Une conversation vient d'être choisie pour y écrire : le champ prend
+    /// le clavier dès qu'il est affiché, jusqu'à cet instant au plus tard.
+    type_soon: Option<Instant>,
 }
 
 impl Composer {
@@ -221,6 +229,41 @@ impl App {
         self.ctx.memory_mut(|m| m.request_focus(composer_id()));
     }
 
+    /// L'utilisateur vient de choisir une conversation pour y écrire (clic
+    /// sur sa ligne, « Envoyer un message », sélecteur rapide) : sa saisie
+    /// prend le clavier dès qu'elle est affichée, sans clic de plus. Rien en
+    /// disposition tactile, où le clavier à l'écran couvrirait la
+    /// conversation qu'on vient d'ouvrir.
+    pub(super) fn type_here(&mut self) {
+        if super::mobile::is_active(&self.ctx) {
+            return;
+        }
+        self.input.type_soon = Some(Instant::now() + TYPE_SOON);
+        self.ctx.request_repaint();
+    }
+
+    /// Une conversation attend de prendre le clavier (tests).
+    #[cfg(test)]
+    pub(super) fn keyboard_awaited(&self) -> bool {
+        self.input.type_soon.is_some()
+    }
+
+    /// Donne le clavier au champ si une conversation vient d'être choisie
+    /// ([`App::type_here`]). Jamais à l'image d'un clic : egui retire le
+    /// focus à un champ qui n'est pas sous le pointeur quand un clic se
+    /// termine, et la ligne cliquée est ailleurs. On attend l'image suivante.
+    fn take_keyboard(&mut self, ui: &egui::Ui, id: Id) {
+        let Some(until) = self.input.type_soon else { return };
+        if Instant::now() >= until {
+            self.input.type_soon = None;
+        } else if ui.input(|i| i.pointer.any_click() || i.pointer.any_down()) {
+            ui.ctx().request_repaint();
+        } else {
+            self.input.type_soon = None;
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     /// Remplace le texte du champ et y met le curseur, à la fin (tests et
     /// aperçu : comme si l'utilisateur l'avait tapé).
     pub fn set_composer_text(&mut self, text: &str) {
@@ -264,6 +307,12 @@ impl App {
         self.input.sync(self.store.me.as_ref().map(|u| u.id), cid);
         // Envoi refusé de façon certaine : saisie fermée, la raison à la place de l'invite.
         let block = self.store.send_block(cid);
+        // Conversation choisie pour y écrire : le champ prend le clavier
+        // (sans champ, il n'y a rien à prendre).
+        match block {
+            None => self.take_keyboard(ui, id),
+            Some(_) => self.input.type_soon = None,
+        }
         // Flèche haut dans une saisie vide : modifier son dernier message (lot T6).
         self.composer_keys(ui, cid, id);
         let focused = ui.memory(|m| m.has_focus(id));
@@ -994,6 +1043,108 @@ mod tests {
         assert!(sent.iter().any(|c| matches!(c, Cmd::Social(crate::state::social::SocialCmd::Send { kind: crate::state::social::SendKind::Sticker { sticker_id: 77 }, .. }))), "{sent:?}");
         assert_eq!(h.app.composer_text(), "");
         assert!(shown(&h).is_none());
+    }
+
+    fn focused(app: &App) -> bool {
+        app.ctx.memory(|m| m.has_focus(composer_id()))
+    }
+
+    /// Nœud du bouton dont le nom contient `label` (la ligne d'un salon ou
+    /// d'un MP) : son identifiant et son centre.
+    fn row(app: &mut App, label: &str) -> (egui::accesskit::NodeId, egui::Pos2) {
+        use crate::ui::tests::frame;
+        let mut out = frame(app, Vec::new());
+        for _ in 0..3 {
+            out = frame(app, Vec::new());
+        }
+        let update = out.platform_output.accesskit_update.as_ref().expect("arbre d'accessibilité");
+        let (id, node) = update.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.contains(label))).unwrap_or_else(|| panic!("ligne « {label} » introuvable"));
+        let b = node.bounds().expect("bornes");
+        (*id, egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+    }
+
+    fn click_row(app: &mut App, label: &str) {
+        use crate::ui::tests::frame;
+        let (_, at) = row(app, label);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(app, vec![button(false)]);
+        // L'image du clic ne donne pas le clavier ; la suivante, si.
+        frame(app, Vec::new());
+        frame(app, Vec::new());
+    }
+
+    /// Clic sur une conversation (salon ou MP) : la saisie a le clavier sans
+    /// clic de plus, et ce qu'on tape y arrive. Vaut aussi pour la
+    /// conversation déjà affichée.
+    #[test]
+    fn a_clicked_conversation_takes_the_keyboard() {
+        use crate::ui::tests::frame;
+        let mut app = crate::ui::keys::tests::app();
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(!focused(&app), "rien n'a le clavier à l'ouverture");
+        click_row(&mut app, "hors-sujet");
+        assert_eq!(app.store.channel, Some(11));
+        assert!(focused(&app), "salon choisi au clic");
+        assert!(!app.keyboard_awaited());
+        frame(&mut app, vec![egui::Event::Text("salut".into())]);
+        assert_eq!(app.composer_text(), "salut");
+
+        // Un MP, depuis la liste des messages privés.
+        app.store.select_dms();
+        click_row(&mut app, "Alice");
+        assert_eq!(app.store.channel, Some(50));
+        assert!(focused(&app), "MP choisi au clic");
+        frame(&mut app, vec![egui::Event::Text("coucou".into())]);
+        assert_eq!(app.composer_text(), "coucou");
+
+        // Le même MP, le clavier parti ailleurs : un clic sur sa ligne le ramène.
+        app.ctx.memory_mut(|m| m.surrender_focus(composer_id()));
+        frame(&mut app, Vec::new());
+        assert!(!focused(&app));
+        click_row(&mut app, "Alice");
+        assert!(focused(&app), "conversation déjà affichée");
+    }
+
+    /// Ligne activée au clavier ou par un lecteur d'écran : la conversation
+    /// s'ouvre, le clavier reste dans la liste pour continuer à la parcourir.
+    #[test]
+    fn a_conversation_opened_without_the_mouse_leaves_the_keyboard_alone() {
+        use crate::ui::tests::frame;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let mut app = crate::ui::keys::tests::app();
+        let (id, _) = row(&mut app, "hors-sujet");
+        frame(&mut app, vec![egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None })]);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert_eq!(app.store.channel, Some(11));
+        assert!(!focused(&app) && !app.keyboard_awaited());
+    }
+
+    /// Conversation pas encore affichée (MP à créer) : la demande attend que
+    /// sa saisie apparaisse, puis s'efface. Trop tard, elle est oubliée.
+    #[test]
+    fn the_keyboard_waits_for_the_conversation_to_show() {
+        use crate::ui::tests::frame;
+        let mut app = crate::ui::keys::tests::app();
+        app.store.select_dms();
+        frame(&mut app, Vec::new());
+        app.type_here();
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(app.keyboard_awaited() && !focused(&app), "pas de saisie à l'écran");
+        app.open_channel(50);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(focused(&app) && !app.keyboard_awaited());
+
+        // Délai passé : la saisie ne prend plus le clavier toute seule.
+        app.ctx.memory_mut(|m| m.surrender_focus(composer_id()));
+        app.input.type_soon = Some(Instant::now());
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(!focused(&app) && !app.keyboard_awaited());
     }
 
     #[test]

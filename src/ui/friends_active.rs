@@ -186,10 +186,11 @@ impl App {
                 }
             }
         });
-        if let Some(id) = open
-            && self.store.open_dm_with(id)
-        {
-            self.scroll_to_bottom = true;
+        if let Some(id) = open {
+            if self.store.open_dm_with(id) {
+                self.scroll_to_bottom = true;
+            }
+            self.type_here();
         }
     }
 

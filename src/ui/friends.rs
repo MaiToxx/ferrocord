@@ -1204,6 +1204,7 @@ impl App {
                 if self.store.open_dm_with(id) {
                     self.scroll_to_bottom = true;
                 }
+                self.type_here();
             }
             RowAction::Write(cmd) => self.store.relations_write(cmd),
             RowAction::Toggle(id) => {
