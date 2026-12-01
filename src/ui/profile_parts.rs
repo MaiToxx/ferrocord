@@ -601,10 +601,10 @@ impl App {
 
     /// Applique un geste des boutons de la bannière : chaque écriture suit
     /// le clic sur la ligne du menu ; retirer un ami demande « Oui ».
-    pub(super) fn head_pick(&mut self, ctx: &egui::Context, user_id: u64, name: &str, pick: HeadPick) {
+    pub(super) fn head_pick(&mut self, ctx: &egui::Context, user_id: u64, seen: super::profile::Seen, name: &str, pick: HeadPick) {
         use crate::state::relations::RelationsCmd;
         match pick {
-            HeadPick::More(at) => super::profile_full::open_menu(ctx, user_id, name, at),
+            HeadPick::More(at) => super::profile_full::open_menu(ctx, user_id, seen, name, at),
             HeadPick::Remove => super::profile_full::ask_relation(ctx, user_id, name, false),
             HeadPick::Accept => self.store.relations_write(RelationsCmd::Accept { user_id }),
             HeadPick::Cancel => self.store.relations_write(RelationsCmd::Remove { user_id }),

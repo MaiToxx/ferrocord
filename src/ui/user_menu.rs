@@ -10,6 +10,7 @@
 //! bloquer demandent « Oui ».
 
 use super::guild_settings::member_roles::MenuPick;
+use super::profile::Seen;
 use super::{menu, widgets, App};
 use crate::i18n::table::people::t as ut;
 use crate::i18n::table::profile::t as pt;
@@ -28,6 +29,8 @@ const OPENING: u8 = 2;
 #[derive(Clone)]
 struct Open {
     user_id: u64,
+    /// Où la personne a été vue : le menu agit là.
+    seen: Seen,
     name: String,
     at: egui::Pos2,
     fresh: u8,
@@ -75,9 +78,9 @@ fn nick_id() -> Id {
     Id::unique("ferrocord.personnes.pseudo")
 }
 
-/// Ouvre le menu de `user_id` au point `at`.
-pub(super) fn open(ctx: &egui::Context, user_id: u64, name: &str, at: egui::Pos2) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), Open { user_id, name: name.to_string(), at, fresh: OPENING }));
+/// Ouvre le menu de `user_id` au point `at` ; `seen` : où la personne a été vue.
+pub(super) fn open(ctx: &egui::Context, user_id: u64, seen: Seen, name: &str, at: egui::Pos2) {
+    ctx.data_mut(|d| d.insert_temp(open_id(), Open { user_id, seen, name: name.to_string(), at, fresh: OPENING }));
 }
 
 /// Liste longue d'un sous-menu (serveurs, rôles) : elle défile au lieu de sortir de la fenêtre.
@@ -87,8 +90,11 @@ fn long_list(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl App {
-    /// Lignes du menu de `user_id` ; à poser dans un menu d'egui.
-    pub(super) fn user_menu_items(&mut self, ui: &mut egui::Ui, user_id: u64, name: &str) {
+    /// Lignes du menu de `user_id` ; à poser dans un menu d'egui. `seen` : où
+    /// la personne a été vue, donc le serveur que visent pseudo, rôles et
+    /// modération (jamais le serveur affiché par défaut).
+    pub(super) fn user_menu_items(&mut self, ui: &mut egui::Ui, user_id: u64, seen: Seen, name: &str) {
+        let guild = self.seen_guild(seen);
         let t = self.theme.clone();
         let lang = self.lang;
         let ctx = ui.ctx().clone();
@@ -97,7 +103,7 @@ impl App {
         let here = egui::Rect::from_min_size(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default(), egui::Vec2::ZERO);
 
         if menu::item(ui, &t, pt::MENU_PROFILE.get(lang), Some(Icon::Members), false).clicked() {
-            super::profile::open_here(&ctx, user_id, name, here);
+            super::profile::open_seen(&ctx, user_id, Seen::Guild(guild), name, here);
         }
         if self.store.channel.is_some() && menu::item(ui, &t, pt::MENU_MENTION.get(lang), Some(Icon::Reply), false).clicked() {
             self.insert_mention(user_id, name);
@@ -113,7 +119,7 @@ impl App {
         }
         if menu::item(ui, &t, pt::MENU_MESSAGE.get(lang), Some(Icon::Chat), false).clicked() {
             self.store.message_user(user_id);
-            self.type_here();
+            self.type_to(user_id);
         }
         // « Appeler » : seulement quand la conversation existe déjà (l'appel se pose sur elle).
         let dm = self.store.relations.dm_with(user_id).filter(|c| self.store.dms.iter().any(|d| d.id == *c));
@@ -129,7 +135,7 @@ impl App {
         let known = self.store.people.lock().user(user_id).map(|u| (u.username.clone(), u.avatar, u.discriminator.is_none() && !u.bot, u.bot));
         let (username, avatar, can_request, bot) = known.unwrap_or_else(|| (String::new(), Avatar::default_for(user_id), false, false));
         if menu::item(ui, &t, ut::ADD_NOTE.get(lang), Some(Icon::Pencil), false).clicked() {
-            super::profile_full::open_note(&ctx, user_id, self.store.guild, name, avatar);
+            super::profile_full::open_note(&ctx, user_id, guild, name, avatar);
         }
         self.user_menu_volume(ui, user_id);
         let rel = self.store.relations.relation(user_id).map(|r| (r.kind, r.ignored, r.nickname.clone().unwrap_or_default()));
@@ -220,10 +226,10 @@ impl App {
             super::profile_full::ask_relation(&ctx, user_id, name, true);
         }
 
-        // Membre du serveur affiché : pseudo, rôles à cocher, modération (selon mes permissions).
-        let admin = self.member_menu_picks(user_id);
-        let mods = self.moderation_picks(user_id);
-        if let Some(guild) = self.store.guild.filter(|_| !admin.is_empty() || !mods.is_empty()) {
+        // Membre du serveur où on l'a vu : pseudo, rôles à cocher, modération (selon mes permissions).
+        let admin = guild.map(|g| self.member_menu_picks(g, user_id)).unwrap_or_default();
+        let mods = guild.map(|g| self.moderation_picks_in(g, user_id)).unwrap_or_default();
+        if let Some(guild) = guild.filter(|_| !admin.is_empty() || !mods.is_empty()) {
             menu::separator(ui, &t);
             if admin.contains(&MenuPick::Nick) && menu::item(ui, &t, ut::CHANGE_NICK.get(lang), Some(Icon::Pencil), false).clicked() {
                 self.open_member_dialog(guild, user_id);
@@ -237,7 +243,7 @@ impl App {
             }
             for k in mods {
                 if menu::item(ui, &t, k.label().get(lang), None, k.danger()).clicked() {
-                    self.open_member_action(user_id, name, k);
+                    self.open_member_action_in(guild, user_id, name, k);
                 }
             }
         }
@@ -306,7 +312,7 @@ impl App {
                 .layout(egui::Layout::top_down_justified(egui::Align::Min))
                 .style(egui::containers::menu::menu_style)
                 .open_memory((m.fresh > 0).then_some(egui::SetOpenCommand::Bool(true)))
-                .show(|ui| self.user_menu_items(ui, m.user_id, &m.name));
+                .show(|ui| self.user_menu_items(ui, m.user_id, m.seen, &m.name));
             // Un autre menu a pu être demandé pendant le dessin : il reste.
             let same = ctx.data(|d| d.get_temp::<Open>(open_id())).is_some_and(|o| o.user_id == m.user_id && o.at == m.at && o.fresh == m.fresh);
             if same {
@@ -444,8 +450,9 @@ impl App {
         self.ctx.data_mut(|d| d.insert_temp(nick_id(), NickEdit { user_id, text, fresh: true }));
     }
 
-    /// Ouvre le menu d'un utilisateur (aperçu, tests).
+    /// Ouvre le menu d'un utilisateur, comme depuis la liste des membres du
+    /// serveur affiché (aperçu, tests).
     pub fn show_user_menu(&mut self, user_id: u64, name: &str, at: egui::Pos2) {
-        open(&self.ctx, user_id, name, at);
+        open(&self.ctx, user_id, Seen::Here, name, at);
     }
 }

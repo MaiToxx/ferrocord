@@ -13,6 +13,25 @@ const MONTHS: [[&str; 12]; 2] = [
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
 ];
 
+/// Premier et dernier instants affichables (ms Unix) : du 1er janvier de
+/// l'an 1 au 31 décembre 9999, en temps universel.
+const MIN_MS: i64 = -62_135_596_800_000;
+const MAX_MS: i64 = 253_402_300_799_999;
+
+/// Instant `ms` dans le fuseau `tz`, ou rien hors des années 1 à 9999.
+///
+/// chrono accepte des instants jusqu'à l'an 262 142, mais panique en
+/// calculant la date locale de ceux qui sont à moins d'un décalage horaire
+/// de sa limite (`date_naive`). Une bio contenant `<t:8210266876799>` fermait
+/// ainsi l'application chez quiconque affichait le profil (audit 0.1.53).
+/// Toute date locale d'un instant venu de Discord passe par ici.
+pub fn at<Tz: TimeZone>(tz: &Tz, ms: i64) -> Option<chrono::DateTime<Tz>> {
+    if !(MIN_MS..=MAX_MS).contains(&ms) {
+        return None;
+    }
+    tz.timestamp_millis_opt(ms).single()
+}
+
 /// Nom d'un jour (lundi = 0).
 pub fn weekday(lang: Lang, from_monday: usize) -> &'static str {
     DAYS[lang.index()][from_monday % 7]
@@ -35,7 +54,7 @@ pub fn clock_in<Tz: TimeZone>(lang: Lang, tz: &Tz, today: NaiveDate, ms: i64, fu
 where
     Tz::Offset: std::fmt::Display,
 {
-    let Some(dt) = tz.timestamp_millis_opt(ms).single() else { return String::new() };
+    let Some(dt) = at(tz, ms) else { return String::new() };
     let hm = dt.format(if h24 { "%H:%M" } else { "%-I:%M %p" });
     if !full {
         return hm.to_string();
@@ -57,7 +76,7 @@ pub fn message_in<Tz: TimeZone>(lang: Lang, tz: &Tz, today: NaiveDate, ms: i64, 
 where
     Tz::Offset: std::fmt::Display,
 {
-    let Some(dt) = tz.timestamp_millis_opt(ms).single() else { return String::new() };
+    let Some(dt) = at(tz, ms) else { return String::new() };
     let hm = dt.format(if h24 { "%H:%M" } else { "%-I:%M %p" });
     let day = dt.date_naive();
     if day == today {
@@ -80,7 +99,7 @@ pub fn clock_mid_in<Tz: TimeZone>(lang: Lang, tz: &Tz, today: NaiveDate, ms: i64
 where
     Tz::Offset: std::fmt::Display,
 {
-    let Some(dt) = tz.timestamp_millis_opt(ms).single() else { return String::new() };
+    let Some(dt) = at(tz, ms) else { return String::new() };
     let hm = dt.format(if h24 { "%H:%M" } else { "%-I:%M %p" });
     if dt.date_naive() == today {
         return super::f::today_at_mid(lang, hm);
@@ -100,7 +119,7 @@ pub fn until_in<Tz: TimeZone>(lang: Lang, tz: &Tz, today: NaiveDate, ms: i64, h2
 where
     Tz::Offset: std::fmt::Display,
 {
-    let Some(dt) = tz.timestamp_millis_opt(ms).single() else { return String::new() };
+    let Some(dt) = at(tz, ms) else { return String::new() };
     let hm = dt.format(if h24 { "%H:%M" } else { "%-I:%M %p" });
     if dt.date_naive() == today {
         return super::f::until_time(lang, hm);
@@ -121,7 +140,7 @@ pub fn stamp_in<Tz: TimeZone>(lang: Lang, tz: &Tz, ms: i64, now_ms: i64, style: 
 where
     Tz::Offset: std::fmt::Display,
 {
-    let Some(dt) = tz.timestamp_millis_opt(ms).single() else { return String::new() };
+    let Some(dt) = at(tz, ms) else { return String::new() };
     if style == 'R' {
         return relative(lang, ms, now_ms);
     }
@@ -209,7 +228,7 @@ pub fn long_date(lang: Lang, ms: i64) -> String {
 
 /// `long_date` avec le fuseau en paramètre.
 pub fn long_date_in<Tz: TimeZone>(lang: Lang, tz: &Tz, ms: i64) -> String {
-    let Some(day) = tz.timestamp_millis_opt(ms).single().map(|d| d.date_naive()) else { return String::new() };
+    let Some(day) = at(tz, ms).map(|d| d.date_naive()) else { return String::new() };
     let m = month(lang, day.month0() as usize);
     match lang {
         Lang::Fr if day.day() == 1 => format!("1er {m} {}", day.year()),
@@ -232,7 +251,7 @@ pub fn medium_date(lang: Lang, ms: i64) -> String {
 
 /// `medium_date` avec le fuseau en paramètre.
 pub fn medium_date_in<Tz: TimeZone>(lang: Lang, tz: &Tz, ms: i64) -> String {
-    let Some(day) = tz.timestamp_millis_opt(ms).single().map(|d| d.date_naive()) else { return String::new() };
+    let Some(day) = at(tz, ms).map(|d| d.date_naive()) else { return String::new() };
     let m = MONTHS_SHORT[lang.index()][day.month0() as usize % 12];
     match lang {
         Lang::Fr => format!("{} {m} {}", day.day(), day.year()),
@@ -248,7 +267,7 @@ pub fn day_or_date(lang: Lang, ms: i64, now_ms: i64) -> String {
 
 /// `day_or_date` avec le fuseau en paramètre.
 pub fn day_or_date_in<Tz: TimeZone>(lang: Lang, tz: &Tz, ms: i64, now_ms: i64) -> String {
-    let day = |ms: i64| tz.timestamp_millis_opt(ms).single().map(|d| d.date_naive());
+    let day = |ms: i64| at(tz, ms).map(|d| d.date_naive());
     match (day(ms), day(now_ms)) {
         (Some(d), Some(today)) if d == today => t::TODAY.get(lang).to_string(),
         (Some(d), Some(today)) if today.pred_opt() == Some(d) => t::YESTERDAY.get(lang).to_string(),
@@ -264,7 +283,7 @@ pub fn short_date(lang: Lang, ms: i64) -> String {
 
 /// `short_date` avec le fuseau en paramètre.
 pub fn short_date_in<Tz: TimeZone>(lang: Lang, tz: &Tz, ms: i64) -> String {
-    let Some(day) = tz.timestamp_millis_opt(ms).single().map(|d| d.date_naive()) else { return String::new() };
+    let Some(day) = at(tz, ms).map(|d| d.date_naive()) else { return String::new() };
     match lang {
         Lang::Fr => format!("{:02}/{:02}", day.day(), day.month()),
         Lang::En => format!("{:02}/{:02}", day.month(), day.day()),

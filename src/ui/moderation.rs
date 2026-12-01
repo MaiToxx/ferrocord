@@ -72,6 +72,12 @@ impl ModerationUi {
     pub(super) fn dialog_open(&self) -> bool {
         self.member.is_some() || self.confirm_delete
     }
+
+    /// Serveur visé par la fenêtre ouverte sur un membre (tests).
+    #[cfg(test)]
+    pub(super) fn dialog_guild(&self) -> Option<u64> {
+        self.member.as_ref().map(|d| d.guild)
+    }
 }
 
 /// Durée en mots : la plus grande unité entière.
@@ -175,13 +181,8 @@ pub(super) fn picks_for(store: &crate::state::Store, guild: u64, user: u64) -> V
 }
 
 impl App {
-    /// Actions de modération proposées dans le menu de `user` (serveur ouvert).
-    pub(super) fn moderation_picks(&self, user: u64) -> Vec<ModKind> {
-        let Some(guild) = self.store.guild else { return Vec::new() };
-        self.moderation_picks_in(guild, user)
-    }
-
-    /// Actions de modération proposées pour `user` dans `guild` (page Membres, lot A3).
+    /// Actions de modération proposées pour `user` dans `guild` (menu d'un
+    /// utilisateur, carte de profil, page Membres).
     pub(super) fn moderation_picks_in(&self, guild: u64, user: u64) -> Vec<ModKind> {
         picks_for(&self.store, guild, user)
     }
@@ -242,6 +243,9 @@ impl App {
         let lang = self.lang;
         let h24 = self.h24();
         let until = self.moderation.member.as_ref().and_then(|d| self.store.member_rights(d.guild, d.user).timed_out_until);
+        // Le serveur visé est écrit : la fenêtre s'ouvre aussi depuis un
+        // message vu ailleurs que dans ce serveur (boîte de réception, volet).
+        let server = self.moderation.member.as_ref().and_then(|d| self.store.guilds.iter().find(|g| g.id == d.guild)).map(|g| g.name.clone()).unwrap_or_default();
         let Some(d) = self.moderation.member.as_mut() else { return };
         let (mut yes, mut no) = (false, false);
         let (title, tip) = match d.kind {
@@ -255,6 +259,7 @@ impl App {
         let modal = super::widgets::modal(ui.ctx(), &t, Id::unique("moderation-membre"), width, &title, crate::i18n::t::CLOSE_TIP.get(lang), |ui| {
             crate::ui::settings::shell::page_style(ui, &t);
             ui.add(egui::Label::new(RichText::new(tip.get(lang)).color(t.colors.muted)).wrap());
+            ui.add(egui::Label::new(RichText::new(f::on_server(lang, &server)).color(t.colors.text)).wrap());
             if let (ModKind::Untimeout, Some(end)) = (d.kind, until) {
                 ui.label(RichText::new(f::timed_out_until(lang, crate::i18n::time::until(lang, end, h24))).small().color(t.colors.faint));
             }
@@ -359,6 +364,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La fenêtre d'une action sur un membre nomme le serveur visé (audit
+    /// 0.1.53 : « Bannir X », sans dire d'où).
+    #[test]
+    fn the_member_dialog_names_its_server() {
+        use crate::ui::tests::{find, frame};
+        let mut app = crate::ui::keys::tests::app();
+        // Serveur Beta (8) visé pendant que le serveur Alpha (9) est affiché.
+        app.open_member_action_in(8, 7, "Bob", ModKind::Ban);
+        frame(&mut app, Vec::new());
+        let out = frame(&mut app, Vec::new());
+        assert!(find(&out, "Bannir").is_some(), "bouton de la fenêtre");
+        // Textes de la fenêtre : un libellé simple est la valeur de son nœud.
+        let texts: Vec<String> = out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter().filter_map(|(_, n)| n.value().map(str::to_string))).collect();
+        assert!(texts.iter().any(|t| t == "Serveur\u{a0}: Beta"), "serveur visé : {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Serveur\u{a0}: Alpha"), "{texts:?}");
+    }
 
     #[test]
     fn spans_and_labels() {

@@ -33,9 +33,8 @@ impl App {
         self.store.guild_has(guild_id, Permissions::MANAGE_ROLES) && g.roles.iter().any(|r| self.store.can_assign(guild_id, r))
     }
 
-    /// Ce que le clic droit sur `user_id` propose dans le serveur affiché.
-    pub(in crate::ui) fn member_menu_picks(&self, user_id: u64) -> Vec<MenuPick> {
-        let Some(guild_id) = self.store.guild else { return Vec::new() };
+    /// Ce que le clic droit sur `user_id` propose dans le serveur `guild_id`.
+    pub(in crate::ui) fn member_menu_picks(&self, guild_id: u64, user_id: u64) -> Vec<MenuPick> {
         let mut out = Vec::new();
         if self.can_change_roles(guild_id) && self.store.known_members(guild_id).contains(&user_id) {
             out.push(MenuPick::Roles);

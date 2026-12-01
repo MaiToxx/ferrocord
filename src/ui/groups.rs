@@ -14,6 +14,33 @@ use crate::state::relations::{RelKind, RelationsCmd, MAX_GROUP};
 use crate::i18n::table::ff::t as ft;
 use crate::theme::MembersPanel;
 use eframe::egui::{self, Align, Layout, RichText, Sense};
+use std::time::{Duration, Instant};
+
+/// Temps laissé à un appel vidéo qu'on vient de demander pour s'établir.
+/// Passé ce délai, ma caméra ne s'allume plus toute seule.
+const CAMERA_ON_JOIN: Duration = Duration::from_secs(20);
+
+/// Sort de la caméra qu'un « Démarrer un appel vidéo » doit allumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraWait {
+    /// L'appel s'établit encore.
+    Wait,
+    /// J'y suis : la caméra s'allume.
+    TurnOn,
+    /// Appel refusé, raccroché, en échec ou trop long à venir : la demande
+    /// est oubliée. Sans cela elle restait armée, et la caméra s'allumait à
+    /// l'appel suivant de ce MP, même vocal, bien plus tard (audit 0.1.53).
+    Forget,
+}
+
+/// `joining` : je rejoins toujours cet appel, ou j'y suis ; `inside` : j'y suis.
+fn camera_wait(expired: bool, joining: bool, inside: bool) -> CameraWait {
+    match (expired || !joining, inside) {
+        (true, _) => CameraWait::Forget,
+        (false, true) => CameraWait::TurnOn,
+        (false, false) => CameraWait::Wait,
+    }
+}
 
 /// Longueur maximale d'un nom de groupe (documentation : 1 à 100 caractères).
 const GROUP_NAME_MAX: usize = 100;
@@ -28,8 +55,9 @@ pub(super) struct GroupPanel {
     query: String,
     ask_leave: bool,
     ask_remove: Option<u64>,
-    /// « Démarrer un appel vidéo » (lot U) : MP où ma caméra s'allume dès que j'y suis en appel.
-    camera_on_join: Option<u64>,
+    /// « Démarrer un appel vidéo » (lot U) : MP où ma caméra s'allume dès que
+    /// j'y suis en appel, et jusqu'à quand cette demande vaut.
+    camera_on_join: Option<(u64, Instant)>,
     /// Transfert de propriété à confirmer (lot FF2, F20).
     ask_transfer: Option<u64>,
     /// Choix d'une icône en cours.
@@ -445,22 +473,44 @@ impl App {
     }
 
     /// En-tête d'un MP : « Démarrer un appel vidéo » — l'appel, puis ma caméra
-    /// dès que j'y suis. Rien pendant un appel (la caméra est dans sa vue).
+    /// dès que j'y suis ([`App::video_call_tick`]). Rien pendant un appel (la
+    /// caméra est dans sa vue).
     pub(super) fn dm_video_button(&mut self, ui: &mut egui::Ui, cid: u64) {
-        if self.groups.camera_on_join == Some(cid) && self.store.in_voice(cid) {
-            self.groups.camera_on_join = None;
-            self.store.video_set_camera(true);
-            self.flush_commands();
-        }
         if self.store.calls.call(cid).is_some() || self.store.calls.calling(cid) {
             return;
         }
         let t = self.theme.clone();
         if super::chat_head::head_icon_drawn(ui, &t, Icon::Camera, ut::VIDEO_CALL.get(self.lang), false).clicked() {
-            self.groups.camera_on_join = Some(cid);
+            self.groups.camera_on_join = Some((cid, Instant::now() + CAMERA_ON_JOIN));
             self.store.start_call(cid);
             self.flush_commands();
         }
+    }
+
+    /// Caméra demandée par « Démarrer un appel vidéo » : allumée dès que je
+    /// suis dans l'appel, oubliée s'il n'aboutit pas ([`CameraWait`]). À
+    /// chaque image, quelle que soit la conversation affichée : un appel
+    /// raccroché avant d'aboutir ne laisse rien derrière lui.
+    pub(super) fn video_call_tick(&mut self) {
+        use crate::state::voice::{MyVoice, VoiceConnState};
+        let Some((chan, until)) = self.groups.camera_on_join else { return };
+        let v = &self.store.voice;
+        let joining = v.me == Some(MyVoice { guild_id: None, channel_id: chan }) && !matches!(v.conn, VoiceConnState::Failed(_));
+        match camera_wait(Instant::now() >= until, joining, self.store.in_voice(chan)) {
+            CameraWait::Wait => {}
+            CameraWait::Forget => self.groups.camera_on_join = None,
+            CameraWait::TurnOn => {
+                self.groups.camera_on_join = None;
+                self.store.video_set_camera(true);
+                self.flush_commands();
+            }
+        }
+    }
+
+    /// Fin de session : ni le panneau d'un groupe ni l'appel vidéo demandé
+    /// ne passent au compte suivant.
+    pub(super) fn groups_reset(&mut self) {
+        self.groups = GroupPanel::default();
     }
 }
 
@@ -493,6 +543,98 @@ mod tests {
                 v.extend(cmds);
             }
         }
+    }
+
+    /// MP à deux avec Alice, affiché ; les commandes parties sont dans `sent`.
+    fn dm_app(sent: &Arc<Mutex<Vec<Cmd>>>) -> super::super::App {
+        let ctx = egui::Context::default();
+        let mut store = Store::new();
+        let dm = Dm { id: GROUP, name: "Alice".into(), last_message: 0, avatar: Avatar::default_for(2), recipients: vec![(2, "Alice".into())] };
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+        store.select_dms();
+        store.select_channel(GROUP);
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Recorder(sent.clone())), store, images));
+        app.theme = crate::theme::Tokens::default();
+        app.lang = Lang::Fr;
+        app
+    }
+
+    /// Discord confirme que je suis dans l'appel du MP.
+    fn joined(app: &mut super::super::App) {
+        use crate::state::voice::{VoiceEvent, VoiceState};
+        let state = VoiceState { user_id: 1, guild_id: None, channel_id: GROUP, ..Default::default() };
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: 1, state: Some(state), session_id: Some("sess".into()) }));
+    }
+
+    fn cameras(sent: &Arc<Mutex<Vec<Cmd>>>) -> usize {
+        sent.lock().map(|v| v.iter().filter(|c| matches!(c, Cmd::Video(crate::state::video::VideoCmd::SetCamera(true)))).count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn the_camera_request_follows_the_call() {
+        use super::{camera_wait, CameraWait};
+        assert_eq!(camera_wait(false, true, false), CameraWait::Wait);
+        assert_eq!(camera_wait(false, true, true), CameraWait::TurnOn);
+        assert_eq!(camera_wait(false, false, false), CameraWait::Forget, "raccroché ou refusé");
+        assert_eq!(camera_wait(false, false, true), CameraWait::Forget);
+        assert_eq!(camera_wait(true, true, false), CameraWait::Forget, "trop long à venir");
+        assert_eq!(camera_wait(true, true, true), CameraWait::Forget);
+    }
+
+    /// « Démarrer un appel vidéo » : ma caméra s'allume quand j'y suis, une fois.
+    #[test]
+    fn a_video_call_turns_the_camera_on_once_joined() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut app = dm_app(&sent);
+        click(&mut app, crate::i18n::table::people::t::VIDEO_CALL.get(Lang::Fr));
+        assert!(app.groups.camera_on_join.is_some());
+        assert!(sent.lock().unwrap().iter().any(|c| matches!(c, Cmd::Voice(crate::state::voice::VoiceCmd::Join { guild_id: None, channel_id: GROUP }))), "l'appel part");
+        frame(&mut app, Vec::new());
+        assert_eq!(cameras(&sent), 0, "pas avant d'y être");
+        joined(&mut app);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert_eq!(cameras(&sent), 1);
+        assert!(app.groups.camera_on_join.is_none());
+    }
+
+    /// Appel vidéo raccroché avant d'aboutir, ou jamais établi : la demande
+    /// de caméra s'efface. Un appel vocal rejoint ensuite dans le même MP
+    /// n'allume rien (audit 0.1.53 : la caméra s'allumait toute seule).
+    #[test]
+    fn a_video_call_that_fails_leaves_the_camera_alone() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut app = dm_app(&sent);
+        let label = crate::i18n::table::people::t::VIDEO_CALL.get(Lang::Fr);
+        click(&mut app, label);
+        assert!(app.groups.camera_on_join.is_some());
+        // Raccroché tout de suite.
+        app.store.voice_leave();
+        frame(&mut app, Vec::new());
+        assert!(app.groups.camera_on_join.is_none(), "appel abandonné");
+        // Plus tard, un appel vocal dans ce MP.
+        app.store.accept_call(GROUP);
+        joined(&mut app);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert_eq!(cameras(&sent), 0);
+
+        // Appel qui n'arrive jamais : la demande expire.
+        app.store.voice_leave();
+        frame(&mut app, Vec::new());
+        app.store.start_call(GROUP);
+        app.groups.camera_on_join = Some((GROUP, std::time::Instant::now()));
+        frame(&mut app, Vec::new());
+        assert!(app.groups.camera_on_join.is_none(), "délai passé");
+        joined(&mut app);
+        frame(&mut app, Vec::new());
+        assert_eq!(cameras(&sent), 0);
+
+        // Changement de compte : rien ne passe au suivant.
+        app.groups.camera_on_join = Some((GROUP, std::time::Instant::now() + super::CAMERA_ON_JOIN));
+        app.groups_reset();
+        assert!(app.groups.camera_on_join.is_none());
     }
 
     /// MP de groupe connu des deux côtés (liste des membres et relations) :

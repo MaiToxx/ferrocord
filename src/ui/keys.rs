@@ -246,18 +246,24 @@ impl App {
 
     /// Ouvre la destination d'une ligne du sélecteur.
     pub(super) fn go_target(&mut self, t: Target) {
+        // Destination choisie au clavier : on y écrit sans passer par la souris.
         match t {
-            Target::Channel { guild, id } => self.go(Place { guild, channel: Some(id) }),
-            Target::Guild(g) => self.go(Place { guild: Some(g), channel: None }),
+            Target::Channel { guild, id } => {
+                self.go(Place { guild, channel: Some(id) });
+                self.type_here();
+            }
+            Target::Guild(g) => {
+                self.go(Place { guild: Some(g), channel: None });
+                self.type_here();
+            }
             Target::Friend(u) => {
                 self.store.select_dms();
                 if self.store.open_dm_with(u) {
                     self.scroll_to_bottom = true;
                 }
+                self.type_to(u);
             }
         }
-        // Destination choisie au clavier : on y écrit sans passer par la souris.
-        self.type_here();
     }
 
     /// L'endroit existe encore (salon ou serveur pas supprimé entre-temps).

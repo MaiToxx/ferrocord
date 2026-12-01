@@ -565,6 +565,7 @@ impl App {
         self.drafts_flush();
         self.input.clear();
         self.clear_token_input();
+        self.groups_reset();
         self.scroll_to_bottom = false;
         self.menu_open = false;
         self.confirm = None;

@@ -402,7 +402,7 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     });
     // Clic droit : menu de l'utilisateur (`ui/profile.rs`).
     if resp.secondary_clicked() {
-        super::profile::open_menu(ui.ctx(), m.user_id, m.name, rect);
+        super::profile::open_menu(ui.ctx(), m.user_id, super::profile::Seen::Here, m.name, rect);
     }
     resp.clicked()
 }

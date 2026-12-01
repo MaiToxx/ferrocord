@@ -727,3 +727,33 @@ fn language_change_in_another_test_does_not_wake_this_one() {
     set_language(Choice::En);
     assert_eq!(woken.load(Ordering::Relaxed), 1);
 }
+
+/// Instant à la limite de ce que chrono représente : sa date locale déborde
+/// dès que le fuseau est à l'est de Greenwich, et le calcul paniquait. Une
+/// bio contenant `<t:8210266876799>` fermait l'application (audit 0.1.53).
+#[test]
+fn extreme_instants_are_empty_instead_of_a_panic() {
+    use crate::i18n::time::{clock_in, clock_mid_in, day_or_date_in, long_date_in, medium_date_in, message_in, short_date_in, stamp_in, until_in};
+    use chrono::{FixedOffset, NaiveDate, Utc};
+    let fr = Lang::Fr;
+    let zones = [FixedOffset::east_opt(14 * 3600), FixedOffset::west_opt(12 * 3600), FixedOffset::east_opt(3600)];
+    let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap_or_default();
+    for ms in [8_210_266_876_799_000, -8_334_601_228_800_000, i64::MAX, i64::MIN, 253_402_300_800_000, -62_135_596_800_001] {
+        for tz in zones.into_iter().flatten() {
+            assert_eq!(clock_in(fr, &tz, today, ms, true, true), "", "{ms}");
+            assert_eq!(message_in(fr, &tz, today, ms, true), "", "{ms}");
+            assert_eq!(clock_mid_in(fr, &tz, today, ms, true), "", "{ms}");
+            assert_eq!(until_in(fr, &tz, today, ms, true), "", "{ms}");
+            for style in ['t', 'T', 'd', 'D', 'f', 'F', 'R'] {
+                assert_eq!(stamp_in(fr, &tz, ms, 0, style, true), "", "{ms} {style}");
+            }
+            assert_eq!(long_date_in(fr, &tz, ms), "", "{ms}");
+            assert_eq!(medium_date_in(fr, &tz, ms), "", "{ms}");
+            assert_eq!(day_or_date_in(fr, &tz, ms, 0), "", "{ms}");
+            assert_eq!(short_date_in(fr, &tz, ms), "", "{ms}");
+        }
+    }
+    // Les deux bornes, elles, s'affichent.
+    assert_eq!(stamp_in(fr, &Utc, 253_402_300_799_999, 0, 'D', true), "31 décembre 9999");
+    assert_eq!(stamp_in(fr, &Utc, -62_135_596_800_000, 0, 'D', true), "1er janvier 1");
+}

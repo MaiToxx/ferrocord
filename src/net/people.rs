@@ -125,8 +125,13 @@ fn text(s: &Option<String>) -> Option<String> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(clip)
 }
 
+/// Dernier instant plausible d'une activité (31 décembre 9999). Au-delà, la
+/// valeur est forgée ; à la limite de ce que chrono représente, elle faisait
+/// paniquer l'affichage de l'heure (audit 0.1.53).
+const MAX_MS: i64 = 253_402_300_799_999;
+
 fn ms(v: Option<u64>) -> Option<i64> {
-    v.and_then(|v| i64::try_from(v).ok()).filter(|ms| *ms > 0)
+    v.and_then(|v| i64::try_from(v).ok()).filter(|ms| (1..=MAX_MS).contains(ms))
 }
 
 /// Adresse d'une image d'activité (docs.discord.food, « Presence » ›
@@ -501,6 +506,9 @@ mod tests {
         assert_eq!(custom.emoji.as_ref().and_then(|e| e.name.as_deref()), Some("🦀"));
         assert_eq!(p.activities[1].name, "Jeu Fictif");
         assert_eq!(p.activities[1].start_ms, Some(1_736_935_200_000));
+        // Début forgé, hors de toute date affichable : ignoré (audit 0.1.53).
+        assert_eq!((ms(Some(8_210_266_876_799_000)), ms(Some(u64::MAX)), ms(Some(0))), (None, None, None));
+        assert_eq!(ms(Some(253_402_300_799_999)), Some(253_402_300_799_999));
         assert_eq!(p.activities[2].details.as_deref(), Some("Morceau fictif"));
         assert!(p.activities[2].rich.is_none(), "rien d'enrichi");
     }

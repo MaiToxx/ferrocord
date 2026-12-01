@@ -611,6 +611,15 @@ impl Store {
         }
     }
 
+    /// `channel_id` est-il le MP à deux avec `user_id` ? Le correspondant
+    /// d'un MP est connu par l'annuaire, par les relations ou par ses
+    /// destinataires, selon le chemin par lequel le MP est arrivé.
+    pub fn is_dm_with(&self, channel_id: u64, user_id: u64) -> bool {
+        self.people.lock().dm_peer(channel_id) == Some(user_id)
+            || self.relations.dm_with(user_id) == Some(channel_id)
+            || self.dms.iter().any(|d| d.id == channel_id && matches!(d.recipients.as_slice(), [(u, _)] if *u == user_id))
+    }
+
     /// Ouverture d'une carte : profil complet, une fois par utilisateur et
     /// par serveur, redemandé si la carte est rouverte plus de
     /// `profiles::PROFILE_TTL_MS` après (jamais en masse).

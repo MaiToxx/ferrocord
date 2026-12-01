@@ -182,7 +182,7 @@ impl App {
                     open = Some(who);
                 }
                 if resp.secondary_clicked() {
-                    super::profile::open_menu(ui.ctx(), who, &name, resp.rect);
+                    super::profile::open_menu(ui.ctx(), who, super::profile::Seen::Guild(None), &name, resp.rect);
                 }
             }
         });
@@ -190,7 +190,7 @@ impl App {
             if self.store.open_dm_with(id) {
                 self.scroll_to_bottom = true;
             }
-            self.type_here();
+            self.type_to(id);
         }
     }
 

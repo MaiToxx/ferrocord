@@ -77,8 +77,8 @@ pub(super) fn open_full(ctx: &egui::Context, user_id: u64, guild_id: Option<u64>
 }
 
 /// Ouvre le menu de `user_id` au point `at`.
-pub(super) fn open_menu(ctx: &egui::Context, user_id: u64, name: &str, at: egui::Pos2) {
-    super::user_menu::open(ctx, user_id, name, at);
+pub(super) fn open_menu(ctx: &egui::Context, user_id: u64, seen: super::profile::Seen, name: &str, at: egui::Pos2) {
+    super::user_menu::open(ctx, user_id, seen, name, at);
 }
 
 /// Ouvre le profil complet sur sa note, prête à la saisie (« Ajouter une note »).
@@ -330,7 +330,7 @@ impl App {
         }
         if out.message {
             self.store.message_user(f.user_id);
-            self.type_here();
+            self.type_to(f.user_id);
             closing = true;
         }
         if edit {

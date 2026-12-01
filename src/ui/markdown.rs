@@ -164,7 +164,9 @@ pub(super) fn line_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: 
 
 /// Rend cliquables les rectangles de `zones` : liens (adresse au survol,
 /// ouverture au clic) et spoilers masqués (révélés au clic).
-pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, zones: Zones) {
+///
+/// `seen` : où ce texte est affiché, pour la carte et le menu d'une mention.
+pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::profile::Seen, zones: Zones) {
     for (i, (rect, hot)) in zones.into_iter().enumerate() {
         let resp = ui.interact(rect, Id::unique(("zone", msg, i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         match hot {
@@ -201,10 +203,10 @@ pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, zones: Zones) {
             }
             Hot::User { id, name } => {
                 if resp.clicked() {
-                    super::profile::open_here(ui.ctx(), id, &name, rect);
+                    super::profile::open_seen(ui.ctx(), id, seen, &name, rect);
                 }
                 if resp.secondary_clicked() {
-                    super::profile::open_menu(ui.ctx(), id, &name, rect);
+                    super::profile::open_menu(ui.ctx(), id, seen, &name, rect);
                 }
             }
             Hot::Channel(id) => {
@@ -699,7 +701,7 @@ mod tests {
                 let mut out = ctx.run_ui(input, |ui| {
                     zones.clear();
                     doc_ui(ui, &t, Lang::Fr, 9, &d, &[], false, &mut zones);
-                    zones_ui(ui, &t, 9, zones.clone());
+                    zones_ui(ui, &t, 9, crate::ui::profile::Seen::Here, zones.clone());
                 });
                 out.textures_delta.clear();
                 sections = out

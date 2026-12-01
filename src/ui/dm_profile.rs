@@ -110,7 +110,7 @@ impl App {
         match action {
             Some(Action::Button(c)) => self.store.activity_button(user, &c.session_id, c.app_id, c.index),
             Some(Action::Full(tab)) => super::profile_full::open_full(ui.ctx(), user, None, &name, avatar, tab),
-            Some(Action::Head(p)) => self.head_pick(ui.ctx(), user, &name, p),
+            Some(Action::Head(p)) => self.head_pick(ui.ctx(), user, super::profile::Seen::Guild(None), &name, p),
             Some(Action::ActivitySettings) => self.show_settings(super::settings::Page::Activity),
             _ => {}
         }
