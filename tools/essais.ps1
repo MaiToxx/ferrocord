@@ -10,6 +10,10 @@
 # le dépôt pendant la passe : elle le constate, et n'écrit alors pas de reçu.
 #
 # Durée : 2 minutes de clippy, 5 minutes d'essais environ (compilation à part).
+#
+# La passe commence par retirer les caches de compilation périmés
+# (tools\purge.ps1) : Cargo ne supprime jamais rien, et target\ avait atteint
+# 670 Go en cinquante-cinq versions.
 param(
     # Essais menés de front. Par défaut 10 au plus : au-delà, sur une machine
     # chargée (jeu, OBS, autre compilation), les essais chronométrés et ceux
@@ -34,6 +38,13 @@ $cibleAvant = $env:CARGO_TARGET_DIR
 try {
     # Un reçu d'avant ne survit pas à une passe qui échoue.
     Remove-Item -LiteralPath (CheminRecu $racine) -ErrorAction SilentlyContinue
+    # Caches de compilation périmés : ils partent avant de compiler. Une purge
+    # qui échoue n'empêche pas la passe (elle ne touche que target\).
+    try {
+        & (Join-Path $PSScriptRoot 'purge.ps1') -Bref
+    } catch {
+        Write-Host "Purge des caches de compilation impossible : $($_.Exception.Message)" -ForegroundColor Yellow
+    }
     $arbre = EmpreinteArbre $racine
     $debut = Get-Date
     Write-Host "Contenu essayé : arbre $($arbre.Substring(0, 12))."
