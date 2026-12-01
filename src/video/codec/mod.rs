@@ -100,6 +100,13 @@ pub trait Encoder: Send {
     fn name(&self) -> &'static str {
         ""
     }
+    /// Images sorties depuis le dernier appel à `encode`, attendues `wait` au
+    /// plus (essais). Un encodeur asynchrone rend parfois l'image d'un appel
+    /// après coup ; un encodeur synchrone n'a jamais rien en attente.
+    #[cfg(test)]
+    fn late(&mut self, _wait: std::time::Duration) -> Result<Vec<EncodedFrame>, CodecError> {
+        Ok(Vec::new())
+    }
 }
 
 pub fn decoder(c: Codec) -> Option<Box<dyn Decoder>> {

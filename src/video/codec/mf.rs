@@ -491,6 +491,20 @@ impl Encoder for MfEncoder {
         Ok(out)
     }
 
+    #[cfg(test)]
+    fn late(&mut self, wait: Duration) -> Result<Vec<EncodedFrame>, CodecError> {
+        let deadline = Instant::now() + wait;
+        while self.ready.is_empty() && Instant::now() < deadline {
+            if !self.pump()? {
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+        while self.pump()? {}
+        let out = std::mem::take(&mut self.ready);
+        self.judge(&out);
+        Ok(out)
+    }
+
     fn set_bitrate(&mut self, bps: u32) {
         self.asked = bps.max(1);
         let bps = capped(self.asked, self.width, self.height, self.fps);

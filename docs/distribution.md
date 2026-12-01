@@ -78,10 +78,38 @@ par des tests sur un dossier temporaire et un registre simulé) :
 
 ## Fabriquer une version
 
+Une version ne part qu'après clippy et la suite d'essais complète, verts
+**pour le contenu exact qui est publié**. `tools\essais.ps1` les lance et
+laisse un reçu ; `tools\publier.ps1` exige ce reçu, et lance lui-même les
+essais s'il manque. Aucune option ne permet de s'en passer.
+
 1. Augmenter `version` dans `Cargo.toml` (une version déjà étiquetée est
    refusée ; une installation n'accepte jamais une version égale ou plus
-   ancienne que la sienne), commiter.
-2. Lancer :
+   ancienne que la sienne), puis mettre `Cargo.lock` à la même version :
+   `cargo update -p ferrocord --offline`.
+2. Vérifier ce contenu final :
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\essais.ps1
+   ```
+
+   Clippy (avertissements refusés), puis toute la suite, dix essais de front
+   au plus (`-Fils <n>` pour en changer : au-delà, sur une machine occupée
+   par un jeu, OBS ou une autre compilation, des essais chronométrés
+   décrochent sans défaut dans le code). Compter sept minutes, compilation à
+   part. Quand tout est vert, le script écrit le reçu
+   `target\essais-recu.json` (ignoré par git).
+
+   Le reçu nomme l'**arbre git** du contenu essayé (fichiers suivis et
+   nouveaux, hors `.gitignore`), pas un commit. Commiter ce contenu, le
+   fusionner en un seul commit ou le rebaser ne change pas l'arbre : le reçu
+   reste valable. Une ligne changée ensuite, dans les sources comme dans un
+   essai, donne un autre arbre : le reçu ne vaut plus, et il faut une
+   nouvelle passe complète. Une passe rouge ne laisse aucun reçu, pas même
+   celui d'avant. Ne rien modifier dans le dépôt pendant la passe.
+3. Commiter (et fusionner dans `main` si le travail est sur une branche,
+   sans rien y ajouter).
+4. Lancer :
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File tools\publier.ps1 -ClePrivee "$env:USERPROFILE\Documents\cles\ferrocord-maj.pk8"
@@ -89,8 +117,10 @@ par des tests sur un dossier temporaire et un registre simulé) :
 
    (ou définir `FERROCORD_CLE_PRIVEE` une fois pour toutes). Le script
    vérifie que l'arbre git est propre et que la clé privée correspond à la
-   clé publique intégrée, compile (`cargo build --release`), puis écrit dans
-   `dist\<version>\` (ignoré par git) :
+   clé publique intégrée. Il cherche ensuite le reçu de ce contenu : s'il
+   n'y en a pas, ou s'il nomme un autre contenu, il lance `tools\essais.ps1`
+   et s'arrête au premier défaut. Puis il compile (`cargo build --release`)
+   et écrit dans `dist\<version>\` (ignoré par git) :
 
    | Fichier | Rôle |
    |---|---|
@@ -99,7 +129,7 @@ par des tests sur un dossier temporaire et un registre simulé) :
    | `SHA256SUMS` | empreintes des deux fichiers ci-dessus, au format de `sha256sum` |
    | `NOTES.md` | notes de version : `git log` depuis la dernière étiquette (à relire, elles seront publiques) |
 
-3. Publier, avec la commande que le script affiche :
+5. Publier, avec la commande que le script affiche :
 
    ```powershell
    git push origin HEAD
