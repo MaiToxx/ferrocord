@@ -100,6 +100,15 @@ essais s'il manque. Aucune option ne permet de s'en passer.
    part. Quand tout est vert, le script écrit le reçu
    `target\essais-recu.json` (ignoré par git).
 
+   La passe commence par retirer les caches de compilation périmés
+   (`tools\purge.ps1`, qui se lance aussi seul, avec `-Simuler` pour voir sans
+   rien supprimer). Cargo ne supprime jamais rien : chaque version donne une
+   nouvelle empreinte à tout ce qui est compilé ici, et les fichiers d'avant
+   restent (670 Go en cinquante-cinq versions, dont 373 Go de compilation
+   incrémentale). La purge garde, pour chaque crate du dépôt, les six unités
+   compilées les plus récentes, et ne touche pas aux dépendances ; ce qu'elle
+   enlève se recompile seul.
+
    Le reçu nomme l'**arbre git** du contenu essayé (fichiers suivis et
    nouveaux, hors `.gitignore`), pas un commit. Commiter ce contenu, le
    fusionner en un seul commit ou le rebaser ne change pas l'arbre : le reçu
