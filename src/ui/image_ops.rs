@@ -103,9 +103,41 @@ pub(super) fn file_name(name: &str, bytes: &[u8]) -> String {
     if known { base } else { format!("{base}.{ext}") }
 }
 
-/// Image décodée (première image d'une animation), prête pour le presse-papiers.
+/// Côté et surface d'une image copiée, au plus : une photo de 50 millions
+/// de points ou un panorama passent. Le fichier d'origine n'a pas la borne
+/// des images affichées (`images::decode::MAX_SIDE`) ; sans aucune, un
+/// fichier de quelques octets annonce une image qui en réserve des centaines
+/// de Mo, plusieurs fois (décodage, conversion, presse-papiers).
+const COPY_MAX_SIDE: u32 = 16_384;
+const COPY_MAX_PIXELS: u64 = 64_000_000;
+
+/// Image décodée (première image d'une animation), prête pour le
+/// presse-papiers. `None` : illisible, plus grande que [`COPY_MAX_SIDE`] ou
+/// [`COPY_MAX_PIXELS`], ou panique du décodeur (contenue : le fichier vient
+/// d'un tiers).
 pub(super) fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    crate::panics::contain(|| decode_unguarded(bytes)).flatten()
+}
+
+fn decode_unguarded(bytes: &[u8]) -> Option<egui::ColorImage> {
+    use image::ImageDecoder;
+    #[cfg(test)]
+    if bytes == crate::images::decode::PANIC_TRIGGER {
+        panic!("décodeur de test");
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(COPY_MAX_SIDE);
+    limits.max_image_height = Some(COPY_MAX_SIDE);
+    limits.max_alloc = Some(COPY_MAX_PIXELS * 4 + (8 << 20));
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    // Vérifié ici, avant que le décodeur ne réserve la place des points.
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w > COPY_MAX_SIDE || h > COPY_MAX_SIDE || u64::from(w) * u64::from(h) > COPY_MAX_PIXELS {
+        return None;
+    }
+    let img = image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
     let size = [usize::try_from(img.width()).ok()?, usize::try_from(img.height()).ok()?];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
@@ -181,6 +213,21 @@ mod tests {
         out.into_inner()
     }
 
+    /// Fragment PNG : signature et IHDR (CRC juste) annonçant `w` × `h`.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let crc = !ihdr.iter().fold(!0u32, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 }));
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T', 0x35, 0xAF, 0x06, 0x1E]);
+        out
+    }
+
     #[test]
     fn noms_de_fichier_surs() {
         let p = png();
@@ -200,6 +247,20 @@ mod tests {
         assert_eq!(img.size, [3, 2]);
         assert_eq!(img.pixels[1], egui::Color32::from_rgb(100, 10, 20));
         assert!(decode(b"pas une image").is_none());
+        // Image annoncée démesurée : refusée sur son en-tête ; panique du décodeur : contenue.
+        for (w, h) in [(20_000u32, 100u32), (100, 20_000), (9_000, 9_000), (u32::MAX, u32::MAX)] {
+            assert!(decode(&png_header(w, h)).is_none(), "{w} × {h}");
+        }
+        // Image valide, mais d'un côté au-delà de la borne : refusée aussi ; à la borne, copiée.
+        let strip = |w: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, 1)).write_to(&mut out, image::ImageFormat::Png).unwrap_or_else(|e| panic!("{e}"));
+            out.into_inner()
+        };
+        assert!(decode(&strip(COPY_MAX_SIDE + 1)).is_none());
+        assert_eq!(decode(&strip(COPY_MAX_SIDE)).map(|i| i.size), Some([COPY_MAX_SIDE as usize, 1]));
+        assert!(decode(crate::images::decode::PANIC_TRIGGER).is_none());
+        assert!(decode(&png()).is_some(), "le fil décode encore après");
         let proxy = "https://images-ext-1.discordapp.net/external/x/https/site.invalid/a.png";
         assert_eq!(source(proxy, "https://site.invalid/a.png"), proxy, "site tiers : jamais contacté");
         let cdn = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1";

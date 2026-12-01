@@ -11,6 +11,12 @@ const BOS: u8 = 0x02;
 const EOS: u8 = 0x04;
 /// Segments par page, au plus.
 const MAX_SEGMENTS: usize = 255;
+/// Paquets lus, au plus : dix minutes des trames les plus courtes d'Opus
+/// (2,5 ms) et les deux en-têtes ; le reste ne serait pas décodé
+/// (`clip::MAX_SECONDS`). Chaque paquet, même vide, coûte ici 24 octets pour
+/// un seul octet du fichier : sans borne, quelques dizaines de Mo de paquets
+/// vides en réservaient vingt-quatre fois plus (audit 0.1.53).
+pub const MAX_PACKETS: usize = 600 * 400 + 2;
 
 /// CRC de l'Ogg : polynôme 0x04C11DB7, sans réflexion, départ à 0.
 fn crc32(data: &[u8]) -> u32 {
@@ -67,6 +73,9 @@ pub fn packets(data: &[u8]) -> Result<Vec<Vec<u8>>, ClipError> {
             at += len;
             if len < 255 {
                 out.push(std::mem::take(&mut partial));
+                if out.len() >= MAX_PACKETS {
+                    return Ok(out);
+                }
             }
         }
     }
@@ -250,6 +259,25 @@ pub fn write_opus(packets: &[Vec<u8>], channels: u8, pre_skip: u16, frame: u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un fichier de pages pleines de paquets vides : la lecture s'arrête à
+    /// [`MAX_PACKETS`], sans réserver un `Vec` par octet du fichier.
+    #[test]
+    fn empty_packets_are_bounded() {
+        let mut w = Writer::new(3);
+        head_pages(&mut w, 1, 0);
+        let empty: [&[u8]; 255] = [&[]; 255];
+        for _ in 0..1_000 {
+            w.page(&empty, 0, 0);
+        }
+        let bytes = w.finish();
+        assert!(bytes.len() < 300_000, "{}", bytes.len());
+        let got = packets(&bytes).unwrap();
+        assert_eq!(got.len(), 240_002);
+        assert_eq!(MAX_PACKETS, 240_002);
+        assert!(got[2..].iter().all(Vec::is_empty));
+        assert_eq!(read_opus(&bytes).unwrap().packets.len(), 240_000);
+    }
 
     #[test]
     fn crc_of_a_known_value() {

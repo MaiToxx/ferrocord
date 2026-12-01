@@ -67,6 +67,12 @@ fn plan(seconds: f64, fps: f64, (w, h): (u32, u32), max: usize) -> (usize, (u32,
 
 /// Images de l'animation Lottie `bytes`, dessinées à la taille de `fit`.
 pub fn frames(bytes: &[u8], fit: Fit, max: usize) -> Result<Frames, DecodeError> {
+    frames_within(bytes, fit, max, draw::MAX_WORK).map(|(frames, _)| frames)
+}
+
+/// [`frames`] pour `budget` unités de travail au plus (voir `draw::Work`),
+/// et le travail compté.
+fn frames_within(bytes: &[u8], fit: Fit, max: usize, budget: u64) -> Result<(Frames, u64), DecodeError> {
     if bytes.len() > MAX_JSON {
         return Err(DecodeError::TooLarge { width: 0, height: 0 });
     }
@@ -74,15 +80,18 @@ pub fn frames(bytes: &[u8], fit: Fit, max: usize) -> Result<Frames, DecodeError>
     let seconds = (comp.op - comp.ip) / comp.fr;
     let (count, (w, h)) = plan(seconds, comp.fr, target(comp.w, comp.h, fit), max);
     let (w16, h16) = (u16::try_from(w).map_err(|_| DecodeError::TooLarge { width: w, height: h })?, u16::try_from(h).map_err(|_| DecodeError::TooLarge { width: w, height: h })?);
-    let mut renderer = draw::Renderer::new(&comp, w16, h16);
+    let mut renderer = draw::Renderer::new(&comp, w16, h16, budget);
     let delay = Duration::from_secs_f64((seconds / count as f64).clamp(0.008, 60.0));
     let step = (comp.op - comp.ip) / count as f64;
     let mut out: Frames = Vec::with_capacity(count);
     for k in 0..count {
-        let rgba = renderer.frame(comp.ip + step * k as f64);
+        // Budget de travail dépassé : l'animation entière est refusée.
+        let Some(rgba) = renderer.frame(comp.ip + step * k as f64) else {
+            return Err(DecodeError::Corrupt("animation Lottie trop lourde à dessiner".into()));
+        };
         out.push((ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba), delay));
     }
-    Ok(out)
+    Ok((out, renderer.spent()))
 }
 
 /// Côté de l'image fixe, au plus : elle est ensuite ramenée à la taille d'affichage.

@@ -109,6 +109,28 @@ pub trait Encoder: Send {
     }
 }
 
+/// Plus grand côté d'une image reçue, et sa plus grande surface (deux fois
+/// la 4K : 16,6 millions de points, 25 Mo en I420). Au-delà de ce qu'un
+/// client envoie (la 4K, un écran ultralarge de 5120 × 1440, la 5K), et loin
+/// de ce qu'un en-tête de dix octets peut annoncer : 16 383 × 16 383 en VP8,
+/// 65 536 × 65 536 en VP9 et en AV1, soit des centaines de Mo par image dans
+/// le décodeur, et l'arrêt du processus si la mémoire manque (audit 0.1.53).
+pub const MAX_DECODED_SIDE: u32 = 8192;
+pub const MAX_DECODED_PIXELS: u64 = 2 * 3840 * 2160;
+
+/// Refuse une image reçue plus grande que [`MAX_DECODED_SIDE`] ou
+/// [`MAX_DECODED_PIXELS`] : à appeler sur la taille annoncée, avant de la
+/// confier au décodeur, et sur la taille décodée, avant de la recopier.
+pub(crate) fn check_decoded_size(w: u32, h: u32) -> Result<(), CodecError> {
+    if w == 0 || h == 0 {
+        return Err(CodecError::Corrupt("image annoncée vide".into()));
+    }
+    if w.max(h) > MAX_DECODED_SIDE || u64::from(w) * u64::from(h) > MAX_DECODED_PIXELS {
+        return Err(CodecError::Corrupt(format!("image annoncée trop grande : {w} × {h}")));
+    }
+    Ok(())
+}
+
 pub fn decoder(c: Codec) -> Option<Box<dyn Decoder>> {
     match c {
         Codec::H264 => system_decoder().or_else(software_decoder),

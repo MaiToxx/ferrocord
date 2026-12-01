@@ -16,7 +16,11 @@ pub struct Decoded {
     pub channels: usize,
 }
 
-pub fn decode(data: Vec<u8>, max_frames: usize) -> Result<Decoded, ClipError> {
+/// Décode `data`, `max_seconds` secondes au plus. La borne se compte à la
+/// fréquence du fichier : comptée en trames à 48 kHz, elle laissait passer
+/// une heure d'un fichier à 8 kHz, que le passage à 48 kHz multipliait
+/// encore par six (plus d'un Go réservé pour quelques Mo reçus, audit 0.1.53).
+pub fn decode(data: Vec<u8>, max_seconds: u32) -> Result<Decoded, ClipError> {
     let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(data)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mp3");
@@ -54,6 +58,7 @@ pub fn decode(data: Vec<u8>, max_frames: usize) -> Result<Decoded, ClipError> {
         for f in b.samples().chunks_exact(ch) {
             out.samples.extend_from_slice(&f[..out.channels]);
         }
+        let max_frames = out.rate as usize * max_seconds as usize;
         if out.samples.len() / out.channels.max(1) >= max_frames {
             out.samples.truncate(max_frames * out.channels);
             break;
