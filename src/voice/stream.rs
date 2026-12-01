@@ -254,7 +254,8 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         catch_up = Some((tokio::time::Instant::now(), 0));
                     }
                 }
-                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_)) => {}
+                // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
+                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::EndToEnd(_)) => {}
                 Some(NetEvent::Closed(r)) => {
                     crate::sharelog::line(format_args!("direct : connexion fermée ({r:?})"));
                     match r {

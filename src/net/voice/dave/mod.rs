@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use super::e2ee::{FrameCrypto, Outgoing};
+use super::e2ee::{EndToEnd, FrameCrypto, Outgoing};
 use codec::Reader;
 use crypto::{HpkeKey, SigKey};
 use frame::{Decryptor, Encryptor, EpochKeys};
@@ -174,15 +174,36 @@ impl DaveSession {
         self.group.as_ref().map_or(0, |g| g.epoch)
     }
 
+    /// État du chiffrement de bout en bout de nos trames : en vigueur quand
+    /// le groupe est établi et que sa clé d'envoi est en place.
+    pub fn end_to_end(&self) -> EndToEnd {
+        match &self.group {
+            _ if self.protocol == 0 => EndToEnd::Off,
+            Some(g) if self.encryptor.has_key() => EndToEnd::On(g.epoch),
+            _ => EndToEnd::Pending,
+        }
+    }
+
+    /// Le groupe dont les codes de vérification valent : aucun hors du
+    /// chiffrement de bout en bout en vigueur. Un groupe gardé après le retour
+    /// au chiffrement de transport seul donnait encore ses codes : deux
+    /// personnes qui les comparaient croyaient l'appel vérifié (audit 0.1.53).
+    fn verified_group(&self) -> Option<&Group> {
+        match self.end_to_end() {
+            EndToEnd::On(_) => self.group.as_ref(),
+            EndToEnd::Off | EndToEnd::Pending => None,
+        }
+    }
+
     /// Code de l'appel (authentifiant d'époque, 30 chiffres), identique chez tous les membres.
     pub fn call_code(&self) -> Option<String> {
-        verify::displayable_code(&self.group.as_ref()?.authenticator, 30, 5)
+        verify::displayable_code(&self.verified_group()?.authenticator, 30, 5)
     }
 
     /// Clés publiques du groupe, copiées pour calculer les codes de paire
     /// ailleurs (scrypt coûteux) sans tenir la session pendant ce temps.
     pub fn code_inputs(&self) -> CodeInputs {
-        let peers = self.group.as_ref().map(|g| g.roster().into_iter().filter(|(u, _)| *u != self.user_id).collect()).unwrap_or_default();
+        let peers = self.verified_group().map(|g| g.roster().into_iter().filter(|(u, _)| *u != self.user_id).collect()).unwrap_or_default();
         CodeInputs { call: self.call_code(), me: (self.user_id, self.sig.public().to_vec()), peers }
     }
 
@@ -231,6 +252,15 @@ impl DaveSession {
         }
     }
 
+    /// Chiffrement de transport seul : plus de clé d'envoi, les trames en
+    /// clair des autres passent, et les codes déjà calculés ne valent plus.
+    fn transport_only(&mut self) {
+        self.protocol = 0;
+        self.encryptor.set_base(None);
+        self.passthrough = Passthrough::Forever;
+        self.codes_clear();
+    }
+
     fn recognized(&self, uid: Option<u64>) -> bool {
         uid.is_some_and(|u| u == self.user_id || self.recognized.contains(&u))
     }
@@ -246,8 +276,7 @@ impl DaveSession {
         }
         self.protocol = version;
         if version == 0 {
-            self.encryptor.set_base(None);
-            self.passthrough = Passthrough::Forever;
+            self.transport_only();
             return;
         }
         if let Some(b) = self.send_bases.remove(&tid) {
@@ -423,6 +452,21 @@ impl DaveSession {
                 self.protocol = v;
                 if v > 0 {
                     self.reset(out);
+                } else {
+                    // Session vocale sans DAVE, après une nouvelle
+                    // identification par exemple : rien ne reste du groupe
+                    // d'avant, et les trames en clair des autres passent. Avec
+                    // la fenêtre d'acceptation du clair refermée, on
+                    // n'entendait plus personne (audit 0.1.53).
+                    self.group = None;
+                    self.pending = None;
+                    self.join = None;
+                    self.queue.clear();
+                    self.outbound.clear();
+                    self.transitions.clear();
+                    self.send_bases.clear();
+                    self.decryptor.expire_all(Instant::now());
+                    self.transport_only();
                 }
             }
             11 => {
@@ -520,6 +564,10 @@ impl FrameCrypto for DaveSession {
     fn verification_code(&self, user_id: u64) -> Option<String> {
         self.verification_code_inner(user_id)
     }
+
+    fn end_to_end(&self) -> EndToEnd {
+        DaveSession::end_to_end(self)
+    }
 }
 
 impl DaveSession {
@@ -541,7 +589,7 @@ impl DaveSession {
         if user_id == self.user_id {
             return self.call_code();
         }
-        let g = self.group.as_ref()?;
+        let g = self.verified_group()?;
         let (_, key) = g.roster().into_iter().find(|(u, _)| *u == user_id)?;
         if let Ok(c) = self.codes.lock()
             && let Some((k, code)) = c.get(&user_id)

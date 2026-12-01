@@ -100,6 +100,9 @@ pub enum VoiceEvent {
     VideoLoss(u32),
     /// Codec vidéo à envoyer (Session Description ou Update) : l'encodeur suit.
     SendCodec(crate::video::Codec),
+    /// État du chiffrement de bout en bout de nos trames, à chaque changement
+    /// (au départ : [`e2ee::EndToEnd::Off`], qui n'est donc pas annoncé).
+    EndToEnd(e2ee::EndToEnd),
     /// Dernier événement : la tâche s'arrête.
     Closed(CloseReason),
 }

@@ -185,7 +185,7 @@ lancé pour cet audit.
 | Rejoindre, quitter, muet, sourdine, volume par personne, muet local, modération vocale, déplacer, déconnecter | fait | `ui/voice/` |
 | Détection de voix, appui-pour-parler (global), suppression de bruit (plugin RNNoise seulement depuis la 0.1.13), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
 | Atténuation des autres applications, priorité de parole | absent | — |
-| Chiffrement DAVE, codes de vérification | fait | — |
+| Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
 | Statut « traîne » (hang status) | absent | — |
 | Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` |

@@ -83,6 +83,29 @@ async fn a_call_already_running_is_asked_for_when_the_dm_opens() {
     assert!(!s.client.store.ask_call(DM_ALICE));
 }
 
+/// Question posée avant que la session soit établie (le READY n'est pas
+/// encore arrivé, ou il se décode encore dans sa tâche) : elle est gardée et
+/// part dès que la session l'est. Avant, elle était jetée, et le magasin ne
+/// la reposait pas avant trente secondes.
+#[tokio::test]
+async fn a_call_question_asked_before_the_session_is_kept() {
+    let mut gw = FakeGateway::start().await;
+    let http = FakeHttp::start().await;
+    let client = Client::start(USER_TOKEN, endpoints(&gw, &http));
+    let mut conn = gw.accept().await;
+    conn.hello_identify(45_000).await;
+    client.send(ferrocord::state::Cmd::CallConnect { channel_id: DM_ALICE });
+    client.send(ferrocord::state::Cmd::CallConnect { channel_id: DM_ALICE });
+    // Le temps que la question atteigne la passerelle, avant le READY.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    conn.send(ready_with_resume(&gw, "ready_user_classic")).await;
+    let p = conn.recv_op(13).await;
+    assert_eq!(p["d"], json!({ "channel_id": DM_ALICE.to_string() }));
+    // Posée deux fois, envoyée une fois : le prochain paquet est le battement demandé.
+    conn.request_heartbeat().await;
+    assert_eq!(conn.recv().await["op"], 1);
+}
+
 #[tokio::test]
 async fn start_call_joins_then_rings_once_the_call_exists() {
     let mut s = connected(USER_TOKEN, "ready_user_classic").await;

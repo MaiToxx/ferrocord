@@ -3,7 +3,7 @@
 
 use super::App;
 use crate::i18n::table::voice::t as vt;
-use crate::state::voice::{VoiceCmd, VoiceConnState};
+use crate::state::voice::{E2ee, VoiceCmd, VoiceConnState};
 use crate::state::voice_link::VoiceLink;
 use crate::state::Event;
 use eframe::egui::{self, RichText};
@@ -85,17 +85,32 @@ impl App {
         self.voice.link.command(c);
     }
 
-    /// Lien « Codes de vérification » du panneau de connexion.
+    /// État du chiffrement de bout en bout, dans le panneau de connexion : le
+    /// lien « Codes de vérification » quand il est en vigueur, un
+    /// avertissement quand l'appel n'a que le chiffrement de transport
+    /// (audit 0.1.53 : rien ne le disait). Rien tant que le groupe n'est pas
+    /// établi (seul dans l'appel) : personne avec qui vérifier, et rien ne
+    /// part en clair.
     pub(super) fn voice_codes_link(&mut self, ui: &mut egui::Ui) {
         if !matches!(self.store.voice.conn, VoiceConnState::Connected { .. }) {
             return;
         }
         let t = &self.theme;
-        let r = ui.add(egui::Label::new(RichText::new(vt::CODES.get(self.lang)).small().color(t.colors.link)).sense(egui::Sense::click()).selectable(false));
-        if r.on_hover_text(vt::CODES_TIP.get(self.lang)).clicked() {
-            self.voice.codes_open = true;
-            self.store.voice.codes = None;
-            self.voice.link.request_codes();
+        match self.store.voice.e2ee {
+            E2ee::On => {
+                let r = ui.add(egui::Label::new(RichText::new(vt::CODES.get(self.lang)).small().color(t.colors.link)).sense(egui::Sense::click()).selectable(false));
+                if r.on_hover_text(vt::CODES_TIP.get(self.lang)).clicked() {
+                    self.voice.codes_open = true;
+                    self.voice.codes_asked = true;
+                    self.store.voice.codes = None;
+                    self.voice.link.request_codes();
+                }
+            }
+            E2ee::Pending => {}
+            E2ee::Off => {
+                let r = ui.add(egui::Label::new(RichText::new(vt::E2EE_OFF.get(self.lang)).small().color(t.colors.idle)).truncate().sense(egui::Sense::hover()).selectable(false));
+                r.on_hover_text(vt::E2EE_OFF_TIP.get(self.lang));
+            }
         }
     }
 
@@ -106,10 +121,28 @@ impl App {
         }
         if self.store.voice.me.is_none() {
             self.voice.codes_open = false;
+            self.voice.codes_asked = false;
             return;
         }
         let lang = self.lang;
-        let rows: Option<CodeRows> = self.store.voice.codes.clone().map(|c| {
+        // Les codes ne valent que sous le chiffrement de bout en bout en
+        // vigueur, et pour l'état pour lequel ils ont été calculés : le
+        // magasin les vide à chaque changement (arrivée, départ, retour au
+        // chiffrement de transport seul). Ils sont redemandés ici tant que la
+        // fenêtre est ouverte ; hors chiffrement de bout en bout, aucun code
+        // n'est montré (audit 0.1.53 : ceux de l'ancien groupe restaient).
+        let on = self.store.voice.e2ee == E2ee::On;
+        if on && self.store.voice.codes.as_ref().is_some_and(|c| c.call.is_none()) {
+            // Calculés à un instant sans chiffrement de bout en bout : périmés.
+            self.store.voice.codes = None;
+        }
+        if !on || self.store.voice.codes.is_some() {
+            self.voice.codes_asked = false;
+        } else if !self.voice.codes_asked {
+            self.voice.codes_asked = true;
+            self.voice.link.request_codes();
+        }
+        let rows: Option<CodeRows> = self.store.voice.codes.clone().filter(|_| on).map(|c| {
             let users = c
                 .users
                 .iter()
@@ -125,14 +158,15 @@ impl App {
         let width = crate::ui::mobile::card_width(ui.ctx(), &t, 1.0);
         let modal = crate::ui::widgets::sheet(ui.ctx(), &t, egui::Id::unique("codes-vocal"), width, vt::CODES.get(lang), crate::i18n::t::CLOSE_TIP.get(lang), |ui| {
             crate::ui::settings::shell::page_style(ui, &t);
+            if !on {
+                ui.add(egui::Label::new(vt::NO_E2EE.get(lang)).wrap());
+                return;
+            }
             ui.add(egui::Label::new(RichText::new(vt::CODES_TIP.get(lang)).small().color(t.colors.muted)).wrap());
             ui.add_space(t.spacing.item_y);
             match &rows {
-                None => {
+                None | Some((None, _)) => {
                     ui.label(vt::CODES_LOADING.get(lang));
-                }
-                Some((None, _)) => {
-                    ui.label(vt::NO_E2EE.get(lang));
                 }
                 Some((Some(call), users)) => {
                     ui.label(RichText::new(vt::CALL_CODE.get(lang)).family(crate::ui::fonts::demi()).strong());
@@ -147,6 +181,125 @@ impl App {
         });
         if modal.closed {
             self.voice.codes_open = false;
+            self.voice.codes_asked = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::voice::{VoiceCodes, VoiceEvent, VoiceState};
+    use crate::ui::tests::frame;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const ME: u64 = 1;
+    const ALICE: u64 = 77;
+    /// MP « Alice » du jeu d'essai (`keys::tests::app`).
+    const DM: u64 = 50;
+
+    /// Orchestrateur factice : compte les demandes de codes.
+    #[derive(Clone, Default)]
+    struct Asked(Arc<AtomicUsize>);
+
+    impl VoiceLink for Asked {
+        fn sync(&mut self, _: &crate::state::voice_link::VoiceWant<'_>) {}
+        fn command(&mut self, _: &VoiceCmd) {}
+        fn request_codes(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn poll(&mut self) -> Vec<VoiceEvent> {
+            Vec::new()
+        }
+    }
+
+    /// Moi et Alice dans l'appel du MP, connexion établie.
+    fn in_call() -> (App, Asked) {
+        let mut app = crate::ui::keys::tests::app();
+        let st = |user_id| VoiceState { user_id, guild_id: None, channel_id: DM, name: Some(format!("personne {user_id}")), ..Default::default() };
+        app.store.apply(Event::Voice(VoiceEvent::States(vec![st(ALICE)])));
+        app.store.voice_join_call(DM);
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(st(ME)), session_id: Some("session".into()) }));
+        app.store.apply(Event::Voice(VoiceEvent::Connected));
+        app.store.take_commands();
+        assert!(matches!(app.store.voice.conn, VoiceConnState::Connected { .. }));
+        let asked = Asked::default();
+        app.attach_voice(Box::new(asked.clone()));
+        (app, asked)
+    }
+
+    /// Textes à l'écran : noms accessibles et valeurs (un libellé simple est la valeur de son nœud).
+    fn texts(app: &mut App) -> Vec<(String, egui::Rect)> {
+        frame(app, Vec::new());
+        let out = frame(app, Vec::new());
+        let mut found = Vec::new();
+        for (_, n) in out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter()) {
+            let rect = n.bounds().map_or(egui::Rect::NOTHING, |b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)));
+            found.extend(n.label().into_iter().chain(n.value()).map(|t| (t.to_string(), rect)));
+        }
+        found
+    }
+
+    fn shown(app: &mut App, text: &str) -> bool {
+        texts(app).iter().any(|(t, _)| t == text)
+    }
+
+    fn click(app: &mut App, text: &str) {
+        let at = texts(app).into_iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("« {text} » introuvable")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(app, vec![button(false)]);
+        frame(app, Vec::new());
+    }
+
+    const CODES: &str = "Codes de vérification";
+    const OFF: &str = "Pas chiffré de bout en bout";
+    const NOT_E2EE: &str = "Cet appel n'est pas chiffré de bout en bout.";
+    const LOADING: &str = "Calcul des codes…";
+
+    /// Le panneau d'appel dit l'état réel du chiffrement : un avertissement
+    /// sous le chiffrement de transport seul, le lien des codes seulement
+    /// quand le bout en bout est en vigueur.
+    #[test]
+    fn the_call_panel_tells_the_real_encryption_state() {
+        let (mut app, _) = in_call();
+        assert!(shown(&mut app, OFF) && !shown(&mut app, CODES), "transport seul : dit, et pas de codes à comparer");
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::Pending)));
+        assert!(!shown(&mut app, OFF) && !shown(&mut app, CODES), "groupe pas encore établi : ni l'un ni l'autre");
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
+        assert!(shown(&mut app, CODES) && !shown(&mut app, OFF));
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::Off)));
+        assert!(shown(&mut app, OFF) && !shown(&mut app, CODES), "retour au transport seul");
+    }
+
+    /// Fenêtre des codes ouverte : ils sont redemandés quand le groupe change,
+    /// et disparaissent dès que l'appel n'est plus chiffré de bout en bout.
+    #[test]
+    fn the_codes_window_never_shows_codes_of_another_state() {
+        let (mut app, asked) = in_call();
+        let n = |a: &Asked| a.0.load(Ordering::SeqCst);
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
+        click(&mut app, CODES);
+        assert_eq!(n(&asked), 1);
+        assert!(shown(&mut app, LOADING));
+        let codes = |call: &str| Event::Voice(VoiceEvent::Codes(VoiceCodes { call: Some(call.into()), users: vec![(ALICE, Some("11111 22222".into()))] }));
+        app.store.apply(codes("33333 44444"));
+        assert!(shown(&mut app, "33333 44444") && shown(&mut app, "11111 22222"));
+        assert_eq!(n(&asked), 1, "codes reçus : rien n'est redemandé");
+        // Quelqu'un arrive ou part : nouvelle époque, les codes d'avant ne valent plus.
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
+        assert!(shown(&mut app, LOADING) && !shown(&mut app, "33333 44444"));
+        assert_eq!(n(&asked), 2, "redemandés une fois");
+        app.store.apply(codes("55555 66666"));
+        assert!(shown(&mut app, "55555 66666"));
+        // L'appel repasse au chiffrement de transport seul : plus aucun code.
+        app.store.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::Off)));
+        assert!(shown(&mut app, NOT_E2EE));
+        assert!(!shown(&mut app, "55555 66666") && !shown(&mut app, "11111 22222") && !shown(&mut app, LOADING));
+        assert_eq!(n(&asked), 2, "rien à demander hors du bout en bout");
+        // Des codes calculés juste avant le changement arrivent en retard : ils ne s'affichent pas.
+        app.store.apply(codes("77777 88888"));
+        assert!(shown(&mut app, NOT_E2EE) && !shown(&mut app, "77777 88888"));
     }
 }

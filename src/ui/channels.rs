@@ -528,6 +528,8 @@ impl App {
                                 }
                             }
                             ReadItem::Dm(c) => {
+                                // De qui il s'agit : la liste se réordonne à chaque message reçu.
+                                crate::ui::menu::title(ui, &self.theme, &self.dm_title(c));
                                 if let Some(m) = self.dm_menu(ui, c) {
                                     dm_menu = Some(m);
                                 }
@@ -677,7 +679,8 @@ impl App {
 
         // Conversation privée : la ligne est plus haute, pour l'avatar.
         let height = if matches!(icon, RowIcon::Avatar(_)) { t.dm_row() } else { t.spacing.channel_row };
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+        let size = egui::vec2(ui.available_width(), height);
+        let (rect, resp) = super::util::keyed_row(ui, size, ("ligne-salon", id), Sense::click());
         // Ligne loin de la vue (lot C10) : sa place, son identifiant et son nom
         // restent (clavier, lecteurs d'écran) ; ni texte, ni icône, ni avatar
         // ne sont préparés. La marge garde prêtes les lignes que le défilement amène.
@@ -885,5 +888,128 @@ impl App {
             return resp.on_hover_text(line);
         }
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::state::model::{Avatar, Dm, Message, User};
+    use crate::state::relations::RelationsCmd;
+    use crate::state::{Cmd, Event};
+    use crate::ui::tests::{frame, offline_boot};
+    use crate::ui::App;
+    use eframe::egui;
+    use std::sync::{Arc, Mutex};
+
+    /// Faux réseau : garde ce que l'interface envoie.
+    #[derive(Clone, Default)]
+    struct Sent(Arc<Mutex<Vec<Cmd>>>);
+
+    impl crate::ui::Backend for Sent {
+        fn set_wake(&mut self, _: crate::ui::Wake) {}
+        fn connect(&mut self, _: crate::account::Token) {}
+        fn disconnect(&mut self) {}
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn send(&mut self, cmds: Vec<Cmd>) {
+            self.0.lock().unwrap().extend(cmds);
+        }
+    }
+
+    /// Moi (1) et ces conversations privées, colonne des MP affichée.
+    fn app(dms: Vec<Dm>) -> (App, Sent) {
+        let ctx = egui::Context::default();
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut store = crate::state::Store::new();
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: Vec::new(), dms });
+        let sent = Sent::default();
+        let mut app = App::with_context(ctx, offline_boot(Box::new(sent.clone()), store, images));
+        app.lang = crate::i18n::Lang::Fr;
+        app.store.select_dms();
+        (app, sent)
+    }
+
+    /// Rectangles des boutons nommés `text`, puis des libellés qui valent
+    /// `text` (le titre d'un menu), à l'image suivante.
+    fn seen(app: &mut App, text: &str) -> (Vec<egui::Rect>, Vec<egui::Rect>) {
+        frame(app, Vec::new());
+        let out = frame(app, Vec::new());
+        let (mut named, mut valued) = (Vec::new(), Vec::new());
+        for (_, n) in out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter()) {
+            let rect = n.bounds().map_or(egui::Rect::NOTHING, |b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)));
+            if n.label() == Some(text) {
+                named.push(rect);
+            }
+            if n.value() == Some(text) {
+                valued.push(rect);
+            }
+        }
+        (named, valued)
+    }
+
+    fn press(app: &mut App, at: egui::Pos2, button: egui::PointerButton) {
+        let b = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), b(true)]);
+        frame(app, vec![b(false)]);
+    }
+
+    fn message(id: u64, channel_id: u64) -> Message {
+        Message {
+            id,
+            channel_id,
+            guild_id: None,
+            author_id: 1,
+            author: "Moi".into(),
+            author_avatar: Avatar::default_for(1),
+            content: "depuis un autre appareil".into(),
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            mentions: Vec::new(),
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        }
+    }
+
+    /// Le menu d'une conversation privée reste le sien quand la liste se
+    /// réordonne sous lui (un message arrive dans une autre) : il nomme la
+    /// conversation, et « Fermer la conversation » ferme celle qu'on a
+    /// choisie. Avant, l'identifiant d'une ligne venait de sa place : le menu
+    /// ouvert passait à la conversation qui prenait cette place (audit 0.1.53).
+    #[test]
+    fn a_dm_menu_stays_on_its_conversation_when_the_list_reorders() {
+        let (mut app, sent) = app(vec![Dm::new(50, "Alice".into(), 50), Dm::new(51, "Bob".into(), 51)]);
+        let (first, other) = (app.store.dms[0].clone(), app.store.dms[1].clone());
+
+        // Clic droit sur la première conversation de la liste.
+        let (rows, titles) = seen(&mut app, &first.name);
+        assert!(titles.is_empty(), "pas encore de menu");
+        let row = rows.into_iter().min_by(|a, b| a.left().total_cmp(&b.left())).expect("ligne de la conversation");
+        press(&mut app, row.center(), egui::PointerButton::Secondary);
+        assert_eq!(seen(&mut app, &first.name).1.len(), 1, "le menu nomme la conversation");
+
+        // Un message arrive dans l'autre : elle passe en tête, la première descend d'une ligne.
+        app.store.apply(Event::MessageCreate(message(900, other.id)));
+        assert_eq!(app.store.dms.iter().map(|d| d.id).collect::<Vec<_>>(), [other.id, first.id]);
+        // La croix de la ligne survolée porte le même nom : la ligne du menu est la plus large.
+        let close: Vec<egui::Rect> = seen(&mut app, "Fermer la conversation").0.into_iter().filter(|r| r.width() >= crate::ui::menu::MIN_WIDTH).collect();
+        assert_eq!(close.len(), 1, "le menu est resté ouvert");
+        press(&mut app, close[0].center(), egui::PointerButton::Primary);
+        let closed: Vec<u64> = sent
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Relations(RelationsCmd::Close { channel_id }) => Some(*channel_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, [first.id], "ferme la conversation choisie, pas celle qui a pris sa place");
     }
 }

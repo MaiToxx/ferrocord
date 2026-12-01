@@ -4,7 +4,7 @@
 use super::{
     close_action,
     crypt::{Cipher, Mode},
-    e2ee::{FrameCrypto, Outgoing},
+    e2ee::{EndToEnd, FrameCrypto, Outgoing},
     rtp, video, CloseReason, ConnKind, VoiceConfig, VoiceCtl, VoiceEvent, VoiceParams,
 };
 use crate::video::{Codec, EncodedFrame};
@@ -148,6 +148,49 @@ struct State {
     video_gap: bool,
     /// Mise en forme des images H.264 envoyées (SPS conforme, SPS et PPS aux images clés).
     h264: video::h264::Normalizer,
+    /// Dernier état du chiffrement de bout en bout annoncé à l'appelant
+    /// (gardé d'une identification à la suivante : la session DAVE aussi).
+    told_e2ee: EndToEnd,
+    /// « Je parle » a changé sans que le serveur l'ait appris (coupure) : à
+    /// la reprise, les silences de fin partent avant l'annonce.
+    speaking_moved: bool,
+}
+
+impl State {
+    /// Message de contrôle reçu hors session (ouverture du WebSocket, attente
+    /// avant une reprise) : le son et les images à envoyer sont jetés, le
+    /// reste est retenu pour la session qui suit. Rend la raison de l'arrêt
+    /// quand on raccroche.
+    ///
+    /// La file est lue en permanence : pendant l'ouverture d'une reprise
+    /// (jusqu'à quinze secondes) elle ne l'était pas, ses 64 places se
+    /// remplissaient de son, et « je me tais » ou « caméra coupée » étaient
+    /// perdus (audit 0.1.53).
+    fn idle(&mut self, c: Option<VoiceCtl>) -> Option<CloseReason> {
+        match c {
+            None | Some(VoiceCtl::Disconnect) => return Some(CloseReason::Requested),
+            // Sur un direct, le Speaking « son partagé » reste posé (voir `set_speaking`).
+            Some(VoiceCtl::Speaking(b)) => {
+                if b != self.speaking && (b || !self.video.screen()) {
+                    self.speaking = b;
+                    self.speaking_moved = true;
+                }
+            }
+            Some(VoiceCtl::VideoState { active, width, height, fps }) => self.want_video = active.then_some((width, height, fps)),
+            // Retenues par personne ; l'op 15 part à l'op 12 de chacun.
+            Some(VoiceCtl::SinkWants(w)) => {
+                let _ = self.video.set_wants(&w);
+            }
+            // Une image jetée laisse un trou : la première à partir sera une
+            // image clé (voir `send_video`).
+            Some(VoiceCtl::Video(_)) => {
+                crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.video_gap = true;
+            }
+            Some(VoiceCtl::Opus(_) | VoiceCtl::RequestKeyframe(_)) => {}
+        }
+        None
+    }
 }
 
 /// Une session vocale est « stable » après ce multiple de l'attente de base
@@ -174,7 +217,10 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
     let Some(url) = cfg.hosts.url(&p.endpoint) else {
         return CloseReason::BadEndpoint;
     };
-    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, ..State::default() }, told_codec: Codec::H264 };
+    // Le lien vidéo sait dès l'ouverture si c'est un direct : la file de
+    // contrôle est lue avant la première identification (voir `State::idle`).
+    let video = video::Link::new(cfg.video_codecs.clone(), matches!(p.kind, ConnKind::Stream { .. }));
+    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, video, ..State::default() }, told_codec: Codec::H264 };
     let mut failures = 0u32;
     loop {
         // Réseau changé (Wi-Fi vers Ethernet, VPN) : la reprise garderait une
@@ -186,12 +232,27 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
         let ws_cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
         let began = Instant::now();
         let end = match crate::net::identity::ws_request(url.as_str(), &cfg.ws_headers) {
-            // Ouverture plafonnée : une poignée de main qui ne répond plus ne
-            // doit pas laisser l'appel « en cours de connexion » sans fin.
-            Ok(req) => match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)).await {
-                Ok(Ok((ws, _))) => session(ws, &mut cx, ctl).await,
-                Ok(Err(_)) | Err(_) => End::Lost,
-            },
+            Ok(req) => {
+                // Ouverture plafonnée : une poignée de main qui ne répond plus ne
+                // doit pas laisser l'appel « en cours de connexion » sans fin.
+                let open = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false));
+                tokio::pin!(open);
+                // La file de contrôle reste lue pendant ce temps (voir `State::idle`).
+                let opened = loop {
+                    tokio::select! {
+                        r = &mut open => break r,
+                        c = ctl.recv() => {
+                            if let Some(reason) = cx.st.idle(c) {
+                                return reason;
+                            }
+                        }
+                    }
+                };
+                match opened {
+                    Ok(Ok((ws, _))) => session(ws, &mut cx, ctl).await,
+                    Ok(Err(_)) | Err(_) => End::Lost,
+                }
+            }
             Err(_) => End::Lost,
         };
         if let End::Stop(reason) = end {
@@ -217,15 +278,11 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
-                c = ctl.recv() => match c {
-                    None | Some(VoiceCtl::Disconnect) => return CloseReason::Requested,
-                    Some(VoiceCtl::Speaking(b)) => cx.st.speaking = b,
-                    Some(VoiceCtl::VideoState { active, width, height, fps }) => cx.st.want_video = active.then_some((width, height, fps)),
-                    Some(VoiceCtl::SinkWants(w)) => {
-                        let _ = cx.st.video.set_wants(&w);
+                c = ctl.recv() => {
+                    if let Some(reason) = cx.st.idle(c) {
+                        return reason;
                     }
-                    Some(VoiceCtl::Opus(_) | VoiceCtl::Video(_) | VoiceCtl::RequestKeyframe(_)) => {}
-                },
+                }
             }
         }
     }
@@ -296,8 +353,13 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
     } else {
         // Nouvelle identification : on repart de zéro (UDP, clé, participants).
         let screen = matches!(cx.p.kind, ConnKind::Stream { .. });
-        let video = video::Link::new(cx.cfg.video_codecs.clone(), screen);
-        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, ..State::default() };
+        let mut video = video::Link::new(cx.cfg.video_codecs.clone(), screen);
+        // Ce qui a été demandé hors session vaut encore : les qualités voulues
+        // (par personne) et le trou laissé par des images jetées. Lues pendant
+        // l'ouverture, elles étaient oubliées ici : un direct regardé restait
+        // sans image, et une caméra pouvait commencer par une image partielle.
+        video.inherit_wants(&mut cx.st.video);
+        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, told_e2ee: cx.st.told_e2ee, ..State::default() };
         let mut v = json!({"op": 0, "d": {
             "server_id": cx.server_id(),
             "user_id": cx.p.user_id.to_string(),
@@ -324,7 +386,14 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
     loop {
         let hb_at = hb.as_ref().map(|h| h.next);
         let disc_at = disc.as_ref().map(|d| d.next);
-        let keep_at = if cx.st.cipher.is_some() && !cx.st.speaking { cx.st.last_rtp.map(|t| t + KEEPALIVE) } else { None };
+        // Le maintien part dès que plus rien n'est sorti depuis cinq secondes,
+        // que l'on se croie en train de parler ou non : un « je me tais »
+        // perdu laissait le routeur oublier la liaison, et l'on n'entendait
+        // plus les autres pendant les silences (audit 0.1.53). Sur un direct,
+        // où « son partagé » reste posé et où les images tiennent la liaison,
+        // seulement hors émission, comme avant.
+        let keeps = !cx.st.speaking || !cx.st.video.screen();
+        let keep_at = if cx.st.cipher.is_some() && keeps { cx.st.last_rtp.map(|t| t + KEEPALIVE) } else { None };
         let step = tokio::select! {
             m = ws.next() => match m {
                 Some(Ok(WsMsg::Text(t))) => cx.on_json(&mut ws, t.as_str(), &mut hb, &mut disc).await,
@@ -469,6 +538,8 @@ impl Ctx<'_> {
                 let mut out = Vec::new();
                 self.e2ee.on_op(4, Some(d), None, &mut out);
                 Self::flush(ws, out).await?;
+                // Avant « prêt » : l'appelant connaît l'état du chiffrement dès qu'il se dit connecté.
+                self.tell_e2ee().await?;
                 if self.st.speaking {
                     self.send_speaking(ws, true).await?;
                 }
@@ -499,7 +570,22 @@ impl Ctx<'_> {
                     self.emit(VoiceEvent::Ping(ms)).await?;
                 }
             }
-            9 => self.st.live = true,
+            9 => {
+                self.st.live = true;
+                // « Je parle » est redit à chaque reprise : un changement fait
+                // pendant la coupure, ou parti sur la connexion mourante,
+                // n'est pas arrivé au serveur. Sur un direct, « son partagé »
+                // ne se retire pas (voir `set_speaking`).
+                let moved = std::mem::take(&mut self.st.speaking_moved);
+                if self.st.cipher.is_some() && (self.st.speaking || !self.st.video.screen()) {
+                    if moved && !self.st.speaking {
+                        for _ in 0..5 {
+                            self.send_rtp(&rtp::SILENCE).await;
+                        }
+                    }
+                    self.send_speaking(ws, self.st.speaking).await?;
+                }
+            }
             12 => {
                 if let Some((user_id, active)) = self.st.video.on_video_op(d, self.p.user_id) {
                     // Nouvelle SSRC d'une personne dont la qualité est réglée : op 15 refaite.
@@ -537,6 +623,7 @@ impl Ctx<'_> {
                 let mut out = Vec::new();
                 self.e2ee.on_op(op, Some(d), None, &mut out);
                 Self::flush(ws, out).await?;
+                self.tell_e2ee().await?;
             }
             _ => {}
         }
@@ -602,8 +689,19 @@ impl Ctx<'_> {
             let mut out = Vec::new();
             self.e2ee.on_op(op, None, Some(&b[3..]), &mut out);
             Self::flush(ws, out).await?;
+            self.tell_e2ee().await?;
         }
         Ok(())
+    }
+
+    /// Annonce l'état du chiffrement de bout en bout quand il a changé.
+    async fn tell_e2ee(&mut self) -> Step {
+        let now = self.e2ee.end_to_end();
+        if now == self.st.told_e2ee {
+            return Ok(());
+        }
+        self.st.told_e2ee = now;
+        self.emit(VoiceEvent::EndToEnd(now)).await
     }
 
     async fn heartbeat(&mut self, ws: &mut Ws, hb: &mut Option<Heartbeat>) -> Step {
@@ -731,13 +829,16 @@ impl Ctx<'_> {
             // Envoyé avec la clé de session (Session Description).
             return Ok(());
         }
-        if on {
-            return self.send_speaking(ws, true).await;
+        // Tant que l'annonce n'est pas partie, elle reste due (connexion qui tombe ici).
+        self.st.speaking_moved = true;
+        if !on {
+            for _ in 0..5 {
+                self.send_rtp(&rtp::SILENCE).await;
+            }
         }
-        for _ in 0..5 {
-            self.send_rtp(&rtp::SILENCE).await;
-        }
-        self.send_speaking(ws, false).await
+        self.send_speaking(ws, on).await?;
+        self.st.speaking_moved = false;
+        Ok(())
     }
 
     async fn send_audio(&mut self, ws: &mut Ws, opus: &[u8]) -> Step {
@@ -923,6 +1024,38 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    /// Hors session, rien n'est perdu de ce qui compte : « je me tais », la
+    /// vidéo voulue, l'arrêt. Le son et les images à envoyer sont jetés.
+    #[test]
+    fn control_messages_are_kept_while_the_connection_is_down() {
+        let mut st = State { speaking: true, ..State::default() };
+        for c in [VoiceCtl::Opus(vec![1]), VoiceCtl::RequestKeyframe(7)] {
+            assert_eq!(st.idle(Some(c)), None);
+        }
+        assert!(st.speaking && !st.speaking_moved && !st.video_gap);
+        // Qualité d'image demandée hors session : retenue pour l'identification suivante.
+        assert_eq!(st.idle(Some(VoiceCtl::SinkWants(vec![(7, 100)]))), None);
+        let mut next = video::Link::new(Vec::new(), false);
+        next.inherit_wants(&mut st.video);
+        assert!(next.wanted(7) && !st.video.wanted(7));
+        assert_eq!(st.idle(Some(VoiceCtl::Speaking(false))), None);
+        assert!(!st.speaking && st.speaking_moved, "à dire au serveur à la reprise");
+        assert_eq!(st.idle(Some(VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 })), None);
+        assert_eq!(st.want_video, Some((1280, 720, 30)));
+        assert_eq!(st.idle(Some(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 })), None);
+        assert_eq!(st.want_video, None, "caméra coupée pendant la coupure : pas réannoncée");
+        // Image jetée : un trou, la prochaine à partir sera une image clé.
+        let image = crate::video::EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 0, data: vec![0, 0, 0, 1, 0x65] };
+        assert_eq!(st.idle(Some(VoiceCtl::Video(image))), None);
+        assert!(st.video_gap);
+        assert_eq!(st.idle(Some(VoiceCtl::Disconnect)), Some(CloseReason::Requested));
+        assert_eq!(st.idle(None), Some(CloseReason::Requested));
+        // Sur un direct, « son partagé » reste posé quand le son se tait.
+        let mut st = State { speaking: true, video: video::Link::new(Vec::new(), true), ..State::default() };
+        assert_eq!(st.idle(Some(VoiceCtl::Speaking(false))), None);
+        assert!(st.speaking && !st.speaking_moved);
+    }
 
     #[test]
     fn a_new_local_address_means_the_network_changed() {

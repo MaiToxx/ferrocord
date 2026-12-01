@@ -274,6 +274,11 @@ en-tête de groupe, précédées d'un petit chevron. Lignes de 32, rayon 6, en
 retrait de 8 ; icône puis nom. Ligne ouverte : fond `selected`. Non lu : nom
 en `text_strong` demi-gras et pilule au bord gauche. Mention : pastille rouge.
 Conversations privées : lignes de 44 avec avatar de 32 et pastille de présence.
+Ces listes bougent sous la main (un message remonte sa conversation, quelqu'un
+arrive en vocal) : chaque ligne a un identifiant tiré de ce qu'elle montre et
+non de sa place (`util::keyed_row`), pour qu'un menu ouvert reste le sien, et
+le menu d'une conversation privée ou d'une personne en vocal commence par son
+nom (`menu::title` : 12 demi-gras, plus bas qu'une ligne, coupé s'il est long).
 
 ### Panneau utilisateur
 En bas de la colonne, sur `panel_bg` : avatar de 32 (avec ma décoration) et

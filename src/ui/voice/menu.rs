@@ -53,14 +53,13 @@ impl App {
         self.voice_acts(act.into_iter().collect());
     }
 
-    pub(super) fn voice_user_menu(&self, ui: &mut egui::Ui, s: &VoiceState, acts: &mut Vec<VoiceAct>) {
+    /// `name` : le nom affiché sur sa ligne, en tête du menu (la liste se
+    /// réordonne quand quelqu'un arrive ou lance un direct).
+    pub(super) fn voice_user_menu(&self, ui: &mut egui::Ui, s: &VoiceState, name: &str, acts: &mut Vec<VoiceAct>) {
         let lang = self.lang;
         let t = &self.theme;
         let user = s.user_id;
         let me = self.store.me.as_ref().is_some_and(|m| m.id == user);
-        if !me {
-            acts.extend(volume_block(ui, t, lang, user, self.voice_user_prefs(user)));
-        }
         let can = |a: VoiceMod| self.store.voice_can_moderate(user, a);
         let mut picks: Vec<(VoiceMod, crate::i18n::Text)> = Vec::new();
         if can(VoiceMod::Mute(!s.mute)) {
@@ -74,7 +73,16 @@ impl App {
             .map(|g| self.store.voice.channels(g).iter().filter(|c| can(VoiceMod::Move(c.id))).map(|c| (c.id, c.name.clone())).collect())
             .unwrap_or_default();
         let disconnect = can(VoiceMod::Disconnect);
-        if picks.is_empty() && targets.is_empty() && !disconnect {
+        let moderation = !picks.is_empty() || !targets.is_empty() || disconnect;
+        // Ma propre ligne, sans droit de modération : rien à proposer.
+        if me && !moderation {
+            return;
+        }
+        crate::ui::menu::title(ui, t, name);
+        if !me {
+            acts.extend(volume_block(ui, t, lang, user, self.voice_user_prefs(user)));
+        }
+        if !moderation {
             return;
         }
         if !me {

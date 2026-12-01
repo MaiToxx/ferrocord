@@ -65,6 +65,19 @@ pub fn avatar_initials(name: &str) -> String {
     initials(name).chars().take(2).collect()
 }
 
+/// Place et interaction d'une ligne de liste dont l'identifiant vient de ce
+/// qu'elle montre (`key` : le salon, la personne) et non de sa place. Un menu
+/// ouvert sur elle, son survol et son focus la suivent quand la liste se
+/// réordonne ; avec l'identifiant automatique d'egui, tiré de la place, le
+/// menu ouvert passait à la ligne qui prenait cette place, et ses actions
+/// visaient la voisine (audit 0.1.53). `key` doit être unique dans ce `Ui`.
+pub fn keyed_row(ui: &mut egui::Ui, size: Vec2, key: impl egui::AsIdSalt, sense: Sense) -> (Rect, egui::Response) {
+    let (_, rect) = ui.allocate_space(size);
+    let mut resp = ui.interact(rect, ui.scope_id().with(key), sense);
+    resp.set_intrinsic_size(size);
+    (rect, resp)
+}
+
 /// Carré de `side` points dont le coin haut gauche est `min`, calé sur les
 /// pixels de l'écran (une image nette ne doit pas être à cheval sur deux pixels).
 pub fn pixel_square(ui: &egui::Ui, min: egui::Pos2, side: f32) -> Rect {

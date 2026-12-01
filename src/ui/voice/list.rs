@@ -81,7 +81,8 @@ impl App {
         let lang = self.lang;
         let mine = self.store.voice.me.is_some_and(|m| m.channel_id == c.id);
         let block = self.store.voice_join_block(c.id);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.spacing.channel_row), Sense::click());
+        let size = egui::vec2(ui.available_width(), t.spacing.channel_row);
+        let (rect, resp) = crate::ui::util::keyed_row(ui, size, ("salon-vocal", c.id), Sense::click());
         // Les boutons de fin de ligne sont au-dessus de la ligne : elle reste survolée sous eux.
         let hovered = resp.contains_pointer();
         let p = ui.painter();
@@ -164,7 +165,9 @@ impl App {
         let speaking = self.store.voice.speaking.contains(&s.user_id);
         // Glissable vers un autre salon vocal quand je peux déplacer des membres.
         let movable = s.guild_id.is_some() && self.store.voice.can(s.channel_id, VoiceMod::Move(0).permission());
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.spacing.channel_row), if movable { Sense::click_and_drag() } else { Sense::click() });
+        // La liste se réordonne (arrivées, directs) : la ligne suit la personne.
+        let size = egui::vec2(ui.available_width(), t.spacing.channel_row);
+        let (rect, resp) = crate::ui::util::keyed_row(ui, size, ("ligne-vocal", s.channel_id, s.user_id), if movable { Sense::click_and_drag() } else { Sense::click() });
         if movable {
             resp.dnd_set_drag_payload(DraggedMember(s.user_id));
         }
@@ -269,9 +272,9 @@ impl App {
         // Le même menu au clic qu'au clic droit (volume, « muet pour moi »,
         // modération) : sur ma propre ligne, il serait vide sans droits.
         if self.store.me.as_ref().is_none_or(|m| m.id != s.user_id) {
-            egui::Popup::menu(&resp).id(resp.id.with("menu-au-clic")).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.voice_user_menu(ui, s, acts));
+            egui::Popup::menu(&resp).id(resp.id.with("menu-au-clic")).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.voice_user_menu(ui, s, name, acts));
         }
-        resp.context_menu(|ui| self.voice_user_menu(ui, s, acts));
+        resp.context_menu(|ui| self.voice_user_menu(ui, s, name, acts));
     }
 
     /// Jeu annoncé par `user` (présence déjà reçue) : nom, début, icône si la
@@ -434,5 +437,63 @@ mod tests {
         list.sort_by_cached_key(|(s, name)| member_order(s, name));
         let names: Vec<&str> = list.iter().map(|(_, n)| *n).collect();
         assert_eq!(names, ["Fanny", "Alba", "ferdinand", "Karim"]);
+    }
+
+    /// Rectangles des éléments nommés `text`, puis des libellés qui valent
+    /// `text` (le titre d'un menu), à l'image suivante.
+    fn seen(app: &mut App, text: &str) -> (Vec<Rect>, Vec<Rect>) {
+        use crate::ui::tests::frame;
+        frame(app, Vec::new());
+        let out = frame(app, Vec::new());
+        let (mut named, mut valued) = (Vec::new(), Vec::new());
+        for (_, n) in out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter()) {
+            let rect = n.bounds().map_or(Rect::NOTHING, |b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)));
+            if n.label() == Some(text) {
+                named.push(rect);
+            }
+            if n.value() == Some(text) {
+                valued.push(rect);
+            }
+        }
+        (named, valued)
+    }
+
+    fn click(app: &mut App, at: egui::Pos2) {
+        use crate::ui::tests::frame;
+        let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), b(true)]);
+        frame(app, vec![b(false)]);
+    }
+
+    /// Le volet ouvert sur une personne (volume, « muet pour moi ») reste le
+    /// sien quand la liste change sous lui : il la nomme, et « Rendre muet »
+    /// vise bien elle. Avant, l'identifiant d'une ligne venait de sa place :
+    /// quelqu'un arrivait au-dessus, et le volet ouvert devenait le sien
+    /// (audit 0.1.53).
+    #[test]
+    fn a_voice_menu_stays_on_its_person_when_someone_joins() {
+        use crate::state::voice::VoiceEvent;
+        use crate::state::Event;
+        const MUTE: &str = "Rendre muet (pour moi)";
+        let mut app = crate::ui::keys::tests::app();
+        let room = VoiceChannel { id: 30, guild_id: 9, name: "Vocal".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0 };
+        let st = |user_id: u64, name: &str| VoiceState { user_id, guild_id: Some(9), channel_id: 30, name: Some(name.into()), ..Default::default() };
+        app.store.apply(Event::Voice(VoiceEvent::Guild { guild_id: 9, channels: vec![room], states: vec![st(77, "Zoé")] }));
+
+        // Clic sur Zoé : son volet s'ouvre, à son nom.
+        let (rows, titles) = seen(&mut app, "Zoé");
+        assert_eq!((rows.len(), titles.len()), (1, 0));
+        click(&mut app, rows[0].center());
+        assert_eq!(seen(&mut app, "Zoé").1.len(), 1, "le volet nomme la personne");
+
+        // Anna arrive : rangée avant Zoé, dont la ligne descend.
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(9), user_id: 78, state: Some(st(78, "Anna")), session_id: None }));
+        let (anna, zoe) = (seen(&mut app, "Anna").0, seen(&mut app, "Zoé").0);
+        assert!(anna[0].top() < zoe[0].top(), "Anna au-dessus de Zoé");
+        let mute = seen(&mut app, MUTE).0;
+        assert_eq!(mute.len(), 1, "le volet est resté ouvert");
+        click(&mut app, mute[0].center());
+        let muted = |user| app.local.prefs.voice.user(user).muted;
+        assert_eq!((muted(77), muted(78)), (true, false), "muet pour moi : la personne choisie, pas celle qui a pris sa place");
     }
 }

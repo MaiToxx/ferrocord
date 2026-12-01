@@ -56,6 +56,8 @@ pub mod t {
         CODES_TIP = "Comparez ces codes avec ceux des autres participants pour vérifier le chiffrement de bout en bout.", "Compare these codes with the other participants' to verify end-to-end encryption.";
         CALL_CODE = "Code de l'appel", "Call code";
         NO_E2EE = "Cet appel n'est pas chiffré de bout en bout.", "This call isn't end-to-end encrypted.";
+        E2EE_OFF = "Pas chiffré de bout en bout", "Not end-to-end encrypted";
+        E2EE_OFF_TIP = "L'appel n'est protégé qu'entre chaque appareil et Discord, par exemple parce qu'un participant n'a pas le chiffrement de bout en bout.", "The call is only protected between each device and Discord, for instance because a participant doesn't have end-to-end encryption.";
         CODES_LOADING = "Calcul des codes…", "Computing codes…";
         CODE_UNKNOWN = "indisponible", "unavailable";
         CLOSE = "Fermer", "Close";

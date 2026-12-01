@@ -14,6 +14,20 @@ pub enum Outgoing {
     Binary(u8, Vec<u8>),
 }
 
+/// État du chiffrement de bout en bout de nos trames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EndToEnd {
+    /// Chiffrement de transport seul : le serveur vocal peut lire l'appel.
+    #[default]
+    Off,
+    /// DAVE négocié, groupe pas encore établi (seul dans l'appel, arrivée en
+    /// cours) : rien ne part en clair, rien ne part du tout.
+    Pending,
+    /// En vigueur. L'époque du groupe change à chaque arrivée ou départ : des
+    /// codes de vérification calculés pour une autre époque ne valent plus.
+    On(u64),
+}
+
 pub trait FrameCrypto: Send {
     /// 0 = pas de DAVE ; envoyé dans l'Identify (`max_dave_protocol_version`).
     fn max_protocol_version(&self) -> u16;
@@ -29,6 +43,11 @@ pub trait FrameCrypto: Send {
     fn decrypt(&mut self, user_id: u64, frame: &[u8]) -> Option<Vec<u8>>;
     /// Code de vérification affichable de la session avec `user_id`.
     fn verification_code(&self, user_id: u64) -> Option<String>;
+    /// État du chiffrement de bout en bout de nos trames. La connexion
+    /// l'annonce à chaque changement ([`super::VoiceEvent::EndToEnd`]).
+    fn end_to_end(&self) -> EndToEnd {
+        EndToEnd::Off
+    }
     /// Image vidéo entière (Annex B pour H.264), avant la mise en paquets ;
     /// les octets que lit le paquétiseur restent en clair. `None` : image non envoyée.
     fn encrypt_video(&mut self, codec: crate::video::Codec, frame: &[u8]) -> Option<Vec<u8>>;
@@ -84,5 +103,6 @@ mod tests {
         p.on_op(25, None, Some(&[1]), &mut out);
         assert!(out.is_empty());
         assert_eq!(p.verification_code(7), None);
+        assert_eq!(p.end_to_end(), EndToEnd::Off);
     }
 }
