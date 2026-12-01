@@ -12,11 +12,14 @@
 # Ce que fait une fabrication :
 #   1. vérifie que l'arbre git est propre, que la clé privée est bien celle
 #      dont l'exécutable intègre la clé publique, que la version est nouvelle ;
-#   2. compile `cargo build --release` ;
-#   3. écrit dans dist\<version>\ : Ferrocord-<version>-x64.exe, le manifeste
+#   2. exige clippy et la suite d'essais verts pour ce contenu exact : un reçu
+#      de tools\essais.ps1 qui nomme cet arbre git, ou, sans reçu valable, les
+#      essais lancés ici. Aucune option ne permet de s'en passer ;
+#   3. compile `cargo build --release` ;
+#   4. écrit dans dist\<version>\ : Ferrocord-<version>-x64.exe, le manifeste
 #      signé ferrocord-manifeste.json, SHA256SUMS, NOTES.md (git log depuis la
 #      dernière étiquette) ;
-#   4. affiche la commande `gh release create …`.
+#   5. affiche la commande `gh release create …`.
 param(
     # Fichier de la clé privée (PKCS#8 Ed25519), hors de tout dépôt git.
     [string]$ClePrivee = $env:FERROCORD_CLE_PRIVEE,
@@ -26,15 +29,15 @@ param(
     [string]$Depot = '',
     # Dossier de sortie ; par défaut dist\ à la racine du dépôt (ignoré par git).
     [string]$Sortie = '',
-    # Essais seulement : exécutable déjà compilé (pas de `cargo build --release`).
+    # Essais de ce script seulement : exécutable déjà compilé (ni clippy, ni
+    # essais, ni `cargo build --release`). Refusé avec la clé publique
+    # intégrée : il faut une clé d'essai et sa clé publique (-ClePublique).
     [string]$Exe = '',
     # Essais seulement : fichier de clé publique à comparer et à écrire, à la
     # place de src\install\update\cle_publique.txt.
     [string]$ClePublique = '',
     # Essais seulement : ne pas exiger un arbre git propre.
     [switch]$ArbreNonPropre,
-    # Clippy et tests viennent de passer sur ce même commit : ne pas les relancer.
-    [switch]$TestsDejaPasses,
     # Notes de version rédigées (fichier Markdown, UTF-8, hors du dépôt ou ignoré
     # par git) : elles remplacent le `git log` dans NOTES.md et dans le manifeste
     # signé, donc dans le bandeau « nouveautés » de l'application.
@@ -47,6 +50,7 @@ $racine = Split-Path -Parent $PSScriptRoot
 $sansBom = New-Object Text.UTF8Encoding $false
 if (-not $ClePublique) { $ClePublique = Join-Path $racine 'src\install\update\cle_publique.txt' }
 $manifesteSigner = Join-Path $PSScriptRoot 'signer\Cargo.toml'
+. (Join-Path $PSScriptRoot 'recu.ps1')
 
 function Echec([string]$message) {
     Write-Host "ERREUR : $message" -ForegroundColor Red
@@ -66,6 +70,17 @@ function LigneUtile([string]$fichier) {
     if (-not (Test-Path -LiteralPath $fichier -PathType Leaf)) { return '' }
     $ligne = Get-Content -LiteralPath $fichier -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -First 1
     if ($ligne) { return $ligne } else { return '' }
+}
+
+# --- -Exe : avec une clé d'essai seulement ----------------------------------
+# Un manifeste que les installations accepteraient ne se signe que pour un
+# exécutable compilé ici, à partir du contenu essayé. Sans cela, -Exe serait
+# une autre façon de publier sans clippy ni essais.
+if ($Exe -and -not $CreerCle) {
+    $integree = LigneUtile (Join-Path $racine 'src\install\update\cle_publique.txt')
+    if ($integree -and (LigneUtile $ClePublique).ToLower() -eq $integree.ToLower()) {
+        Echec "-Exe sert à essayer ce script avec une clé d'essai (-ClePublique <sa clé publique>). Avec la clé des vraies mises à jour, l'exécutable est toujours compilé ici, après clippy et les essais."
+    }
 }
 
 # --- La clé privée : nommée, et hors de tout dépôt git ----------------------
@@ -141,21 +156,13 @@ try {
 
     # --- Compilation ----------------------------------------------------------
     if (-not $Exe) {
-        # Rien ne part chez les utilisateurs sans clippy ni tests (audit 0.1.33).
-        if (-not $TestsDejaPasses) {
-            $cibleAvant = $env:CARGO_TARGET_DIR
-            try {
-                Write-Host "Clippy (avertissements refusés)…"
-                $env:CARGO_TARGET_DIR = Join-Path $racine 'target\clippy'
-                & cargo clippy --all-targets --locked -- -D warnings
-                if ($LASTEXITCODE -ne 0) { Echec "clippy signale des défauts : rien n'est publié." }
-                Write-Host "Tests…"
-                $env:CARGO_TARGET_DIR = Join-Path $racine 'target\tests'
-                & cargo test --locked
-                if ($LASTEXITCODE -ne 0) { Echec "des tests échouent : rien n'est publié." }
-            } finally {
-                $env:CARGO_TARGET_DIR = $cibleAvant
-            }
+        # Rien ne part chez les utilisateurs sans clippy ni essais verts (audit
+        # 0.1.33), et verts pour ce contenu exact : un reçu le prouve, une
+        # déclaration ne suffit plus (audit 0.1.53).
+        try {
+            ExigerEssais $racine
+        } catch {
+            Echec $_.Exception.Message
         }
         Write-Host "Compilation de Ferrocord $version (cargo build --release --locked)…"
         & cargo build --release --locked

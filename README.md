@@ -73,7 +73,7 @@ manifeste = "https://exemple.org/ferrocord/ferrocord-manifeste.json"
 
 Ferrocord vérifie au démarrage puis une fois par jour au plus (réglage « Vérifier automatiquement », Paramètres > Ferrocord), et annonce la version plus récente ; rien ne se télécharge ni ne s'installe sans un clic. Le manifeste est signé (Ed25519) ; l'exécutable téléchargé doit avoir la taille et l'empreinte SHA-256 du manifeste. Il remplace l'actuel au lancement suivant (l'ancien est gardé sous `ferrocord.old.exe`) ; si la nouvelle version n'affiche pas sa première image, le lancement suivant remet l'ancienne et cette version n'est plus proposée. Une version égale ou plus ancienne, ou d'un autre canal, est refusée.
 
-**Publier une version** (clé de signature, `tools\publier.ps1`, `gh release create`, renouvellement de la clé) : voir `docs/distribution.md`. La **clé privée ne doit jamais entrer dans le dépôt** : les outils refusent de l'écrire ou de la lire dans un dossier suivi par git.
+**Publier une version** (clé de signature, `tools\essais.ps1` puis `tools\publier.ps1`, `gh release create`, renouvellement de la clé) : voir `docs/distribution.md`. Rien ne se publie sans clippy et la suite d'essais verts pour le contenu exact de la version. La **clé privée ne doit jamais entrer dans le dépôt** : les outils refusent de l'écrire ou de la lire dans un dossier suivi par git.
 
 Ferrocord est distribué sous licence MIT (fichier `LICENSE`) ; ses dépendances gardent chacune la leur.
 

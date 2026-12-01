@@ -3,7 +3,8 @@
 //! l'encodeur matériel et le décodeur de Windows (sautés, avec un message,
 //! s'ils manquent). Les paires croisées vérifient que les flux s'échangent.
 
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::video::{Codec, EncodedFrame, Frame, FrameData};
@@ -81,14 +82,80 @@ pub(super) fn psnr(a: &Frame, b: &Frame) -> f64 {
     if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() }
 }
 
-fn one(enc: &mut dyn Encoder, f: &Frame, key: bool) -> EncodedFrame {
+/// Temps laissé à un encodeur asynchrone pour rendre l'image d'un appel.
+const LATE: Duration = Duration::from_secs(3);
+
+/// Un seul essai à la fois ouvre des encodeurs et des décodeurs : plusieurs
+/// sessions matérielles de front se ralentissent, et certaines cartes en
+/// limitent le nombre (l'encodeur passerait alors pour absent).
+static CODECS: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    // Un essai qui échoue ne condamne pas les suivants.
+    CODECS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Images d'un appel à `encode`, celle qui sort en retard comprise.
+///
+/// L'encodeur matériel est asynchrone : `encode` attend sa sortie une
+/// période d'image (33 ms), puis la laisse à l'appel suivant. Sur une
+/// machine chargée (la suite elle-même, un jeu, OBS) elle arrive après ; un
+/// essai qui compare image par image en voyait alors zéro pour cet appel et
+/// deux au suivant. Sept passes rouges sans défaut dans le code (audit
+/// 0.1.53). Ici on l'attend.
+fn frames_of(enc: &mut dyn Encoder, f: &Frame, key: bool) -> Vec<EncodedFrame> {
     let mut out = enc.encode(f, key).expect("encodage");
+    if out.is_empty() {
+        out = enc.late(LATE).expect("sortie tardive");
+    }
+    out
+}
+
+fn one(enc: &mut dyn Encoder, f: &Frame, key: bool) -> EncodedFrame {
+    let mut out = frames_of(enc, f, key);
     assert_eq!(out.len(), 1, "une image encodée attendue");
     out.remove(0)
 }
 
+/// Encodeur asynchrone factice : rend chaque image un appel plus tard, ou
+/// quand on l'attend.
+struct Lagging {
+    held: Option<EncodedFrame>,
+    n: u32,
+}
+
+impl Encoder for Lagging {
+    fn encode(&mut self, _: &Frame, _: bool) -> Result<Vec<EncodedFrame>, CodecError> {
+        self.n += 1;
+        let now = EncodedFrame { codec: Codec::H264, keyframe: self.n == 1, ts90k: self.n, data: vec![0, 0, 1] };
+        Ok(self.held.replace(now).into_iter().collect())
+    }
+    fn set_bitrate(&mut self, _: u32) {}
+    fn late(&mut self, _: Duration) -> Result<Vec<EncodedFrame>, CodecError> {
+        Ok(self.held.take().into_iter().collect())
+    }
+}
+
+/// L'image d'un appel est attendue quand elle sort en retard : une par
+/// appel, dans l'ordre, sans doublon à l'appel suivant.
+#[test]
+fn a_late_frame_is_waited_for() {
+    let mut enc = Lagging { held: None, n: 0 };
+    let f = pattern(16, 16, 0);
+    let got: Vec<u32> = (0..4).map(|_| one(&mut enc, &f, false).ts90k).collect();
+    assert_eq!(got, [1, 2, 3, 4]);
+    // Sans attente, le même encodeur ne rend rien au premier appel.
+    let mut enc = Lagging { held: None, n: 0 };
+    assert!(enc.encode(&f, false).expect("encodage").is_empty());
+    assert_eq!(enc.encode(&f, false).expect("encodage").len(), 1);
+    // Un encodeur synchrone n'a jamais rien en attente.
+    let mut soft = software_encoder(320, 240, 30, 1_000_000).expect("OpenH264");
+    assert!(soft.late(Duration::ZERO).expect("attente").is_empty());
+}
+
 #[test]
 fn aller_retour_psnr() {
+    let _alone = alone();
     for p in pairs() {
         let (mut enc, mut dec) = p.make();
         for t in 0..20 {
@@ -115,6 +182,7 @@ fn aller_retour_psnr() {
 /// DAVE reste valide) et les images mises en forme se décodent toujours.
 #[test]
 fn sps_des_encodeurs_conforme_apres_mise_en_forme() {
+    let _alone = alone();
     use crate::net::voice::video::h264;
     let list = [("ordinaire", encoder(Codec::H264, 640, 360, 30, 1_000_000)), ("repli", fallback_encoder(Codec::H264, 640, 360, 30, 1_000_000))];
     for (name, enc) in list {
@@ -145,6 +213,7 @@ fn sps_des_encodeurs_conforme_apres_mise_en_forme() {
 
 #[test]
 fn image_cle_forcee() {
+    let _alone = alone();
     for p in pairs() {
         let (mut enc, mut dec) = p.make();
         let mut frames = Vec::new();
@@ -165,6 +234,7 @@ fn image_cle_forcee() {
 
 #[test]
 fn changement_de_resolution() {
+    let _alone = alone();
     for p in pairs() {
         let (mut enc, mut dec) = p.make();
         for (t, (w, h)) in [(320, 240), (320, 240), (640, 360), (640, 360), (176, 144)].into_iter().enumerate() {
@@ -180,6 +250,7 @@ fn changement_de_resolution() {
 
 #[test]
 fn dimensions_impaires_et_bgra() {
+    let _alone = alone();
     for p in pairs() {
         let (mut enc, mut dec) = p.make();
         // 321×241 : rogné à 320×240.
@@ -197,6 +268,7 @@ fn dimensions_impaires_et_bgra() {
 
 #[test]
 fn flux_corrompu_sans_plantage() {
+    let _alone = alone();
     for p in pairs() {
         let (mut enc, mut dec) = p.make();
         let key = one(enc.as_mut(), &pattern(320, 240, 0), false);
@@ -240,6 +312,7 @@ fn flux_corrompu_sans_plantage() {
 
 #[test]
 fn debit_reglable() {
+    let _alone = alone();
     // Bruit qui change à chaque image : le débit fixe la taille.
     let noisy = |t: u32| {
         let mut f = pattern(320, 240, t);
@@ -255,7 +328,7 @@ fn debit_reglable() {
         f
     };
     let total = |enc: &mut dyn Encoder, from: u32| -> usize {
-        (from..from + 30).flat_map(|t| enc.encode(&noisy(t), false).expect("encodage")).map(|e| e.data.len()).sum()
+        (from..from + 30).flat_map(|t| frames_of(enc, &noisy(t), false)).map(|e| e.data.len()).sum()
     };
     // Une fois par encodeur (le décodeur ne joue pas ici).
     for p in pairs().into_iter().filter(|p| p.name.ends_with("OpenH264")) {
@@ -263,7 +336,7 @@ fn debit_reglable() {
         let high = total(enc.as_mut(), 0);
         enc.set_bitrate(150_000);
         // Le nouveau débit s'applique au plus tard à l'image clé suivante.
-        let first = enc.encode(&noisy(30), true).expect("encodage");
+        let first = frames_of(enc.as_mut(), &noisy(30), true);
         assert!(first.iter().any(|e| e.keyframe), "{}", p.name);
         let low = total(enc.as_mut(), 31);
         assert!(low * 3 < high, "{} : débit non appliqué : {high} octets à 2 Mb/s, {low} à 150 kb/s", p.name);
@@ -272,6 +345,7 @@ fn debit_reglable() {
 
 #[test]
 fn entrees_invalides_et_codecs_absents() {
+    let _alone = alone();
     assert_eq!(decoder(Codec::Vp8).is_some(), supported_decoders().contains(&Codec::Vp8));
     // VP9 et AV1 : décodés quand Windows a l'extension, jamais encodés.
     assert_eq!(decoder(Codec::Vp9).is_some(), supported_decoders().contains(&Codec::Vp9));
@@ -297,6 +371,7 @@ fn entrees_invalides_et_codecs_absents() {
 /// image de chaque encodeur et décodeur, et taille du flux à 4 Mb/s.
 #[test]
 fn bench_codecs_1080p() {
+    let _alone = alone();
     let (w, h, n) = (1920, 1080, 30u32);
     let src: Vec<Frame> = (0..n).map(|t| pattern(w, h, t)).collect();
     let encs: [(&str, MakeEnc); 2] = [("OpenH264", software_encoder), ("matériel MF", hardware_encoder)];
@@ -324,6 +399,7 @@ fn bench_codecs_1080p() {
 /// partage finissait en 720p logiciel (constaté par l'utilisateur, 0.1.32).
 #[test]
 fn every_hardware_encoder_gives_its_first_frames() {
+    let _alone = alone();
     let (w, h) = (1280u32, 720u32);
     for (name, enc) in mf::MfEncoder::each(w, h, 30, 2_000_000) {
         let Ok(mut enc) = enc else { continue };
@@ -331,6 +407,10 @@ fn every_hardware_encoder_gives_its_first_frames() {
         for n in 0..6u64 {
             let f = Frame { width: w, height: h, pts_us: n * 33_333, data: FrameData::Bgra(vec![(n * 9) as u8; (w * h * 4) as usize]) };
             out.extend(enc.encode(&f, n == 0).unwrap_or_else(|e| panic!("{name} : image {n} : {e}")));
+        }
+        // Machine chargée : les dernières sorties arrivent après le dernier appel.
+        if out.len() < 4 {
+            out.extend(enc.late(LATE).unwrap_or_else(|e| panic!("{name} : sortie tardive : {e}")));
         }
         assert!(out.len() >= 4, "{name} : {} images rendues sur 6", out.len());
         assert!(out[0].keyframe, "{name} : la première image est une image clé");
@@ -347,6 +427,7 @@ fn every_hardware_encoder_gives_its_first_frames() {
 #[test]
 #[ignore = "ouvre tous les encodeurs matériels : à lancer seul"]
 fn baisse_de_debit_tenue_par_chaque_encodeur_materiel() {
+    let _alone = alone();
     let (w, h, fps) = (1280u32, 720u32, 30u32);
     let frames: Vec<Frame> = (0..8u32)
         .map(|t| {
