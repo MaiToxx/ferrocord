@@ -6,7 +6,7 @@ use crate::support::voice::*;
 use crate::support::within;
 use ferrocord::net::voice::{
     self,
-    e2ee::{FrameCrypto, Outgoing, Passthrough},
+    e2ee::{EndToEnd, FrameCrypto, Outgoing, Passthrough},
     rtp, CloseReason, VoiceCtl, VoiceEvent,
 };
 use serde_json::{json, Value};
@@ -186,6 +186,75 @@ async fn voice_resumes_after_cut() {
     assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
 }
 
+/// La file de contrôle est lue pendant l'ouverture de la passerelle vocale
+/// (jusqu'à quinze secondes quand le serveur ne répond pas) : le son à
+/// envoyer est jeté au lieu de la remplir, et raccrocher est servi tout de
+/// suite. Avant, ses 64 places se remplissaient et « je me tais » se perdait.
+#[tokio::test]
+async fn voice_control_queue_is_read_while_the_gateway_opens() {
+    // Un serveur qui accepte la connexion TCP et ne répond jamais à la poignée de main.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut p = FakeVoice::start().await.params();
+    p.endpoint = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let (_held, _) = within("connexion TCP", listener.accept()).await.unwrap();
+    // Plus de trois fois la file : aucune trame n'attend qu'une place se libère.
+    for i in 0..200u8 {
+        tokio::time::timeout(Duration::from_secs(2), tx.send(VoiceCtl::Opus(vec![i]))).await.unwrap_or_else(|_| panic!("file pleine à la trame {i} : elle n'est pas lue")).unwrap();
+    }
+    assert!(tx.try_send(VoiceCtl::Speaking(false)).is_ok(), "« je me tais » a sa place");
+    ctl(&tx, VoiceCtl::Disconnect).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), next(&mut rx)).await.expect("raccrocher pendant l'ouverture");
+    assert_eq!(closed, VoiceEvent::Closed(CloseReason::Requested));
+}
+
+/// « Je me tais » demandé pendant une coupure : le serveur l'apprend à la
+/// reprise (avant, il nous croyait encore en train de parler).
+#[tokio::test]
+async fn voice_silence_asked_during_a_cut_reaches_the_server() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    let h = joined(&server, &mut c, &mut rx, &[AES]).await;
+    ctl(&tx, VoiceCtl::Opus(b"avant".to_vec())).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 1);
+    assert_eq!(server.recv_audio(&h.cipher).await.0, 0);
+
+    // Coupure, puis une première reprise coupée elle aussi : c'est là que la parole s'arrête.
+    c.drop_abruptly();
+    server.accept().await.drop_abruptly();
+    ctl(&tx, VoiceCtl::Speaking(false)).await;
+
+    let mut c = server.accept().await;
+    c.recv_op(7).await;
+    c.hello(30_000.0).await;
+    c.send(json!({"op": 9, "d": null})).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 0, "le serveur apprend que je me tais");
+    drop(tx);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
+}
+
+/// Le maintien UDP part après cinq secondes sans rien émettre, même si l'on
+/// se croit encore en train de parler (« je me tais » jamais reçu) : sans
+/// lui, le routeur oublie la liaison et l'on n'entend plus les autres.
+#[tokio::test]
+async fn voice_keepalive_does_not_depend_on_the_speaking_flag() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    let h = joined(&server, &mut c, &mut rx, &[AES]).await;
+    ctl(&tx, VoiceCtl::Opus(b"un mot".to_vec())).await;
+    c.recv_op(5).await;
+    assert_eq!(server.recv_audio(&h.cipher).await.3, b"un mot".to_vec());
+    // Plus rien, et jamais de « je me tais ».
+    let began = std::time::Instant::now();
+    let (seq, _, ssrc, opus) = tokio::time::timeout(Duration::from_secs(9), server.recv_audio(&h.cipher)).await.expect("trame de maintien");
+    assert_eq!((seq, ssrc, opus.as_slice()), (1, MY_SSRC, &rtp::SILENCE[..]));
+    assert!(began.elapsed() >= Duration::from_secs(4), "pas avant cinq secondes de silence : {:?}", began.elapsed());
+    drop(tx);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
+}
+
 #[tokio::test]
 async fn voice_final_close_codes() {
     for (code, reason) in [
@@ -329,4 +398,65 @@ async fn voice_dave_ops_are_relayed() {
     assert_eq!(s.0[2].2.as_deref(), Some(&b"expediteur"[..]));
     // Moi exclu de la liste des participants.
     assert_eq!(s.1, vec![vec![OTHER]]);
+}
+
+/// Faux chiffrement dont l'état suit les ops reçues : 4 (négocié), 22 et 29
+/// (groupe établi, époque suivante), 21 (retour au transport seul).
+struct Stateful(EndToEnd);
+
+impl FrameCrypto for Stateful {
+    fn max_protocol_version(&self) -> u16 {
+        1
+    }
+    fn on_op(&mut self, op: u8, _: Option<&Value>, _: Option<&[u8]>, _: &mut Vec<Outgoing>) {
+        self.0 = match (op, self.0) {
+            (4, _) => EndToEnd::Pending,
+            (22, EndToEnd::On(n)) => EndToEnd::On(n),
+            (22, _) => EndToEnd::On(1),
+            (29, EndToEnd::On(n)) => EndToEnd::On(n + 1),
+            (21, _) => EndToEnd::Off,
+            (_, e) => e,
+        };
+    }
+    fn on_users(&mut self, _: &[u64]) {}
+    fn encrypt(&mut self, opus: &[u8]) -> Option<Vec<u8>> {
+        Some(opus.to_vec())
+    }
+    fn decrypt(&mut self, _: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+    fn encrypt_video(&mut self, _: ferrocord::video::Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+    fn decrypt_video(&mut self, _: u64, _: ferrocord::video::Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+    fn verification_code(&self, _: u64) -> Option<String> {
+        None
+    }
+    fn end_to_end(&self) -> EndToEnd {
+        self.0
+    }
+}
+
+/// L'état du chiffrement de bout en bout est annoncé à chaque changement, et
+/// seulement alors : avant « prêt », puis au fil des ops JSON et binaires.
+#[tokio::test]
+async fn voice_tells_the_end_to_end_state() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Stateful(EndToEnd::Off)));
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 1).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(EndToEnd::Pending));
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.send(json!({"op": 22, "seq": 4, "d": {"transition_id": 1}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(EndToEnd::On(1)));
+    // Même état : rien n'est redit. Nouvelle époque (op binaire) : dite.
+    c.send(json!({"op": 22, "seq": 5, "d": {"transition_id": 2}})).await;
+    c.send_binary(vec![0, 6, 29, 0, 3]).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(EndToEnd::On(2)));
+    c.send(json!({"op": 21, "seq": 7, "d": {"transition_id": 4, "protocol_version": 0}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(EndToEnd::Off));
+    drop(tx);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
 }

@@ -40,6 +40,8 @@ pub(super) struct VoiceUi {
     link: Box<dyn crate::state::voice_link::VoiceLink>,
     /// Fenêtre des codes de vérification ouverte.
     codes_open: bool,
+    /// Codes demandés pour cette fenêtre, pas encore revenus.
+    codes_asked: bool,
     /// Modération en attente de confirmation.
     confirm: Option<menu::Confirm>,
     /// Appui-pour-parler enfoncé à l'image précédente.
@@ -69,6 +71,7 @@ impl Default for VoiceUi {
         VoiceUi {
             link: Box::new(crate::state::voice_link::NoVoice),
             codes_open: false,
+            codes_asked: false,
             confirm: None,
             ptt: false,
             heard: None,

@@ -179,6 +179,31 @@ pub(crate) fn submenu(ui: &mut Ui, t: &Tokens, text: &str, add: impl FnOnce(&mut
     egui::containers::menu::SubMenu::default().show(ui, &resp, add);
 }
 
+/// Titre d'un menu : de qui ou de quoi il s'agit (la personne, la
+/// conversation). Une liste peut bouger sous un menu ouvert : son titre dit
+/// sur quoi portent ses lignes. Pas cliquable ; coupé s'il est trop long (il
+/// n'élargit pas le menu) ; rien si `text` est vide.
+pub(crate) fn title(ui: &mut Ui, t: &Tokens, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let pad = t.spacing.item_x;
+    let width = offered(ui).max(MIN_WIDTH);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), fonts::demi_font(t.typography.small), Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - 2.0 * pad).max(1.0));
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, title_height(t, galley.size().y)), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, t.colors.text);
+    }
+}
+
+/// Hauteur d'un titre de menu dont le texte fait `text` de haut : plus basse qu'une ligne.
+fn title_height(t: &Tokens, text: f32) -> f32 {
+    (text + 2.0 * t.spacing.item_y).ceil()
+}
+
 /// Filet entre deux groupes de lignes.
 pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
     let (rect, _) = ui.allocate_exact_size(vec2(offered(ui), 2.0 * t.spacing.item_y + 1.0), Sense::hover());
@@ -313,5 +338,26 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(size.y, 32.0);
         assert!(size.x >= MIN_WIDTH);
+    }
+
+    /// Un titre de menu est plus bas qu'une ligne, n'élargit pas le menu
+    /// (un nom très long est coupé) et ne prend pas de place s'il est vide.
+    #[test]
+    fn a_title_is_low_and_never_widens_the_menu() {
+        let ctx = egui::Context::default();
+        fonts::install_quiet(&ctx);
+        let t = Preset::Sombre.tokens().scaled();
+        t.apply(&ctx);
+        let (mut short, mut long, mut empty) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+        let sized = |ui: &mut Ui, text: &str| ui.allocate_ui(vec2(40.0, 200.0), |ui| title(ui, &t, text)).response.rect.size();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            short = sized(ui, "Alice");
+            long = sized(ui, &"Un nom de groupe interminable ".repeat(12));
+            empty = sized(ui, "");
+        });
+        out.textures_delta.clear();
+        assert!(short.y > 0.0 && short.y < row_height(&t), "{short:?}");
+        assert_eq!(long, short, "le nom long est coupé");
+        assert_eq!(empty.y, 0.0);
     }
 }

@@ -147,6 +147,34 @@ enum End {
     Fatal { problem: Problem, bad_token: bool },
 }
 
+/// Questions « appel en cours ? » (op 13) posées avant que la session soit
+/// établie : gardées, dans l'ordre et sans doublon, pour partir dès qu'elle
+/// l'est. Un READY lourd se décode dans une tâche à part, et le magasin pose
+/// ses questions dès qu'il le reçoit, avant que la boucle ait repris la
+/// main : jetées, elles n'étaient pas reposées avant trente secondes, et
+/// l'appel en cours n'apparaissait qu'en ouvrant la conversation (audit 0.1.53).
+#[derive(Default)]
+struct HeldCalls(Vec<u64>);
+
+impl HeldCalls {
+    /// Au-delà, la plus ancienne cède sa place (une session neuve en pose seize au plus).
+    const MAX: usize = 32;
+
+    fn hold(&mut self, channel_id: u64) {
+        if self.0.contains(&channel_id) {
+            return;
+        }
+        if self.0.len() >= Self::MAX {
+            self.0.remove(0);
+        }
+        self.0.push(channel_id);
+    }
+
+    fn take(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 /// Souscriptions demandées par l'interface, et leur rythme (`members::Pacer`).
 /// Survit aux reconnexions : après un nouvel Identify, tout est renvoyé.
 pub(super) struct Subs {
@@ -166,6 +194,8 @@ pub(super) struct Subs {
     /// Appels déjà en cours (op 13) : conversations privées à interroger.
     /// Jamais pour un bot (pas d'appels privés, opcode inconnu pour lui).
     calls: Option<tokio::sync::mpsc::UnboundedReceiver<u64>>,
+    /// Celles posées avant READY/RESUMED (envoyées une fois la session établie).
+    calls_held: HeldCalls,
     /// Ma présence (lot C3) : op 3, au plus une par `games::PRESENCE_GAP`.
     presence_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::state::activity::OwnPresence>>,
     presence: super::games::PresenceGate,
@@ -178,7 +208,7 @@ pub(super) struct Subs {
 
 impl Subs {
     pub(super) fn new(rx: tokio::sync::mpsc::UnboundedReceiver<Subscription>, token: &str) -> Self {
-        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), calls: None, presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default() }
+        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), calls: None, calls_held: Default::default(), presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default() }
     }
 
     /// Identité de la connexion et en-têtes d'ouverture du WebSocket (`net::identity`).
@@ -753,7 +783,7 @@ where
                 continue;
             }
             // Appels déjà en cours (op 13). Hors session établie, la question
-            // est abandonnée : le magasin la repose après le READY.
+            // est gardée (voir `HeldCalls`).
             c = async {
                 match subs.calls.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -762,7 +792,9 @@ where
             }, if subs.calls.is_some() => {
                 match c {
                     Some(channel_id) => {
-                        if *established && gw.queue(super::calls::op13(channel_id)) {
+                        if !*established {
+                            subs.calls_held.hold(channel_id);
+                        } else if gw.queue(super::calls::op13(channel_id)) {
                             gw.flush().await?;
                         }
                     }
@@ -863,11 +895,14 @@ where
                     // Présence (lot C3) : la session neuve ne la connaît pas.
                     subs.presence.new_session();
                 }
-                if !*established
-                    && let Some(p) = subs.op4_pending.take()
-                    && gw.queue(p)
-                {
-                    gw.flush().await?;
+                if !*established {
+                    let mut queued = subs.op4_pending.take().is_some_and(|p| gw.queue(p));
+                    for channel_id in subs.calls_held.take() {
+                        queued |= gw.queue(super::calls::op13(channel_id));
+                    }
+                    if queued {
+                        gw.flush().await?;
+                    }
                 }
                 *established = true;
             }
@@ -1247,6 +1282,23 @@ mod tests {
 
     fn resumable() -> (Option<Resume>, Option<u64>) {
         (Some(Resume { session_id: "s".into(), url: Some("wss://r".into()) }), Some(42))
+    }
+
+    /// Questions d'appel gardées avant la session : dans l'ordre, sans
+    /// doublon, la plus ancienne cède sa place au-delà du plafond.
+    #[test]
+    fn call_questions_asked_before_the_session_are_held() {
+        let mut h = HeldCalls::default();
+        for id in [5, 7, 5, 9, 7] {
+            h.hold(id);
+        }
+        assert_eq!(h.take(), [5, 7, 9]);
+        assert!(h.take().is_empty(), "prises une fois");
+        for id in 0..HeldCalls::MAX as u64 + 3 {
+            h.hold(id);
+        }
+        let kept = h.take();
+        assert_eq!((kept.len(), kept[0], kept[kept.len() - 1]), (HeldCalls::MAX, 3, HeldCalls::MAX as u64 + 2));
     }
 
     // ------------------------------------------------------------ décodage déporté

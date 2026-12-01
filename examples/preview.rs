@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo run --example preview -- [--theme <préréglage|fichier.toml>] [--view <vue>]
-//!                                [--panel] [--hover-none] [--pointer x,y] [--notice]
+//!                                [--panel] [--hover-none] [--pointer x,y [--right-click]] [--notice]
 //!                                [--lang fr|en] [--screenshot <capture.png>] [--audit [--only section.clé,…]]
 //! ```
 //!
@@ -37,6 +37,8 @@
 //! - `--hover-none` : la souris est ignorée (aucun survol sur la capture) ;
 //! - `--cadence ecran|120|60` : limite d'images par seconde (réglage « Avancés », lot « cadence ») ;
 //! - `--pointer x,y` : pointeur immobile à cette position (en points), pour un survol ;
+//! - `--right-click` : avec `--pointer`, un clic droit à cette position une fois
+//!   l'interface posée (menu contextuel d'une ligne, à capturer) ;
 //! - `--notice` : une notification (sur l'écran de connexion : une erreur) au départ ;
 //! - `--profile` : carte de profil d'Alice ouverte (vues `guild` et `dm`) ;
 //! - `--profile-full` : profil complet d'Alice ouvert (onglet « À propos ») ;
@@ -2949,8 +2951,10 @@ fn spawn_test_patterns(sink: ferrocord::state::video::VideoSink, stop: bool) {
 
 /// Scène `vocal-codes` (lot V7) : codes de vérification DAVE reçus (fictifs).
 fn voice_codes_store(s: &mut Store) {
-    use ferrocord::state::voice::{VoiceCodes, VoiceEvent};
+    use ferrocord::state::voice::{E2ee, VoiceCodes, VoiceEvent};
     let code = |seed: u64, groups: usize| (0..groups).map(|i| format!("{:05}", (seed * 7919 + i as u64 * 104_729) % 100_000)).collect::<Vec<_>>().join(" ");
+    // Les codes ne s'affichent que sous le chiffrement de bout en bout en vigueur.
+    s.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
     s.apply(Event::Voice(VoiceEvent::Codes(VoiceCodes {
         call: Some(code(1, 6)),
         users: vec![(1_000_000_000_000_000_002, Some(code(2, 9))), (1_000_000_000_000_000_005, Some(code(5, 9)))],
@@ -3748,6 +3752,8 @@ struct Args {
     only: Vec<String>,
     /// Pointeur immobile à cette position (en points), pour montrer un survol.
     pointer: Option<egui::Pos2>,
+    /// Clic droit à la position du pointeur simulé (menu contextuel à capturer).
+    right_click: bool,
     /// Notification (ou erreur de connexion sur l'écran de connexion) affichée au départ.
     notice: bool,
     /// Jetons changés (`section.clé=valeur`).
@@ -3797,6 +3803,7 @@ fn args() -> Result<Args, String> {
         audit: false,
         only: Vec::new(),
         pointer: None,
+        right_click: false,
         notice: false,
         set: Vec::new(),
         no_images: false,
@@ -3868,6 +3875,7 @@ fn args() -> Result<Args, String> {
                 let n = |s: &str| s.trim().parse::<f32>().map_err(|_| format!("--pointer : nombre invalide « {s} »"));
                 a.pointer = Some(egui::pos2(n(x)?, n(y)?));
             }
+            "--right-click" => a.right_click = true,
             "--notice" => a.notice = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--profile" => a.profile = true,
@@ -4202,6 +4210,8 @@ struct Preview {
     pointer: Option<egui::Pos2>,
     /// La position simulée a déjà été injectée.
     pointer_sent: bool,
+    /// `--right-click` : étape du clic droit simulé (0 : à appuyer, 1 : à relâcher, 2 : fait).
+    right_click: Option<u8>,
     audit: Option<Audit>,
     started: Instant,
     settle: Duration,
@@ -4349,6 +4359,14 @@ impl eframe::App for Preview {
             if !self.pointer_sent {
                 self.pointer_sent = true;
                 raw.events.push(self.pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved));
+            }
+            // Clic droit simulé, une fois l'interface posée : appui, puis relâchement à l'image suivante.
+            if let (Some(at), Some(step @ 0..=1)) = (self.pointer, self.right_click)
+                && self.started.elapsed() > SETTLE / 2
+            {
+                raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: step == 0, modifiers: egui::Modifiers::NONE });
+                self.right_click = Some(step + 1);
+                ctx.request_repaint();
             }
         }
         // Scènes : la vue remonte (molette sur la discussion), puis le pointeur s'en va.
@@ -5310,6 +5328,7 @@ fn main() -> eframe::Result {
                 hover_none: args.hover_none || args.audit,
                 pointer: args.pointer,
                 pointer_sent: false,
+                right_click: args.right_click.then_some(0),
                 audit,
                 started: Instant::now(),
                 // Appui long : le menu s'ouvre 0,8 s après l'appui (phase 7).

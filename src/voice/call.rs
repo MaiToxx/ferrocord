@@ -9,9 +9,9 @@ use crate::state::video_link::VideoUp;
 use crate::video::{Codec, Quality};
 use crate::i18n::table::voice::{f as vf, t as vt};
 use crate::net::voice::dave::DaveSession;
-use crate::net::voice::e2ee::{FrameCrypto, Outgoing, Passthrough};
+use crate::net::voice::e2ee::{EndToEnd, FrameCrypto, Outgoing, Passthrough};
 use crate::net::voice::{self, CloseReason, VoiceCtl, VoiceEvent as NetEvent, VoiceParams};
-use crate::state::voice::{VoiceCodes, VoiceEvent};
+use crate::state::voice::{E2ee, VoiceCodes, VoiceEvent};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc as tmpsc;
@@ -114,6 +114,9 @@ impl FrameCrypto for SharedDave {
     fn verification_code(&self, user_id: u64) -> Option<String> {
         locked(&self.0).verification_code(user_id)
     }
+    fn end_to_end(&self) -> EndToEnd {
+        locked(&self.0).end_to_end()
+    }
 }
 
 /// Texte d'une fin de connexion à annoncer comme un échec.
@@ -161,13 +164,33 @@ pub(super) fn close_media(m: Media) {
     let _ = std::thread::Builder::new().name("ferrocord-voix-arret".into()).spawn(move || drop(m));
 }
 
-/// Codes de vérification : scrypt par personne, hors du fil d'interface et de la boucle.
-fn start_codes(dave: Option<Arc<Mutex<DaveSession>>>) -> Task<VoiceCodes> {
-    let inputs = dave.map(|d| locked(&d).code_inputs()).unwrap_or_default();
+/// État du chiffrement de bout en bout de l'appel, à l'instant.
+fn e2ee_now(dave: &Option<Arc<Mutex<DaveSession>>>) -> EndToEnd {
+    dave.as_ref().map(|d| locked(d).end_to_end()).unwrap_or_default()
+}
+
+/// Codes de vérification : scrypt par personne, hors du fil d'interface et de
+/// la boucle. Rendus avec l'état du chiffrement pour lequel ils valent.
+fn start_codes(dave: Option<Arc<Mutex<DaveSession>>>) -> Task<(EndToEnd, VoiceCodes)> {
+    let (at, inputs) = dave
+        .map(|d| {
+            let d = locked(&d);
+            (d.end_to_end(), d.code_inputs())
+        })
+        .unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let users = inputs.users().map(|u| (u, inputs.pairwise(u))).collect();
-        VoiceCodes { call: inputs.call.clone(), users }
+        (at, VoiceCodes { call: inputs.call.clone(), users })
     })
+}
+
+/// L'état du chiffrement, tel que le magasin le retient (sans l'époque).
+fn e2ee_up(e: EndToEnd) -> E2ee {
+    match e {
+        EndToEnd::Off => E2ee::Off,
+        EndToEnd::Pending => E2ee::Pending,
+        EndToEnd::On(_) => E2ee::On,
+    }
 }
 
 pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
@@ -190,7 +213,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut media = Media::closed();
     let mut asked = devices(&settings);
     let mut opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
-    let mut coding: Option<Task<VoiceCodes>> = None;
+    let mut coding: Option<Task<(EndToEnd, VoiceCodes)>> = None;
     // Qualités demandées pas encore parties (la dernière remplace la précédente).
     let mut wants: Option<Vec<(u64, u8)>> = None;
     let mut check = tokio::time::interval(opts.device_check);
@@ -214,7 +237,12 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     out.event(VoiceEvent::AudioProblem(err));
                 }
             }
-            c = joined(&mut coding) => out.event(VoiceEvent::Codes(c.unwrap_or_default())),
+            c = joined(&mut coding) => match c {
+                // Le groupe a changé pendant le calcul (arrivée, départ, retour
+                // au chiffrement de transport seul) : ces codes ne valent plus.
+                Some((at, _)) if at != e2ee_now(&dave) => coding = Some(start_codes(dave.clone())),
+                c => out.event(VoiceEvent::Codes(c.map(|(_, codes)| codes).unwrap_or_default())),
+            },
             // Jamais d'attente sur la file de la connexion sans continuer à la
             // lire : elle-même peut attendre que cette boucle la lise.
             p = net.reserve(), if wants.is_some() => {
@@ -226,6 +254,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(NetEvent::Audio { user_id, seq, opus, .. }) => media.send(PlayMsg::Packet { user_id, seq, opus }),
                 Some(NetEvent::Ready { .. }) => out.event(VoiceEvent::Connected),
                 Some(NetEvent::Ping(ms)) => out.event(VoiceEvent::Ping(ms)),
+                Some(NetEvent::EndToEnd(e)) => out.event(VoiceEvent::EndToEnd(e2ee_up(e))),
                 // « Je parle » de la passerelle sans son derrière n'allume rien :
                 // l'audio reçu décide ; son arrêt, lui, éteint tout de suite.
                 Some(NetEvent::Speaking { user_id, speaking: false }) | Some(NetEvent::UserLeft(user_id)) => {

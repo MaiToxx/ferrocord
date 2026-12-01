@@ -175,6 +175,13 @@ impl Link {
         Link { offers, screen, ..Link::default() }
     }
 
+    /// Reprend les qualités demandées à `old` : elles sont réglées par
+    /// personne, pas par SSRC, et valent encore après une identification
+    /// neuve (l'op 15 repart à l'op 12 de chacun).
+    pub fn inherit_wants(&mut self, old: &mut Link) {
+        self.wants = std::mem::take(&mut old.wants);
+    }
+
     /// La connexion propose la vidéo (Identify `video`).
     pub fn enabled(&self) -> bool {
         self.offers.iter().any(|o| o.usable() != (false, false))

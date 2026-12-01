@@ -30,6 +30,7 @@ unitaires, dans le fichier nommé.
 | Point | État avant | Correction | Test |
 |---|---|---|---|
 | Code 4004 (jeton refusé) | déjà : arrêt définitif, retour à l'écran de connexion | aucune | e2e `gateway::close_4004_is_fatal_bad_token`, `net::gateway::tests::close_4004_is_fatal_bad_token` |
+| Questions « appel en cours ? » (op 13) posées avant READY ou RESUMED | jetées : reposées trente secondes plus tard seulement, l'appel en cours n'apparaissait qu'en ouvrant la conversation | gardées (sans doublon, 32 au plus) et envoyées dès que la session est établie | `net::gateway::tests::call_questions_asked_before_the_session_are_held`, e2e `calls::a_call_question_asked_before_the_session_is_kept` |
 | Codes 4010 à 4014 | déjà : arrêt définitif, sans reconnexion | aucune | `gateway::tests::close_4010_to_4014_is_fatal_without_bad_token` |
 | Codes 4007, 4009 | déjà : session abandonnée, Identify neuf | aucune | `gateway::tests::close_4007_4009_reconnect_without_resume` |
 | Codes 4008, 4015 | reconnexion immédiate | session gardée, attente d'une fenêtre entière (60 s) | e2e `fiable::close_4008_waits_a_full_window_then_resumes`, `gateway::tests::close_4008_and_4015_slow_down_but_keep_the_session` |
@@ -78,6 +79,8 @@ unitaires, dans le fichier nommé.
 | Codes 4014, 4022 | déjà : fin de l'appel, sans reconnexion | aucune | `net::voice::tests`, e2e `voice_transport` |
 | Code 4015, coupures | déjà : reprise (op 7) avec recul | délais d'ouverture et de Hello, gigue | `net::voice::tests`, e2e `voice_transport` |
 | Codes 4006, 4009 (session expirée) | une op 4 repartait à chaque fois, sans compteur : boucle possible | 3 reprises automatiques au plus par 5 minutes ; au-delà, message et arrêt (le bouton reste) | `state::voice::tests::a_voice_session_that_keeps_expiring_stops_rejoining`, e2e `voice_call` |
+| File de contrôle pendant une coupure | lue seulement en session : ses 64 places se remplissaient de son pendant l'ouverture d'une reprise, « je me tais » se perdait, et le maintien UDP s'arrêtait tant que « je parle » restait vrai | lue aussi hors session (son jeté, états retenus, raccrocher servi tout de suite) ; « je parle » redit à chaque reprise ; maintien UDP après cinq secondes sans émission, quel que soit « je parle » | `net::voice::conn::route_tests`, e2e `voice_transport` (`voice_control_queue_is_read_while_the_gateway_opens`, `voice_silence_asked_during_a_cut_reaches_the_server`, `voice_keepalive_does_not_depend_on_the_speaking_flag`) |
+| État du chiffrement de bout en bout | les codes de vérification restaient proposés, et ceux d'avant affichés, quand l'appel repassait au chiffrement de transport seul | état annoncé à chaque changement (`VoiceEvent::EndToEnd`), codes vidés avec lui, avertissement affiché sous le transport seul | `net::voice::dave::tests`, `ui::voice::link::tests`, e2e `voice_transport::voice_tells_the_end_to_end_state` |
 
 ### Identité
 

@@ -342,6 +342,53 @@ fn passage_au_chiffrement_de_transport_seul() {
     assert_eq!(b.s(2).decrypt(1, b"x").as_deref(), Some(&b"x"[..]));
 }
 
+/// Retour au chiffrement de transport seul : le groupe est gardé, mais il ne
+/// donne plus aucun code de vérification, et l'état le dit.
+#[test]
+fn plus_de_codes_hors_du_bout_en_bout() {
+    let mut b = Bench::new();
+    b.connect(1);
+    assert_eq!(b.s(1).end_to_end(), EndToEnd::Pending, "seul : groupe pas encore établi");
+    assert_eq!(b.s(1).call_code(), None);
+    b.connect(2);
+    assert_eq!(b.s(1).end_to_end(), EndToEnd::On(1));
+    assert!(b.s(1).call_code().is_some() && b.s(1).verification_code(2).is_some());
+    assert_eq!(b.s(1).code_inputs().users().collect::<Vec<_>>(), [2]);
+    let mut out = Vec::new();
+    b.s(1).on_op(21, Some(&json!({ "op": 21, "d": { "transition_id": 9, "protocol_version": 0 } })), None, &mut out);
+    // Annoncé, pas encore exécuté : toujours chiffré, les codes valent encore.
+    assert_eq!(b.s(1).end_to_end(), EndToEnd::On(1));
+    assert!(b.s(1).call_code().is_some());
+    b.s(1).on_op(22, Some(&json!({ "transition_id": 9 })), None, &mut out);
+    assert_eq!(b.s(1).end_to_end(), EndToEnd::Off);
+    assert!(b.s(1).group.is_some(), "le groupe est gardé");
+    assert_eq!(b.s(1).call_code(), None);
+    assert_eq!(b.s(1).verification_code(1), None);
+    assert_eq!(b.s(1).verification_code(2), None, "un code déjà calculé ne ressort pas");
+    let inputs = b.s(1).code_inputs();
+    assert_eq!((inputs.call.clone(), inputs.users().count()), (None, 0));
+}
+
+/// Nouvelle identification sur une session vocale sans DAVE : rien ne reste
+/// du groupe d'avant, et les trames en clair des autres passent.
+#[test]
+fn session_sans_dave_apres_un_groupe() {
+    let mut b = Bench::new();
+    b.connect(1);
+    b.connect(2);
+    // Fenêtre d'acceptation du clair refermée, comme après dix secondes de chiffrement.
+    b.s(1).passthrough = Passthrough::Until(Instant::now());
+    assert_eq!(b.s(1).decrypt(2, b"opus clair"), None);
+    let mut out = Vec::new();
+    b.s(1).on_op(4, Some(&json!({ "dave_protocol_version": 0, "mode": "aead_aes256_gcm_rtpsize" })), None, &mut out);
+    assert!(out.is_empty(), "aucun paquet de clés sans DAVE");
+    assert_eq!(b.s(1).end_to_end(), EndToEnd::Off);
+    assert!(b.s(1).group.is_none());
+    assert_eq!(b.s(1).decrypt(2, b"opus clair").as_deref(), Some(&b"opus clair"[..]));
+    assert_eq!(b.s(1).encrypt(b"x").as_deref(), Some(&b"x"[..]));
+    assert_eq!(b.s(1).call_code(), None);
+}
+
 #[test]
 fn commit_illisible_signale_et_relance() {
     let mut b = Bench::new();

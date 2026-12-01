@@ -175,6 +175,9 @@ pub enum VoiceEvent {
     AudioProblem(Option<String>),
     /// Codes de vérification DAVE demandés.
     Codes(VoiceCodes),
+    /// État du chiffrement de bout en bout de l'appel, à chaque changement
+    /// (une arrivée ou un départ en est un : les codes changent).
+    EndToEnd(E2ee),
     /// Réponse d'une modération.
     Moderated { guild_id: u64, user_id: u64, action: VoiceMod },
     ModFailed { guild_id: u64, user_id: u64, action: VoiceMod, problem: Problem },
@@ -188,6 +191,18 @@ pub struct VoiceCodes {
     pub call: Option<String>,
     /// Code de paire avec chaque participant.
     pub users: Vec<(u64, Option<String>)>,
+}
+
+/// Chiffrement de bout en bout (DAVE) de l'appel où je suis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum E2ee {
+    /// Chiffrement de transport seul : Discord peut lire l'appel.
+    #[default]
+    Off,
+    /// Négocié, pas encore en vigueur (seul dans l'appel, arrivée en cours).
+    Pending,
+    /// En vigueur : les codes de vérification valent.
+    On,
 }
 
 /// Corps de l'op 4 (Update Voice State).
@@ -339,8 +354,11 @@ pub struct VoiceStates {
     server: Option<(String, Secret)>,
     /// Dernière modération terminée (lue une fois par l'interface).
     outcome: Option<ModOutcome>,
-    /// Derniers codes de vérification reçus (lot V7).
+    /// Derniers codes de vérification reçus (lot V7) ; vidés dès que l'état
+    /// du chiffrement change : ils ne valent que pour lui.
     pub codes: Option<VoiceCodes>,
+    /// Chiffrement de bout en bout de l'appel, à lire une fois connecté.
+    pub e2ee: E2ee,
     /// Micro ou sortie en panne pendant l'appel (message affiché).
     pub audio_problem: Option<String>,
     /// Instants des dernières op 4 renvoyées d'elles-mêmes après une session
@@ -503,6 +521,7 @@ impl VoiceStates {
         self.server = None;
         self.speaking.clear();
         self.codes = None;
+        self.e2ee = E2ee::Off;
         self.audio_problem = None;
     }
 
@@ -513,6 +532,9 @@ impl VoiceStates {
         }
         if let (Some(session_id), Some((endpoint, token))) = (&self.session_id, &self.server) {
             self.conn = VoiceConnState::Connecting { endpoint: endpoint.clone(), token: token.clone(), session_id: session_id.clone() };
+            // Connexion neuve : rien n'est encore chiffré de bout en bout.
+            self.codes = None;
+            self.e2ee = E2ee::Off;
         }
     }
 
@@ -693,6 +715,7 @@ impl Store {
             VoiceEvent::Closed => {
                 v.speaking.clear();
                 v.codes = None;
+                v.e2ee = E2ee::Off;
                 if matches!(v.conn, VoiceConnState::Connected { .. }) {
                     v.conn = VoiceConnState::Joining;
                 }
@@ -701,6 +724,7 @@ impl Store {
                 let Some(my) = v.me else { return };
                 v.speaking.clear();
                 v.codes = None;
+                v.e2ee = E2ee::Off;
                 // Une session qui expire sans cesse ne doit pas faire partir
                 // une op 4 à chaque fois : après quelques reprises, on s'arrête.
                 let now = std::time::Instant::now();
@@ -724,6 +748,13 @@ impl Store {
             VoiceEvent::Codes(c) => {
                 if v.me.is_some() {
                     v.codes = Some(c);
+                }
+            }
+            VoiceEvent::EndToEnd(e) => {
+                if v.me.is_some() {
+                    v.e2ee = e;
+                    // Les codes affichés valaient pour l'état d'avant.
+                    v.codes = None;
                 }
             }
             VoiceEvent::Moderated { action, .. } => v.outcome = Some(ModOutcome::Done(action)),
@@ -1111,8 +1142,17 @@ mod tests {
         assert_eq!(s.voice_want(&audio).call, CallWant::Wait);
         s.apply(Event::Voice(VoiceEvent::Codes(VoiceCodes { call: Some("1".into()), users: vec![] })));
         assert!(s.voice.codes.is_some());
+        // Le chiffrement change (arrivée, départ, retour au transport seul) : ces codes ne valent plus.
+        s.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
+        assert_eq!((s.voice.e2ee, s.voice.codes.is_none()), (E2ee::On, true));
+        s.apply(Event::Voice(VoiceEvent::Codes(VoiceCodes { call: Some("2".into()), users: vec![] })));
+        s.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::Off)));
+        assert_eq!((s.voice.e2ee, s.voice.codes.is_none()), (E2ee::Off, true));
+        s.apply(Event::Voice(VoiceEvent::EndToEnd(E2ee::On)));
+        s.apply(Event::Voice(VoiceEvent::Codes(VoiceCodes { call: Some("3".into()), users: vec![] })));
         s.voice_leave();
         assert!(s.voice.codes.is_none());
+        assert_eq!(s.voice.e2ee, E2ee::Off, "plus dans l'appel : plus rien de chiffré");
     }
 
     #[test]

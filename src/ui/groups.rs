@@ -428,6 +428,14 @@ impl App {
         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
+    /// Titre du menu d'une conversation : le correspondant, ou le nom du groupe.
+    pub(super) fn dm_title(&self, channel: u64) -> String {
+        match self.dm_person(channel) {
+            Some((_, name)) if !name.is_empty() => name,
+            _ => self.store.dms.iter().find(|d| d.id == channel).map(|d| super::words::dm_name(self.lang, &d.name).to_string()).unwrap_or_default(),
+        }
+    }
+
     /// Correspondant d'un MP à deux (identifiant, nom affiché) ; rien pour un groupe.
     pub(super) fn dm_person(&self, channel: u64) -> Option<(u64, String)> {
         let info = self.store.relations.dm_info(channel).filter(|d| !d.group)?;
