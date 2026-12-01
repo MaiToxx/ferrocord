@@ -14,6 +14,38 @@ fn silent_mp3(n: usize) -> Vec<u8> {
     out
 }
 
+/// MP3 à 8 kHz : `n` trames MPEG-2.5 couche III, 8 kbit/s, mono, de 72
+/// octets et 576 échantillons de silence (72 ms) chacune.
+fn silent_mp3_8k(n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut frame = vec![0u8; 72];
+        frame[..4].copy_from_slice(&[0xFF, 0xE3, 0x18, 0xC0]);
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+/// La durée gardée se compte en secondes, quelle que soit la fréquence du
+/// fichier : comptée en trames à 48 kHz, elle laissait passer six fois plus
+/// d'un fichier à 8 kHz, soit une heure, et plus d'un Go réservé.
+#[test]
+fn the_duration_cap_holds_at_any_sample_rate() {
+    // 4 s à 8 kHz, 2 s gardées : dès le décodage, avant le passage à 48 kHz.
+    let d = mp3::decode(silent_mp3_8k(56), 2).unwrap();
+    assert_eq!((d.rate, d.channels), (8_000, 1));
+    assert_eq!(d.samples.len(), 16_000);
+    let pcm = decode_within(silent_mp3_8k(56), 2).unwrap();
+    assert_eq!(pcm.channels, 1);
+    assert!((1_900..=2_000).contains(&pcm.duration_ms()), "{} ms", pcm.duration_ms());
+    // En entier quand la borne le permet (le décodeur peut retenir une trame).
+    let whole = decode(silent_mp3_8k(56)).unwrap().duration_ms();
+    assert!((3_900..=4_040).contains(&whole), "{whole} ms");
+    // À 44,1 kHz aussi.
+    let pcm = decode_within(silent_mp3(120), 2).unwrap();
+    assert!((1_900..=2_000).contains(&pcm.duration_ms()), "{} ms", pcm.duration_ms());
+}
+
 fn sine(n: usize) -> Vec<f32> {
     (0..n).map(|i| 0.5 * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()).collect()
 }

@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Durée décodée au plus (10 min) : au-delà, le reste est ignoré.
-pub const MAX_FRAMES: usize = SAMPLE_RATE as usize * 600;
+pub const MAX_SECONDS: u32 = 600;
+pub const MAX_FRAMES: usize = SAMPLE_RATE as usize * MAX_SECONDS as usize;
 /// Points de l'onde au plus (docs.discord.food, « Voice Messages » : 256).
 pub const WAVEFORM_POINTS: usize = 256;
 /// Un point de l'onde toutes les 100 ms (même page), avant réduction.
@@ -103,7 +104,7 @@ pub(crate) fn to_48k(samples: &[f32], rate: u32, channels: usize) -> Vec<i16> {
 }
 
 /// Ogg/Opus vers PCM : décodeur stéréo de libopus, `pre_skip` retiré.
-fn decode_opus(data: &[u8]) -> Result<Pcm, ClipError> {
+fn decode_opus(data: &[u8], max_frames: usize) -> Result<Pcm, ClipError> {
     let s = ogg::read_opus(data)?;
     let mut dec = crate::audio::engine::VoiceDecoder::new().ok_or(ClipError::Unsupported)?;
     let channels = usize::from(s.channels);
@@ -120,7 +121,7 @@ fn decode_opus(data: &[u8]) -> Result<Pcm, ClipError> {
                 out.push(to_i16(f[1]));
             }
         }
-        if out.len() / channels >= MAX_FRAMES {
+        if out.len() / channels >= max_frames {
             break;
         }
     }
@@ -133,11 +134,18 @@ fn decode_opus(data: &[u8]) -> Result<Pcm, ClipError> {
 /// Décode un son (Ogg/Opus d'après sa signature, sinon MP3). Long : à faire
 /// hors du fil d'interface et des fils audio.
 pub fn decode(data: Vec<u8>) -> Result<Pcm, ClipError> {
+    decode_within(data, MAX_SECONDS)
+}
+
+/// [`decode`], pour `seconds` secondes de son au plus.
+fn decode_within(data: Vec<u8>, seconds: u32) -> Result<Pcm, ClipError> {
+    let max_frames = SAMPLE_RATE as usize * seconds as usize;
     if data.starts_with(b"OggS") {
-        return decode_opus(&data);
+        return decode_opus(&data, max_frames);
     }
-    let d = mp3::decode(data, MAX_FRAMES)?;
-    let data = to_48k(&d.samples, d.rate, d.channels);
+    let d = mp3::decode(data, seconds)?;
+    let mut data = to_48k(&d.samples, d.rate, d.channels);
+    data.truncate(max_frames * d.channels);
     if data.is_empty() {
         return Err(ClipError::Format);
     }

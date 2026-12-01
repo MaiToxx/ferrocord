@@ -367,6 +367,46 @@ fn entrees_invalides_et_codecs_absents() {
     }
 }
 
+/// Une image clé VP8 ou VP9 de dix octets peut annoncer 16 383 × 16 383
+/// (65 536 de côté en VP9 et en AV1) : elle est refusée avant d'atteindre le
+/// décodeur de Windows, qui réserverait des centaines de Mo par image (audit
+/// 0.1.53). Le même décodeur repart ensuite sur une image saine.
+#[test]
+fn an_oversized_key_frame_is_refused_before_the_decoder() {
+    let _alone = alone();
+    // En-têtes d'image clé seuls : VP8 16 383 × 16 383, VP9 65 536 × 65 536.
+    let headers: [(Codec, &[u8]); 2] = [
+        (Codec::Vp8, &[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f, 0x00, 0x00]),
+        (Codec::Vp9, &[0x82, 0x49, 0x83, 0x42, 0x4f, 0xff, 0xff, 0xff, 0xf0, 0x00, 0x00]),
+    ];
+    assert_eq!(vp8::keyframe_size(headers[0].1), Some((16_383, 16_383)));
+    assert_eq!(vp8::vp9_keyframe_size(headers[1].1), Some((65_536, 65_536)));
+    for (codec, data) in headers {
+        let Some(mut dec) = decoder(codec) else {
+            eprintln!("décodeur {codec:?} absent : sauté");
+            continue;
+        };
+        let huge = EncodedFrame { codec, keyframe: true, ts90k: 0, data: data.to_vec() };
+        match dec.decode(&huge) {
+            Err(CodecError::Corrupt(m)) => assert!(m.contains("trop grande"), "{codec:?} : {m}"),
+            other => panic!("{codec:?} : image géante acceptée, ou autre erreur : {other:?}"),
+        }
+    }
+    // VP8 : le décodeur qui a refusé repart sur une vraie image clé.
+    if let (Some(mut enc), Some(mut dec)) = (encoder(Codec::Vp8, 320, 240, 30, 1_000_000), decoder(Codec::Vp8)) {
+        let huge = EncodedFrame { codec: Codec::Vp8, keyframe: true, ts90k: 0, data: headers[0].1.to_vec() };
+        assert!(dec.decode(&huge).is_err());
+        let key = one(enc.as_mut(), &pattern(320, 240, 0), true);
+        let shown = dec.decode(&key).expect("décodage après le refus").expect("image");
+        assert_eq!((shown.width, shown.height), (320, 240));
+    }
+    // Limites : la 4K, un écran ultralarge et la 5K passent ; ni la 8K, ni un côté démesuré.
+    let sizes = [(3840, 2160, true), (2160, 3840, true), (5120, 1440, true), (5120, 2880, true), (7680, 4320, false), (8193, 16, false), (16_383, 16_383, false), (65_536, 65_536, false), (0, 240, false)];
+    for (w, h, ok) in sizes {
+        assert_eq!(check_decoded_size(w, h).is_ok(), ok, "{w} × {h}");
+    }
+}
+
 /// Mesure indicative en 1080p30 (affichée avec `--nocapture`) : temps par
 /// image de chaque encodeur et décodeur, et taille du flux à 4 Mb/s.
 #[test]

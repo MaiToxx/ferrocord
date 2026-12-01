@@ -158,6 +158,9 @@ impl Decoder for H264Decoder {
             return Ok(None);
         };
         let (w, h) = img.dimensions();
+        // Taille du SPS, que seul le décodeur a lue : vérifiée avant la copie.
+        let side = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        super::check_decoded_size(side(w), side(h))?;
         let (sy, su, sv) = img.strides();
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let planes = (pack(img.y(), sy, w, h), pack(img.u(), su, cw, ch), pack(img.v(), sv, cw, ch));

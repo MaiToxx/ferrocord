@@ -242,6 +242,174 @@ fn hostile_files_fail_without_panic() {
     assert!(frames(&comp(json!([shape_layer(json!([deep]))]), json!([])), Fit::Contain(8, 8), 2).is_err());
 }
 
+/// Une courbe fermée de trois points, de taille `m`.
+fn curve(m: f64) -> Value {
+    json!({"ty": "sh", "ks": {"a": 0, "k": {"c": true, "v": [[0, 0], [m, 0], [0, m]], "i": [[m, m], [-m, m], [m, -m]], "o": [[-m, m], [m, m], [m, m]]}}})
+}
+
+/// Un contour rouge d'épaisseur 2, en tirets de `dash` (plein si 0).
+fn line(dash: f64) -> Value {
+    let mut st = json!({"ty": "st", "c": fixed(json!([1, 0, 0, 1])), "o": fixed(json!(100)), "w": fixed(json!(2))});
+    if dash > 0.0 {
+        st["d"] = json!([{"n": "d", "v": fixed(json!(dash))}, {"n": "g", "v": fixed(json!(dash))}]);
+    }
+    st
+}
+
+fn group(items: Vec<Value>) -> Value {
+    let mut it = items;
+    it.push(tr(fixed(json!([0, 0]))));
+    json!({"ty": "gr", "it": it})
+}
+
+/// Cent calques qui renvoient chacun à leur propre précomposition : sans
+/// budget, 100^8 calques par image, et un décodeur d'images occupé sans fin
+/// (audit 0.1.53). Avec, l'animation est refusée dès que le compte est fait.
+#[test]
+fn a_fan_of_precomps_is_refused() {
+    let layer = |ind: usize| json!({"ty": 0, "ind": ind, "refId": "soi", "ks": ks(), "ip": 0, "op": 30, "st": 0});
+    let fan: Vec<Value> = (0..100).map(layer).collect();
+    let bytes = comp(json!([layer(0)]), json!([{"id": "soi", "layers": fan}]));
+    let t = std::time::Instant::now();
+    match frames_within(&bytes, Fit::Contain(100, 100), 4, 2_000_000) {
+        Err(DecodeError::Corrupt(m)) => assert!(m.contains("trop lourde"), "{m}"),
+        Err(e) => panic!("autre erreur : {e}"),
+        Ok(_) => panic!("l'éventail est passé"),
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
+    // La même précomposition, vue une seule fois, se dessine.
+    let once = comp(json!([layer(0)]), json!([{"id": "soi", "layers": [layer(1)]}]));
+    assert!(frames(&once, Fit::Contain(100, 100), 4).is_ok());
+}
+
+/// Ce qu'une seule forme peut demander : des millions de tirets, une courbe
+/// ou une ellipse aux coordonnées géantes (le temps de découpe croît avec la
+/// taille), une trajectoire démesurée. Refusé ou laissé de côté, tout de
+/// suite, avec le vrai budget.
+#[test]
+fn a_single_absurd_shape_costs_nothing() {
+    let shape = |items: Vec<Value>| comp(json!([shape_layer(json!([group(items)]))]), json!([]));
+    let big = 1e30;
+    let t = std::time::Instant::now();
+    // Tirets d'un cent-millième le long d'une courbe de mille : des centaines de millions.
+    match frames(&shape(vec![curve(1e3), line(1e-5)]), Fit::Contain(100, 100), 2) {
+        Err(DecodeError::Corrupt(m)) => assert!(m.contains("trop lourde"), "{m}"),
+        _ => panic!("les tirets sont passés"),
+    }
+    assert!(frames(&shape(vec![curve(1e6), line(1e-300)]), Fit::Contain(100, 100), 2).is_err());
+    // Hors bornes : la forme n'est pas dessinée, le reste si.
+    let disc = group(vec![json!({"ty": "el", "p": fixed(json!([50, 50])), "s": fixed(json!([30, 30]))}), fill(0.0, 0.0, 1.0)]);
+    let trim = json!({"ty": "tm", "s": fixed(json!(10)), "e": fixed(json!(60)), "o": fixed(json!(0)), "m": 1});
+    let moving = json!({"a": 1, "k": [{"t": 0, "s": [0, 0], "to": [1e300, 0], "ti": [0, 1e300], "i": {"x": [1], "y": [1]}, "o": {"x": [0], "y": [0]}}, {"t": 30, "s": [10, 10]}]});
+    let wild: Vec<Vec<Value>> = vec![
+        vec![curve(big), fill(1.0, 0.0, 0.0)],
+        vec![curve(big), line(0.0)],
+        vec![curve(big), trim, line(0.0)],
+        vec![curve(1e300), fill(1.0, 0.0, 0.0)],
+        vec![json!({"ty": "el", "p": fixed(json!([0, 0])), "s": fixed(json!([1e60, 1e60]))}), fill(1.0, 0.0, 0.0)],
+        vec![json!({"ty": "rc", "p": fixed(json!([0, 0])), "s": fixed(json!([1e60, 1e60])), "r": fixed(json!(1e60))}), fill(1.0, 0.0, 0.0)],
+        vec![json!({"ty": "sr", "p": fixed(json!([0, 0])), "pt": fixed(json!(1e9)), "or": fixed(json!(1e300)), "ir": fixed(json!(1e300))}), fill(1.0, 0.0, 0.0)],
+        vec![curve(10.0), json!({"ty": "st", "c": fixed(json!([1, 0, 0, 1])), "o": fixed(json!(100)), "w": fixed(json!(1e300))})],
+    ];
+    for (i, items) in wild.into_iter().enumerate() {
+        let bytes = comp(json!([shape_layer(json!([group(items)])), shape_layer(json!([disc.clone()]))]), json!([]));
+        let img = frames(&bytes, Fit::Contain(100, 100), 2).unwrap_or_else(|e| panic!("cas {i} : {e}")).remove(1).0;
+        assert_eq!(px(&img, 50, 50), Color32::from_rgb(0, 0, 255), "cas {i} : le disque");
+        assert_eq!(px(&img, 5, 5), Color32::TRANSPARENT, "cas {i} : la forme hors bornes");
+    }
+    // Calque à l'échelle démesurée, trajectoire aux tangentes démesurées,
+    // masque géant, précomposition au cadre géant : dessinés sans attendre.
+    let mut scaled = ks();
+    scaled["s"] = fixed(json!([1e300, 1e300]));
+    let mut pushed = ks();
+    pushed["p"] = moving;
+    let mask = json!([{"mode": "a", "inv": true, "pt": {"a": 0, "k": {"c": true, "v": [[0, 0], [big, 0], [0, big]], "i": [[0, 0], [0, 0], [0, 0]], "o": [[0, 0], [0, 0], [0, 0]]}}}]);
+    let layers = json!([
+        {"ty": 1, "ind": 1, "ip": 0, "op": 30, "st": 0, "ks": scaled, "sc": "#ff0000", "sw": 100, "sh": 100},
+        {"ty": 1, "ind": 2, "ip": 0, "op": 30, "st": 0, "ks": ks(), "sc": "#ff0000", "sw": 100, "sh": 100, "masksProperties": mask},
+        {"ty": 0, "ind": 3, "refId": "c", "w": 1e300, "h": 1e300, "ip": 0, "op": 30, "st": 0, "ks": ks()},
+        {"ty": 1, "ind": 4, "ip": 0, "op": 30, "st": 0, "ks": pushed, "sc": "#00ff00", "sw": 20, "sh": 20}
+    ]);
+    let inner = json!([shape_layer(json!([disc]))]);
+    let img = frames(&comp(layers, json!([{"id": "c", "layers": inner}])), Fit::Contain(100, 100), 2).unwrap_or_else(|e| panic!("{e}")).remove(1).0;
+    assert_eq!(px(&img, 50, 50), Color32::from_rgb(0, 0, 255), "la précomposition");
+    assert_eq!(px(&img, 90, 90), Color32::TRANSPARENT, "ni l'aplat démesuré, ni l'aplat au masque géant");
+    assert!(t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
+}
+
+/// Le budget vaut pour l'animation entière, et une animation ordinaire n'en
+/// prend qu'une part infime : le même fichier coûte toujours autant.
+#[test]
+fn ordinary_animations_stay_far_below_the_budget() {
+    let work = |bytes: &[u8], count: usize, budget: u64| frames_within(bytes, Fit::Contain(100, 100), count, budget).ok().map(|(f, w)| (f.len(), w));
+    let disc = moving_disc();
+    let (n, all) = work(&disc, 30, draw::MAX_WORK).expect("le disque");
+    assert_eq!(n, 30);
+    assert!(all < draw::MAX_WORK / 500, "{all} unités pour trente images d'un disque");
+    assert_eq!(work(&disc, 30, draw::MAX_WORK), Some((30, all)), "compte stable");
+    // Trente images coûtent trente fois une : le budget d'une seule ne suffit pas.
+    let (_, one) = work(&disc, 1, draw::MAX_WORK).expect("une image");
+    assert!(all > one * 20 && all < one * 40, "{one} puis {all}");
+    assert!(work(&disc, 30, one * 2).is_none());
+    assert!(work(&disc, 30, all).is_some());
+    // Chaîne de parents : chaque maillon se cherche parmi les calques, et se compte.
+    let chained: Vec<Value> = (0..2_000).map(|i| json!({"ty": 3, "ind": i, "parent": i + 1, "ip": 0, "op": 30, "st": 0, "ks": ks()})).collect();
+    let (_, chain) = work(&comp(Value::Array(chained), json!([])), 1, draw::MAX_WORK).expect("la chaîne");
+    assert!(chain > 2_000 * 30 * 16, "{chain}");
+}
+
+/// Outil de réglage du budget : pour chaque sorte de travail, le temps par
+/// unité comptée (voir `draw::Work`), à lire avec les dépendances
+/// optimisées. Une unité vaut un dixième de microseconde environ ; ce qui
+/// coûte bien plus par unité est sous-compté.
+/// `cargo test --lib lottie_work_units -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn lottie_work_units() {
+    let disc = |x: f64, d: f64| group(vec![json!({"ty": "el", "p": fixed(json!([x, 50])), "s": fixed(json!([d, d]))}), fill(1.0, 0.0, 0.0)]);
+    let grad = json!({"ty": "gf", "t": 1, "o": fixed(json!(100)), "s": fixed(json!([0, 0])), "e": fixed(json!([100, 0])), "g": {"p": 2, "k": fixed(json!([0, 0, 0, 0, 1, 1, 1, 1]))}});
+    let rect = json!({"ty": "rc", "p": fixed(json!([50, 50])), "s": fixed(json!([100, 100])), "r": fixed(json!(0))});
+    let trim = json!({"ty": "tm", "s": fixed(json!(10)), "e": fixed(json!(60)), "o": fixed(json!(0)), "m": 1});
+    let many = |n: usize, v: Value| Value::Array(vec![v; n]);
+    let null = |i: usize, parent: usize| json!({"ty": 3, "ind": i, "parent": parent, "ip": 0, "op": 30, "st": 0, "ks": ks()});
+    let moving = json!({"a": 1, "k": [{"t": 0, "s": [0, 0], "to": [40, 0], "ti": [0, 40], "i": {"x": [1], "y": [1]}, "o": {"x": [0], "y": [0]}}, {"t": 30, "s": [80, 80]}]});
+    let mut pushed = ks();
+    pushed["p"] = moving;
+    let mut faded = ks();
+    faded["o"] = fixed(json!(50));
+    let matte = [
+        json!({"ty": 4, "ind": 1, "td": 1, "ip": 0, "op": 30, "st": 0, "ks": ks(), "shapes": [disc(50.0, 60.0)]}),
+        json!({"ty": 1, "ind": 2, "tt": 1, "ip": 0, "op": 30, "st": 0, "ks": ks(), "sc": "#ff0000", "sw": 100, "sh": 100}),
+    ];
+    let fan: Vec<Value> = (0..40).map(|i| json!({"ty": 0, "ind": i, "refId": "soi", "ks": ks(), "ip": 0, "op": 30, "st": 0})).collect();
+    let cases: Vec<(&str, Value, Value)> = vec![
+        ("calques vides en éventail", json!([{"ty": 0, "ind": 0, "refId": "soi", "ks": ks(), "ip": 0, "op": 30, "st": 0}]), json!([{"id": "soi", "layers": fan}])),
+        ("petits disques", json!([shape_layer(many(2_000, disc(50.0, 10.0)))]), json!([])),
+        ("grands disques", json!([shape_layer(many(2_000, disc(50.0, 90.0)))]), json!([])),
+        ("dégradés pleine image", json!([shape_layer(many(2_000, group(vec![rect.clone(), grad])))]), json!([])),
+        ("aplats pleine image", many(2_000, json!({"ty": 1, "ip": 0, "op": 30, "st": 0, "ks": ks(), "sc": "#ff0000", "sw": 100, "sh": 100})), json!([])),
+        ("aplats translucides", many(2_000, json!({"ty": 1, "ip": 0, "op": 30, "st": 0, "ks": faded, "sc": "#ff0000", "sw": 100, "sh": 100})), json!([])),
+        ("contours", json!([shape_layer(many(2_000, group(vec![curve(80.0), line(0.0)])))]), json!([])),
+        ("tirets", json!([shape_layer(many(50, group(vec![curve(80.0), line(0.5)])))]), json!([])),
+        ("tirets fins", json!([shape_layer(many(5, group(vec![curve(1e3), line(0.05)])))]), json!([])),
+        ("courbes géantes", json!([shape_layer(many(500, group(vec![curve(3e6), fill(1.0, 0.0, 0.0)])))]), json!([])),
+        ("contours géants", json!([shape_layer(many(500, group(vec![curve(3e6), line(0.0)])))]), json!([])),
+        ("rognages", json!([shape_layer(many(2_000, group(vec![curve(80.0), trim.clone(), line(0.0)])))]), json!([])),
+        ("rognages géants", json!([shape_layer(many(500, group(vec![curve(3e6), trim, line(0.0)])))]), json!([])),
+        ("caches", Value::Array(matte.iter().cycle().take(400).cloned().collect()), json!([])),
+        ("trajectoires courbes", many(5_000, json!({"ty": 1, "ip": 0, "op": 30, "st": 0, "ks": pushed, "sc": "#ff0000", "sw": 2, "sh": 2})), json!([])),
+        ("chaînes de parents", Value::Array((0..3_000).map(|i| null(i, i + 1)).collect()), json!([])),
+    ];
+    for (name, layers, assets) in cases {
+        let bytes = comp(layers, assets);
+        let t = std::time::Instant::now();
+        match frames_within(&bytes, Fit::Contain(100, 100), 4, 20_000_000) {
+            Ok((f, w)) => eprintln!("{name:28} : {w:>10} unités en {:>9.1?} pour {} images, {:6.0} ns par unité", t.elapsed(), f.len(), t.elapsed().as_nanos() as f64 / w as f64),
+            Err(e) => eprintln!("{name:28} : refusé en {:>9.1?} ({e}), {:6.0} ns par unité", t.elapsed(), t.elapsed().as_nanos() as f64 / 20e6),
+        }
+    }
+}
+
 /// Outil de mise au point : dessine le fichier `LOTTIE_FILE` en PNG dans le
 /// dossier `LOTTIE_OUT` (images 0, un quart, moitié, trois quarts), et dit
 /// ce que la lecture a ignoré. `cargo test --lib lottie_file_to_png -- --ignored --nocapture`.

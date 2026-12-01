@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
-use super::{CodecError, Decoder, Encoder, av1, h264::check_size, vp8};
+use super::{CodecError, Decoder, Encoder, av1, check_decoded_size, h264::check_size, vp8};
 use crate::video::{Codec, EncodedFrame, Frame, FrameData, convert, us_to_90k};
 
 #[path = "mf_reader.rs"]
@@ -1086,9 +1086,17 @@ impl MfDecoder {
                 Ok(Out::NeedMore) => return Ok(last),
                 Ok(Out::StreamChange) => self.choose_output().map_err(hr)?,
                 Ok(Out::Sample(s)) => {
+                    let shape = self.shape.ok_or_else(|| CodecError::Internal("taille décodée inconnue".into()))?;
+                    // Taille décodée (en H.264, celle du SPS, que seul le
+                    // décodeur a lue) : vérifiée avant de recopier l'image.
+                    let side = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                    if let Err(e) = check_decoded_size(side(shape.width.max(shape.stride)), side(shape.height.max(shape.rows))) {
+                        self.out = None;
+                        self.flush();
+                        return Err(e);
+                    }
                     sample_bytes(&s, &mut self.bytes).map_err(hr)?;
                     self.out = None;
-                    let shape = self.shape.ok_or_else(|| CodecError::Internal("taille décodée inconnue".into()))?;
                     // Deux images sorties d'un coup : seule la dernière est montrée.
                     if let Some(old) = last.take() {
                         self.recycle(old);
@@ -1126,6 +1134,14 @@ impl Decoder for MfDecoder {
             Codec::Av1 => av1::sequence_size(&f.data),
             Codec::H264 => None,
         };
+        // Taille annoncée par l'en-tête : vérifiée avant de régler le décodeur
+        // dessus (voir `check_decoded_size`).
+        if let Some((w, h)) = vp8_key
+            && let Err(e) = check_decoded_size(w, h)
+        {
+            self.need_key = true;
+            return Err(e);
+        }
         if self.need_key {
             let key = match self.codec {
                 Codec::Vp8 | Codec::Vp9 | Codec::Av1 => vp8_key.is_some(),
