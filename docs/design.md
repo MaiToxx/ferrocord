@@ -348,7 +348,8 @@ Choisir une conversation pour y écrire donne le clavier à la saisie, sans
 clic de plus : clic sur la ligne d'un salon ou d'un MP (ou fichier déposé
 dessus), « Message » dans la liste d'amis et dans « Actifs en ce moment »,
 « Envoyer un message » d'une carte, d'un profil ou d'un menu, destination du
-sélecteur rapide. Un MP à créer le prend à son arrivée (5 s au plus). Pas
+sélecteur rapide. Un MP à créer le prend à son arrivée (5 s au plus) ; d'ici
+là, la saisie de la conversation restée à l'écran ne prend rien. Pas
 quand la ligne est activée au clavier ou par un lecteur d'écran (le focus
 reste dans la liste), ni en disposition tactile (le clavier à l'écran
 couvrirait la conversation).

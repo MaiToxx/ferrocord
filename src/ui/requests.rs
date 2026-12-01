@@ -139,7 +139,7 @@ impl App {
                     if row.secondary_clicked()
                         && let Some(u) = user
                     {
-                        super::profile::open_menu(ui.ctx(), u, &dm.name, row.rect);
+                        super::profile::open_menu(ui.ctx(), u, super::profile::Seen::Guild(None), &dm.name, row.rect);
                     }
                 }
             });

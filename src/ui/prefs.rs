@@ -20,6 +20,8 @@ pub(super) struct Prefs {
     disk: Settings,
     /// `settings.toml` est refusé : rien n'y est enregistré.
     pub file_error: Option<String>,
+    /// La liste des comptes est celle du disque : lue, ou écrite d'ici.
+    listed: bool,
     /// La dernière écriture a échoué (rien n'est relu ni confirmé depuis).
     write_failed: bool,
     /// Un enregistrement immédiat est demandé (liste des comptes changée).
@@ -43,6 +45,7 @@ impl Prefs {
             saved: Settings::default(),
             disk: Settings::default(),
             file_error: None,
+            listed: false,
             write_failed: false,
             urgent: false,
             disk_since: None,
@@ -113,6 +116,7 @@ impl Prefs {
                     changed = true;
                 }
                 self.urgent |= changed;
+                self.listed = true;
                 self.file_error = None;
                 self.write_failed = false;
                 self.reloaded = true;
@@ -129,11 +133,25 @@ impl Prefs {
             SettingsUpdate::Saved(s) => {
                 self.disk_since = s.vault_copy_since;
                 self.disk = s;
+                self.listed = true;
                 self.write_failed = false;
                 None
             }
             SettingsUpdate::Imported(_) | SettingsUpdate::Info(_) => None,
         }
+    }
+
+    /// La liste des comptes est-elle celle du disque (fichier lu, ou écrit
+    /// d'ici) ? Sinon elle est vide faute d'avoir pu être lue, pas faute de
+    /// comptes : fichier refusé, ou verrouillé au démarrage.
+    pub fn accounts_listed(&self) -> bool {
+        self.listed
+    }
+
+    /// Le fichier vient d'être lu (tests des autres modules).
+    #[cfg(test)]
+    pub(super) fn read(&mut self, s: Settings) {
+        self.handle(SettingsUpdate::Loaded(s));
     }
 
     /// La prochaine écriture part sans attendre.
@@ -173,6 +191,23 @@ mod tests {
     fn prefs(first: Settings) -> Prefs {
         let link = SettingsLink::open(None, false, WatchConfig::default()).0;
         Prefs::new(link, Some(SettingsUpdate::Loaded(first))).0
+    }
+
+    /// Fichier refusé, ou pas encore lu : la liste des comptes n'est pas
+    /// celle du disque. Lue ou écrite, elle l'est.
+    #[test]
+    fn the_account_list_is_the_disk_one_once_read_or_written() {
+        let open = || SettingsLink::open(None, false, WatchConfig::default()).0;
+        let (mut p, notice) = Prefs::new(open(), Some(SettingsUpdate::FileError("ligne 3".into())));
+        assert!(notice.is_some() && !p.accounts_listed());
+        p.handle(SettingsUpdate::Loaded(Settings::default()));
+        assert!(p.accounts_listed());
+        let mut p = Prefs::new(open(), None).0;
+        assert!(!p.accounts_listed());
+        p.handle(SettingsUpdate::Error("disque plein".into()));
+        assert!(!p.accounts_listed());
+        p.handle(SettingsUpdate::Saved(Settings::default()));
+        assert!(p.accounts_listed());
     }
 
     /// Un compte ajouté ici, pas encore écrit, survit à la relecture d'un

@@ -37,13 +37,15 @@ pub(in crate::ui) struct OfflineUi {
     saved: Option<u64>,
     /// Comptes de la liste, tels que transmis au fil (les autres sont effacés).
     known: Option<Vec<u64>>,
+    /// Les fichiers des autres comptes ont pu être effacés ([`sweep`]).
+    swept: bool,
     /// Option telle que lue dans `local.toml` à la dernière image.
     enabled: Option<bool>,
 }
 
 impl Default for OfflineUi {
     fn default() -> Self {
-        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, enabled: None }
+        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None }
     }
 }
 
@@ -97,12 +99,9 @@ impl App {
             self.offline.enabled = Some(enabled);
         }
         // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus d'historique.
-        let mut known: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
-        known.sort_unstable();
-        known.dedup();
-        if self.offline.known.as_ref() != Some(&known) {
-            self.offline.backend.keep_only(known.clone());
-            self.offline.known = Some(known);
+        let kept = self.kept_users();
+        if let Some(users) = sweep(&mut self.offline.known, &mut self.offline.swept, kept) {
+            self.offline.backend.keep_only(users);
         }
         self.offline_receive();
         let user = self.offline_user();
@@ -214,6 +213,40 @@ impl App {
     }
 }
 
+/// Suit la liste des comptes gardés par un fil de fichiers. `known` : la
+/// liste telle qu'elle sert à charger et à enregistrer ; `swept` : les
+/// fichiers des autres comptes ont pu être effacés. Renvoie la liste à
+/// transmettre au fil pour qu'il efface ceux des autres, s'il y a lieu : elle
+/// a changé, ou effacer vient de devenir possible ([`App::kept_users`]).
+pub(in crate::ui) fn sweep(known: &mut Option<Vec<u64>>, swept: &mut bool, (now, erase): (Vec<u64>, bool)) -> Option<Vec<u64>> {
+    if known.as_ref() == Some(&now) && (*swept || !erase) {
+        return None;
+    }
+    *known = Some(now.clone());
+    if !erase {
+        return None;
+    }
+    *swept = true;
+    Some(now)
+}
+
+impl App {
+    /// Comptes dont les données locales sont gardées (identifiants triés) :
+    /// ceux de la liste, hors ceux qu'on retire. Le booléen dit si les
+    /// fichiers des autres comptes peuvent être effacés : pas tant que la
+    /// liste n'est pas celle du disque. `settings.toml` refusé, ou verrouillé
+    /// au démarrage, elle est vide sans que cela veuille dire « aucun
+    /// compte » ; tout effacer, c'était perdre historique, brouillons,
+    /// journal, index et messages programmés pour une faute de frappe dans un
+    /// fichier (audit 0.1.53).
+    pub(super) fn kept_users(&self) -> (Vec<u64>, bool) {
+        let mut users: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
+        users.sort_unstable();
+        users.dedup();
+        (users, self.prefs.accounts_listed())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,17 +351,27 @@ mod tests {
         Snapshot::capture(&s).unwrap()
     }
 
+    /// Réglages d'un compte enregistré, le dernier ouvert.
+    fn settings() -> Settings {
+        let key = AccountKey::of_user(ME);
+        Settings { last_account: Some(key.clone()), accounts: vec![Account { user_id: Some(ME), name: Some("Moi".into()), ..Account::new(key) }], ..Settings::default() }
+    }
+
     /// Application dont le compte enregistré s'ouvre au démarrage (coffre en mémoire).
     fn app(net: Net, disk: Disk) -> App {
+        app_with(net, disk, Some(SettingsUpdate::Loaded(settings())))
+    }
+
+    /// `first` : ce que la première lecture de `settings.toml` a donné.
+    fn app_with(net: Net, disk: Disk, first: Option<SettingsUpdate>) -> App {
         let ctx = egui::Context::default();
         let key = AccountKey::of_user(ME);
-        let settings = Settings { last_account: Some(key.clone()), accounts: vec![Account { user_id: Some(ME), name: Some("Moi".into()), ..Account::new(key.clone()) }], ..Settings::default() };
         let (link, _) = SettingsLink::open(None, false, crate::theme::WatchConfig::default());
         let boot = crate::ui::Boot {
             backend: Box::new(net),
             store: Store::new(),
             theme: crate::theme::ThemeLink::open(None, false, crate::theme::WatchConfig::default()),
-            settings: (link, Some(SettingsUpdate::Loaded(settings))),
+            settings: (link, first),
             accounts: crate::account::AccountLink::start(Arc::new(MemoryVault::with([(key, Token::from("faux.jeton.historique"))]))),
             env_token: None,
             legacy: None,
@@ -437,6 +480,48 @@ mod tests {
         // « Effacer maintenant » : tout est effacé.
         crate::ui::tests::click(&mut app, label);
         assert_eq!(disk.0.lock().unwrap().purged_all, 2);
+    }
+
+    /// `settings.toml` refusé, ou pas encore lu : la liste des comptes est
+    /// vide sans que cela veuille dire « aucun compte ». Rien n'est effacé
+    /// (audit 0.1.53 : tout l'historique partait au premier lancement avec un
+    /// fichier abîmé). La liste lue, le tri reprend.
+    #[test]
+    fn nothing_is_erased_before_the_account_list_is_read() {
+        for first in [Some(SettingsUpdate::FileError("ligne 3 : valeur attendue".into())), None] {
+            let (net, disk) = (Net::default(), Disk::default());
+            let mut app = app_with(net, disk.clone(), first);
+            for _ in 0..5 {
+                app.logic_pass();
+            }
+            assert_eq!(app.kept_users(), (Vec::new(), false));
+            assert!(disk.0.lock().unwrap().kept.is_empty(), "liste inconnue : rien à effacer");
+            // Un compte ouvert pendant cette session sert, sans rien effacer.
+            app.prefs.now.accounts.push(Account { user_id: Some(7), ..Account::new(AccountKey::of_user(7)) });
+            app.logic_pass();
+            assert_eq!(app.offline.known, Some(vec![7]));
+            assert!(disk.0.lock().unwrap().kept.is_empty());
+            // Le fichier est enfin lu : seuls ses comptes, et celui qu'on vient
+            // d'ajouter, gardent leur historique.
+            app.prefs.read(settings());
+            app.logic_pass();
+            assert_eq!(disk.0.lock().unwrap().kept.last(), Some(&vec![7, ME]));
+            assert_eq!(disk.0.lock().unwrap().kept.len(), 1, "une seule fois");
+        }
+    }
+
+    /// La liste part au fil quand elle change, et une fois quand effacer
+    /// devient possible sans qu'elle ait changé.
+    #[test]
+    fn the_sweep_waits_for_the_right_to_erase() {
+        let (mut known, mut swept) = (None, false);
+        assert_eq!(sweep(&mut known, &mut swept, (vec![1], false)), None);
+        assert_eq!((known.clone(), swept), (Some(vec![1]), false));
+        assert_eq!(sweep(&mut known, &mut swept, (vec![1], true)), Some(vec![1]), "même liste, enfin lue");
+        assert_eq!(sweep(&mut known, &mut swept, (vec![1], true)), None);
+        assert_eq!(sweep(&mut known, &mut swept, (Vec::new(), true)), Some(Vec::new()), "compte retiré");
+        known = None;
+        assert_eq!(sweep(&mut known, &mut swept, (Vec::new(), true)), Some(Vec::new()), "option rallumée");
     }
 
     #[test]

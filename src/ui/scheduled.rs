@@ -52,6 +52,8 @@ pub(in crate::ui) struct ScheduledUi {
     asked: Option<u64>,
     loaded: Option<u64>,
     known: Option<Vec<u64>>,
+    /// Les fichiers des autres comptes ont pu être effacés (`offline::sweep`).
+    swept: bool,
     data: Scheduled,
     /// Échéances déjà annoncées par une notification.
     alerted: HashSet<u64>,
@@ -76,7 +78,7 @@ fn local_ms(when: NaiveDateTime) -> Option<i64> {
 }
 
 fn fields_of(ms: i64) -> (String, String) {
-    let d = Local.timestamp_millis_opt(ms).earliest().map(|d| d.naive_local()).unwrap_or_default();
+    let d = crate::i18n::time::at(&Local, ms).map(|d| d.naive_local()).unwrap_or_default();
     (d.format("%Y-%m-%d").to_string(), d.format("%H:%M").to_string())
 }
 
@@ -239,17 +241,14 @@ impl App {
         let me = self.store.me.as_ref().map(|u| u.id);
         if me != self.scheduled.user {
             self.scheduled_save();
-            self.scheduled = ScheduledUi { on: true, user: me, known: self.scheduled.known.take(), ..Default::default() };
+            self.scheduled = ScheduledUi { on: true, user: me, known: self.scheduled.known.take(), swept: self.scheduled.swept, ..Default::default() };
         }
         if self.journal.vault.attached() {
-            let mut known: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
-            known.sort_unstable();
-            known.dedup();
-            if self.scheduled.known.as_ref() != Some(&known) {
-                if let Some(files) = self.journal.vault.files() {
-                    files.keep_only(Kind::Scheduled, known.clone());
-                }
-                self.scheduled.known = Some(known);
+            let kept = self.kept_users();
+            if let Some(users) = super::offline::sweep(&mut self.scheduled.known, &mut self.scheduled.swept, kept)
+                && let Some(files) = self.journal.vault.files()
+            {
+                files.keep_only(Kind::Scheduled, users);
             }
             if let Some(u) = me
                 && self.scheduled.asked != Some(u)

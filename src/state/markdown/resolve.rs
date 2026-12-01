@@ -60,7 +60,7 @@ pub fn parse_message(store: &Store, message: &Message, lang: Lang, h24: bool) ->
 }
 
 /// `text` tel quel, une ligne par paragraphe, sans aucune mise en forme.
-fn plain_doc(text: &str) -> Doc {
+pub(crate) fn plain_doc(text: &str) -> Doc {
     let block = |line: &str| super::Block { kind: super::BlockKind::Paragraph, quote: false, spans: vec![super::Span { text: line.to_string(), style: super::Style::default(), kind: super::SpanKind::Text }] };
     Doc { blocks: text.lines().map(block).collect(), ..Doc::default() }
 }

@@ -67,7 +67,7 @@ impl App {
     pub(super) fn send_from_card(&mut self, user_id: u64, text: String) {
         let known = self.dm_known(user_id);
         self.store.message_user(user_id);
-        self.type_here();
+        self.type_to(user_id);
         match known {
             Some(c) => {
                 self.store.send_message(c, text);

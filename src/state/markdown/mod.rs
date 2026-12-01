@@ -17,6 +17,7 @@ pub mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use resolve::plain_doc;
 pub use resolve::{parse_message, MessageContext};
 pub use syntax::Class;
 

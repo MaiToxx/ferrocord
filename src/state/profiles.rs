@@ -569,9 +569,14 @@ impl Resolve for BioContext<'_> {
     }
 }
 
-/// Bio mise en forme (à faire une fois, puis garder le résultat).
+/// Bio mise en forme (à faire une fois, puis garder le résultat). Sert aussi
+/// aux sujets de salon et aux descriptions d'événements.
+///
+/// Une panique de l'analyse est contenue, comme pour un message : le texte
+/// s'affiche brut. Ces textes sont écrits par d'autres, et une panique
+/// fermait l'application à chaque affichage du profil (audit 0.1.53).
 pub fn parse_bio(store: &Store, guild_id: Option<u64>, bio: &str, lang: Lang, h24: bool) -> Doc {
-    markdown::parse(bio, &BioContext { store, guild_id, lang, h24 })
+    crate::panics::contain(|| markdown::parse(bio, &BioContext { store, guild_id, lang, h24 })).unwrap_or_else(|| markdown::plain_doc(bio))
 }
 
 impl Store {
@@ -620,6 +625,19 @@ mod tests {
 
     fn conn(kind: &str, id: &str, name: &str) -> Connection {
         Connection { kind: kind.into(), id: id.into(), name: name.into(), verified: true }
+    }
+
+    /// Horodatage à la limite de ce que chrono représente : à l'est de
+    /// Greenwich, le calcul de sa date locale paniquait et fermait
+    /// l'application dès l'affichage du profil (audit 0.1.53). Il reste du texte.
+    #[test]
+    fn an_extreme_timestamp_in_a_bio_is_left_as_text() {
+        let s = Store::new();
+        for bio in ["<t:8210266876799>", "<t:8210266876799:F>", "<t:-8334601228800:D>", "<t:9223372036854775807>"] {
+            assert_eq!(parse_bio(&s, None, bio, Lang::Fr, true).plain(), bio);
+        }
+        let dated = parse_bio(&s, None, "<t:1618935630:D>", Lang::Fr, true).plain();
+        assert!(dated.contains("avril 2021"), "{dated}");
     }
 
     #[test]

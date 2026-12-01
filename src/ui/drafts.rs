@@ -40,6 +40,8 @@ pub(in crate::ui) struct DraftsUi {
     loaded: Option<u64>,
     /// Comptes de la liste, tels que transmis au fil.
     known: Option<Vec<u64>>,
+    /// Les fichiers des autres comptes ont pu être effacés (`offline::sweep`).
+    swept: bool,
     /// Ce qui est sur le disque (dates de chaque brouillon).
     saved: SavedDrafts,
     /// Réponse en préparation de chaque salon (la saisie n'en garde qu'une).
@@ -211,17 +213,14 @@ impl App {
         // Autre compte : ce qui restait à écrire l'a été à la fermeture de la session.
         let me = self.store.me.as_ref().map(|u| u.id);
         if me != self.drafts.user {
-            self.drafts = DraftsUi { on: true, user: me, known: self.drafts.known.take(), writes: self.drafts.writes, rev_seen: self.input.rev(), ..Default::default() };
+            self.drafts = DraftsUi { on: true, user: me, known: self.drafts.known.take(), swept: self.drafts.swept, writes: self.drafts.writes, rev_seen: self.input.rev(), ..Default::default() };
         }
         if self.journal.vault.attached() {
-            let mut known: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
-            known.sort_unstable();
-            known.dedup();
-            if self.drafts.known.as_ref() != Some(&known) {
-                if let Some(files) = self.journal.vault.files() {
-                    files.keep_only(Kind::Drafts, known.clone());
-                }
-                self.drafts.known = Some(known);
+            let kept = self.kept_users();
+            if let Some(users) = super::offline::sweep(&mut self.drafts.known, &mut self.drafts.swept, kept)
+                && let Some(files) = self.journal.vault.files()
+            {
+                files.keep_only(Kind::Drafts, users);
             }
             if let Some(u) = me
                 && self.drafts.asked != Some(u)

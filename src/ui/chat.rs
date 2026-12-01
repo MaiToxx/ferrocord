@@ -22,7 +22,7 @@ use crate::state::relations::{RelKind, RelationsCmd};
 use crate::state::store::{ChanState, Rev};
 use crate::state::{Problem, Status, UnsentState};
 use crate::theme::{icons, icons::Icon, Clock, Tokens};
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, Id, RichText};
 use std::{
     collections::HashMap,
@@ -1055,7 +1055,7 @@ impl App {
                 StartAct::Cancel | StartAct::Unblock => self.store.relations_write(RelationsCmd::Remove { user_id }),
                 StartAct::Remove => super::profile_full::ask_relation(ui.ctx(), user_id, &start.name, false),
                 StartAct::Block => super::profile_full::ask_relation(ui.ctx(), user_id, &start.name, true),
-                StartAct::Profile(at) => super::profile::open_here(ui.ctx(), user_id, &start.name, at),
+                StartAct::Profile(at) => super::profile::open_seen(ui.ctx(), user_id, super::profile::Seen::Guild(None), &start.name, at),
             }
         }
         if older && self.store.load_older(cid)
@@ -1497,7 +1497,7 @@ fn fingerprint(m: &Message) -> u64 {
 
 /// Jour local (numéro depuis l'an 1) d'un instant en ms Unix.
 fn local_day(ms: i64) -> i32 {
-    Local.timestamp_millis_opt(ms).single().map_or(0, |d| d.date_naive().num_days_from_ce())
+    crate::i18n::time::at(&Local, ms).map_or(0, |d| d.date_naive().num_days_from_ce())
 }
 
 /// « Aujourd'hui », « Hier », ou « jeudi 12 novembre 2026 ».

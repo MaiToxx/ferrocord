@@ -28,6 +28,17 @@ const TYPING_EVERY: Duration = Duration::from_secs(8);
 /// ce délai, la demande est oubliée : le clavier ne bouge plus tout seul.
 const TYPE_SOON: Duration = Duration::from_secs(5);
 
+/// Conversation qui doit prendre le clavier ([`App::type_here`]).
+#[derive(Clone, Copy)]
+struct TypeSoon {
+    /// Au plus tard à cet instant ; après, la demande est oubliée.
+    until: Instant,
+    /// MP attendu, par son correspondant. Il n'existe peut-être pas encore :
+    /// tant qu'il n'est pas affiché, la saisie visible est celle d'une autre
+    /// conversation et ne doit rien prendre. `None` : la conversation affichée.
+    dm_with: Option<u64>,
+}
+
 /// Propositions calculées pour un mot : refaites seulement quand il change.
 struct Cached {
     channel: u64,
@@ -56,9 +67,9 @@ pub(super) struct Composer {
     /// Avance à chaque changement du texte ou du salon : les brouillons
     /// persistants (lot E3) savent ainsi qu'il y a quelque chose à écrire.
     rev: u64,
-    /// Une conversation vient d'être choisie pour y écrire : le champ prend
-    /// le clavier dès qu'il est affiché, jusqu'à cet instant au plus tard.
-    type_soon: Option<Instant>,
+    /// Une conversation vient d'être choisie pour y écrire : son champ prend
+    /// le clavier dès qu'il est affiché.
+    type_soon: Option<TypeSoon>,
 }
 
 impl Composer {
@@ -229,16 +240,29 @@ impl App {
         self.ctx.memory_mut(|m| m.request_focus(composer_id()));
     }
 
-    /// L'utilisateur vient de choisir une conversation pour y écrire (clic
-    /// sur sa ligne, « Envoyer un message », sélecteur rapide) : sa saisie
-    /// prend le clavier dès qu'elle est affichée, sans clic de plus. Rien en
+    /// L'utilisateur vient de choisir la conversation affichée pour y écrire
+    /// (clic sur sa ligne, salon du sélecteur rapide) : sa saisie prend le
+    /// clavier dès qu'elle est affichée, sans clic de plus. Rien en
     /// disposition tactile, où le clavier à l'écran couvrirait la
     /// conversation qu'on vient d'ouvrir.
     pub(super) fn type_here(&mut self) {
+        self.type_soon(None);
+    }
+
+    /// Comme [`App::type_here`], pour le MP avec `user_id` (« Envoyer un
+    /// message », « Message » d'un ami). Ce MP est peut-être encore à créer,
+    /// et n'arrive alors qu'après une requête : en attendant, la saisie de la
+    /// conversation restée à l'écran ne prend pas le clavier à sa place
+    /// (audit 0.1.53 : on se retrouvait à écrire dans le salon d'avant).
+    pub(super) fn type_to(&mut self, user_id: u64) {
+        self.type_soon(Some(user_id));
+    }
+
+    fn type_soon(&mut self, dm_with: Option<u64>) {
         if super::mobile::is_active(&self.ctx) {
             return;
         }
-        self.input.type_soon = Some(Instant::now() + TYPE_SOON);
+        self.input.type_soon = Some(TypeSoon { until: Instant::now() + TYPE_SOON, dm_with });
         self.ctx.request_repaint();
     }
 
@@ -248,13 +272,19 @@ impl App {
         self.input.type_soon.is_some()
     }
 
-    /// Donne le clavier au champ si une conversation vient d'être choisie
-    /// ([`App::type_here`]). Jamais à l'image d'un clic : egui retire le
-    /// focus à un champ qui n'est pas sous le pointeur quand un clic se
-    /// termine, et la ligne cliquée est ailleurs. On attend l'image suivante.
-    fn take_keyboard(&mut self, ui: &egui::Ui, id: Id) {
-        let Some(until) = self.input.type_soon else { return };
+    /// Donne le clavier au champ de la conversation `cid` si elle vient
+    /// d'être choisie ([`App::type_here`], [`App::type_to`]). `open` : le
+    /// champ est là (sans lui, il n'y a rien à prendre). Jamais à l'image
+    /// d'un clic : egui retire le focus à un champ qui n'est pas sous le
+    /// pointeur quand un clic se termine, et la ligne cliquée est ailleurs.
+    /// On attend l'image suivante.
+    fn take_keyboard(&mut self, ui: &egui::Ui, id: Id, cid: u64, open: bool) {
+        let Some(TypeSoon { until, dm_with }) = self.input.type_soon else { return };
         if Instant::now() >= until {
+            self.input.type_soon = None;
+        } else if dm_with.is_some_and(|u| !self.store.is_dm_with(cid, u)) {
+            // Le MP demandé n'est pas encore là : cette saisie n'est pas la sienne.
+        } else if !open {
             self.input.type_soon = None;
         } else if ui.input(|i| i.pointer.any_click() || i.pointer.any_down()) {
             ui.ctx().request_repaint();
@@ -307,12 +337,8 @@ impl App {
         self.input.sync(self.store.me.as_ref().map(|u| u.id), cid);
         // Envoi refusé de façon certaine : saisie fermée, la raison à la place de l'invite.
         let block = self.store.send_block(cid);
-        // Conversation choisie pour y écrire : le champ prend le clavier
-        // (sans champ, il n'y a rien à prendre).
-        match block {
-            None => self.take_keyboard(ui, id),
-            Some(_) => self.input.type_soon = None,
-        }
+        // Conversation choisie pour y écrire : le champ prend le clavier.
+        self.take_keyboard(ui, id, cid, block.is_none());
         // Flèche haut dans une saisie vide : modifier son dernier message (lot T6).
         self.composer_keys(ui, cid, id);
         let focused = ui.memory(|m| m.has_focus(id));
@@ -1122,7 +1148,69 @@ mod tests {
         assert!(!focused(&app) && !app.keyboard_awaited());
     }
 
-    /// Conversation pas encore affichée (MP à créer) : la demande attend que
+    /// MP à créer, demandé depuis un salon : la saisie du salon resté à
+    /// l'écran ne prend pas le clavier (on y écrivait par erreur, audit
+    /// 0.1.53) ; celle du MP le prend à son arrivée.
+    #[test]
+    fn a_dm_still_to_create_leaves_the_shown_channel_alone() {
+        use crate::state::{DmKnown, Event};
+        use crate::ui::tests::frame;
+        let mut app = crate::ui::keys::tests::app();
+        frame(&mut app, Vec::new());
+        // « Envoyer un message » à quelqu'un sans MP, depuis le salon 10 : la
+        // création part, le salon reste à l'écran en attendant.
+        app.store.message_user(7);
+        app.type_to(7);
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        assert_eq!(app.store.channel, Some(10));
+        assert!(!focused(&app), "la saisie du salon n'est pas celle qu'on a demandée");
+        assert!(app.keyboard_awaited());
+        // Un autre MP affiché entre-temps ne la prend pas non plus.
+        app.open_channel(50);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(!focused(&app) && app.keyboard_awaited(), "autre correspondant");
+
+        // Le MP arrive : il s'affiche, et sa saisie a le clavier.
+        app.store.people.lock().note_dm(7, 51);
+        app.store.apply(Event::DmUpsert { dm: crate::state::model::Dm::new(51, "Bob".into(), 51), known: DmKnown::ALL });
+        app.store.apply(Event::DmOpened { channel_id: 51 });
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert_eq!(app.store.channel, Some(51));
+        assert!(focused(&app) && !app.keyboard_awaited());
+
+        // MP déjà connu : ouvert tout de suite, le clavier suit.
+        app.open(Some(9), 10);
+        app.ctx.memory_mut(|m| m.surrender_focus(composer_id()));
+        frame(&mut app, Vec::new());
+        assert!(!focused(&app));
+        app.store.message_user(7);
+        app.type_to(7);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert_eq!(app.store.channel, Some(51));
+        assert!(focused(&app) && !app.keyboard_awaited());
+    }
+
+    /// Trois façons de connaître le correspondant d'un MP, selon le chemin
+    /// par lequel il est arrivé : chacune suffit.
+    #[test]
+    fn a_dm_is_known_by_its_peer() {
+        use crate::state::model::Dm;
+        let mut app = crate::ui::keys::tests::app();
+        assert!(!app.store.is_dm_with(50, 7));
+        app.store.people.lock().note_dm(7, 50);
+        assert!(app.store.is_dm_with(50, 7) && !app.store.is_dm_with(50, 8) && !app.store.is_dm_with(10, 7));
+        app.store.dms.push(Dm { recipients: vec![(8, "Bob".into())], ..Dm::new(52, "Bob".into(), 52) });
+        assert!(app.store.is_dm_with(52, 8) && !app.store.is_dm_with(52, 7));
+        app.store.dms.push(Dm { recipients: vec![(8, "Bob".into()), (7, "Zoé".into())], ..Dm::new(53, "groupe".into(), 53) });
+        assert!(!app.store.is_dm_with(53, 8), "un groupe n'est le MP de personne");
+    }
+
+    /// Conversation pas encore affichée (page Amis) : la demande attend que
     /// sa saisie apparaisse, puis s'efface. Trop tard, elle est oubliée.
     #[test]
     fn the_keyboard_waits_for_the_conversation_to_show() {
@@ -1141,7 +1229,7 @@ mod tests {
 
         // Délai passé : la saisie ne prend plus le clavier toute seule.
         app.ctx.memory_mut(|m| m.surrender_focus(composer_id()));
-        app.input.type_soon = Some(Instant::now());
+        app.input.type_soon = Some(TypeSoon { until: Instant::now(), dm_with: None });
         frame(&mut app, Vec::new());
         frame(&mut app, Vec::new());
         assert!(!focused(&app) && !app.keyboard_awaited());

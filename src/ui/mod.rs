@@ -1193,6 +1193,7 @@ impl App {
         self.scheduled_tick();
         self.translate_tick();
         self.voice_link_tick();
+        self.video_call_tick();
         self.relations_tick();
         self.local_tick();
         self.look_tick();

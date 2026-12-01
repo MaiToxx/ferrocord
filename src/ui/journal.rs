@@ -53,6 +53,8 @@ pub(in crate::ui) struct JournalUi {
     last_save: Option<Instant>,
     /// Comptes de la liste, tels que transmis au fil (les autres sont effacés).
     known: Option<Vec<u64>>,
+    /// Les fichiers des autres comptes ont pu être effacés (`offline::sweep`).
+    swept: bool,
     /// Messages dont j'ai demandé la suppression : pas au journal.
     mine: VecDeque<u64>,
     /// Aperçu hors ligne : exemple à poser dès que le salon ouvert est chargé.
@@ -305,14 +307,11 @@ impl App {
         }
         if self.journal.vault.attached() {
             // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus de journal.
-            let mut known: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
-            known.sort_unstable();
-            known.dedup();
-            if self.journal.known.as_ref() != Some(&known) {
-                if let Some(files) = self.journal.vault.files() {
-                    files.keep_only(Kind::Journal, known.clone());
-                }
-                self.journal.known = Some(known);
+            let kept = self.kept_users();
+            if let Some(users) = super::offline::sweep(&mut self.journal.known, &mut self.journal.swept, kept)
+                && let Some(files) = self.journal.vault.files()
+            {
+                files.keep_only(Kind::Journal, users);
             }
             if let Some(u) = me
                 && self.journal.asked != Some(u)

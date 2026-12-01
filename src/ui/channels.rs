@@ -551,7 +551,7 @@ impl App {
                             admin_pick = own.or(self.channel_admin_menu(ui, g, c, cat)).or(admin_pick);
                         }
                         match person {
-                            Some((user, name)) => self.user_menu_items(ui, user, &name),
+                            Some((user, name)) => self.user_menu_items(ui, user, super::profile::Seen::Guild(None), &name),
                             None => self.notif_menu(ui, target),
                         }
                     });

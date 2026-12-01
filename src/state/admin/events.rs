@@ -131,7 +131,7 @@ impl Repeat {
     /// Règle pour un premier événement commençant à `start_ms` (heure locale).
     pub fn rule(self, start_ms: i64) -> Option<Recurrence> {
         use chrono::Datelike;
-        let d = Local.timestamp_millis_opt(start_ms).single()?.date_naive();
+        let d = crate::i18n::time::at(&Local, start_ms)?.date_naive();
         let wd = d.weekday().num_days_from_monday() as u8;
         let base = |frequency| Recurrence { frequency, interval: 1, by_weekday: Vec::new(), by_n_weekday: None, by_month_day: None };
         Some(match self {
@@ -396,7 +396,7 @@ pub fn local_ms(date: &str, time: &str) -> Option<i64> {
 
 /// Date et heure locales d'un instant, dans le format de [`local_ms`].
 pub fn local_fields(ms: i64) -> (String, String) {
-    match Local.timestamp_millis_opt(ms).single() {
+    match crate::i18n::time::at(&Local, ms) {
         Some(dt) => (dt.format("%Y-%m-%d").to_string(), dt.format("%H:%M").to_string()),
         None => (String::new(), String::new()),
     }

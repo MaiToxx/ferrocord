@@ -41,14 +41,43 @@ pub(super) fn hub(ctx: &egui::Context) -> Option<PeopleHub> {
     ctx.data(|d| d.get_temp::<PeopleHub>(hub_id()))
 }
 
+/// Où une personne a été vue. Son menu et sa carte agissent là : rôles,
+/// pseudo et modération visent ce serveur-là, pas celui qui est affiché. Un
+/// message de la boîte de réception ou d'un second volet vient souvent
+/// d'ailleurs, et « Bannir » visait alors le serveur affiché (audit 0.1.53).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// Dans le serveur affiché (liste des membres).
+    Here,
+    /// Dans ce serveur ; `None` : hors de tout serveur (amis, MP).
+    Guild(Option<u64>),
+    /// Sur un message de ce salon ; son serveur, si le message le donne
+    /// (ceux de l'historique ne le donnent pas).
+    Message { channel: u64, guild: Option<u64> },
+}
+
+impl App {
+    /// Serveur où `seen` place la personne, s'il y en a un et que j'en suis.
+    /// Un message sans serveur est rattaché par son salon ; à défaut, s'il
+    /// est dans le salon affiché, au serveur affiché.
+    pub(super) fn seen_guild(&self, seen: Seen) -> Option<u64> {
+        let guild = match seen {
+            Seen::Here => self.store.guild,
+            Seen::Guild(g) => g,
+            Seen::Message { channel, guild } => guild.or_else(|| self.store.guild_of(channel)).or_else(|| self.store.guild.filter(|_| self.store.channel == Some(channel))),
+        };
+        guild.filter(|g| self.store.guilds.iter().any(|x| x.id == *g))
+    }
+}
+
 /// Carte demandée ou ouverte.
 #[derive(Clone)]
 pub(super) struct Card {
     pub(super) user_id: u64,
     pub(super) guild_id: Option<u64>,
-    /// Ouverte depuis un endroit qui ne connaît pas le serveur (mention,
-    /// menu) : celui affiché, résolu à la première image.
-    here: bool,
+    /// Ouverte depuis un endroit qui ne donne pas le serveur lui-même
+    /// (mention, menu) : résolu à la première image ([`App::seen_guild`]).
+    seen: Option<Seen>,
     /// Zone cliquée : la carte s'ouvre à côté.
     anchor: egui::Rect,
     /// Nom et avatar vus là où l'on a cliqué : affichés si l'utilisateur
@@ -62,22 +91,24 @@ pub(super) struct Card {
 
 /// Ouvre la carte de profil de `user_id` (sur un serveur : avec son membre).
 pub(super) fn open(ctx: &egui::Context, user_id: u64, guild_id: Option<u64>, anchor: egui::Rect, name: &str, avatar: Avatar) {
-    let card = Card { user_id, guild_id, here: false, anchor, name: name.to_string(), avatar, fresh: true };
+    let card = Card { user_id, guild_id, seen: None, anchor, name: name.to_string(), avatar, fresh: true };
     ctx.data_mut(|d| d.insert_temp(card_id(), card));
 }
 
-/// Ouvre la carte de `user_id` sur le serveur affiché (mention d'un message,
-/// menu d'un utilisateur) ; nom et avatar viennent des tables s'ils y sont.
-pub(super) fn open_here(ctx: &egui::Context, user_id: u64, name: &str, anchor: egui::Rect) {
-    let card = Card { user_id, guild_id: None, here: true, anchor, name: name.to_string(), avatar: Avatar::default_for(user_id), fresh: true };
+/// Ouvre la carte de `user_id` là où la personne a été vue (mention d'un
+/// message, menu d'un utilisateur) ; nom et avatar viennent des tables s'ils
+/// y sont.
+pub(super) fn open_seen(ctx: &egui::Context, user_id: u64, seen: Seen, name: &str, anchor: egui::Rect) {
+    let card = Card { user_id, guild_id: None, seen: Some(seen), anchor, name: name.to_string(), avatar: Avatar::default_for(user_id), fresh: true };
     ctx.data_mut(|d| d.insert_temp(card_id(), card));
 }
 
-/// Zone cliquable qui ouvre la carte (avatar ou nom d'un auteur, ami) ; clic
-/// droit : menu de l'utilisateur. À appeler après la zone du message
-/// entier, pour recevoir le clic avant elle.
+/// Zone cliquable qui ouvre la carte de l'auteur d'un message (avatar ou
+/// nom) ; clic droit : menu de l'utilisateur, pour le serveur de ce message.
+/// À appeler après la zone du message entier, pour recevoir le clic avant
+/// elle.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn hotspot(ui: &egui::Ui, lang: Lang, rect: egui::Rect, salt: impl Hash + std::fmt::Debug, user_id: u64, guild_id: Option<u64>, name: &str, avatar: Avatar) {
+pub(super) fn hotspot(ui: &egui::Ui, lang: Lang, rect: egui::Rect, salt: impl Hash + std::fmt::Debug, user_id: u64, channel_id: u64, guild_id: Option<u64>, name: &str, avatar: Avatar) {
     let r = ui.interact(rect, Id::unique(("ferrocord.profils.zone", salt)), Sense::click());
     // Pas d'infobulle, comme dans le client : elle apparaissait par-dessus les messages
     // (« Voir le profil » en fondu, pris pour un bouton fantôme).
@@ -88,14 +119,15 @@ pub(super) fn hotspot(ui: &egui::Ui, lang: Lang, rect: egui::Rect, salt: impl Ha
         open(ui.ctx(), user_id, guild_id, rect, name, avatar);
     }
     if r.secondary_clicked() {
-        open_menu(ui.ctx(), user_id, name, rect);
+        open_menu(ui.ctx(), user_id, Seen::Message { channel: channel_id, guild: guild_id }, name, rect);
     }
 }
 
-/// Ouvre le menu de l'utilisateur (clic droit) à côté de `rect`.
-pub(super) fn open_menu(ctx: &egui::Context, user_id: u64, name: &str, rect: egui::Rect) {
+/// Ouvre le menu de l'utilisateur (clic droit) à côté de `rect` ; `seen` :
+/// où la personne a été vue.
+pub(super) fn open_menu(ctx: &egui::Context, user_id: u64, seen: Seen, name: &str, rect: egui::Rect) {
     let at = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
-    super::profile_full::open_menu(ctx, user_id, name, at);
+    super::profile_full::open_menu(ctx, user_id, seen, name, at);
 }
 
 /// Pastille de statut dessinée sur l'avatar `avatar` (rien si le statut est
@@ -298,9 +330,8 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return close(&ctx);
         }
-        if card.here {
-            card.here = false;
-            card.guild_id = self.store.guild;
+        if let Some(seen) = card.seen.take() {
+            card.guild_id = self.seen_guild(seen);
             if let Some(u) = self.store.people.lock().user(card.user_id) {
                 card.avatar = u.avatar;
             }
@@ -342,7 +373,7 @@ impl App {
         match action {
             Some(Action::Message) => {
                 self.store.message_user(card.user_id);
-                self.type_here();
+                self.type_to(card.user_id);
                 return close(&ctx);
             }
             Some(Action::Send(text)) => {
@@ -371,7 +402,7 @@ impl App {
                 self.open_member_dialog(guild_id, card.user_id);
                 return close(&ctx);
             }
-            Some(Action::Head(p)) => self.head_pick(&ctx, card.user_id, &display_name(&card, &shown), p),
+            Some(Action::Head(p)) => self.head_pick(&ctx, card.user_id, Seen::Guild(card.guild_id), &display_name(&card, &shown), p),
             None => {}
         }
         let outside = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
@@ -728,7 +759,8 @@ impl App {
         };
         let mut zones = super::markdown::Zones::new();
         super::markdown::doc_ui(ui, t, self.lang, user_id, &doc, &[], false, &mut zones);
-        super::markdown::zones_ui(ui, t, user_id, zones);
+        // Mention dans une bio : sa carte et son menu valent pour le serveur de ce profil.
+        super::markdown::zones_ui(ui, t, user_id, Seen::Guild(guild_id), zones);
     }
 
     /// Bio d'une carte, repliée à quelques lignes comme dans le client ;
@@ -1537,12 +1569,76 @@ mod tests {
         assert!(app.store.take_commands().iter().all(|c| !matches!(c, Cmd::Moderation(_))), "rien d'envoyé avant de confirmer");
     }
 
+    /// Clic droit sur une personne : rôles et modération visent l'endroit où
+    /// elle a été vue, pas le serveur affiché. Depuis un message d'un MP ou
+    /// d'un autre serveur (boîte de réception, second volet), « Bannir »
+    /// visait le serveur affiché (audit 0.1.53).
+    #[test]
+    fn the_user_menu_acts_where_the_person_was_seen() {
+        let mut app = app();
+        app.store.people.lock().upsert_user(alice());
+        // Je possède le serveur affiché, où le salon 42 est ouvert.
+        if let Some(g) = app.store.guilds.iter_mut().find(|g| g.id == GUILD) {
+            g.owner_id = Some(ME);
+        }
+        app.store.select_guild(GUILD);
+        app.store.channel = Some(42);
+        let menu = |app: &mut App, seen: Seen| {
+            super::super::profile_full::open_menu(&app.ctx, ALICE, seen, "Ali", egui::pos2(100.0, 100.0));
+            frame(app, Vec::new());
+            frame(app, Vec::new())
+        };
+        let offered = |text: &str| text.contains("Bannir") && text.contains("Expulser");
+
+        assert_eq!(app.seen_guild(Seen::Here), Some(GUILD));
+        let text = menu(&mut app, Seen::Here);
+        assert!(offered(&text), "liste des membres :\n{text}");
+        // Message du salon affiché, chargé par l'historique (sans serveur).
+        let shown = Seen::Message { channel: 42, guild: None };
+        assert_eq!(app.seen_guild(shown), Some(GUILD));
+        assert!(offered(&menu(&mut app, shown)));
+
+        // Message d'un MP, vu dans la boîte de réception ou un second volet.
+        let dm = Seen::Message { channel: 50, guild: None };
+        assert_eq!(app.seen_guild(dm), None);
+        let text = menu(&mut app, dm);
+        assert!(!text.contains("Bannir") && !text.contains("Expulser") && !text.contains("Rôles"), "message d'un MP :\n{text}");
+        assert!(text.contains("Bloquer"), "le reste du menu est là :\n{text}");
+        // Message d'un serveur dont je ne suis pas : rien non plus.
+        let elsewhere = Seen::Message { channel: 70, guild: Some(7) };
+        assert_eq!(app.seen_guild(elsewhere), None);
+        assert!(!offered(&menu(&mut app, elsewhere)));
+        // Amis, MP : hors de tout serveur.
+        assert_eq!(app.seen_guild(Seen::Guild(None)), None);
+        assert!(!offered(&menu(&mut app, Seen::Guild(None))));
+
+        // À l'inverse : un message de mon serveur vu depuis les messages
+        // privés garde sa modération, et la fenêtre vise ce serveur.
+        app.store.select_dms();
+        assert_eq!(app.seen_guild(Seen::Here), None);
+        let mine = Seen::Message { channel: 60, guild: Some(GUILD) };
+        let text = menu(&mut app, mine);
+        assert!(offered(&text), "message de mon serveur :\n{text}");
+        let at = find(&mut app, "Bannir").unwrap_or_else(|| panic!("Bannir"));
+        click(&mut app, at);
+        assert_eq!(app.moderation.dialog_guild(), Some(GUILD));
+
+        // « Profil » du menu : la carte du membre de ce serveur-là.
+        super::super::profile_full::open_menu(&app.ctx, ALICE, mine, "Ali", egui::pos2(100.0, 100.0));
+        frame(&mut app, Vec::new());
+        let at = find(&mut app, "Profil").unwrap_or_else(|| panic!("Profil"));
+        app.store.take_commands();
+        click(&mut app, at);
+        frame(&mut app, Vec::new());
+        assert!(app.store.take_commands().contains(&fetch(Some(GUILD))), "profil demandé pour le serveur du message");
+    }
+
     /// Clic droit : menu ; « Bloquer » demande « Oui » avant d'écrire.
     #[test]
     fn user_menu_blocks_after_confirmation() {
         let mut app = app();
         app.store.people.lock().upsert_user(alice());
-        super::super::profile_full::open_menu(&app.ctx, ALICE, "Ali", egui::pos2(100.0, 100.0));
+        super::super::profile_full::open_menu(&app.ctx, ALICE, Seen::Here, "Ali", egui::pos2(100.0, 100.0));
         frame(&mut app, Vec::new());
         let text = frame(&mut app, Vec::new());
         assert!(!text.contains("Copier l'identifiant"), "sans le mode développeur :
@@ -1562,7 +1658,7 @@ mod tests {
         click(&mut app, at);
         assert_eq!(app.store.take_commands(), vec![Cmd::Relations(crate::state::relations::RelationsCmd::Block { user_id: ALICE })]);
         // « Profil » ouvre la carte.
-        super::super::profile_full::open_menu(&app.ctx, ALICE, "Ali", egui::pos2(100.0, 100.0));
+        super::super::profile_full::open_menu(&app.ctx, ALICE, Seen::Here, "Ali", egui::pos2(100.0, 100.0));
         frame(&mut app, Vec::new());
         let at = find(&mut app, "Profil").unwrap_or_else(|| panic!("Profil"));
         click(&mut app, at);

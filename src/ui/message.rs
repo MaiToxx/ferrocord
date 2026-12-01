@@ -257,12 +257,12 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
     }
     // Les liens et spoilers viennent après le message : ce sont eux qui reçoivent le clic.
     // (Le menu contextuel, avec « Copier le texte » et « Copier l'identifiant », est dans `msg_actions::after`.)
-    markdown::zones_ui(ui, t, m.id, links);
+    markdown::zones_ui(ui, t, m.id, super::profile::Seen::Message { channel: m.channel_id, guild: m.guild_id }, links);
     hot.interact(ui, t, m.id);
     for (i, rect) in [avatar_at.get(), name_at.get()].into_iter().enumerate() {
         // Message reconstitué sans auteur connu (boîte de réception) : pas de carte de profil.
         if let Some(rect) = rect.filter(|_| m.author_id != 0) {
-            super::profile::hotspot(ui, lang, rect, (m.id, i), m.author_id, m.guild_id, &m.author, m.author_avatar);
+            super::profile::hotspot(ui, lang, rect, (m.id, i), m.author_id, m.channel_id, m.guild_id, &m.author, m.author_avatar);
         }
     }
 }

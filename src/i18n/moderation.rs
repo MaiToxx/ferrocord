@@ -220,6 +220,7 @@ pub mod f {
         ban_title(name) = "Bannir {name}", "Ban {name}";
         timeout_title(name) = "Exclure temporairement {name}", "Timeout {name}";
         untimeout_title(name) = "Retirer l'exclusion de {name}", "Remove timeout for {name}";
+        on_server(server) = "Serveur\u{a0}: {server}", "Server: {server}";
         timed_out_until(until) = "Exclu {until}", "Timed out {until}";
         previous(span) = "Des dernières {span}", "Previous {span}";
         failed(action, reason) = "{action} impossible\u{a0}: {reason}", "{action} failed: {reason}";

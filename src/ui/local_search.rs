@@ -37,6 +37,8 @@ pub(in crate::ui) struct LocalSearchUi {
     user: Option<u64>,
     asked: Option<u64>,
     known: Option<Vec<u64>>,
+    /// Les fichiers des autres comptes ont pu être effacés (`offline::sweep`).
+    swept: bool,
     last_save: Option<Instant>,
 }
 
@@ -285,14 +287,11 @@ impl App {
         }
         if self.local_search.disk {
             // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus d'index.
-            let mut known: Vec<u64> = self.prefs.now.accounts.iter().filter(|a| !self.forgetting.contains(&a.key)).filter_map(|a| a.user_id).collect();
-            known.sort_unstable();
-            known.dedup();
-            if self.local_search.known.as_ref() != Some(&known) {
-                if let Some(files) = self.journal.vault.files() {
-                    files.keep_only(Kind::Index, known.clone());
-                }
-                self.local_search.known = Some(known);
+            let kept = self.kept_users();
+            if let Some(users) = super::offline::sweep(&mut self.local_search.known, &mut self.local_search.swept, kept)
+                && let Some(files) = self.journal.vault.files()
+            {
+                files.keep_only(Kind::Index, users);
             }
             if let Some(u) = me
                 && self.local_search.asked != Some(u)

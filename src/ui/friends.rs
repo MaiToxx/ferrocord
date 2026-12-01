@@ -1193,7 +1193,7 @@ impl App {
             }
         }
         if menu || row.secondary_clicked() {
-            super::profile::open_menu(ui.ctx(), id, name, row.rect);
+            super::profile::open_menu(ui.ctx(), id, super::profile::Seen::Guild(None), name, row.rect);
         }
         action
     }
@@ -1204,7 +1204,7 @@ impl App {
                 if self.store.open_dm_with(id) {
                     self.scroll_to_bottom = true;
                 }
-                self.type_here();
+                self.type_to(id);
             }
             RowAction::Write(cmd) => self.store.relations_write(cmd),
             RowAction::Toggle(id) => {
