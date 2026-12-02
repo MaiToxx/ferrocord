@@ -110,6 +110,7 @@ mod util;
 mod viewer;
 mod vlist;
 mod words;
+mod zones;
 // Événements programmés, accueil des nouveaux membres (lot A7).
 mod events;
 mod welcome;
@@ -1219,9 +1220,36 @@ impl App {
         self.mica_tick();
     }
 
+    /// Une page plein écran (Paramètres, Paramètres du serveur, « Modifier le
+    /// salon ») couvre l'interface.
+    fn covered(&self) -> bool {
+        self.params.open || self.guild_settings.win.is_some() || self.chan_ui.edit.is_some()
+    }
+
+    /// Zone de l'interface : tout sauf la barre de titre et les fenêtres. Sous
+    /// une page plein écran, elle reste dessinée (elle se voit pendant que la
+    /// page s'ouvre) mais ne prend plus le clavier, et les lecteurs d'écran ne
+    /// la lisent plus : Tab partait dans ce qui est caché, et tout y était lu.
+    /// L'identifiant est fixe : l'état des panneaux ne dépend pas de ce qui
+    /// est dessiné avant eux.
+    fn under_ui(&self, ui: &mut egui::Ui) -> egui::Ui {
+        let covered = self.covered();
+        let mut builder = egui::UiBuilder::new().scope_id(Id::unique("interface")).max_rect(ui.available_rect_before_wrap());
+        if covered {
+            builder = builder.disabled();
+        }
+        let mut under = ui.new_child(builder);
+        if covered {
+            // Désactivée, pas grisée.
+            under.set_opacity(1.0);
+            ui.ctx().accesskit_node_builder(under.unique_id(), |n| n.set_hidden());
+        }
+        under
+    }
+
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
         // Quand jouer les animations, d'après les réglages (lot A6).
-        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(self.local.motion_level()));
+        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(self.local.motion_level()).in_window(self.any_window_focused()));
         motion::set_typists(ui.ctx(), self.store.channel.unwrap_or(0), self.store.typing.all(self.store.now()));
         // Ce que les messages montrent, d'après « Texte et images » (lot restes).
         attachments::set_shown(ui.ctx(), attachments::Shown::from_settings(&self.store.account));
@@ -1245,17 +1273,19 @@ impl App {
             self.sync_theme();
             return;
         }
+        // Tout ce qu'une page plein écran couvre se dessine dans sa propre zone.
+        let under = &mut self.under_ui(ui);
         // Rapport d'un plantage précédent (lot E5) : bandeau du haut.
-        self.crash_banner(ui);
+        self.crash_banner(under);
         // Notes de la version tout juste installée.
-        self.news_banner(ui);
+        self.news_banner(under);
         // Tant que READY n'est pas arrivé, l'écran de connexion dit où on en est.
         if self.backend.is_connected() && self.store.me.is_some() && self.mobile_active() {
-            self.mobile_ui(ui);
+            self.mobile_ui(under);
         } else if self.backend.is_connected() && self.store.me.is_some() {
-            self.main_ui(ui);
+            self.main_ui(under);
         } else {
-            self.login_ui(ui);
+            self.login_ui(under);
         }
 
         // Les réglages du panneau s'appliquent dès cette image (langue comprise).
@@ -1298,7 +1328,7 @@ impl App {
 
 impl eframe::App for App {
     /// Disposition mobile hors Android : la souris touche comme un doigt (phase 7).
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Toutes les fenêtres partagent l'atlas des glyphes : même borne partout (lot « ram »).
         fonts::limit_atlas(raw);
         // Fenêtre secondaire (incrustation « qui parle », lot E4) : ni doigt
@@ -1308,6 +1338,8 @@ impl eframe::App for App {
         }
         self.mobile_input(raw);
         titlebar::reserve(&self.theme, raw);
+        // Touche Menu, Maj+F10 : le menu de l'élément qui a le clavier.
+        zones::menu_key(ctx, raw);
     }
 
     /// La fenêtre principale peint tout son fond ; l'incrustation « qui
@@ -1372,6 +1404,7 @@ impl App {
             .frame(rail_frame)
             .show(ui, |ui| {
                 look::backdrop(ui, look::Zone::Side);
+                zones::mark(ui, zones::Zone::Guilds, self.lang);
                 self.guild_rail(ui)
             })
             .response
@@ -1403,6 +1436,7 @@ impl App {
         let channels_rect = panel
             .show(ui, |ui| {
                 look::backdrop(ui, look::Zone::Side);
+                zones::mark(ui, zones::Zone::Channels, self.lang);
                 self.channel_list(ui)
             })
             .response
@@ -1422,6 +1456,7 @@ impl App {
         let home = self.store.guild.is_none() && self.store.channel.is_none();
         let chat = egui::CentralPanel::default().frame(chat_frame).show(ui, |ui| {
             look::backdrop(ui, look::Zone::Chat);
+            zones::mark(ui, zones::Zone::Chat, self.lang);
             // Barre d'onglets (lot E2) : rien avec un seul onglet ou le plugin coupé.
             self.tabs_bar(ui);
             if home && self.quests_shown() { self.quests_page(ui) } else if home && self.requests_shown() { self.requests_page(ui) } else if home { self.friends_page(ui) } else { self.chat_area(ui) }
@@ -1886,10 +1921,26 @@ mod tests {
     /// Une image complète (logique et interface) avec ces événements, sur
     /// un écran de 1100 × 720 points, arbre d'accessibilité compris.
     pub(super) fn frame(app: &mut super::App, events: Vec<egui::Event>) -> egui::FullOutput {
+        frame_in(app, events, true)
+    }
+
+    /// Comme [`frame`], fenêtre au premier plan (`focused`) ou non.
+    pub(super) fn frame_in(app: &mut super::App, events: Vec<egui::Event>, focused: bool) -> egui::FullOutput {
+        frame_with(app, |raw| {
+            raw.events = events;
+            raw.focused = focused;
+        })
+    }
+
+    /// Comme [`frame`], avec une entrée que `prepare` complète (autres fenêtres, premier plan).
+    pub(super) fn frame_with(app: &mut super::App, prepare: impl FnOnce(&mut egui::RawInput)) -> egui::FullOutput {
         let ctx = app.ctx.clone();
         ctx.enable_accesskit();
         app.logic_pass();
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 720.0))), events, ..Default::default() };
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 720.0))), ..Default::default() };
+        prepare(&mut raw);
+        // Comme `raw_input_hook` (sans la barre de titre, qui décalerait tout l'écran des essais).
+        super::zones::menu_key(&ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
         out.textures_delta.clear();
         out

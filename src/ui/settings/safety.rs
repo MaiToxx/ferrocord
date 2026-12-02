@@ -26,7 +26,7 @@ impl App {
         ui.horizontal(|ui| {
             load = ui.add_enabled(!busy, egui::Button::new(nt::SAFETY_CHECK.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         let mut open = None;

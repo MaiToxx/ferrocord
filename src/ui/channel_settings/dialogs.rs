@@ -160,7 +160,7 @@ impl App {
             create = ui.add_enabled_ui(ok, |ui| crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Primary, tx::CREATE.get(lang))).inner.clicked();
             close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         create |= enter;
@@ -198,7 +198,7 @@ impl App {
             go = ui.add_enabled_ui(ok, |ui| crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Primary, tx::CLONE.get(lang))).inner.clicked();
             close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();
             if busy || waiting {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if go {
@@ -235,7 +235,7 @@ impl App {
             go = ui.add_enabled_ui(ok, |ui| crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Danger, tx::DELETE.get(lang))).inner.clicked();
             close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if go {

@@ -214,6 +214,23 @@ pub(super) fn interact(lang: Lang, m: &Message, acts: &mut Acts, r: egui::Respon
     let poll = m.meta.extra.as_ref().and_then(|e| e.poll.as_ref());
     let busy = acts.store.polls.voting(m.id);
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // Zones dessinées à part : chacune dit ce qu'elle fait (une réponse : son texte, et si j'ai voté pour elle).
+    match &hit {
+        ExtraHit::Answer(id) => {
+            let answer = poll.and_then(|p| p.answers.iter().find(|a| a.id == *id));
+            let name = answer.map(|a| match &a.emoji {
+                Some(e) if a.text.is_empty() => e.display(),
+                Some(e) => format!("{} {}", e.display(), a.text),
+                None => a.text.clone(),
+            });
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, answer.is_some_and(|a| a.me), name.as_deref().unwrap_or_default()));
+        }
+        ExtraHit::Submit => super::a11y::button(&r, tx::VOTE.get(lang)),
+        ExtraHit::Remove => super::a11y::button(&r, tx::REMOVE_VOTE.get(lang)),
+        ExtraHit::End => super::a11y::button(&r, tx::END_POLL.get(lang)),
+        ExtraHit::Target(_) => super::a11y::button(&r, crate::i18n::table::lotv::t::ALERT_JUMP.get(lang)),
+        ExtraHit::Join(_) => super::a11y::button(&r, tx::JOIN.get(lang)),
+    }
     let action = match hit {
         ExtraHit::Answer(id) => {
             let Some(poll) = poll else { return };
@@ -413,7 +430,7 @@ impl App {
                 ui.label(RichText::new(f::voters_of(lang, &title)).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong));
                 match self.store.polls.voters(mid, answer) {
                     None | Some(Voters::Loading) => {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                     Some(Voters::Failed(p)) => {
                         ui.label(RichText::new(super::words::problem(lang, p, self.theme.layout.clock == crate::theme::Clock::H24)).color(t.colors.danger));

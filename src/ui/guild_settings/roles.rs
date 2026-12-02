@@ -281,7 +281,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) {
             let busy = app.store.roles_admin.pending(RoleAction::Create, guild_id);
             create = ui.add_enabled(!busy, crate::ui::form::primary(t, rt::CREATE_ROLE.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         }
         crate::ui::form::field(ui, t, &mut app.roles_admin.search, rt::SEARCH_ROLES.get(lang), 0);
@@ -459,7 +459,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
                 reset = ui.add(crate::ui::form::btn(t, rt::RESET.get(lang))).clicked();
                 save = ui.add_enabled(!busy, crate::ui::form::primary(t, rt::SAVE.get(lang))).clicked();
                 if busy {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             });
         });
@@ -657,7 +657,7 @@ fn members_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role
             ui.add(egui::TextEdit::singleline(&mut app.roles_admin.add_query).hint_text(rt::SEARCH_MEMBERS.get(lang)).desired_width(w));
             search = ui.add_enabled(!q.is_empty() && !loading, crate::ui::form::btn(t, rt::SEARCH_SERVER.get(lang))).clicked();
             if loading {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if !q.is_empty() && without.is_empty() {
@@ -692,7 +692,7 @@ fn members_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role
                         remove = Some(*u);
                     }
                     if pending {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                 });
             }

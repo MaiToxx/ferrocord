@@ -76,7 +76,7 @@ impl App {
                         retry = crate::ui::widgets::compact(ui, tx::RETRY.get(lang)).clicked();
                     }
                     if list.loading {
-                        ui.vertical_centered(|ui| ui.spinner());
+                        ui.vertical_centered(crate::ui::spinner::spinner);
                     } else if list.more && list.error.is_none() {
                         more = crate::ui::widgets::compact(ui, tx::LOAD_MORE.get(lang)).clicked();
                     }

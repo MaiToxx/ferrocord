@@ -126,7 +126,7 @@ impl App {
                 };
                 match &v.gate {
                     Remote::Idle | Remote::Loading => {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                     Remote::Failed(p) => note(ui, &super::words::problem(lang, p, h24), c.danger),
                     Remote::Ready(Gate { form: None, .. }) => note(ui, nt::VERIFY_NONE.get(lang), c.muted),
@@ -165,7 +165,7 @@ impl App {
                     match &v.requests {
                         Remote::Idle => {}
                         Remote::Loading => {
-                            ui.spinner();
+                            crate::ui::spinner::spinner(ui);
                         }
                         Remote::Failed(p) => note(ui, &super::words::problem(lang, p, h24), c.danger),
                         Remote::Ready(list) if list.is_empty() => note(ui, nt::JOIN_REQUESTS_EMPTY.get(lang), c.muted),
@@ -186,7 +186,7 @@ impl App {
                 }
                 close = ui.add(crate::ui::form::link(&t, crate::i18n::table::guilds::t::CLOSE.get(lang))).clicked();
                 if v.sending {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             },
         );
@@ -252,7 +252,7 @@ fn request_ui(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, r: &JoinRe
                     reason.clear();
                 }
                 if deciding == Some(r.id) {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             });
         }

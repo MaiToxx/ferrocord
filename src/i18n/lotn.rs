@@ -24,7 +24,8 @@ pub mod t {
         FIX_BOLD = "Gras sur le texte sélectionné", "Bold the selected text";
         FIX_ITALIC = "Italique sur le texte sélectionné", "Italicize the selected text";
         FIX_UNDERLINE = "Souligner le texte sélectionné", "Underline the selected text";
-        FIX_ZONES = "Passer d'une zone de la fenêtre à la suivante", "Move to the next area of the window";
+        FIX_ZONES = "Passer d'une zone de la fenêtre à la suivante (Maj\u{a0}: précédente)", "Move to the next area of the window (Shift: previous)";
+        FIX_MENU = "Ouvrir le menu de l'élément qui a le clavier, comme un clic droit (ou Maj+F10)", "Open the menu of the focused element, like a right click (or Shift+F10)";
         FIX_FOCUS = "Passer à l'élément suivant (Maj\u{a0}: précédent)", "Move to the next element (Shift: previous)";
 
         ACTION_THREAD_NOTIFY = "Réglage des notifications du fil", "Changing the thread's notifications";

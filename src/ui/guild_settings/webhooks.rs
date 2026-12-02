@@ -180,7 +180,7 @@ impl App {
         ui.horizontal(|ui| {
             create = ui.add_enabled(ok && !busy, crate::ui::form::primary(t, tx::NEW_WEBHOOK.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if create && let Some(c) = h.new_channel {
@@ -235,7 +235,7 @@ impl App {
                 edit = ui.add_enabled(!busy && h.kind != HookKind::Application, crate::ui::form::btn(t, tx::EDIT.get(lang))).clicked();
                 ask_delete = ui.add_enabled(!busy, crate::ui::form::danger(t, tx::DELETE_WEBHOOK.get(lang))).clicked();
                 if busy {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             });
             self.webhook_editor(ui, t, guild, h, allowed);

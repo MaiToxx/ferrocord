@@ -248,7 +248,7 @@ impl App {
                     ui.label(RichText::new(p::members(lang, u64::from(th.member_count))).color(t.colors.muted));
                 }
                 Some(None) => {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
                 Some(Some(members)) => {
                     ui.label(RichText::new(p::members(lang, u64::from(th.member_count).max(members.len() as u64))).small().color(t.colors.muted));
@@ -367,7 +367,7 @@ impl App {
                 }
                 _ if loading => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                         ui.label(RichText::new(tx::LOADING_THREADS.get(lang)).small().color(t.colors.muted));
                     });
                 }

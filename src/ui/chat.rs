@@ -1464,6 +1464,7 @@ fn jump_button(ui: &mut egui::Ui, t: &Tokens, area: egui::Rect, label: &str) -> 
     icons::paint(Icon::ArrowDown, p, icon_rect, t.colors.on_accent);
     let (alpha, tf) = super::motion::slide_in(ui.ctx(), arriving);
     span.end(ui, alpha, tf);
+    super::a11y::button(&resp, label);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 

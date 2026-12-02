@@ -406,7 +406,9 @@ pub(super) fn after(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts
     // Sélection pour la suppression en masse (lot A4) : un clic ajoute ou retire.
     if acts.store.moderation.selecting(m.channel_id) {
         let r = ui.interact(resp.rect, Id::unique(("selection", m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if acts.store.moderation.is_selected(m.channel_id, m.id) {
+        let picked = acts.store.moderation.is_selected(m.channel_id, m.id);
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, picked, crate::i18n::table::a11y::t::SELECT_MESSAGE.get(lang)));
+        if picked {
             // Dessiné après le message : un cadre seul, pour ne pas le couvrir.
             ui.painter().rect_stroke(resp.rect, t.r_row(), egui::Stroke::new(t.border().width * 2.0, t.colors.danger), egui::StrokeKind::Inside);
         }
@@ -421,12 +423,14 @@ pub(super) fn after(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts
         match hit {
             // Message cité hors de la mémoire : chargé autour de lui (lot T12).
             Hit::Reply(Some(target)) => {
+                super::a11y::button(&r, crate::i18n::table::a11y::t::QUOTED_GO.get(lang));
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     acts.st.push(Action::Jump(target));
                 }
             }
-            Hit::Reply(_) => {}
+            Hit::Reply(_) => super::a11y::button(&r, crate::i18n::table::a11y::t::QUOTED.get(lang)),
             Hit::Thread(id) => {
+                super::a11y::button(&r, crate::i18n::table::threads::t::OPEN_THREAD.get(lang));
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::table::threads::t::OPEN_THREAD.get(lang)).clicked() {
                     acts.st.push(Action::OpenThread(id));
                 }
@@ -434,6 +438,7 @@ pub(super) fn after(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts
             Hit::Extra(hit) => super::polls::interact(lang, m, acts, r, hit),
             Hit::Pill { emoji, burst } => reactions::pill_interact(ui, t, lang, m, acts, r, emoji, burst),
             Hit::AddReaction => {
+                super::a11y::button(&r, tx::ADD_REACTION.get(lang));
                 let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tx::ADD_REACTION.get(lang));
                 if r.clicked() {
                     acts.st.push(Action::Picker(m.id, r.rect.left_bottom()));

@@ -361,7 +361,7 @@ impl App {
             apply = ui.add_enabled(d.encoding.is_none(), crate::ui::form::btn(t, tx::USE_CROP.get(lang))).clicked();
             cancel = ui.add(crate::ui::form::btn(t, tx::CANCEL.get(lang))).clicked();
             if d.encoding.is_some() {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if cancel {

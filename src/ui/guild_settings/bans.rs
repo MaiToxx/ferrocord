@@ -56,7 +56,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     crate::ui::widgets::field_row(ui, &t, |ui| {
         refresh = ui.add_enabled(!loading, crate::ui::form::btn(&t, tx::REFRESH.get(lang))).clicked();
         if loading {
-            ui.spinner();
+            crate::ui::spinner::spinner(ui);
         }
         crate::ui::form::field(ui, &t, &mut st.search, tx::SEARCH_BANS.get(lang), 0);
     });

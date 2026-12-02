@@ -394,7 +394,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
             save = ui.add_enabled(check.is_ok() && !busy, primary_button(&t, tx::SAVE.get(lang))).clicked();
             cancel = ui.add(crate::ui::form::btn(&t, tx::CANCEL.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
     });

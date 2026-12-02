@@ -131,7 +131,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
         let find = |ui: &mut egui::Ui, page: &mut MembersPage, search: &mut bool| {
             *search = ui.add_enabled(!page.query.trim().is_empty() && !loading, crate::ui::form::btn(t, rt::SEARCH_SERVER.get(lang))).clicked();
             if loading {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         };
         if mobile {

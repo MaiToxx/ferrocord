@@ -102,7 +102,7 @@ impl App {
                 }
                 ask = ui.add_enabled(!removing, crate::ui::form::danger(t, tx::REMOVE.get(lang))).clicked();
                 if removing {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             });
             self.remove_confirm(ui, t, guild, i);

@@ -137,6 +137,9 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
 pub(super) fn pill_interact(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut Acts, r: egui::Response, emoji: Emoji, burst: bool) {
     // Une super-réaction ne s'ajoute pas ici (réservée à l'app officielle).
     let clickable = !burst && acts.rights.react_existing && !acts.store.reaction_pending(m.id, &emoji);
+    let (total, mine) = m.meta.reactions.iter().find(|x| x.emoji.same(&emoji)).map_or((0, false), |x| if burst { (x.burst, x.me_burst) } else { (x.normal, x.me) });
+    // Dessinée à part : la zone du clic dit l'emoji, le compte, et si ma réaction y est.
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, clickable, mine, crate::i18n::table::a11y::f::reaction_pill(lang, emoji.display(), crate::i18n::number(lang, u64::from(total)))));
     if clickable && r.hovered() {
         ui.painter().rect_filled(r.rect, t.r_row(), t.colors.hover);
     }
@@ -144,7 +147,6 @@ pub(super) fn pill_interact(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Messa
     if r.clicked() && clickable {
         acts.st.push(Action::React(m.id, emoji.clone()));
     }
-    let total = m.meta.reactions.iter().find(|x| x.emoji.same(&emoji)).map_or(0, |x| if burst { x.burst } else { x.normal });
     r.context_menu(|ui| reactors_list(ui, t, lang, m, acts, &emoji, burst, total));
     r.on_hover_ui(|ui| reactors_list(ui, t, lang, m, acts, &emoji, burst, total));
 }

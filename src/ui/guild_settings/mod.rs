@@ -271,7 +271,7 @@ pub(super) fn loading_or_failed<T>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, h2
         }
         _ => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
                 ui.label(RichText::new(tx::LOADING.get(lang)).color(t.colors.muted));
             });
             true

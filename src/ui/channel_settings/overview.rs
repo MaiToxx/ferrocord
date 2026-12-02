@@ -140,7 +140,7 @@ impl App {
         let Some(details) = self.store.chan_admin.details_of(channel).cloned() else {
             if loading {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                     ui.label(tx::LOADING.get(lang));
                 });
             } else if ui.button(tx::RETRY.get(lang)).clicked() {

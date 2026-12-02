@@ -91,6 +91,7 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let height = row_height(t).max(text.size().y + hint_h + 2.0 * t.spacing.item_y).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), l.text));
+    super::zones::enter_menu(ui, &resp);
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -244,6 +245,8 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
         Some(on) => egui::WidgetInfo::selected(role, ui.is_enabled(), on, text),
         None => egui::WidgetInfo::labeled(role, ui.is_enabled(), text),
     });
+    // Menu ouvert au clavier (touche Menu) : sa première ligne prend le clavier.
+    super::zones::enter_menu(ui, &resp);
     if !ui.is_rect_visible(rect) {
         return resp;
     }

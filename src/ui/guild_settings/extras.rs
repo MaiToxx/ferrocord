@@ -181,7 +181,7 @@ impl App {
             sync = ui.add_enabled(tpl.dirty && !busy, form::primary(t, tx::TEMPLATE_SYNC.get(lang))).clicked();
             ask = ui.add_enabled(!busy, form::danger(t, tx::TEMPLATE_DELETE.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if sync {
@@ -240,7 +240,7 @@ impl App {
                 x.confirm_prune = true;
             }
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if x.confirm_prune {

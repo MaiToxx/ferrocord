@@ -207,7 +207,7 @@ impl App {
                                         if d.sent.contains(id) {
                                             ui.label(RichText::new(ft::INVITE_SENT.get(lang)).color(t.colors.muted));
                                         } else if d.waiting.as_ref().is_some_and(|w| w.0 == *id) {
-                                            ui.spinner();
+                                            crate::ui::spinner::spinner(ui);
                                         } else if ui.add_enabled_ui(!sending && !busy && d.waiting.is_none(), |ui| super::widgets::compact(ui, ft::INVITE_ONE.get(lang))).inner.clicked() {
                                             invite = Some((*id, name.clone()));
                                         }
@@ -226,7 +226,7 @@ impl App {
             generate = ui.add_enabled(!busy && !channels.is_empty(), crate::ui::form::primary(&t, tx::GENERATE.get(lang))).clicked();
             close = ui.add(crate::ui::form::link(&t, tx::CLOSE.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if let Some(url) = copy {
@@ -290,7 +290,7 @@ impl App {
                 match &list {
                     InviteList::Loading => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            crate::ui::spinner::spinner(ui);
                             ui.label(tx::LOADING.get(lang));
                         });
                     }

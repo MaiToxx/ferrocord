@@ -210,7 +210,7 @@ impl App {
         match &self.qr.step {
             Step::Preparing => {
                 ui.add_space(t.spacing.login_button_gap);
-                ui.add(egui::Spinner::new().color(t.colors.accent));
+                crate::ui::spinner::tinted(ui, t.colors.accent);
                 ui.label(RichText::new(qt::PREPARING.get(lang)).color(t.colors.text));
             }
             Step::Shown { fingerprint, expires } => {

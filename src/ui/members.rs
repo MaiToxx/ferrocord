@@ -168,6 +168,7 @@ impl App {
         let handle = ui.scope_id().with("members").with("__resize");
         let shown = panel.show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Side);
+            super::zones::mark(ui, super::zones::Zone::Members, *lang);
             let t = &*theme;
             // Pas de 44 : la ligne de 42 et 2 d'écart.
             let heights = (t.spacing.member_row + ROW_GAP, t.spacing.member_header);

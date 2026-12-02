@@ -226,9 +226,10 @@ impl App {
         let row_h = t.spacing.channel_row + t.spacing.item_y;
         let frame = t.window_frame().inner_margin(t.toast_margin());
         let mut chosen = None;
-        // Voile derrière la fenêtre : un clic dessus la ferme.
+        // Voile derrière la fenêtre : un clic dessus la ferme. Il ne prend pas
+        // le clavier (Échap ferme) : Tab s'y arrêtait, sur une zone sans nom.
         let scrim = egui::Area::new(Id::unique("palette_voile")).order(egui::Order::Middle).fixed_pos(screen.min).show(ui.ctx(), |ui| {
-            let resp = ui.allocate_rect(screen, Sense::click());
+            let resp = ui.allocate_rect(screen, Sense::CLICK);
             ui.painter().rect_filled(screen, 0.0, t.colors.scrim.linear_multiply(0.5));
             resp.clicked()
         });
