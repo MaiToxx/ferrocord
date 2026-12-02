@@ -266,6 +266,45 @@ fn update_from_detection_to_confirmed_relaunch() {
     assert_eq!(std::fs::read(home.exe()).unwrap(), v2);
 }
 
+/// La première image confirme la version à l'essai même si la vérification
+/// du lancement attend un serveur qui ne répond pas : fermer Ferrocord
+/// pendant cette attente ne doit pas la faire passer pour une version qui
+/// n'a pas démarré.
+#[test]
+fn confirmation_does_not_wait_for_a_silent_server() {
+    let (k, home) = (keypair(), Home::new("muet"));
+    // Un serveur qui accepte la connexion et ne répond jamais.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = format!("http://127.0.0.1:{}/manifeste", listener.local_addr().unwrap().port());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let keep = kept.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            keep.lock().unwrap().push(stream);
+        }
+    });
+    // La version 2 vient de remplacer la 1 : elle démarre à l'essai.
+    let l = home.layout();
+    std::fs::write(home.dir.join(swap::NEW), b"version 2").unwrap();
+    swap::stage(&l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha(b"version 2"), size: 9, notes: String::new() }).unwrap();
+    assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Relaunch);
+    assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Continue);
+    let mut s = home.service(public(&k), &silent, Version(2, 0, 0), Duration::ZERO);
+    s.configure_updates(String::new());
+    let start = Instant::now();
+    while kept.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "la vérification n'a pas commencé");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Première image.
+    s.confirm_started();
+    let start = Instant::now();
+    while home.dir.join(swap::STATE).exists() || home.dir.join(swap::OLD).exists() {
+        assert!(start.elapsed() < Duration::from_secs(3), "confirmation retenue derrière la vérification");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn version_that_does_not_start_is_rolled_back_and_not_offered_again() {
     let (srv, k, home) = (Server::start(), keypair(), Home::new("retour"));

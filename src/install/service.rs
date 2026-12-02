@@ -59,7 +59,6 @@ enum Job {
     AutoCheck,
     SetAuto(bool),
     Download(Manifest),
-    Confirm,
 }
 
 /// Réglage « Vérifier automatiquement », lu par l'interface sans attendre.
@@ -71,7 +70,12 @@ pub struct InstallService {
     jobs: mpsc::Sender<Job>,
     events: mpsc::Receiver<InstallEvent>,
     auto: Arc<AtomicU8>,
+    /// L'exécutable lancé, pour confirmer la version à l'essai sans le fil.
+    exe: Option<PathBuf>,
 }
+
+/// Délais avant chaque nouvel essai de confirmation (état tenu un instant).
+const CONFIRM_RETRIES_MS: [u64; 5] = [100, 500, 2_000, 5_000, 15_000];
 
 struct Worker {
     hive: Box<dyn Hive>,
@@ -101,6 +105,7 @@ impl InstallService {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (tx, events) = mpsc::channel();
         let auto = Arc::new(AtomicU8::new(AUTO_UNKNOWN));
+        let exe = c.exe.clone();
         let mut w = Worker {
             hive: c.hive,
             exe: c.exe,
@@ -140,7 +145,7 @@ impl InstallService {
         });
         // Fil impossible à créer : rien ne se fait, l'interface reste sur « inconnu ».
         drop(spawned);
-        InstallService { jobs, events, auto }
+        InstallService { jobs, events, auto, exe }
     }
 }
 
@@ -227,11 +232,6 @@ impl Worker {
                 }
             }
             Job::Download(m) => self.download(m),
-            Job::Confirm => {
-                if let Some(l) = self.layout() {
-                    let _ = swap::confirm(&l);
-                }
-            }
         }
     }
 
@@ -390,8 +390,26 @@ impl Installer for InstallService {
     fn download(&mut self, m: Manifest) {
         let _ = self.jobs.send(Job::Download(m));
     }
+    /// Faite ici, pas dans la file du fil : derrière une vérification qui
+    /// attend le réseau (jusqu'à une minute), fermer Ferrocord entre-temps
+    /// laissait la version « à l'essai », et le lancement suivant revenait à
+    /// l'ancienne (audit 0.1.53, constat 8). Sans version à l'essai, c'est
+    /// la lecture d'un fichier absent.
     fn confirm_started(&mut self) {
-        let _ = self.jobs.send(Job::Confirm);
+        let Some(exe) = self.exe.clone() else { return };
+        let l = swap::Layout { exe };
+        if swap::confirm(&l).is_ok() {
+            return;
+        }
+        // État tenu par un autre programme : quelques essais, hors de l'interface.
+        let _ = std::thread::Builder::new().name("ferrocord-confirmation".into()).spawn(move || {
+            for wait in CONFIRM_RETRIES_MS {
+                std::thread::sleep(Duration::from_millis(wait));
+                if swap::confirm(&l).is_ok() {
+                    return;
+                }
+            }
+        });
     }
     fn open_external(&mut self, url: &str) {
         super::browser::open(url);

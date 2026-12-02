@@ -50,6 +50,9 @@ pub(in crate::ui) struct JournalUi {
     user: Option<u64>,
     /// Compte dont le journal a été demandé au disque.
     asked: Option<u64>,
+    /// Compte dont le journal du disque est arrivé (ou n'existe pas) : rien
+    /// n'est écrit avant, pour ne pas remplacer un fichier pas encore relu.
+    loaded: Option<u64>,
     last_save: Option<Instant>,
     /// Comptes de la liste, tels que transmis au fil (les autres sont effacés).
     known: Option<Vec<u64>>,
@@ -238,6 +241,10 @@ impl App {
     /// Enregistre le journal du compte en cours s'il a changé.
     fn journal_save(&mut self) {
         self.journal.last_save = Some(Instant::now());
+        // Demandé au disque et pas encore arrivé : ce qui est à écrire attend.
+        if self.journal.user.is_some() && self.journal.asked == self.journal.user && self.journal.loaded != self.journal.user {
+            return;
+        }
         if !std::mem::take(&mut self.journal.data.dirty) {
             return;
         }
@@ -304,6 +311,7 @@ impl App {
             self.journal.data.clear();
             self.journal.user = me;
             self.journal.asked = None;
+            self.journal.loaded = None;
         }
         if self.journal.vault.attached() {
             // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus de journal.
@@ -330,10 +338,11 @@ impl App {
 
     /// Journal relu du disque : il rejoint ce que la session a déjà gardé.
     pub(in crate::ui) fn journal_loaded(&mut self, user: u64, loaded: Option<Box<Journal>>) {
-        let Some(loaded) = loaded else { return };
         if !self.journal.on || self.journal.user != Some(user) {
             return;
         }
+        self.journal.loaded = Some(user);
+        let Some(loaded) = loaded else { return };
         let dirty = self.journal.data.dirty;
         self.journal.data.merge(*loaded);
         self.journal.data.dirty = dirty;
@@ -392,6 +401,9 @@ impl App {
 
     /// Fermeture de la fenêtre : dernier enregistrement, puis attente du fil.
     pub(in crate::ui) fn journal_exit(&mut self) {
+        // Ce que le fil a déjà lu arrive d'abord : il est fusionné avant d'être réécrit.
+        self.journal.vault.flush(EXIT_WAIT);
+        self.vault_receive();
         if self.journal.on && self.local.loaded {
             self.journal_save();
         }
@@ -620,6 +632,72 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!root.join("journal").exists(), "plugin coupé : journal effacé du disque");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Le journal du disque tenu un instant par un autre programme au
+    /// lancement (antivirus) : ce que la session garde ne l'écrase pas, il
+    /// est relu puis les deux sont enregistrés ensemble.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_that_could_not_be_read_yet_is_not_overwritten() {
+        use crate::account::AccountKey;
+        use crate::settings::Account;
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("ferrocord-test-journal-tenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = |root: &std::path::Path| {
+            let net = Net::default();
+            let mut app = app(net.clone());
+            app.prefs.now.accounts = vec![Account { user_id: Some(ME), ..Account::new(AccountKey::of_user(ME)) }];
+            for p in [Plugin::LocalSearch, Plugin::Drafts, Plugin::Scheduled] {
+                app.set_plugin(p, false);
+            }
+            app.attach_vault(Vault::new(Some(root.to_path_buf()), Arc::new(|| {})));
+            (net, app)
+        };
+        // Première session : un message supprimé, gardé sur le disque.
+        let (net, mut app) = session(&root);
+        app.set_plugin(Plugin::MessageLog, true);
+        app.logic_pass();
+        push(&net, &mut app, Event::MessageDelete { channel_id: C, id: 11 });
+        app.journal_exit();
+        app.journal.vault.flush(Duration::from_secs(30));
+        let file = root.join("journal").join(format!("{ME}.bin"));
+        assert!(file.exists());
+        drop(app);
+
+        // Deuxième session : le fichier est tenu au moment de la lecture.
+        let (net, mut app) = session(&root);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        app.set_plugin(Plugin::MessageLog, true);
+        app.logic_pass();
+        app.journal.vault.flush(Duration::from_secs(10));
+        drop(held);
+        // Un autre message est supprimé, et l'enregistrement est demandé aussitôt.
+        push(&net, &mut app, Event::MessageDelete { channel_id: C, id: 12 });
+        app.journal_save();
+        app.journal.vault.flush(Duration::from_secs(30));
+        // Le temps que le fichier soit relu (machine d'essai chargée : large).
+        let start = Instant::now();
+        while app.journal.loaded != Some(ME) {
+            assert!(start.elapsed() < Duration::from_secs(20), "le journal du disque n'a pas été relu");
+            app.logic_pass();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.journal_counts(), (2, 0), "le journal du disque a rejoint la session");
+        app.journal_exit();
+        app.journal.vault.flush(Duration::from_secs(30));
+        drop(app);
+
+        // Troisième session : les deux messages sont là.
+        let (_net, mut app) = session(&root);
+        app.set_plugin(Plugin::MessageLog, true);
+        app.logic_pass();
+        app.journal.vault.flush(Duration::from_secs(10));
+        app.logic_pass();
+        assert_eq!(app.journal_counts(), (2, 0), "rien n'a été écrasé");
+        drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

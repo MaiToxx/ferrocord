@@ -262,22 +262,25 @@ pub fn run() -> eframe::Result {
         install::setup::Next::Exit(0) => return Ok(()),
         install::setup::Next::Exit(code) => std::process::exit(code),
     }
-    // Version téléchargée à installer, ou version à l'essai qui n'a pas
-    // démarré : avant tout le reste, puis relance de l'exécutable.
-    #[cfg(not(target_os = "android"))]
-    if let Some(layout) = install::update::swap::Layout::current()
-        && let Ok(install::update::swap::Startup::Relaunch) = install::update::swap::startup(&layout)
-    {
-        relaunch(&layout.exe, &args, false);
-        return Ok(());
-    }
-    stage("remplacement");
-    // Instance unique : un second lancement transmet son lien puis s'arrête.
+    // Instance unique d'abord : un second lancement transmet son lien puis
+    // s'arrête, sans toucher à une mise à jour en cours. Ensuite seulement,
+    // version téléchargée à installer ou version à l'essai qui n'a pas
+    // démarré : l'exécutable est remplacé puis relancé (`install::boot`).
     let wait = Duration::from_secs(if args.takeover { 10 } else { 2 });
-    let requests = match install::single::claim(&install::single::pipe_name(), &args.request(), args.takeover, wait) {
-        install::single::Claim::Forwarded => return Ok(()),
-        install::single::Claim::First(l) => Some(l),
-        install::single::Claim::Unavailable => None,
+    #[cfg(not(target_os = "android"))]
+    let layout = install::update::swap::Layout::current();
+    #[cfg(target_os = "android")]
+    let layout: Option<install::update::swap::Layout> = None;
+    let requests = match install::boot::boot(&install::single::pipe_name(), &args, wait, layout.as_ref()) {
+        install::boot::Boot::Forwarded => return Ok(()),
+        install::boot::Boot::Relaunch => {
+            // `--reprendre` : la relance attend que ce processus rende le canal.
+            if let Some(l) = &layout {
+                relaunch(&l.exe, &args, true);
+            }
+            return Ok(());
+        }
+        install::boot::Boot::Run(requests) => requests,
     };
     stage("instance_unique");
     let launch_args = args.clone();

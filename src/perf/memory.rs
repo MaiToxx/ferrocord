@@ -244,8 +244,10 @@ mod tests {
     fn map_accounts_for_the_private_memory() {
         // Un gros bloc vivant : il doit se retrouver dans les tas (ou, au-delà
         // du seuil des grands blocs, dans une réservation du tas comptée de même).
-        let block = vec![1u8; 8 << 20];
+        // `black_box` : compilé avec optimisation, un bloc jamais lu n'est pas alloué du tout.
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
         let (m, u) = (map(), usage().expect("compteurs du processus"));
+        std::hint::black_box(&block);
         assert!(m.heaps_allocated <= m.heaps, "{m:?}");
         assert!(m.heaps + m.other >= block.len() as u64, "{m:?}");
         assert!(m.stack_count >= 1 && m.stacks > 0, "{m:?}");

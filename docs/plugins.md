@@ -168,6 +168,13 @@ fichier chiffré par compte, la clé protégée par DPAPI, et un fil qui ne
 naît qu'à la première demande (`Vault::files`) et s'arrête quand plus aucun
 plugin ne s'en sert (`App::vault_release_if_idle`).
 
+Un fichier présent mais qui ne se lit pas (tenu par un antivirus ou une
+sauvegarde) n'est pas pris pour un fichier absent : le fil ne répond rien et
+le relit plus tard (`vault::RETRY_MS`), et rien n'est écrit pour ce compte
+avant la réponse (brouillons, messages programmés, journal, index de la
+recherche). La première écriture de la session ne remplace donc plus un
+fichier qui n'a pas pu être relu.
+
 ## Plugins inscrits par le lot E4 (voix)
 
 Les textes sont dans `src/i18n/e4.rs`. Les réglages des plugins vocaux sont lus

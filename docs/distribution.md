@@ -138,6 +138,15 @@ essais s'il manque. Aucune option ne permet de s'en passer.
    | `SHA256SUMS` | empreintes des deux fichiers ci-dessus, au format de `sha256sum` |
    | `NOTES.md` | notes de version : `git log` depuis la dernière étiquette (à relire, elles seront publiques) |
 
+   L'exécutable publié ne dépend d'aucune DLL à installer : la bibliothèque
+   C de Microsoft est liée dedans (`crt-static`, posé par le script pour
+   cette compilation seulement), pour qu'il démarre aussi sur un Windows
+   sans le redistribuable Visual C++. Le script refuse de publier un
+   exécutable qui nomme encore `VCRUNTIME140.dll` ou une `api-ms-win-crt-*`.
+   Un `cargo build --release` lancé à la main garde la liaison ordinaire :
+   en débogage, la liaison statique fait dépasser la limite du fichier de
+   symboles. L'outil qui signe (`tools\signer`) est compilé avec `--locked`.
+
 5. Publier, avec la commande que le script affiche :
 
    ```powershell
@@ -175,7 +184,12 @@ essais s'il manque. Aucune option ne permet de s'en passer.
   et SHA-256 du fichier), puis « Redémarrer pour mettre à jour » l'installe.
   Rien ne redémarre tout seul : sans clic, elle s'installe au lancement
   suivant. Si la nouvelle version n'affiche pas sa première image, le
-  lancement d'après remet l'ancienne et ne la propose plus.
+  lancement d'après remet l'ancienne et ne la propose plus. Seule
+  l'instance qui tient le canal d'instance unique en décide
+  (`install::boot`) : un second lancement pendant le démarrage (double-clic,
+  lien `discord://`) transmet sa demande et s'arrête, sans toucher à
+  l'exécutable. La première image confirme la version aussitôt, sans
+  attendre la vérification des mises à jour.
 - **Désinstallation** : Paramètres de Windows > Applications installées >
   Ferrocord. Réglages et cache sont gardés, sauf si la case est cochée. Les
   jetons enregistrés restent dans le Gestionnaire d'identifiants : se

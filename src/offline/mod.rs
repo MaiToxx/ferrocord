@@ -135,6 +135,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Le fichier de la clé : `Ok(None)` absent, `Err` présent mais pas lu.
+fn key_bytes(dir: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(dir.join(KEY_FILE)) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Relit la clé ; absente ou refusée par le système et `create` : une
 /// nouvelle, et les fichiers chiffrés par l'ancienne (illisibles) sont
 /// effacés. Un fichier de clé présent mais qui ne se lit pas (tenu par un
@@ -142,11 +151,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// n'est effacé, l'historique attend le prochain essai (audit 0.1.33).
 fn key(dir: &Path, create: bool) -> Option<crypt::Key> {
     let path = dir.join(KEY_FILE);
-    let sealed = match std::fs::read(&path) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
+    let sealed = key_bytes(dir).ok()?;
     if let Some(bytes) = sealed.and_then(|b| unprotect(&b))
         && let Ok(raw) = <[u8; crypt::KEY_LEN]>::try_from(bytes.as_slice())
         && let Some(k) = crypt::Key::new(&raw)
