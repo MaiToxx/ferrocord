@@ -1079,6 +1079,9 @@ pub(super) fn dispatch(kind: &str, d: &str, hosts: ResumeHosts, resume: &mut Opt
         "GUILD_UPDATE" => {
             if let Ok(g) = serde_json::from_str::<RawGuildUpdate>(d) {
                 out.send(Event::GuildUpdate { id: g.id, owner_id: g.owner_id(), icon: g.icon() });
+                if let Some(level) = g.default_level() {
+                    out.send(Event::GuildNotifDefault { guild_id: g.id, level });
+                }
             }
         }
         "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {

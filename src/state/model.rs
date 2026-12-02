@@ -134,12 +134,16 @@ pub struct Guild {
     pub banner: Option<ImageRef>,
     /// Tag du serveur (`profile.tag`, `profile.badge` ; lot ND) : mon compte peut l'afficher.
     pub tag: Option<super::cosmetics::GuildTag>,
+    /// Notifications par défaut du serveur (`default_message_notifications`) :
+    /// « tous les messages » ou « mentions », pour qui n'a rien choisi
+    /// (`notify::level`). Inconnu : « mentions ».
+    pub default_level: super::usersettings::notif::Level,
 }
 
 impl Guild {
     /// Serveur sans rôles ni membre connus (permissions inconnues).
     pub fn new(id: u64, name: String, channels: Vec<Channel>) -> Self {
-        Guild { id, name, channels, owner_id: None, roles: Vec::new(), me: None, roles_unreadable: false, icon: None, emojis: Vec::new(), premium_tier: 0, boosts: 0, banner: None, tag: None }
+        Guild { id, name, channels, owner_id: None, roles: Vec::new(), me: None, roles_unreadable: false, icon: None, emojis: Vec::new(), premium_tier: 0, boosts: 0, banner: None, tag: None, default_level: super::usersettings::notif::Level::Mentions }
     }
 
     /// Rend les capacités en trop (lot « ram »). Les tableaux d'un serveur

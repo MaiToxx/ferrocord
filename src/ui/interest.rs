@@ -40,7 +40,7 @@ pub(super) fn quiet_channels(s: &crate::state::Store, now_ms: i64) -> HashSet<u6
     for g in &s.guilds {
         for c in &g.channels {
             let muted = n.muted(Some(g.id), c.id, c.parent, now_ms);
-            let silent = muted || matches!(notify::level(n, Some(g.id), c.id, c.parent), Level::Mentions | Level::Nothing);
+            let silent = muted || matches!(notify::level(n, Some(g.id), c.id, c.parent, g.default_level), Level::Mentions | Level::Nothing);
             if silent && (muted || s.unread().contains(&c.id)) {
                 out.insert(c.id);
             }

@@ -61,10 +61,6 @@ fn inherit() -> u8 {
     3
 }
 
-fn mentions() -> u8 {
-    1
-}
-
 fn mute(on: bool, cfg: Option<RawMuteConfig>) -> Mute {
     Mute { on, until_ms: cfg.and_then(|c| c.end_time).and_then(|t| ms_of(&t)) }
 }
@@ -78,8 +74,9 @@ pub(super) struct RawGuildSettings {
     muted: bool,
     #[serde(default)]
     mute_config: Option<RawMuteConfig>,
-    #[serde(default = "mentions")]
-    message_notifications: u8,
+    /// Absent ou `null` : aucun niveau choisi.
+    #[serde(default)]
+    message_notifications: Option<u8>,
     #[serde(default)]
     suppress_everyone: bool,
     #[serde(default)]
@@ -109,7 +106,12 @@ impl RawGuildSettings {
         GuildNotif {
             guild: self.guild_id,
             mute: mute(self.muted, self.mute_config),
-            level: Level::from_code(self.message_notifications),
+            level: match self.message_notifications {
+                Some(v) => Level::from_code(v),
+                // Rien de choisi : pour un serveur, son réglage par défaut vaut (`notify::level`).
+                None if self.guild_id.is_some() => Level::Inherit,
+                None => Level::Mentions,
+            },
             suppress_everyone: self.suppress_everyone,
             suppress_roles: self.suppress_roles,
             channels,

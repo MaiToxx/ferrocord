@@ -58,6 +58,55 @@ async fn ready_relations_and_read_states() {
     assert_eq!(s.client.store.relations.dm_info(DM_GROUP).map(|d| d.recipients.clone()), Some(vec![BOB, CAROL]));
 }
 
+/// Un fil rejoint, non lu à la connexion, revient non lu avec sa mention et
+/// compte dans la pastille du serveur ; un fil que je n'ai pas rejoint, non.
+/// « Marquer le serveur comme lu » l'accuse avec les salons (audit 0.1.53,
+/// constat 18 : les fils étaient oubliés à chaque connexion).
+#[tokio::test]
+async fn joined_threads_are_unread_from_ready() {
+    const THREAD: u64 = 3000000000000000091;
+    const OTHER: u64 = 3000000000000000092;
+    let mut s = connected_with(USER_TOKEN, "ready_user_social", |p| {
+        let thread = |id: u64, joined: bool| {
+            let mut t = json!({
+                "id": id.to_string(), "type": 11, "guild_id": ALPHA.to_string(), "parent_id": GENERAL.to_string(), "name": "fil", "owner_id": BOB.to_string(),
+                "last_message_id": "5000000000000000250", "message_count": 3, "member_count": 2,
+                "thread_metadata": { "archived": false, "locked": false, "auto_archive_duration": 1440, "archive_timestamp": "2026-01-01T00:00:00+00:00" }
+            });
+            if joined {
+                t["member"] = json!({ "flags": 0, "join_timestamp": "2026-01-01T00:00:00+00:00" });
+            }
+            t
+        };
+        p["d"]["guilds"][0]["threads"] = json!([thread(THREAD, true), thread(OTHER, false)]);
+        let states = p["d"]["read_state"].as_array_mut().unwrap_or_else(|| panic!("read_state en tableau"));
+        states.push(json!({ "id": THREAD.to_string(), "last_message_id": "5000000000000000240", "mention_count": 1 }));
+        states.push(json!({ "id": OTHER.to_string(), "last_message_id": "5000000000000000240", "mention_count": 0 }));
+    })
+    .await;
+    let store = &s.client.store;
+    assert!(store.is_thread(THREAD) && store.is_thread(OTHER));
+    assert!(store.unread().contains(&THREAD) && store.mentioned().contains(&THREAD), "fil rejoint, non lu, mentionné");
+    assert_eq!(store.mention_count(THREAD), 1);
+    assert!(!store.unread().contains(&OTHER), "fil non rejoint");
+    assert_eq!(store.guild_mentions(ALPHA), 2, "#général et le fil");
+
+    // Serveur entier : le fil part dans le même accusé groupé que les salons.
+    s.http.on("POST", "/api/v10/read-states/ack-bulk", [no_content()]);
+    s.client.store.mark_guild_read(ALPHA);
+    s.client.flush();
+    let req = s.http.next_request().await;
+    assert_eq!(req.path, "/api/v10/read-states/ack-bulk");
+    assert_eq!(
+        req.json(),
+        json!({ "read_states": [
+            { "channel_id": GENERAL.to_string(), "message_id": "5000000000000000203", "read_state_type": 0 },
+            { "channel_id": THREAD.to_string(), "message_id": "5000000000000000250", "read_state_type": 0 }
+        ] })
+    );
+    assert!(!s.client.store.unread().contains(&THREAD) && s.client.store.guild_mentions(ALPHA) == 0);
+}
+
 #[tokio::test]
 async fn mark_read_sends_one_ack_through_the_limiter() {
     let mut s = connected(USER_TOKEN, "ready_user_social").await;

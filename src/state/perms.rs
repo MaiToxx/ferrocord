@@ -346,6 +346,7 @@ mod tests {
             premium_tier: 0,
             boosts: 0,
             banner: None, tag: None,
+            default_level: Default::default(),
         }
     }
 

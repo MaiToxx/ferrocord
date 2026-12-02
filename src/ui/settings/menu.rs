@@ -36,6 +36,8 @@ impl App {
         };
         let settings = self.store.account.notifs.get(guild);
         let (mute, level) = match channel {
+            // Serveur sans niveau choisi : son réglage par défaut s'applique, il est montré coché.
+            None if settings.level == Level::Inherit => (settings.mute, crate::state::notify::server_level(&self.store, guild)),
             None => (settings.mute, settings.level),
             Some(c) => {
                 let ch = settings.channel(c);
