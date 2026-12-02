@@ -4,6 +4,7 @@
 use crate::state::model::{
     sort_channels, Avatar, Channel, ChannelKind, Dm, Emoji, Guild, ImageHash, ImageRef, Member, Message, Overwrite, OverwriteKind, Role,
 };
+use crate::state::usersettings::notif::Level;
 use crate::state::{DmKnown, Permissions};
 use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -808,6 +809,15 @@ pub(super) struct RawGuildProps {
     /// Bannière du serveur (lot V).
     #[serde(default, deserialize_with = "de_lenient")]
     banner: Option<String>,
+    /// Notifications par défaut : 0, tous les messages ; 1, mentions seulement.
+    #[serde(default, deserialize_with = "de_lenient")]
+    default_message_notifications: Option<u8>,
+}
+
+/// Niveau par défaut d'un serveur d'après `default_message_notifications` ;
+/// absent ou inattendu : « mentions », le plus discret des deux.
+fn default_level(code: Option<u8>) -> Level {
+    if code == Some(0) { Level::All } else { Level::Mentions }
 }
 
 #[derive(Deserialize)]
@@ -833,6 +843,9 @@ pub(super) struct RawGuild {
     pub(super) premium_tier: Option<u8>,
     #[serde(default, deserialize_with = "de_lenient")]
     premium_subscription_count: Option<u32>,
+    /// Notifications par défaut : à la racine (bots) ou dans `properties`.
+    #[serde(default, deserialize_with = "de_lenient")]
+    default_message_notifications: Option<u8>,
     #[serde(default)]
     pub(super) channels: Vec<RawChannel>,
     /// Fils actifs (GUILD_CREATE), retirés par `net/threads.rs` avant `into_guild`.
@@ -966,6 +979,7 @@ impl RawGuild {
         let (prop_tier, prop_boosts) = self.properties.as_ref().map(|p| (p.premium_tier, p.premium_subscription_count)).unwrap_or_default();
         let premium_tier = self.premium_tier.or(prop_tier).unwrap_or(0);
         let boosts = self.premium_subscription_count.or(prop_boosts).unwrap_or(0);
+        let level = default_level(self.default_message_notifications.or_else(|| self.properties.as_ref().and_then(|p| p.default_message_notifications)));
         let prop_banner = self.properties.as_ref().and_then(|p| p.banner.clone());
         let banner = icon_hash(&self.banner).or_else(|| icon_hash(&prop_banner)).map(|hash| ImageRef::Banner { user_id: self.id, hash });
         let tag = self.profile.as_ref().or_else(|| self.properties.as_ref().and_then(|p| p.profile.as_ref())).and_then(|p| crate::state::cosmetics::GuildTag::new(self.id, p.tag.as_deref()?, icon_hash(&p.badge)));
@@ -991,7 +1005,7 @@ impl RawGuild {
             None => (Vec::new(), true),
         };
         let emojis = self.emojis.map(into_emojis).unwrap_or_default();
-        let mut guild = Guild { id: self.id, name, channels, owner_id: self.owner_id.or(prop_owner), roles, me: member, roles_unreadable, icon, emojis, premium_tier, boosts, banner, tag };
+        let mut guild = Guild { id: self.id, name, channels, owner_id: self.owner_id.or(prop_owner), roles, me: member, roles_unreadable, icon, emojis, premium_tier, boosts, banner, tag, default_level: level };
         // Gardé toute la session : sans la réserve des tableaux bruts (lot « ram »).
         guild.shrink_to_fit();
         Some(guild)
@@ -1031,11 +1045,14 @@ pub(super) fn align_merged(guilds: &[RawGuild], merged: Option<Vec<Vec<Item<RawG
         .collect()
 }
 
-/// GUILD_UPDATE : seuls le propriétaire et l'icône sont lus.
+/// GUILD_UPDATE : seuls le propriétaire, l'icône et les notifications par
+/// défaut sont lus.
 #[derive(Deserialize)]
 pub(super) struct RawGuildUpdate {
     #[serde(deserialize_with = "de_id")]
     pub id: u64,
+    #[serde(default, deserialize_with = "de_lenient")]
+    default_message_notifications: Option<u8>,
     /// Gardé brut pour distinguer « absent » (`None`) de « illisible ».
     #[serde(default)]
     owner_id: Option<Box<RawValue>>,
@@ -1060,6 +1077,12 @@ impl RawGuildUpdate {
             Some(h) => Some(to_ref(h)),
             None => self.properties.as_ref().filter(|p| p.icon.is_some()).map(|p| to_ref(icon_hash(&p.icon))),
         }
+    }
+
+    /// Notifications par défaut du serveur ; `None` : absentes du paquet.
+    pub fn default_level(&self) -> Option<Level> {
+        let code = self.default_message_notifications.or_else(|| self.properties.as_ref().and_then(|p| p.default_message_notifications))?;
+        Some(default_level(Some(code)))
     }
 
     /// `None` : absent ; `Some(None)` : présent mais illisible.
@@ -1596,6 +1619,27 @@ mod tests {
         // Sans nom : vide, l'interface affiche un nom traduit.
         let g: RawGuild = serde_json::from_str(r#"{ "id": "2" }"#).unwrap_or_else(|e| panic!("JSON de test invalide : {e}"));
         assert_eq!(g.into_guild(None, None).map(|g| g.name), Some(String::new()));
+    }
+
+    /// Notifications par défaut du serveur : dans `properties` (comptes
+    /// utilisateur) ou à la racine (bots) ; absentes ou inattendues : mentions.
+    #[test]
+    fn guild_default_notification_level() {
+        let level = |json: &str| {
+            let g: RawGuild = serde_json::from_str(json).unwrap_or_else(|e| panic!("JSON de test invalide : {e}"));
+            g.into_guild(None, None).map(|g| g.default_level)
+        };
+        assert_eq!(level(r#"{ "id": "1", "properties": { "default_message_notifications": 0 } }"#), Some(Level::All));
+        assert_eq!(level(r#"{ "id": "1", "properties": { "default_message_notifications": 1 } }"#), Some(Level::Mentions));
+        assert_eq!(level(r#"{ "id": "1", "default_message_notifications": 0 }"#), Some(Level::All));
+        assert_eq!(level(r#"{ "id": "1", "default_message_notifications": 0, "properties": { "default_message_notifications": 1 } }"#), Some(Level::All), "la racine d'abord");
+        for odd in [r#"{ "id": "1" }"#, r#"{ "id": "1", "properties": {} }"#, r#"{ "id": "1", "properties": { "default_message_notifications": 7 } }"#, r#"{ "id": "1", "default_message_notifications": "tout" }"#] {
+            assert_eq!(level(odd), Some(Level::Mentions), "{odd}");
+        }
+        let update = |json: &str| serde_json::from_str::<RawGuildUpdate>(json).unwrap_or_else(|e| panic!("JSON de test invalide : {e}")).default_level();
+        assert_eq!(update(r#"{ "id": "1", "properties": { "default_message_notifications": 0 } }"#), Some(Level::All));
+        assert_eq!(update(r#"{ "id": "1", "default_message_notifications": 1 }"#), Some(Level::Mentions));
+        assert_eq!(update(r#"{ "id": "1", "properties": { "name": "A" } }"#), None, "absentes : rien ne change");
     }
 
     // ------------------------------------------------------------ permissions

@@ -129,6 +129,8 @@ pub struct Facts<'a> {
     pub parent: Option<u64>,
     /// Niveau choisi pour ce fil (lot N) : il l'emporte sur celui du serveur.
     pub thread: Option<Level>,
+    /// Niveau par défaut du serveur, pour qui n'a rien choisi (voir [`server_level`]).
+    pub server: Level,
     pub my_roles: &'a [u64],
     pub mentions_me: bool,
     pub mention_everyone: bool,
@@ -141,9 +143,13 @@ pub struct Facts<'a> {
 }
 
 /// Niveau qui s'applique au salon : le sien, sinon celui de sa catégorie,
-/// sinon celui du serveur (`Inherit` au niveau du serveur : « mentions »,
-/// la valeur par défaut). Un MP vaut « tout » sauf réglage du salon.
-pub fn level(n: &Notifs, guild: Option<u64>, channel: u64, parent: Option<u64>) -> Level {
+/// sinon celui que j'ai choisi pour le serveur, sinon le réglage par défaut
+/// du serveur lui-même (`server` : « tous les messages » ou « mentions »,
+/// voir [`server_level`]), comme le client officiel. Avant la 0.1.57, un
+/// serveur sans choix personnel valait toujours « mentions » : sur un
+/// serveur réglé sur « tous les messages », rien n'était notifié (audit
+/// 0.1.53). Un MP vaut « tout » sauf réglage du salon.
+pub fn level(n: &Notifs, guild: Option<u64>, channel: u64, parent: Option<u64>, server: Level) -> Level {
     let g = n.get(guild);
     let own = g.channel(channel).level;
     if own != Level::Inherit {
@@ -157,9 +163,16 @@ pub fn level(n: &Notifs, guild: Option<u64>, channel: u64, parent: Option<u64>) 
     }
     match (guild, g.level) {
         (None, _) => Level::All,
+        (Some(_), Level::Inherit) if server == Level::All => Level::All,
         (Some(_), Level::Inherit) => Level::Mentions,
         (Some(_), l) => l,
     }
+}
+
+/// Notifications par défaut d'un serveur (`default_message_notifications`),
+/// appliquées à qui n'a rien choisi ; « mentions » s'il est inconnu.
+pub fn server_level(store: &Store, guild: Option<u64>) -> Level {
+    guild_of(store, guild).map_or(Level::Mentions, |g| g.default_level)
 }
 
 /// Le message me mentionne-t-il, d'après les réglages du serveur ?
@@ -179,7 +192,7 @@ pub fn decide(n: &Notifs, f: &Facts) -> Option<Kind> {
         return None;
     }
     let ping = pings(n, f);
-    match f.thread.unwrap_or_else(|| level(n, f.guild, f.channel, f.parent)) {
+    match f.thread.unwrap_or_else(|| level(n, f.guild, f.channel, f.parent, f.server)) {
         Level::All | Level::Inherit => Some(if ping { Kind::Mention } else { Kind::Message }),
         Level::Mentions => ping.then_some(Kind::Mention),
         Level::Nothing => None,
@@ -233,6 +246,7 @@ pub fn facts<'a>(store: &'a Store, m: &'a Message, focused: bool) -> Facts<'a> {
         channel: m.channel_id,
         parent: parent_of(store, m.guild_id, m.channel_id),
         thread: store.threads.notif(m.channel_id),
+        server: server_level(store, m.guild_id),
         my_roles: my_roles(store, m.guild_id),
         mentions_me: store.me.as_ref().is_some_and(|me| m.mentions.iter().any(|(id, _)| *id == me.id)),
         mention_everyone: m.mention_everyone,
@@ -589,7 +603,33 @@ mod tests {
         n.by_guild.get_mut(&Some(G)).unwrap().channels.insert(CHAN, ChannelNotif { mute: Mute::default(), level: Level::Mentions, flags: 0 });
         assert_eq!(decide(&n, &f()), None, "le salon l'emporte sur la catégorie");
         assert_eq!(decide(&n, &Facts { mentions_me: true, ..f() }), Some(Kind::Mention));
-        assert_eq!(level(&n, Some(G), CHAN + 1, None), Level::Nothing, "autre salon : le serveur");
+        assert_eq!(level(&n, Some(G), CHAN + 1, None, Level::All), Level::Nothing, "autre salon : le serveur");
+    }
+
+    /// Sans choix personnel, c'est le réglage par défaut du serveur qui vaut
+    /// (audit 0.1.53, constat 17).
+    #[test]
+    fn the_server_default_applies_when_nothing_is_chosen() {
+        let all = Facts { server: Level::All, ..f() };
+        assert_eq!(decide(&Notifs::default(), &all), Some(Kind::Message), "aucune entrée : tous les messages");
+        assert_eq!(decide(&notifs(Level::Inherit), &all), Some(Kind::Message), "entrée sans niveau choisi");
+        assert_eq!(decide(&Notifs::default(), &Facts { mentions_me: true, ..all.clone() }), Some(Kind::Mention));
+        assert_eq!(decide(&notifs(Level::Mentions), &all), None, "mon choix l'emporte sur le serveur");
+        assert_eq!(decide(&notifs(Level::Nothing), &Facts { mentions_me: true, ..all.clone() }), None);
+        let mut n = Notifs::default();
+        let mut g = GuildNotif::new(Some(G));
+        assert_eq!(g.level, Level::Inherit, "serveur sans réglage : rien de choisi");
+        g.channels.insert(CHAN, ChannelNotif { mute: Mute::default(), level: Level::Mentions, flags: 0 });
+        n.by_guild.insert(Some(G), g);
+        assert_eq!(decide(&n, &all), None, "le salon l'emporte aussi");
+        assert_eq!(decide(&n, &Facts { channel: CHAN + 1, ..all.clone() }), Some(Kind::Message));
+        // Seuls « tout » et « mentions » sont des réglages de serveur.
+        for odd in [Level::Mentions, Level::Nothing, Level::Inherit] {
+            assert_eq!(level(&Notifs::default(), Some(G), CHAN, None, odd), Level::Mentions, "{odd:?}");
+        }
+        assert_eq!(level(&Notifs::default(), Some(G), CHAN, None, Level::All), Level::All);
+        // Un MP ne dépend d'aucun serveur.
+        assert_eq!(level(&Notifs::default(), None, CHAN, None, Level::Mentions), Level::All);
     }
 
     #[test]
@@ -705,6 +745,7 @@ mod tests {
             premium_tier: 0,
             boosts: 0,
             banner: None, tag: None,
+            default_level: Default::default(),
         });
         s.dms.push(Dm::new(300, "Bob".into(), 0));
         s.refresh_permissions();

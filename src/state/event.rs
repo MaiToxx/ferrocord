@@ -26,6 +26,8 @@ pub enum Event {
     /// paquet (rien ne change), `Some(None)` si illisible (propriétaire inconnu).
     /// `icon` : `None` si absent (rien ne change), `Some(None)` si retirée ou illisible.
     GuildUpdate { id: u64, owner_id: Option<Option<u64>>, icon: Option<Option<ImageRef>> },
+    /// GUILD_UPDATE : notifications par défaut du serveur (`Guild::default_level`).
+    GuildNotifDefault { guild_id: u64, level: super::usersettings::notif::Level },
     /// Un rôle de ce serveur est arrivé illisible (identifiant compris) :
     /// mes permissions y deviennent inconnues.
     GuildRolesUnreadable { guild_id: u64 },

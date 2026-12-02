@@ -90,6 +90,14 @@ impl Reads {
         self.heads.entry(channel).or_insert(0);
     }
 
+    /// Suit ce salon (un fil rejoint), dont le dernier message connu est
+    /// `last` : sans cela, ses messages n'y seraient pas comptés, et
+    /// « Marquer comme lu » n'aurait rien à accuser.
+    pub(super) fn see(&mut self, channel: u64, last: u64) {
+        let head = self.heads.entry(channel).or_insert(0);
+        *head = (*head).max(last);
+    }
+
     pub(super) fn forget(&mut self, channel: u64) {
         self.heads.remove(&channel);
         self.acked.remove(&channel);

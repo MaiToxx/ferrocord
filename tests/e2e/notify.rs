@@ -106,3 +106,38 @@ fn mention_notifies_once_per_channel_and_click_opens_it() {
     until(&mut app, "salon ouvert", |a| a.store().channel == Some(HORS_SUJET));
     until(&mut app, "pastille éteinte", |_| last_tray_mentions(&desk) == Some(0));
 }
+
+/// Serveur réglé sur « Tous les messages » (`default_message_notifications`
+/// à 0) et aucun réglage personnel : un message ordinaire notifie, comme dans
+/// le client officiel. Réglé sur « mentions seulement », ou réglage inconnu :
+/// seules les mentions notifient (audit 0.1.53, constat 17).
+#[tokio::test]
+async fn the_server_default_level_applies_without_a_personal_setting() {
+    use ferrocord::state::notify::{decide, facts};
+    use ferrocord::state::Event;
+    for (default, plain) in [(Some(0), Some(Kind::Message)), (Some(1), None), (None, None)] {
+        let mut s = connected_with(USER_TOKEN, "ready_user_social", |p| {
+            if let Some(d) = default {
+                p["d"]["guilds"][0]["properties"] = json!({ "default_message_notifications": d });
+            }
+        })
+        .await;
+        let got = std::cell::RefCell::new(None);
+        s.conn.dispatch_fixture("message_create_simple", 2).await;
+        s.client
+            .until("MESSAGE_CREATE", |e| {
+                if let Event::MessageCreate(m) = e {
+                    *got.borrow_mut() = Some(m.clone());
+                }
+                got.borrow().is_some()
+            })
+            .await;
+        let m = got.into_inner().unwrap_or_else(|| panic!("message attendu"));
+        let store = &s.client.store;
+        assert_eq!(decide(&store.account.notifs, &facts(store, &m, false)), plain, "réglage du serveur : {default:?}");
+        // Une mention notifie dans tous les cas.
+        let mut ping = m.clone();
+        ping.mentions = vec![(ME, "moi".into())];
+        assert_eq!(decide(&store.account.notifs, &facts(store, &ping, false)), Some(Kind::Mention), "réglage du serveur : {default:?}");
+    }
+}

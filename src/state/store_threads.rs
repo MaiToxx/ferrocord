@@ -23,12 +23,14 @@ impl Store {
                     self.threads.end(action, id);
                 }
                 let g = self.threads.upsert(thread, joined, keep);
+                self.track_thread(id);
                 self.patch_stub(id);
                 return self.threads_changed(g);
             }
             ThreadEvent::Delete { id } => {
                 let t = self.threads.remove(id)?;
                 self.clear_unread(id);
+                self.reads.forget(id);
                 self.chans.remove(&id);
                 if self.channel == Some(id) {
                     self.select_channel(t.parent_id);
@@ -37,14 +39,20 @@ impl Store {
                 return self.after_permissions_change();
             }
             ThreadEvent::Sync { guild_id, parents, threads, joined } => {
+                let ids: Vec<u64> = threads.iter().map(|t| t.id).collect();
                 self.threads.sync(guild_id, parents.as_deref(), threads, &joined, keep);
+                for id in ids {
+                    self.track_thread(id);
+                }
                 self.patch_all_stubs();
                 return self.threads_changed(guild_id);
             }
             ThreadEvent::Joined { thread_id, joined } => {
                 self.threads.end(if joined { ThreadAction::Join } else { ThreadAction::Leave }, thread_id);
                 if let Some(g) = self.threads.set_joined(thread_id, joined) {
-                    if !joined {
+                    if joined {
+                        self.track_thread(thread_id);
+                    } else {
                         self.clear_unread(thread_id);
                     }
                     return self.threads_changed(g);
@@ -96,6 +104,15 @@ impl Store {
             }
         }
         None
+    }
+
+    /// Fil rejoint : son dernier message est suivi comme celui d'un salon
+    /// (`Reads::see`). Ceux du READY le sont déjà par `RelationsEvent::Ready` ;
+    /// ceux d'après (créés, rejoints, resynchronisés) passent par ici.
+    fn track_thread(&mut self, id: u64) {
+        if let Some(last) = self.threads.get(id).filter(|t| t.joined).map(|t| t.last_message_id.unwrap_or(0)) {
+            self.reads.see(id, last);
+        }
     }
 
     /// Permissions des fils d'un serveur refaites (appartenance, verrou, parent).

@@ -105,7 +105,7 @@ lancé pour cet audit.
 | Fonction | État | Détail |
 |---|---|---|
 | Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` |
-| Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) |
+| Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) ; sans niveau choisi, le réglage par défaut du serveur s'applique (`default_message_notifications`, `notify::level`, 0.1.57) et il est montré coché |
 | Muet et niveau **par catégorie** | **fait** | menu de la ligne de catégorie et fenêtre des notifications du serveur (`ui/notif_settings.rs`, lot N) |
 | Fenêtre « Paramètres de notification » du serveur (tableau des exceptions par salon, mentions surlignées, événements muets, notifications mobiles) | partiel | fenêtre et exceptions par salon faites (lot N) ; mentions surlignées, événements muets et notifications mobiles absents |
 | Réglage par fil (tous les messages, mentions, rien) | **fait** | `ThreadCmd::Notify` (`ui/threads.rs`, lot N) |
@@ -121,7 +121,7 @@ lancé pour cet audit.
 | Boîte : onglet Mentions (filtres @everyone, rôles, ce serveur), retirer une mention, saut | fait | `ui/inbox.rs` |
 | Boîte : onglet Non lus, marquer comme lu, ouvrir | fait | `unreads_tab` |
 | Boîte : onglet « Pour vous » (demandes d'ami, événements, activité) | **fait** | demandes d'ami et événements proches (`ui/inbox.rs`, lot N) ; pas d'« activité » |
-| Accusés de lecture synchronisés, marquer un salon, un serveur, un dossier comme lu | fait | `ui/reads.rs`, `state/reads.rs` |
+| Accusés de lecture synchronisés, marquer un salon, un serveur, un dossier comme lu | fait | `ui/reads.rs`, `state/reads.rs` ; fils rejoints compris, à la connexion comme au marquage d'un serveur (0.1.57) |
 | Marquer comme non lu | **fait** | voir 1.1 |
 | Saut au premier non lu, navigation Alt+Maj+flèches entre salons non lus | fait | `Action::PrevUnread` / `NextUnread` |
 

@@ -11,7 +11,8 @@ pub enum Level {
     #[default]
     Mentions,
     Nothing,
-    /// Salon : celui du serveur.
+    /// Salon : celui du serveur. Serveur : aucun choix personnel, son
+    /// réglage par défaut (`default_message_notifications`).
     Inherit,
 }
 
@@ -82,9 +83,12 @@ pub struct GuildNotif {
 }
 
 impl GuildNotif {
-    /// Réglages d'un serveur dont Discord n'a rien envoyé (valeurs par défaut).
+    /// Réglages d'un serveur dont Discord n'a rien envoyé (valeurs par
+    /// défaut). Aucun niveau n'y est choisi : pour un serveur, c'est son
+    /// propre réglage par défaut qui vaut (`notify::level`).
     pub fn new(guild: Option<u64>) -> Self {
-        GuildNotif { guild, mute: Mute::default(), level: Level::Mentions, suppress_everyone: false, suppress_roles: false, channels: HashMap::new(), flags: 0, hide_muted: false, collapsed: HashSet::new(), highlights_off: false, mute_events: false, mobile_push: true }
+        let level = if guild.is_some() { Level::Inherit } else { Level::Mentions };
+        GuildNotif { guild, mute: Mute::default(), level, suppress_everyone: false, suppress_roles: false, channels: HashMap::new(), flags: 0, hide_muted: false, collapsed: HashSet::new(), highlights_off: false, mute_events: false, mobile_push: true }
     }
 
     pub fn channel(&self, id: u64) -> ChannelNotif {
@@ -290,7 +294,7 @@ mod tests {
         let mut g = GuildNotif::new(Some(1));
         GuildPatch { channel: Some(5), change: Change::Level(Level::Nothing), window_secs: 0 }.apply(&mut g);
         assert_eq!(g.channel(5).level, Level::Nothing);
-        assert_eq!(g.level, Level::Mentions);
+        assert_eq!(g.level, Level::Inherit, "niveau du serveur intact : toujours rien de choisi");
         GuildPatch { channel: Some(5), change: Change::SuppressEveryone(true), window_secs: 0 }.apply(&mut g);
         assert!(!g.suppress_everyone);
         // Les trois interrupteurs du serveur (F12) n'existent pas pour un salon.

@@ -658,6 +658,11 @@ impl Store {
                     return self.guild_changed(id);
                 }
             }
+            Event::GuildNotifDefault { guild_id, level } => {
+                if let Some(g) = self.guild_mut(guild_id) {
+                    g.default_level = level;
+                }
+            }
             Event::GuildRolesUnreadable { guild_id } => {
                 if let Some(g) = self.guild_mut(guild_id) {
                     g.roles_unreadable = true;
@@ -1931,6 +1936,7 @@ mod tests {
             premium_tier: 0,
             boosts: 0,
             banner: None, tag: None,
+            default_level: Default::default(),
         });
         s.refresh_permissions();
         s

@@ -73,6 +73,7 @@ impl App {
         let lang = self.lang;
         let h24 = self.h24();
         let name = words::guild_name(lang, &g.name).to_string();
+        let server_level = g.default_level;
         let chans: Vec<(u64, String, bool)> = g.channels.iter().map(|c| (c.id, c.name.clone(), c.kind == ChannelKind::Category)).collect();
         let settings = self.store.account.notifs.get(Some(win.guild));
         let now = self.store.now();
@@ -100,8 +101,8 @@ impl App {
                         None => settings::note(ui, &t, xt::MUTE_NOTE.get(lang)),
                     }
                     settings::section(ui, &t, xt::SERVER_LEVEL.get(lang));
-                    // Serveur sans réglage : « mentions », la valeur par défaut de Discord.
-                    let level = if settings.level == Level::Inherit { Level::Mentions } else { settings.level };
+                    // Rien de choisi : le réglage par défaut du serveur s'applique, il est montré coché.
+                    let level = if settings.level == Level::Inherit { server_level } else { settings.level };
                     for (l, text) in [(Level::All, st::LEVEL_ALL), (Level::Mentions, st::LEVEL_MENTIONS), (Level::Nothing, st::LEVEL_NOTHING)] {
                         if ui.radio(level == l, text.get(lang)).clicked() && level != l {
                             change = Some((None, Change::Level(l), 0));

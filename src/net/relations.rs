@@ -215,6 +215,9 @@ struct RawHead {
 struct RawGuildHeads {
     #[serde(default, deserialize_with = "lenient")]
     channels: Option<Vec<Lenient<RawHead>>>,
+    /// Fils actifs du serveur (ceux que j'ai rejoints, pour un compte utilisateur).
+    #[serde(default, deserialize_with = "lenient")]
+    threads: Option<Vec<Lenient<RawHead>>>,
 }
 
 #[derive(Deserialize)]
@@ -293,8 +296,10 @@ fn decode_ready(d: &str) -> Option<RelationsEvent> {
             people.entry(p.id).or_insert(p);
         }
     }
+    // Salons, et fils : sans le dernier message d'un fil, il n'était jamais
+    // non lu à la connexion, quoi qu'en dise son état de lecture (audit 0.1.53).
     for g in items(r.guilds) {
-        for h in items(g.channels) {
+        for h in items(g.channels).chain(items(g.threads)) {
             if let Some(id) = h.id {
                 heads.push((id, h.last_message_id.unwrap_or(0)));
             }
@@ -369,6 +374,19 @@ mod tests {
     const TROLL: u64 = 1_000_000_000_000_000_007;
     const IGNORED: u64 = 1_000_000_000_000_000_008;
     const DM_GROUP: u64 = 4_000_000_000_000_000_002;
+
+    /// Les fils du READY donnent leur dernier message, comme les salons.
+    #[test]
+    fn ready_heads_include_threads() {
+        let d = r#"{ "relationships": [], "read_state": [], "guilds": [
+            { "id": "9", "channels": [ { "id": "100", "last_message_id": "20" }, { "id": "101" } ],
+              "threads": [ { "id": "300", "type": 11, "parent_id": "100", "last_message_id": "40", "member": { "flags": 0 } }, { "id": "301", "type": 11 }, "?" ] },
+            { "id": "8", "channels": "?", "threads": [ { "id": "400", "last_message_id": 7 } ] }
+        ] }"#;
+        let Some(RelationsEvent::Ready { mut heads, .. }) = decode_ready(d) else { panic!("READY attendu") };
+        heads.sort_unstable();
+        assert_eq!(heads, vec![(100, 20), (101, 0), (300, 40), (301, 0), (400, 7)]);
+    }
 
     #[test]
     fn ready_relations_reads_dms_and_heads() {

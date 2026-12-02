@@ -30,7 +30,9 @@ impl Store {
                     for c in old {
                         self.clear_unread(c);
                     }
-                    let now_unread: Vec<u64> = self.reads.unread_channels().filter(|c| self.channel != Some(*c)).collect();
+                    // Un fil que je n'ai pas rejoint ne devient pas non lu (comme
+                    // à l'arrivée d'un message, `thread_counts_unread`).
+                    let now_unread: Vec<u64> = self.reads.unread_channels().filter(|c| self.channel != Some(*c) && self.thread_counts_unread(*c)).collect();
                     for c in now_unread {
                         let ping = mentions.get(&c).is_some_and(|n| *n > 0);
                         // Salon muet (lot C1) : pas de non-lu, sauf mention.
@@ -253,15 +255,20 @@ impl Store {
         (n > 0).then(|| (n, cs.msgs.range(start..).take(max).collect()))
     }
 
+    /// Ce qu'un serveur a à accuser : ses salons (pas les catégories), puis
+    /// leurs fils que j'ai rejoints. Sans les fils, « marquer comme lu » les
+    /// laissait non lus chez Discord : ils revenaient à la connexion suivante.
+    fn ackable(&self, g: &super::super::model::Guild) -> Vec<u64> {
+        let mut ids: Vec<u64> = g.channels.iter().filter(|c| c.kind != ChannelKind::Category).map(|c| c.id).collect();
+        let threads: Vec<u64> = ids.iter().flat_map(|c| self.threads.children(*c).iter().copied()).filter(|t| self.thread_counts_unread(*t)).collect();
+        ids.extend(threads);
+        ids
+    }
+
     /// « Marquer le serveur comme lu » : un accusé groupé pour tous ses salons
-    /// qui en ont besoin (par lots de `ACK_BULK_MAX`).
+    /// et leurs fils qui en ont besoin (par lots de `ACK_BULK_MAX`).
     pub fn mark_guild_read(&mut self, guild: u64) {
-        let chans: Vec<u64> = self
-            .guilds
-            .iter()
-            .find(|g| g.id == guild)
-            .map(|g| g.channels.iter().filter(|c| c.kind != ChannelKind::Category).map(|c| c.id).collect())
-            .unwrap_or_default();
+        let chans: Vec<u64> = self.guilds.iter().find(|g| g.id == guild).map(|g| self.ackable(g)).unwrap_or_default();
         let mut acks = Vec::new();
         for c in chans {
             self.clear_unread(c);
@@ -277,7 +284,7 @@ impl Store {
     /// « Marquer comme lu » de plusieurs serveurs (dossier) : un seul accusé
     /// groupé pour tous, au lieu d'une requête par serveur lancées ensemble.
     pub fn mark_guilds_read(&mut self, guilds: &[u64]) {
-        let chans: Vec<u64> = self.guilds.iter().filter(|g| guilds.contains(&g.id)).flat_map(|g| g.channels.iter().filter(|c| c.kind != ChannelKind::Category).map(|c| c.id)).collect();
+        let chans: Vec<u64> = self.guilds.iter().filter(|g| guilds.contains(&g.id)).flat_map(|g| self.ackable(g)).collect();
         let mut acks = Vec::new();
         for c in chans {
             self.clear_unread(c);
@@ -295,7 +302,7 @@ impl Store {
     /// `ACK_BULK_MAX`), au lieu d'une requête par serveur et par conversation
     /// lancées au même instant.
     pub fn mark_all_read(&mut self) {
-        let mut chans: Vec<u64> = self.guilds.iter().flat_map(|g| g.channels.iter().filter(|c| c.kind != ChannelKind::Category).map(|c| c.id)).collect();
+        let mut chans: Vec<u64> = self.guilds.iter().flat_map(|g| self.ackable(g)).collect();
         let unread_dms: Vec<u64> = {
             let unread = self.unread();
             self.dms.iter().map(|d| d.id).filter(|c| unread.contains(c)).collect()
@@ -404,6 +411,74 @@ mod tests {
         // Accusé d'un autre appareil qui laisse A non lu : toujours rien.
         s.apply(Event::Relations(RelationsEvent::Ack { channel_id: A, message_id: 15, mentions: Some(0) }));
         assert!(!s.unread().contains(&A));
+    }
+
+    /// Fils (audit 0.1.53, constat 18) : un fil rejoint revient non lu à la
+    /// connexion, mention et pastille du serveur comprises ; un fil que je
+    /// n'ai pas rejoint, non. Un fil rejoint ensuite est suivi, et « marquer
+    /// le serveur comme lu » accuse aussi les fils.
+    #[test]
+    fn joined_threads_follow_the_read_states() {
+        use super::super::super::threads::{Thread, ThreadEvent, ThreadKind};
+        const T1: u64 = 300;
+        const T2: u64 = 301;
+        const T3: u64 = 302;
+        let thread = |id: u64, last: Option<u64>| Thread {
+            id,
+            guild_id: G,
+            parent_id: A,
+            name: format!("fil {id}"),
+            kind: ThreadKind::Public,
+            owner_id: Some(FRIEND),
+            archived: false,
+            locked: false,
+            auto_archive: 1440,
+            archived_at: None,
+            created_at: 0,
+            message_count: 0,
+            member_count: 1,
+            applied_tags: Vec::new(),
+            last_message_id: last,
+            slowmode: 0,
+            pinned: false,
+            joined: false,
+        };
+        let mut s = Store::new();
+        let chans = [A, B].map(|id| Channel { id, name: id.to_string(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(Vec::new()), slowmode: 0 });
+        s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds: vec![Guild::new(G, "g".into(), chans.to_vec())], dms: Vec::new() });
+        // Même ordre que la passerelle : les fils, puis les états de lecture.
+        s.apply(Event::Threads(ThreadEvent::Sync { guild_id: G, parents: None, threads: vec![thread(T1, Some(40)), thread(T2, Some(40))], joined: vec![T1] }));
+        s.apply(Event::Relations(RelationsEvent::Ready {
+            relations: vec![],
+            people: vec![],
+            dms: vec![],
+            reads: Some(vec![ReadState { channel_id: A, last_acked: 20, mentions: 0 }, ReadState { channel_id: T1, last_acked: 30, mentions: 1 }, ReadState { channel_id: T2, last_acked: 30, mentions: 1 }]),
+            heads: vec![(A, 20), (B, 30), (T1, 40), (T2, 40)],
+        }));
+        assert!(s.unread().contains(&T1) && s.mentioned().contains(&T1), "fil rejoint");
+        assert_eq!(s.mention_count(T1), 1);
+        assert!(!s.unread().contains(&T2) && !s.mentioned().contains(&T2), "fil non rejoint");
+        assert_eq!(s.guild_has_unread(&s.guilds[0]), (true, true), "pastille du serveur");
+        // Fil rejoint après la connexion : un message l'y rend non lu.
+        s.apply(Event::Threads(ThreadEvent::Upsert { thread: thread(T3, Some(50)), joined: Some(true) }));
+        s.apply(Event::MessageCreate(msg(60, T3, FRIEND)));
+        assert!(s.unread().contains(&T3));
+        // Serveur marqué comme lu : les deux fils rejoints partent avec le salon
+        // jamais lu, à leur dernier message ; le fil non rejoint n'est pas accusé.
+        s.take_commands();
+        s.mark_guild_read(G);
+        let sent = acks(&mut s);
+        let [RelationsCmd::AckBulk(sent)] = &sent[..] else { panic!("{sent:?}") };
+        let mut sent = sent.clone();
+        sent.sort_unstable();
+        assert_eq!(sent, vec![(B, 30), (T1, 40), (T3, 60)]);
+        assert!(s.unread().is_empty() && s.guild_has_unread(&s.guilds[0]) == (false, false));
+        // Plus rien à accuser ensuite.
+        s.mark_guild_read(G);
+        assert!(acks(&mut s).is_empty());
+        // Fil supprimé : oublié des lectures.
+        s.apply(Event::Threads(ThreadEvent::Delete { id: T3 }));
+        assert_eq!(s.reads.head(T3), None);
     }
 
     #[test]
