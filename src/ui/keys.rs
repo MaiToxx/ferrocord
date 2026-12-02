@@ -140,12 +140,13 @@ const HELP_URL: &str = "https://support.discord.com/";
 
 /// Raccourcis fixes (non réglables), montrés à la suite de la liste :
 /// combinaison écrite telle quelle, et ce qu'elle fait.
-pub(super) const FIXED: [(&str, Text); 6] = [
+pub(super) const FIXED: [(&str, Text); 7] = [
     ("Ctrl+1 {2026} 9", xt::FIX_GUILD_N),
     ("Ctrl+B", xt::FIX_BOLD),
     ("Ctrl+I", xt::FIX_ITALIC),
     ("Ctrl+U", xt::FIX_UNDERLINE),
     ("F6", xt::FIX_ZONES),
+    ("Menu", xt::FIX_MENU),
     ("Tab", xt::FIX_FOCUS),
 ];
 
@@ -349,6 +350,8 @@ impl App {
     /// de la souris. Seul « Paramètres » vaut hors de la session.
     pub(super) fn shortcuts_early(&mut self, ui: &egui::Ui) {
         let main = self.online();
+        // F6 et Maj+F6 (zones de la fenêtre), menu ouvert au clavier (`zones.rs`).
+        super::zones::begin_frame(ui, main && !self.covered());
         // Avant les raccourcis : Ctrl+I et Ctrl+U mettent en forme la sélection de la saisie.
         if main {
             self.format_keys(ui);

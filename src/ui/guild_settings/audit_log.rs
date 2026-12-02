@@ -208,7 +208,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
         });
         refresh = ui.add_enabled(!loading, crate::ui::form::btn(&t, tx::REFRESH.get(lang))).clicked();
         if loading {
-            ui.spinner();
+            crate::ui::spinner::spinner(ui);
         }
     });
     let filter = st.filter;

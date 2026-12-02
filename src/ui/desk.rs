@@ -115,6 +115,14 @@ impl App {
         !self.desk.hidden && self.ctx.input(|i| i.focused)
     }
 
+    /// Une fenêtre de Ferrocord est au premier plan : la principale, ou une
+    /// autre (discussion détachée, vidéo détachée). Ce qui s'anime de soi-même
+    /// ne joue que dans ce cas ; les notifications, elles, ne regardent que la
+    /// fenêtre principale ([`Self::window_focused`]).
+    pub(super) fn any_window_focused(&self) -> bool {
+        self.window_focused() || self.ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)))
+    }
+
     /// Avant que le magasin range `m` : faut-il notifier, et me mentionne-t-il ?
     pub(super) fn desk_before(&self, m: &Message) -> Pending {
         let facts = notify::facts(&self.store, m, self.window_focused());

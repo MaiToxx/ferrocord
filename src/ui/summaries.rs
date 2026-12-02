@@ -57,7 +57,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 match state {
                     None | Some(Remote::Idle | Remote::Loading) => {
-                        ui.vertical_centered(|ui| ui.spinner());
+                        ui.vertical_centered(crate::ui::spinner::spinner);
                         return;
                     }
                     Some(Remote::Failed(Problem::Forbidden)) => note(ui, nt::SUMMARIES_REFUSED.get(lang)),

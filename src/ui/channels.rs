@@ -302,6 +302,8 @@ impl App {
                 // L'en-tête d'un serveur ouvre son menu, comme le clic droit dans le rail.
                 if let Some(id) = self.store.guild {
                     let head = ui.interact(head.response.rect, ui.scope_id().with("menu_serveur"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let guild_name = self.store.guilds.iter().find(|g| g.id == id).map_or("", |g| g.name.as_str());
+                    super::a11y::button(&head, &crate::i18n::table::a11y::f::guild_menu(self.lang, guild_name));
                     self.guild_header_menu(&head, id);
                 }
             });
@@ -563,6 +565,7 @@ impl App {
                     let rest = ui.available_rect_before_wrap();
                     if rest.height() > 0.0 {
                         let bg = ui.interact(rest, ui.scope_id().with("fond-salons"), Sense::click());
+                        bg.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::i18n::table::a11y::t::CHANNEL_LIST.get(self.lang)));
                         bg.context_menu(|ui| {
                             if let Some(p) = self.channel_list_menu(ui, gid) {
                                 admin_pick = Some(p);
@@ -676,6 +679,8 @@ impl App {
         // Un salon muet ne se signale pas comme non lu (ses mentions, si).
         let unread = self.store.unread().contains(&id) && !muted;
         let ping = self.store.mentioned().contains(&id);
+        // Ce que la ligne ne fait que dessiner, dit aux lecteurs d'écran avec son nom.
+        let said = super::a11y::RowState { unread, mentions: if ping { self.store.mention_count(id) } else { 0 }, muted };
 
         // Conversation privée : la ligne est plus haute, pour l'avatar.
         let height = if matches!(icon, RowIcon::Avatar(_)) { t.dm_row() } else { t.spacing.channel_row };
@@ -685,7 +690,7 @@ impl App {
         // restent (clavier, lecteurs d'écran) ; ni texte, ni icône, ni avatar
         // ne sont préparés. La marge garde prêtes les lignes que le défilement amène.
         if !ui.is_rect_visible(rect.expand2(egui::vec2(0.0, ROW_MARGIN * height))) && !resp.has_focus() {
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+            resp.widget_info(|| super::a11y::row_info(self.lang, name, said, selected));
             return resp;
         }
         // Avec des icônes de fin de ligne, la ligne reste survolée quand le pointeur est sur l'une d'elles.
@@ -877,9 +882,9 @@ impl App {
             ui.painter().rect_filled(r, egui::CornerRadius::same((r.height() / 2.0).round() as u8), t.danger_fill());
             ui.painter().galley(r.center() - galley.size() / 2.0, galley, c.on_accent);
         }
-        // Clavier (Tab, flèches) : contour visible, nom lu par les lecteurs d'écran (lot navigation).
+        // Clavier (Tab, flèches) : contour visible ; nom et état (ouvert, non lu, mentions, muet) lus par les lecteurs d'écran.
         super::keys::focus_ring(ui, t, &resp);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        resp.widget_info(|| super::a11y::row_info(self.lang, name, said, selected));
         // MP à deux : activité du correspondant, en toutes lettres, au survol (lot C3).
         if resp.hovered()
             && peer.is_some()

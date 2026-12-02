@@ -86,6 +86,7 @@ impl App {
                 let dm_unread = s.dms.iter().any(|d| s.unread().contains(&d.id));
                 let lang = self.lang;
                 let dm_pill = self.rail_item(ui, Tile::Home(t::DM_PILL.get(lang)), t::DIRECT_MESSAGES.get(lang), s.guild.is_none(), dm_unread, dm_unread);
+                dm_pill.widget_info(|| super::a11y::row_info(lang, t::DIRECT_MESSAGES.get(lang), super::a11y::RowState { unread: dm_unread, ..Default::default() }, s.guild.is_none()));
                 // Menus du clic droit, ouverts après la liste : « Marquer le serveur
                 // comme lu » (lot S3 + T9), actions du serveur (lot A1), puis
                 // notifications (lot C1).
@@ -397,6 +398,10 @@ impl App {
             (None, Some(key)) => ui.indent(("dossier", key, id), |ui| self.rail_item(ui, tile, name, selected, unread, ping)).inner,
             (None, None) => self.rail_item(ui, tile, name, selected, unread, ping),
         };
+        // Ce que la pastille ne fait que dessiner (trait des non-lus, pastille des
+        // mentions, serveur ouvert), dit aux lecteurs d'écran avec son nom.
+        let said = super::a11y::RowState { unread, mentions: if ping { self.store.guild_mentions(g.id) } else { 0 }, muted: false };
+        resp.widget_info(|| super::a11y::row_info(self.lang, name, said, selected));
         if let Some(square) = icon {
             // Amis en vocal sur ce serveur : pastille en haut à droite, détail dans l'infobulle.
             let live = self.servers.voice.get(g.id);
@@ -498,7 +503,7 @@ impl App {
                 resp
             }
         };
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, super::a11y::row_label(lang, &title, super::a11y::RowState { unread, mentions, muted: false })));
         super::keys::focus_ring(ui, t, &resp);
         resp
     }

@@ -34,7 +34,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
     match app.store.community.welcome.get(&guild) {
         None | Some(Loadable::Loading) if app.events_ui.welcome_draft.as_ref().is_none_or(|d| d.guild != guild) => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
                 ui.label(tx::LOADING.get(lang));
             });
             return;
@@ -108,7 +108,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
         let b = crate::ui::form::primary(t, tx::SAVE.get(lang));
         save = ui.add_enabled(!busy, b).clicked();
         if busy {
-            ui.spinner();
+            crate::ui::spinner::spinner(ui);
         }
     });
     if save {

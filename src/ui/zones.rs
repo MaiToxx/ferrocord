@@ -1,0 +1,211 @@
+//! Clavier sans souris (lot « accessibilité », audit de la 0.1.53) : F6
+//! passe d'une zone de la fenêtre à la suivante (Maj+F6 : la précédente), et
+//! la touche Menu, comme Maj+F10, ouvre le menu de l'élément qui a le
+//! clavier, comme le ferait un clic droit.
+//!
+//! Une zone est un panneau de l'écran principal. Elle se déclare au début de
+//! son dessin ([`mark`]). Désignée par F6, elle reçoit elle-même le clavier :
+//! son nom est lu, son contour dessiné, et Tab entre dedans (ses éléments
+//! suivent dans l'ordre du dessin). Elle ne s'ajoute pas à l'ordre de Tab :
+//! hors de F6, elle n'existe pas pour le clavier.
+//!
+//! Le menu : la touche est remplacée, avant qu'egui lise l'entrée, par un clic
+//! droit au milieu de l'élément ([`menu_key`]). Tous les menus s'ouvrent déjà
+//! ainsi, aucun n'a donc besoin d'un second chemin. La première ligne du menu
+//! prend ensuite le clavier ([`enter_menu`]), et à la fermeture il revient à
+//! l'élément de départ.
+
+use crate::i18n::table::a11y::t as tx;
+use crate::i18n::Lang;
+use eframe::egui::{self, Id, Key, Modifiers, Rect, Sense};
+
+/// Zones de l'écran principal, dans l'ordre où F6 les parcourt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Zone {
+    Guilds,
+    Channels,
+    Chat,
+    Members,
+}
+
+impl Zone {
+    fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Zone::Guilds => tx::ZONE_GUILDS,
+            Zone::Channels => tx::ZONE_CHANNELS,
+            Zone::Chat => tx::ZONE_CHAT,
+            Zone::Members => tx::ZONE_MEMBERS,
+        }
+        .get(lang)
+    }
+
+    fn id(self) -> Id {
+        Id::unique(("ferrocord.zone", self))
+    }
+}
+
+/// Images pendant lesquelles un menu demandé au clavier peut encore s'ouvrir
+/// (certains sont dessinés après leur liste) ; passé ce délai, l'élément
+/// n'avait pas de menu.
+const MENU_WAIT: u8 = 3;
+
+/// Menu demandé au clavier depuis l'élément `from`.
+#[derive(Clone, Copy)]
+struct KeyMenu {
+    from: Id,
+    opened: bool,
+    wait: u8,
+}
+
+#[derive(Clone, Default)]
+struct State {
+    /// Zones dessinées à l'image précédente, dans l'ordre de F6.
+    seen: Vec<(Zone, Rect)>,
+    /// Zones dessinées à cette image.
+    drawing: Vec<(Zone, Rect)>,
+    /// Zone que F6 vient de désigner : elle prend le clavier à son dessin.
+    target: Option<Zone>,
+    /// Élément dont la touche Menu vient de demander le menu (posé avant l'image).
+    asked: Option<Id>,
+    menu: Option<KeyMenu>,
+    /// La première ligne de menu dessinée prend le clavier.
+    enter: bool,
+    /// Le clic droit de cette image vient du clavier.
+    key_click: bool,
+    /// Le pointeur fictif de ce clic est encore là.
+    ghost: bool,
+}
+
+fn with<R>(ctx: &egui::Context, f: impl FnOnce(&mut State) -> R) -> R {
+    ctx.data_mut(|d| f(d.get_temp_mut_or_default::<State>(Id::unique("ferrocord.zones"))))
+}
+
+/// Touche Menu ou Maj+F10 : remplacée par un clic droit au milieu de
+/// l'élément qui a le clavier. À appeler dans `raw_input_hook`, avant
+/// qu'egui lise l'entrée de l'image.
+pub(super) fn menu_key(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let pointer = raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone));
+    let ghost = with(ctx, |s| {
+        s.key_click = false;
+        std::mem::take(&mut s.ghost)
+    });
+    // Le pointeur fictif du clic précédent s'en va (sans lui, l'élément
+    // resterait survolé), sauf si la vraie souris vient de bouger.
+    if ghost && !pointer {
+        raw.events.push(egui::Event::PointerGone);
+    }
+    let wanted = |e: &egui::Event| match e {
+        egui::Event::Key { key: Key::Menu, pressed: true, repeat: false, modifiers, .. } => modifiers.is_none(),
+        egui::Event::Key { key: Key::F10, pressed: true, repeat: false, modifiers, .. } => modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command,
+        _ => false,
+    };
+    let Some(at) = raw.events.iter().position(wanted) else { return };
+    let Some(id) = ctx.memory(|m| m.focused()) else { return };
+    let Some(resp) = ctx.read_response(id) else { return };
+    // La partie visible de l'élément (une ligne à moitié défilée hors de sa liste).
+    let rect = if resp.interact_rect.is_positive() { resp.interact_rect } else { resp.rect };
+    let pos = rect.center();
+    let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    raw.events.splice(at..=at, [egui::Event::PointerMoved(pos), click(true), click(false)]);
+    with(ctx, |s| {
+        s.asked = Some(id);
+        s.key_click = true;
+        s.ghost = true;
+    });
+}
+
+/// Le clic de cette image est celui de la touche Menu : le clavier sert
+/// toujours à naviguer (le contour de l'élément reste).
+pub(super) fn keyboard_click(ctx: &egui::Context) -> bool {
+    with(ctx, |s| s.key_click)
+}
+
+/// Début d'une image : F6 et Maj+F6, suivi du menu ouvert au clavier.
+/// `active` : l'écran principal est affiché, sans page plein écran dessus.
+pub(super) fn begin_frame(ui: &egui::Ui, active: bool) {
+    let ctx = ui.ctx();
+    let back = ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6));
+    let forward = !back && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6));
+    let focused = ctx.memory(|m| m.focused());
+    let at = focused.and_then(|id| ctx.read_response(id)).map(|r| r.rect.center());
+    let any_menu = egui::Popup::is_any_open(ctx);
+    let refocus = with(ctx, |s| {
+        s.seen = std::mem::take(&mut s.drawing);
+        s.seen.sort_by_key(|(z, _)| *z);
+        s.target = None;
+        if (back || forward) && active && !s.seen.is_empty() {
+            // Zone où est le clavier : elle-même, ou celle qui contient l'élément.
+            let here = focused.and_then(|id| s.seen.iter().position(|(z, _)| z.id() == id)).or_else(|| at.and_then(|p| s.seen.iter().position(|(_, r)| r.contains(p))));
+            let n = s.seen.len();
+            let next = match (here, back) {
+                (Some(i), false) => (i + 1) % n,
+                (Some(i), true) => (i + n - 1) % n,
+                (None, false) => 0,
+                (None, true) => n - 1,
+            };
+            s.target = Some(s.seen[next].0);
+        }
+        if let Some(from) = s.asked.take() {
+            s.menu = Some(KeyMenu { from, opened: false, wait: MENU_WAIT });
+            s.enter = true;
+        }
+        let m = s.menu.as_mut()?;
+        if any_menu {
+            m.opened = true;
+            return None;
+        }
+        let from = m.from;
+        let done = m.opened;
+        if !done && m.wait > 0 {
+            m.wait -= 1;
+            return None;
+        }
+        s.menu = None;
+        s.enter = false;
+        // Menu refermé (Échap, choix fait) : le clavier revient d'où il était parti.
+        done.then_some(from)
+    });
+    if let Some(id) = refocus {
+        ctx.memory_mut(|m| m.request_focus(id));
+        super::a11y::keyboard_in_use(ctx);
+    }
+    if back || forward {
+        super::a11y::keyboard_in_use(ctx);
+    }
+}
+
+/// Début du dessin d'une zone : note sa place et, si F6 vient de la
+/// désigner, lui donne le clavier.
+pub(super) fn mark(ui: &mut egui::Ui, zone: Zone, lang: Lang) {
+    let rect = ui.max_rect();
+    let id = zone.id();
+    let wanted = with(ui.ctx(), |s| {
+        s.drawing.push((zone, rect));
+        s.target == Some(zone)
+    });
+    // Dessous d'une page plein écran ou d'une fenêtre modale : rien n'y prend
+    // le clavier (le demander l'ôterait à la fenêtre, pour rien).
+    let reachable = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
+    if !reachable || !(wanted || ui.memory(|m| m.has_focus(id))) {
+        return;
+    }
+    let resp = ui.interact(rect, id, Sense::focusable_noninteractive());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, zone.name(lang)));
+    if wanted {
+        resp.request_focus();
+        with(ui.ctx(), |s| s.target = None);
+    }
+}
+
+/// Ligne d'un menu : la première dessinée après une ouverture au clavier
+/// prend le clavier (flèches et Tab parcourent ensuite le menu, Entrée choisit).
+pub(super) fn enter_menu(ui: &egui::Ui, resp: &egui::Response) {
+    if !ui.is_enabled() || !with(ui.ctx(), |s| s.enter) {
+        return;
+    }
+    let stack = ui.stack();
+    if stack.contained_in(egui::UiKind::Menu) || stack.contained_in(egui::UiKind::Popup) {
+        with(ui.ctx(), |s| s.enter = false);
+        resp.request_focus();
+    }
+}

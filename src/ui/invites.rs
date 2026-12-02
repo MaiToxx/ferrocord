@@ -112,7 +112,7 @@ pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Opt
                         ui.add(egui::Label::new(RichText::new(tx::INVITE_CAPTCHA.get(lang)).size(t.typography.small).color(t.colors.danger)).wrap());
                     }
                     Some(JoinState::Joining) => {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                     None => {
                         let r = button_rect(ui, t, tx::JOIN.get(lang));

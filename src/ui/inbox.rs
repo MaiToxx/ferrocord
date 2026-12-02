@@ -714,7 +714,7 @@ impl App {
         let now = self.store.now();
         let all = match &self.store.saved.list {
             Remote::Idle | Remote::Loading => {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
                 return None;
             }
             Remote::Failed(p) => {

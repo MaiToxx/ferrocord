@@ -89,7 +89,7 @@ impl App {
             _ => None,
         };
         if matches!(status, Some(Status::Checking | Status::Downloading { .. })) {
-            ui.spinner();
+            crate::ui::spinner::spinner(ui);
         }
         if let Some(label) = label
             && ui.button(label.get(lang)).clicked()

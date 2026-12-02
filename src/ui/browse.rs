@@ -89,7 +89,7 @@ impl App {
             });
             if busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                     ui.label(tx::BROWSE_BUSY.get(lang));
                 });
             }

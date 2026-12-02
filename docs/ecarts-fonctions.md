@@ -232,7 +232,7 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 | Ctrl+Maj+Alt+V (annuler le dernier son), Ctrl+1 à 9 (aller au serveur n) | partiel — Ctrl+1 à 9 fait ; annuler le dernier son absent |
 | Maj+Page précédente (aller au plus ancien non lu), Maj+Échap fait | **fait** — `Action::OldestUnread` |
 | Ctrl+B, Ctrl+I, Ctrl+U dans la saisie (gras, italique, souligné sur la sélection) | **fait** — `ui/composer.rs` |
-| Tab, F6 entre les zones, navigation complète au clavier | fait (lot C5) |
+| Tab, F6 entre les zones, navigation complète au clavier | **fait** — Tab et le contour du clavier (lot C5) ; F6 et Maj+F6 parcourent serveurs, salons, messages et membres, et la touche Menu (ou Maj+F10) ouvre le menu de l'élément qui a le clavier (0.1.59, `ui/zones.rs`). Jusqu'à la 0.1.58, F6 était annoncé dans l'aide sans être traité |
 | Raccourcis globaux réglables (hors appui-pour-parler) | absent |
 
 ### 1.11 Menus contextuels

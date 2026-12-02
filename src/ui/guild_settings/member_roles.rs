@@ -110,7 +110,7 @@ impl App {
                                         toggle = Some((r.id, v));
                                     }
                                     if pending[i] {
-                                        ui.spinner();
+                                        crate::ui::spinner::spinner(ui);
                                     }
                                 });
                             }
@@ -129,7 +129,7 @@ impl App {
                                 save_nick = Some(d.nick.clone());
                             }
                             if nick_busy {
-                                ui.spinner();
+                                crate::ui::spinner::spinner(ui);
                             }
                             let room = ui.available_width();
                             ui.add_sized([room, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut d.nick).hint_text(rt::NICK_HINT.get(lang)).char_limit(NICK_MAX));

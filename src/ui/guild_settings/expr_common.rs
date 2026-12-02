@@ -128,7 +128,7 @@ pub(super) fn row_buttons(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool)
     let mut out = None;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if busy {
-            ui.spinner();
+            crate::ui::spinner::spinner(ui);
             return;
         }
         // Disposition mobile : un seul bouton « … », les libellés de la ligne restent lisibles.
@@ -201,7 +201,7 @@ impl App {
         ui.add_space(t.spacing.item_y);
         ui.horizontal(|ui| {
             if self.picker_busy() {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
                 ui.label(RichText::new(xt::READING_FILE.get(lang)).color(t.colors.muted));
             } else if !crate::expr_pick::ExprPicker::CAN_PICK {
                 ui.label(RichText::new(xt::NO_DIALOG.get(lang)).color(t.colors.muted));
@@ -211,13 +211,13 @@ impl App {
                     self.pick_expression(kind, upload.get(lang));
                 }
                 if creating {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let loading = matches!(self.store.expressions.loaded(g, kind), Some(Loaded::Loading));
                 if loading {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 } else if ui.add(crate::ui::form::btn(t, xt::REFRESH.get(lang))).clicked() {
                     self.store.load_expressions(g, kind);
                 }

@@ -116,7 +116,7 @@ fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label
             reset = ui.add_enabled(!busy, egui::Button::new(tx::RESET.get(lang)).frame(false)).clicked();
             save = ui.add_enabled(!busy, primary(t, save_label)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
     });
@@ -527,5 +527,67 @@ mod tests {
         assert_eq!(a.edit_pages(TEXT), vec![Page::Overview, Page::Permissions, Page::Invites, Page::Integrations]);
         assert_eq!(a.edit_pages(CAT), vec![Page::Overview, Page::Permissions]);
         assert_eq!(channel_link(G, TEXT), "https://discord.com/channels/100/11");
+    }
+
+    type OpenPage = fn(&mut App) -> bool;
+
+    /// Les trois pages qui couvrent toute l'interface.
+    fn full_pages() -> [(&'static str, OpenPage); 3] {
+        [
+            ("Paramètres", |a| {
+                a.show_settings(crate::ui::settings::Page::Appearance);
+                true
+            }),
+            ("Paramètres du serveur", |a| a.show_guild_settings(G, crate::ui::guild_settings::Page::Overview)),
+            ("Modifier le salon", |a| a.show_channel_settings(TEXT, "vue")),
+        ]
+    }
+
+    /// Le bouton du salon ouvert, dans la colonne des salons : un élément de dessous.
+    fn is_channel_row(n: &egui::accesskit::Node) -> bool {
+        n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("général"))
+    }
+
+    /// Une page plein écran couvre l'interface : un lecteur d'écran ne lit plus
+    /// ce qui est dessous, il lit la page.
+    #[test]
+    fn a_full_page_hides_the_interface_below_from_screen_readers() {
+        use crate::ui::a11y::tests::exposed;
+        for (name, open) in full_pages() {
+            let mut a = app(Online::default());
+            a.open(Some(G), TEXT);
+            let rows = |out: &egui::FullOutput| exposed(out).iter().filter(|(_, n)| is_channel_row(n)).count();
+            let out = shown(&mut a);
+            assert_eq!(rows(&out), 1, "{name} fermée : le salon est lu");
+            let before = exposed(&out).len();
+            assert!(open(&mut a), "{name} s'ouvre");
+            let out = shown(&mut a);
+            assert_eq!(rows(&out), 0, "{name} ouverte : le salon de dessous est encore lu");
+            assert!(exposed(&out).len() > 10, "{name} : la page, elle, est lue ({} nœuds, {before} avant)", exposed(&out).len());
+        }
+    }
+
+    /// Page plein écran ouverte : Tab et Maj+Tab restent dans ce qui se voit,
+    /// jamais sur un élément caché dessous.
+    #[test]
+    fn tab_stays_in_a_full_page() {
+        use crate::ui::keys::tests::key;
+        use egui::{Key, Modifiers};
+        for (name, open) in full_pages() {
+            let mut a = app(Online::default());
+            a.open(Some(G), TEXT);
+            shown(&mut a);
+            assert!(open(&mut a), "{name} s'ouvre");
+            shown(&mut a);
+            for (i, shift) in (0..80).map(|i| (i, i >= 40)) {
+                let mods = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+                let out = frame(&mut a, vec![key(Key::Tab, mods)]);
+                let update = out.platform_output.accesskit_update.as_ref().expect("arbre d'accessibilité");
+                let focused = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n);
+                assert!(!focused.is_some_and(is_channel_row), "{name} : Tab n° {i} donne le clavier à un salon de dessous");
+                let below = focused.is_some_and(|n| n.role() == egui::accesskit::Role::MultilineTextInput);
+                assert!(!below, "{name} : Tab n° {i} donne le clavier au champ de message de dessous");
+            }
+        }
     }
 }

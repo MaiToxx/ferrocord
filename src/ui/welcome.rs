@@ -52,7 +52,7 @@ impl App {
             match &screen {
                 None | Some(Loadable::Loading) => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                         ui.label(tx::LOADING.get(lang));
                     });
                 }
@@ -127,7 +127,7 @@ impl App {
             match &state {
                 None | Some(Loadable::Loading) => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                         ui.label(tx::LOADING.get(lang));
                     });
                 }
@@ -150,7 +150,7 @@ impl App {
             }
             close = button(ui, &t, if asks { Kind::Link } else { Kind::Secondary }, tx::CLOSE.get(lang)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if save && let Err(e) = self.store.respond_onboarding(guild, &chosen) {

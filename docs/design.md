@@ -255,6 +255,32 @@ autres boutons sont neutres.
 Animations : voir le § 10 ; aucune ne tourne au repos, et le réglage « réduire les
 animations » les coupe (`ui/motion.rs`).
 
+### Clavier et lecteurs d'écran
+
+Tout se fait sans souris, et ce que l'écran ne fait que dessiner se dit
+(`ui/a11y.rs`, `ui/zones.rs`) :
+
+- **Zones.** F6 passe d'une zone de l'écran principal à la suivante (serveurs,
+  salons et conversations, contenu principal, membres), Maj+F6 revient. La zone désignée
+  prend le clavier sous son nom, son contour se dessine, et Tab entre dedans.
+  Elle ne s'ajoute pas à l'ordre de Tab.
+- **Menus.** La touche Menu, comme Maj+F10, ouvre le menu de l'élément qui a
+  le clavier : elle lui envoie un clic droit, tous les menus s'ouvrent donc par
+  le même chemin. La première ligne du menu prend le clavier ; Échap le ferme
+  et rend le clavier à l'élément.
+- **États.** Une ligne de serveur ou de salon donne son nom puis son état :
+  « non lu », le chiffre de sa pastille de mentions, « muet ». La ligne ouverte
+  est dite comme un bouton enfoncé (`a11y::row_info`).
+- **Zones cliquables.** Une zone posée à la main (`ui.interact`) reçoit un
+  rôle et un nom (`a11y::button`) : en-tête du serveur, « Événements »,
+  réactions, réponses d'un sondage, « nouveaux messages ». L'essai `unnamed`
+  refuse tout élément qui prend le clavier sans nom, quel que soit son rôle.
+  Le voile derrière une fenêtre (sélecteur rapide, palette) se clique mais ne
+  prend pas le clavier.
+- **Pages plein écran.** Paramètres, Paramètres du serveur et « Modifier le
+  salon » couvrent l'interface : ce qui est dessous reste dessiné, mais ne
+  prend plus le clavier et n'est plus lu (`App::under_ui`).
+
 ## 7. Composants
 
 ### Rail des serveurs
@@ -556,6 +582,15 @@ de durée ni de courbe.
 - **Repos.** Une animation ne demande une image que pendant sa durée ; les
   points d'écriture et les squelettes ne battent (30 images par seconde) que
   tant qu'ils sont dessinés. Chaque primitive a un test d'arrêt.
+- **Chargement.** Un seul indicateur dans toute l'interface, celui de
+  `ui/spinner.rs` : 30 images par seconde, et un arc immobile au cran `aucune`.
+  Celui d'egui demande une image à chaque image, donc toute l'interface
+  redessinée à la cadence de l'écran pendant le chargement : un essai refuse
+  son retour dans les sources.
+- **Fenêtre inactive.** Quand la fenêtre n'est pas au premier plan, emojis,
+  autocollants et GIF ne jouent plus d'eux-mêmes ; ce que le pointeur survole
+  joue encore (`Motion::in_window`). C'est ce que dit le réglage des GIF
+  (« quand la fenêtre est active »).
 - **Réglages.** Accessibilité > « Intensité des animations » (`local.toml`,
   `intensite_animations`) : `aucune` (tout est immédiat), `discrete` (fondus
   seulement), `complete`. « Réduire les animations » vaut `aucune`.

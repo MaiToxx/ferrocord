@@ -750,7 +750,7 @@ impl Play {
         }
     }
 
-    /// « Réduire les animations » : rien ne bouge sans le pointeur dessus.
+    /// « Réduire les animations », fenêtre inactive : rien ne bouge sans le pointeur dessus.
     fn reduced(self, reduced: bool) -> Play {
         if reduced && self == Play::Always { Play::Hover } else { self }
     }
@@ -791,6 +791,19 @@ impl Motion {
 impl Motion {
     pub(crate) fn with_level(mut self, level: Level) -> Motion {
         self.level = level;
+        self
+    }
+
+    /// Aucune fenêtre de Ferrocord au premier plan (`active` faux) : emojis,
+    /// autocollants et GIF ne jouent plus d'eux-mêmes, comme le dit le réglage
+    /// des GIF (« quand la fenêtre est active ») ; ce que le pointeur survole
+    /// joue encore. Sans cela, une fenêtre laissée derrière une autre
+    /// redessine à la cadence du GIF le plus rapide tant qu'elle reste ouverte.
+    pub(super) fn in_window(mut self, active: bool) -> Motion {
+        let idle = !active;
+        self.emoji = self.emoji.reduced(idle);
+        self.stickers = self.stickers.reduced(idle);
+        self.gifs = self.gifs.reduced(idle);
         self
     }
 }
@@ -1158,5 +1171,53 @@ mod tests {
         assert_eq!((m.emoji, m.stickers, m.gifs), (Play::Hover, Play::Hover, Play::Hover), "réduites : au survol seulement");
         assert!(!Play::Never.now(true) && Play::Hover.now(true) && !Play::Hover.now(false) && Play::Always.now(false));
         assert_eq!(get(&egui::Context::default()), Motion::default(), "jamais posé : rien ne bouge");
+    }
+
+    /// Une image dessinée fenêtre inactive lit des réglages en pause ; de
+    /// retour au premier plan, ceux du compte.
+    #[test]
+    fn a_frame_drawn_in_an_inactive_window_reads_paused_settings() {
+        let mut app = crate::ui::keys::tests::app();
+        crate::ui::tests::frame(&mut app, Vec::new());
+        assert_eq!(get(&app.ctx).gifs, Play::Always, "premier plan : les GIF jouent");
+        crate::ui::tests::frame_in(&mut app, Vec::new(), false);
+        let m = get(&app.ctx);
+        assert_eq!((m.emoji, m.stickers, m.gifs), (Play::Hover, Play::Hover, Play::Hover), "fenêtre inactive");
+        crate::ui::tests::frame(&mut app, Vec::new());
+        assert_eq!(get(&app.ctx).gifs, Play::Always, "de retour au premier plan");
+    }
+
+    /// Une discussion détachée dans sa propre fenêtre est au premier plan : la
+    /// fenêtre principale ne l'est pas, mais Ferrocord l'est, et rien ne se fige.
+    #[test]
+    fn a_detached_window_in_front_keeps_things_playing() {
+        let mut app = crate::ui::keys::tests::app();
+        crate::ui::tests::frame(&mut app, Vec::new());
+        crate::ui::tests::frame_with(&mut app, |raw| {
+            raw.focused = false;
+            raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { focused: Some(false), ..Default::default() });
+            raw.viewports.insert(egui::ViewportId::from_hash_of("discussion détachée"), egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        });
+        assert_eq!(get(&app.ctx).gifs, Play::Always, "une fenêtre de Ferrocord est au premier plan");
+        crate::ui::tests::frame_with(&mut app, |raw| {
+            raw.focused = false;
+            raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { focused: Some(false), ..Default::default() });
+            raw.viewports.insert(egui::ViewportId::from_hash_of("discussion détachée"), egui::ViewportInfo { focused: Some(false), ..Default::default() });
+        });
+        assert_eq!(get(&app.ctx).gifs, Play::Hover, "aucune fenêtre de Ferrocord au premier plan");
+    }
+
+    /// Fenêtre qui n'est pas au premier plan : emojis, autocollants et GIF ne
+    /// jouent plus d'eux-mêmes (le réglage des GIF le promet), le survol reste.
+    #[test]
+    fn nothing_plays_by_itself_in_an_inactive_window() {
+        let s = AccountState::default();
+        let m = Motion::from_settings(&s, false).with_level(Level::Full);
+        assert_eq!(m.in_window(true), m, "fenêtre active : réglages tels quels");
+        let idle = m.in_window(false);
+        assert_eq!((idle.emoji, idle.stickers, idle.gifs, idle.avatars), (Play::Hover, Play::Hover, Play::Hover, Play::Hover));
+        assert_eq!(idle.level, Level::Full, "les animations de l'interface ne changent pas");
+        let never = Motion { stickers: Play::Never, ..m }.in_window(false);
+        assert_eq!(never.stickers, Play::Never, "« jamais » reste « jamais »");
     }
 }

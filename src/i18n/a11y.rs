@@ -19,6 +19,17 @@ pub mod t {
         MSG_COPIED = "Texte du message copié.", "Message text copied.";
         STREAMER_BANNER = "Le mode streamer est activé\u{a0}: vos informations personnelles sont masquées.", "Streamer mode is on: your personal information is hidden.";
         STREAMER_DISABLE = "Désactiver", "Disable";
+        ROW_UNREAD = "non lu", "unread";
+        ROW_MENTION = "1 mention", "1 mention";
+        ROW_MUTED = "muet", "muted";
+        CHANNEL_LIST = "Liste des salons", "Channel list";
+        QUOTED = "Message cité", "Quoted message";
+        QUOTED_GO = "Aller au message cité", "Go to the quoted message";
+        SELECT_MESSAGE = "Sélectionner ce message", "Select this message";
+        ZONE_GUILDS = "Serveurs", "Servers";
+        ZONE_CHANNELS = "Salons et conversations", "Channels and conversations";
+        ZONE_CHAT = "Contenu principal", "Main content";
+        ZONE_MEMBERS = "Membres", "Members";
     }
 }
 
@@ -31,5 +42,8 @@ pub mod f {
         reactions(list) = "Réactions\u{a0}: {list}", "Reactions: {list}";
         reaction(emoji, n) = "{emoji} {n}", "{emoji} {n}";
         attachments(list) = "Pièces jointes\u{a0}: {list}", "Attachments: {list}";
+        row_mentions(n) = "{n} mentions", "{n} mentions";
+        guild_menu(name) = "{name}\u{a0}: menu du serveur", "{name}: server menu";
+        reaction_pill(emoji, n) = "Réaction {emoji}, {n}", "Reaction {emoji}, {n}";
     }
 }

@@ -612,10 +612,10 @@ impl App {
                 };
                 match &a.phase {
                     Phase::Loading => {
-                        ui.vertical_centered(|ui| ui.spinner());
+                        ui.vertical_centered(crate::ui::spinner::spinner);
                     }
                     Phase::Indexing => {
-                        ui.vertical_centered(|ui| ui.spinner());
+                        ui.vertical_centered(crate::ui::spinner::spinner);
                         note(ui, t::INDEXING.get(lang), tk.colors.muted);
                     }
                     Phase::NotIndexed | Phase::Failed(_) => {

@@ -339,7 +339,7 @@ impl App {
             yes = ui.add_enabled(ok, primary(&t, tx::CREATE.get(lang))).clicked();
             back = ui.button(tx::BACK.get(lang)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if (yes || (enter && ok))
@@ -367,7 +367,7 @@ impl App {
                 ask = ui.add_enabled(!loading && !d.template.trim().is_empty(), egui::Button::new(tx::PREVIEW.get(lang))).clicked();
                 ask |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !d.template.trim().is_empty();
                 if loading {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
             });
         }
@@ -399,7 +399,7 @@ impl App {
             yes = ui.add_enabled(ok, primary(&t, tx::CREATE.get(lang))).clicked();
             back = ui.button(tx::BACK.get(lang)).clicked();
             if creating {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if (yes || (enter && ok))
@@ -433,7 +433,7 @@ impl App {
             yes = ui.add_enabled(ok, primary(&t, tx::JOIN.get(lang))).clicked();
             back = ui.button(tx::BACK.get(lang)).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if (yes || (enter && ok))

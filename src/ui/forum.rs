@@ -209,7 +209,7 @@ impl App {
                     }
                     close = ui.button(tx::CANCEL.get(lang)).clicked();
                     if posting {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     } else if !ok {
                         ui.label(RichText::new(tx::TITLE_REQUIRED.get(lang)).small().color(t.colors.faint));
                     }
@@ -251,7 +251,7 @@ impl App {
         egui::Panel::bottom("forum_foot").frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(t.composer_margin())).show(ui, |ui| {
             ui.horizontal(|ui| match &archive {
                 Some(a) if a.loading => {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                 }
                 Some(a) if !a.more => {
                     ui.label(RichText::new(tx::NO_MORE_ARCHIVED.get(lang)).small().color(t.colors.faint));

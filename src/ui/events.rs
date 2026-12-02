@@ -237,6 +237,8 @@ impl App {
             let count = crate::i18n::number(self.lang, n as u64);
             ui.painter().text(egui::pos2(rect.right() - t.spacing.item_x, rect.center().y), egui::Align2::RIGHT_CENTER, count, font, t.colors.accent);
         }
+        let said = if n > 0 { format!("{label}, {}", crate::i18n::number(self.lang, n as u64)) } else { label.to_string() };
+        super::a11y::button(&resp, &said);
         resp
     }
 
@@ -437,7 +439,7 @@ impl App {
                         act = Some(CardAct::Ask(Ask::Delete));
                     }
                     if busy {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                 }
             });
@@ -482,7 +484,7 @@ impl App {
         if events.is_empty() {
             ui.horizontal(|ui| {
                 if loading {
-                    ui.spinner();
+                    crate::ui::spinner::spinner(ui);
                     ui.label(tx::LOADING.get(lang));
                 } else {
                     ui.label(RichText::new(tx::NO_EVENTS.get(lang)).color(t.colors.muted));
@@ -698,7 +700,7 @@ impl App {
                         let _ = picker;
                     }
                     if picking {
-                        ui.spinner();
+                        crate::ui::spinner::spinner(ui);
                     }
                     if ed.cover.is_some() {
                         ui.label(RichText::new(tx::COVER_CHOSEN.get(lang)).color(t.colors.muted));
@@ -721,7 +723,7 @@ impl App {
             save = ui.add_enabled(!busy, primary(&t, label.get(lang))).clicked();
             close = ui.add(crate::ui::form::link(&t, tx::CANCEL.get(lang))).clicked();
             if busy {
-                ui.spinner();
+                crate::ui::spinner::spinner(ui);
             }
         });
         if save && let Some(ed) = self.events_ui.editor.as_ref() {
