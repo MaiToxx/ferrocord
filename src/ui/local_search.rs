@@ -36,6 +36,9 @@ pub(in crate::ui) struct LocalSearchUi {
     disk: bool,
     user: Option<u64>,
     asked: Option<u64>,
+    /// Compte dont l'index du disque est arrivé (ou n'existe pas) : rien
+    /// n'est écrit avant, pour ne pas remplacer un fichier pas encore relu.
+    loaded: Option<u64>,
     known: Option<Vec<u64>>,
     /// Les fichiers des autres comptes ont pu être effacés (`offline::sweep`).
     swept: bool,
@@ -196,6 +199,10 @@ impl App {
 
     fn local_search_save(&mut self) {
         self.local_search.last_save = Some(Instant::now());
+        // Demandé au disque et pas encore arrivé : ce qui est à écrire attend.
+        if self.local_search.user.is_some() && self.local_search.asked == self.local_search.user && self.local_search.loaded != self.local_search.user {
+            return;
+        }
         if !self.local_search.disk || !std::mem::take(&mut self.local_search.index.dirty) {
             return;
         }
@@ -269,6 +276,7 @@ impl App {
             self.local_search.revs.clear();
             self.local_search.user = me;
             self.local_search.asked = None;
+            self.local_search.loaded = None;
         }
         // Sur le disque seulement avec l'historique hors ligne.
         let disk = self.journal.vault.attached() && plugins::on(Plugin::OfflineHistory);
@@ -281,6 +289,7 @@ impl App {
                 self.local_search_wipe(false);
                 self.local_search.disk = false;
                 self.local_search.asked = None;
+                self.local_search.loaded = None;
                 self.local_search.known = None;
                 self.vault_release_if_idle();
             }
@@ -325,10 +334,11 @@ impl App {
 
     /// Index relu du disque : il rejoint ce que la session a déjà rangé.
     pub(in crate::ui) fn local_search_loaded(&mut self, user: u64, loaded: Option<Box<LocalIndex>>) {
-        let Some(loaded) = loaded else { return };
         if !self.local_search.on || self.local_search.user != Some(user) {
             return;
         }
+        self.local_search.loaded = Some(user);
+        let Some(loaded) = loaded else { return };
         let dirty = self.local_search.index.dirty;
         self.local_search.index.merge(*loaded);
         self.local_search.index.dirty = dirty;
@@ -336,6 +346,11 @@ impl App {
 
     /// À la fermeture : l'index est enregistré (le fil est attendu par le journal).
     pub(in crate::ui) fn local_search_exit(&mut self) {
+        // Ce que le fil a déjà lu arrive d'abord : il est fusionné avant d'être réécrit.
+        if self.local_search.on && self.local_search.asked.is_some() && self.local_search.loaded != self.local_search.asked {
+            self.journal.vault.flush(std::time::Duration::from_secs(2));
+            self.vault_receive();
+        }
         if self.local_search.on && self.local.loaded {
             self.local_search_save();
         }

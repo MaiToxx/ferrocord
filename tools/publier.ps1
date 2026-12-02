@@ -15,7 +15,7 @@
 #   2. exige clippy et la suite d'essais verts pour ce contenu exact : un reçu
 #      de tools\essais.ps1 qui nomme cet arbre git, ou, sans reçu valable, les
 #      essais lancés ici. Aucune option ne permet de s'en passer ;
-#   3. compile `cargo build --release` ;
+#   3. compile `cargo build --release` (bibliothèque C liée dedans) ;
 #   4. écrit dans dist\<version>\ : Ferrocord-<version>-x64.exe, le manifeste
 #      signé ferrocord-manifeste.json, SHA256SUMS, NOTES.md (git log depuis la
 #      dernière étiquette) ;
@@ -60,9 +60,21 @@ function Echec([string]$message) {
 # Lance l'outil de signature ; rend sa sortie standard (jamais la clé privée,
 # que l'outil n'affiche pas).
 function Signer {
-    $sortie = & cargo run --quiet --release --manifest-path $manifesteSigner -- @args
+    # --locked : les dépendances de l'outil qui signe sont celles de son Cargo.lock, pas d'autres.
+    $sortie = & cargo run --quiet --release --locked --manifest-path $manifesteSigner -- @args
     if ($LASTEXITCODE -ne 0) { Echec "tools\signer a échoué (voir le message ci-dessus)." }
     return $sortie
+}
+
+# DLL de la bibliothèque C de Microsoft nommées dans un exécutable (les noms
+# de la table des imports sont en ASCII). Vide : elle est liée dedans.
+function DllBibliothequeC([string]$fichier) {
+    $texte = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($fichier))
+    $trouvees = @()
+    foreach ($nom in 'VCRUNTIME140', 'MSVCP140', 'api-ms-win-crt-') {
+        if ($texte.IndexOf($nom, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $trouvees += $nom }
+    }
+    return $trouvees
 }
 
 # Première ligne utile d'un fichier dont les commentaires commencent par #.
@@ -164,13 +176,28 @@ try {
         } catch {
             Echec $_.Exception.Message
         }
-        Write-Host "Compilation de Ferrocord $version (cargo build --release --locked)…"
-        & cargo build --release --locked
+        Write-Host "Compilation de Ferrocord $version (cargo build --release --locked, crt-static)…"
+        # La bibliothèque C de Microsoft est liée dans l'exécutable publié : il
+        # démarre aussi sur un Windows sans le redistribuable Visual C++ (audit
+        # 0.1.53, constat 13). Pour cette compilation seulement : en débogage,
+        # elle fait dépasser la limite du fichier de symboles (LNK1140).
+        $drapeauxAvant = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+        try {
+            & cargo build --release --locked
+        } finally {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $drapeauxAvant
+        }
         if ($LASTEXITCODE -ne 0) { Echec "la compilation a échoué." }
         $cible = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $racine 'target' }
         $Exe = Join-Path $cible 'release\ferrocord.exe'
     }
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Echec "exécutable introuvable : $Exe" }
+    # Rien ne part s'il faut encore une DLL de la bibliothèque C pour démarrer.
+    $dllC = @(DllBibliothequeC $Exe)
+    if ($dllC.Count -gt 0) {
+        Echec "l'exécutable dépend encore de la bibliothèque C de Microsoft ($($dllC -join ', ')) : il ne démarrerait pas sur un Windows sans le redistribuable Visual C++. Compilez-le par ce script, sans RUSTFLAGS dans l'environnement."
+    }
 
     # --- Dossier de la version -------------------------------------------------
     if (-not $Sortie) { $Sortie = Join-Path $racine 'dist' }

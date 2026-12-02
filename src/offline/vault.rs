@@ -10,13 +10,21 @@
 //! quand l'interface le rend ([`Vault::release`]) : aucun plugin activé,
 //! aucun fil.
 
-use super::{crypt, key, keep_only, purge, purge_all, user_file, write_atomic};
+//!
+//! Un fichier présent mais qui ne se lit pas (tenu par un antivirus, une
+//! sauvegarde, erreur passagère du disque) n'est pas un fichier absent : le
+//! fil ne répond rien, le relit plus tard ([`RETRY_MS`]), et l'interface
+//! n'écrit rien pour ce compte tant qu'elle n'a pas de réponse. Sans cela,
+//! la première écriture de la session remplaçait le fichier (audit 0.1.53,
+//! constat 12).
+
+use super::{crypt, key, keep_only, key_bytes, purge, purge_all, user_file, write_atomic};
 use crate::state::journal::Journal;
 use crate::state::local_index::LocalIndex;
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Ce qui est gardé, et dans quel dossier.
@@ -90,9 +98,21 @@ pub fn default_root() -> Option<PathBuf> {
     Some(super::default_dir()?.parent()?.to_path_buf())
 }
 
-fn read_blob(dir: &Path, user: u64) -> Option<Vec<u8>> {
-    let sealed = std::fs::read(user_file(dir, user)).ok()?;
-    crypt::open(&key(dir, false)?, user, &sealed)
+/// Fichier (ou clé) présent mais pas lu : à relire, et à ne pas écraser.
+struct Unread;
+
+/// `Ok(None)` : aucun fichier, ou un fichier que rien ne déchiffrera (clé
+/// perdue, contenu abîmé).
+fn read_blob(dir: &Path, user: u64) -> Result<Option<Vec<u8>>, Unread> {
+    let sealed = match std::fs::read(user_file(dir, user)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Unread),
+    };
+    if key_bytes(dir).is_err() {
+        return Err(Unread);
+    }
+    Ok(key(dir, false).and_then(|k| crypt::open(&k, user, &sealed)))
 }
 
 fn write_blob(dir: &Path, user: u64, plain: Vec<u8>) -> Option<()> {
@@ -101,13 +121,31 @@ fn write_blob(dir: &Path, user: u64, plain: Vec<u8>) -> Option<()> {
     write_atomic(&user_file(dir, user), &sealed).ok()
 }
 
-fn load(root: &Path, kind: Kind, user: u64) -> Loaded {
-    let bytes = read_blob(&kind.dir(root), user);
+fn decoded(kind: Kind, user: u64, bytes: Option<Vec<u8>>) -> Loaded {
     match kind {
         Kind::Journal => Loaded::Journal(bytes.and_then(|b| Journal::decode(&b, user)).map(Box::new)),
         Kind::Index => Loaded::Index(bytes.and_then(|b| LocalIndex::decode(&b, user)).map(Box::new)),
         Kind::Drafts | Kind::Scheduled | Kind::Secrets => Loaded::Raw(kind, bytes),
     }
+}
+
+fn load(root: &Path, kind: Kind, user: u64) -> Result<Loaded, Unread> {
+    Ok(decoded(kind, user, read_blob(&kind.dir(root), user)?))
+}
+
+/// Délais avant chaque relecture d'un fichier présent mais pas lu : serrés
+/// d'abord (un antivirus rend le fichier en quelques instants), puis
+/// espacés. Au bout, plus d'essai : rien n'est écrit pour ce compte avant le
+/// prochain lancement.
+const RETRY_MS: [u64; 9] = [50, 200, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000, 60_000];
+
+/// Lecture à refaire.
+struct Retry {
+    due: Instant,
+    kind: Kind,
+    user: u64,
+    /// Relectures déjà faites.
+    tries: usize,
 }
 
 enum Job {
@@ -130,20 +168,71 @@ impl VaultFiles {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (tx, events) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("ferrocord-journal".into()).spawn(move || {
+            let answer = |user: u64, data: Loaded| {
+                let _ = tx.send(VaultEvent { user, data });
+                wake();
+            };
+            // Lit, ou remet la lecture à plus tard si le fichier est tenu.
+            let read = |kind: Kind, user: u64, tries: usize, retries: &mut Vec<Retry>| match load(&root, kind, user) {
+                Ok(data) => answer(user, data),
+                Err(Unread) => {
+                    if let Some(ms) = RETRY_MS.get(tries) {
+                        retries.push(Retry { due: Instant::now() + Duration::from_millis(*ms), kind, user, tries: tries + 1 });
+                    }
+                }
+            };
+            // Fichier effacé pendant qu'on attendait de le relire : « aucun ».
+            let forget = |retries: &mut Vec<Retry>, gone: &dyn Fn(&Retry) -> bool| {
+                retries.retain(|r| {
+                    if gone(r) {
+                        answer(r.user, decoded(r.kind, r.user, None));
+                    }
+                    !gone(r)
+                });
+            };
+            let mut retries: Vec<Retry> = Vec::new();
             // Le fil s'arrête quand l'interface rend `VaultFiles` (file fermée).
-            for job in rx {
+            loop {
+                let job = match retries.iter().map(|r| r.due).min() {
+                    None => match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => return,
+                    },
+                    Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
+                            let (ready, later): (Vec<Retry>, Vec<Retry>) = std::mem::take(&mut retries).into_iter().partition(|r| r.due <= now);
+                            retries = later;
+                            for r in ready {
+                                read(r.kind, r.user, r.tries, &mut retries);
+                            }
+                            continue;
+                        }
+                    },
+                };
                 match job {
                     Job::Load(kind, user) => {
-                        let _ = tx.send(VaultEvent { user, data: load(&root, kind, user) });
-                        wake();
+                        retries.retain(|r| (r.kind, r.user) != (kind, user));
+                        read(kind, user, 0, &mut retries);
                     }
                     Job::Save(user, payload) => {
                         let dir = payload.kind().dir(&root);
                         let _ = write_blob(&dir, user, payload.encode(user));
                     }
-                    Job::Purge(kind, user) => purge(&kind.dir(&root), user),
-                    Job::KeepOnly(kind, users) => keep_only(&kind.dir(&root), &users),
-                    Job::PurgeAll(kind) => purge_all(&kind.dir(&root)),
+                    Job::Purge(kind, user) => {
+                        purge(&kind.dir(&root), user);
+                        forget(&mut retries, &|r| (r.kind, r.user) == (kind, user));
+                    }
+                    Job::KeepOnly(kind, users) => {
+                        keep_only(&kind.dir(&root), &users);
+                        forget(&mut retries, &|r| r.kind == kind && !users.contains(&r.user));
+                    }
+                    Job::PurgeAll(kind) => {
+                        purge_all(&kind.dir(&root));
+                        forget(&mut retries, &|r| r.kind == kind);
+                    }
                     Job::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -270,6 +359,56 @@ mod tests {
         assert!(!root.join("journal").exists());
         vault.release();
         assert!(!vault.running());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wait_events(vault: &mut Vault) -> Vec<VaultEvent> {
+        let start = std::time::Instant::now();
+        loop {
+            let got = vault.poll();
+            if !got.is_empty() {
+                return got;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "aucune réponse du fil");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Un fichier présent mais tenu par un autre programme (antivirus,
+    /// sauvegarde) n'est pas « rien » : pas de réponse tant qu'il n'est pas
+    /// lu, donc rien ne vient l'écraser ; il est relu dès qu'il est rendu.
+    /// De même quand c'est la clé qui est tenue.
+    #[test]
+    fn a_held_file_is_not_reported_absent_and_is_read_once_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("tenu");
+        let mut vault = Vault::new(Some(root.clone()), Arc::new(|| {}));
+        vault.files().unwrap().save(42, Payload::Raw(Kind::Drafts, b"brouillons".to_vec()));
+        vault.flush(Duration::from_secs(10));
+        let dir = root.join("brouillons");
+        for path in [user_file(&dir, 42), dir.join(super::super::KEY_FILE)] {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            vault.files().unwrap().load(Kind::Drafts, 42);
+            vault.flush(Duration::from_secs(10));
+            // Le temps d'une relecture au moins, le fichier toujours tenu.
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(vault.poll().is_empty(), "{} tenu : ni contenu, ni « aucun »", path.display());
+            drop(held);
+            let got = wait_events(&mut vault);
+            assert!(matches!(&got[0], VaultEvent { user: 42, data: Loaded::Raw(Kind::Drafts, Some(b)) } if b == b"brouillons"), "{got:?}");
+        }
+        // Un fichier absent, lui, se dit tout de suite.
+        vault.files().unwrap().load(Kind::Drafts, 43);
+        vault.flush(Duration::from_secs(10));
+        assert!(matches!(&vault.poll()[..], [VaultEvent { user: 43, data: Loaded::Raw(Kind::Drafts, None) }]));
+        // Effacé pendant qu'on attend de le relire : « aucun », l'attente s'arrête.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(user_file(&dir, 42)).unwrap();
+        vault.files().unwrap().load(Kind::Drafts, 42);
+        vault.files().unwrap().purge(Kind::Drafts, 42);
+        vault.flush(Duration::from_secs(10));
+        assert!(matches!(&vault.poll()[..], [VaultEvent { user: 42, data: Loaded::Raw(Kind::Drafts, None) }]));
+        drop(held);
+        vault.release();
         let _ = std::fs::remove_dir_all(&root);
     }
 

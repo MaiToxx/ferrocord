@@ -68,8 +68,18 @@ impl Layout {
         self.dir().join(name)
     }
 
+    /// L'état ; absent ou abîmé : rien en cours. Présent mais pas lu
+    /// (antivirus, fichier tenu) : une erreur, pour ne rien conclure à tort.
+    pub fn load(&self) -> io::Result<State> {
+        match std::fs::read(self.file(STATE)) {
+            Ok(b) => Ok(serde_json::from_slice(&b).unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn read(&self) -> State {
-        std::fs::read(self.file(STATE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        self.load().unwrap_or_default()
     }
 
     pub fn write(&self, s: &State) -> io::Result<()> {
@@ -101,9 +111,12 @@ fn remove_if_present(p: &Path) -> io::Result<()> {
     }
 }
 
-/// À appeler tout au début du lancement, avant la fenêtre.
+/// À appeler au début du lancement, avant la fenêtre, par l'instance qui
+/// tient le canal d'instance unique seulement (`install::boot`) : un second
+/// lancement ne sait pas si la version à l'essai est en train de démarrer.
 pub fn startup(l: &Layout) -> io::Result<Startup> {
-    let mut s = l.read();
+    // État présent mais pas lu : on ne remplace rien et on n'efface rien.
+    let mut s = l.load()?;
     if let Some(trial) = s.trial.clone() {
         let old = l.file(OLD);
         if trial.starts == 0 || !old.exists() {
@@ -144,17 +157,22 @@ pub fn startup(l: &Layout) -> io::Result<Startup> {
         l.write(&s)?;
         return Ok(Startup::Relaunch);
     }
-    // Lancement ordinaire : restes d'un retour arrière.
+    // Lancement ordinaire : restes d'un retour arrière, ou ancienne version
+    // qui n'a pas pu être supprimée à la confirmation.
     let _ = remove_if_present(&l.file(FAILED));
+    let _ = remove_if_present(&l.file(OLD));
     Ok(Startup::Continue)
 }
 
-/// Première image affichée : la version à l'essai est gardée.
+/// Première image affichée : la version à l'essai est gardée. L'état
+/// d'abord : une ancienne version encore tenue (processus qui se termine,
+/// antivirus) ne doit pas laisser la nouvelle « à l'essai », donc exposée à
+/// un retour arrière au lancement suivant.
 pub fn confirm(l: &Layout) -> io::Result<()> {
-    let mut s = l.read();
+    let mut s = l.load()?;
     if s.trial.take().is_some() {
-        remove_if_present(&l.file(OLD))?;
         l.write(&s)?;
+        let _ = remove_if_present(&l.file(OLD));
     }
     Ok(())
 }
@@ -252,6 +270,49 @@ mod tests {
         std::fs::write(l.file(STATE), b"{").unwrap();
         assert_eq!(startup(&l).unwrap(), Startup::Continue);
         assert!(writable(&l));
+        let _ = std::fs::remove_dir_all(l.exe.parent().unwrap());
+    }
+
+    /// L'ancienne version encore tenue à la première image (elle se termine
+    /// à peine) : la nouvelle est gardée quand même, et le reste part au
+    /// lancement suivant.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_old_version_does_not_block_the_confirmation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let l = layout("tenue");
+        staged(&l, b"version 2");
+        assert_eq!(startup(&l).unwrap(), Startup::Relaunch);
+        assert_eq!(startup(&l).unwrap(), Startup::Continue);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(l.file(OLD)).unwrap();
+        confirm(&l).unwrap();
+        assert_eq!(l.read(), State::default(), "plus à l'essai");
+        assert!(l.file(OLD).exists());
+        drop(held);
+        assert_eq!(startup(&l).unwrap(), Startup::Continue);
+        assert_eq!(read(l.exe.clone()), "version 2");
+        assert!(!l.file(OLD).exists(), "reste supprimé au lancement suivant");
+        let _ = std::fs::remove_dir_all(l.exe.parent().unwrap());
+    }
+
+    /// L'état présent mais tenu par un autre programme : rien n'est conclu
+    /// (ni retour arrière, ni ancienne version supprimée).
+    #[cfg(windows)]
+    #[test]
+    fn a_state_that_cannot_be_read_decides_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let l = layout("etat-tenu");
+        staged(&l, b"version 2");
+        assert_eq!(startup(&l).unwrap(), Startup::Relaunch);
+        assert_eq!(startup(&l).unwrap(), Startup::Continue);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(l.file(STATE)).unwrap();
+        assert!(startup(&l).is_err());
+        assert!(confirm(&l).is_err());
+        assert_eq!(read(l.exe.clone()), "version 2");
+        assert!(l.file(OLD).exists());
+        drop(held);
+        confirm(&l).unwrap();
+        assert_eq!(l.read(), State::default());
         let _ = std::fs::remove_dir_all(l.exe.parent().unwrap());
     }
 }

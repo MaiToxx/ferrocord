@@ -79,6 +79,9 @@ pub enum Claim {
     First(Listener),
     /// Une autre instance a reçu la demande : celle-ci doit se fermer.
     Forwarded,
+    /// Une autre instance tient le canal, sans répondre ou sans s'en aller :
+    /// on continue sans lui, et sans toucher à ce qui lui revient.
+    Busy,
     /// Canal impossible à créer (rien n'empêche de continuer seul).
     Unavailable,
 }
@@ -100,7 +103,7 @@ pub fn claim(name: &str, request: &Request, takeover: bool, wait: Duration) -> C
         }
         if Instant::now() >= deadline {
             // L'autre instance ne répond pas et ne s'en va pas : on continue seul.
-            return Claim::Unavailable;
+            return Claim::Busy;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -288,7 +291,7 @@ mod tests {
         assert!(got.len() == 2 && got.contains(&link) && got.contains(&Request::Show), "{got:?}");
         assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 2);
         // Reprise : l'instance ouverte ne se ferme pas, on abandonne sans rien lui envoyer.
-        assert!(matches!(claim(&name, &Request::Show, true, Duration::from_millis(200)), Claim::Unavailable));
+        assert!(matches!(claim(&name, &Request::Show, true, Duration::from_millis(200)), Claim::Busy));
         assert!(first.poll().is_empty());
         // Un client brut qui écrit n'importe quoi n'ouvre rien.
         let mut raw = std::fs::OpenOptions::new().write(true).open(&name).unwrap();

@@ -5,6 +5,8 @@
 //! L'interface ne parle qu'au trait [`Installer`] ; registre, disque et
 //! réseau se font dans le fil « ferrocord-installation » ([`service`]).
 
+// Ordre du lancement : instance unique, puis mise à jour (audit 0.1.53).
+pub mod boot;
 pub mod browser;
 pub mod hive;
 pub mod licenses;
