@@ -356,8 +356,9 @@ impl App {
 impl App {
     /// Tête de la colonne des MP : « Rechercher ou lancer une conversation »,
     /// qui ouvre le sélecteur rapide ; `true` au clic. Comme dans le client :
-    /// haut de 40 (il déborde dans la marge de l'en-tête, dont la hauteur ne
-    /// change pas), texte centré en demi-gras, bordure fine.
+    /// haut de 32, texte à gauche en graisse moyenne, fond noir translucide et
+    /// bordure fine (thèmes sombres) ; ailleurs, haut de 40 (il déborde dans la
+    /// marge de l'en-tête), texte centré en demi-gras.
     pub(super) fn dm_find_button(&self, ui: &mut egui::Ui) -> bool {
         let t = &self.theme;
         let label = ut::FIND.get(self.lang);
@@ -367,12 +368,14 @@ impl App {
         let hot = resp.hovered() || resp.has_focus();
         let mut p = ui.painter().clone();
         p.set_clip_rect(ui.clip_rect().expand2(egui::vec2(0.0, ((rect.height() - slot.height()) / 2.0).max(0.0))));
-        p.rect(rect, t.r_control(), if hot { t.colors.bg3 } else { t.colors.bg0 }, t.border(), egui::StrokeKind::Inside);
-        let inner = rect.shrink2(egui::vec2(t.spacing.item_x, 0.0));
-        let text = RichText::new(label).size(t.typography.button).family(crate::ui::fonts::demi()).color(t.colors.text);
+        p.rect(rect, t.r_control(), t.find_fill(hot), t.find_stroke(), egui::StrokeKind::Inside);
+        let (ink, weight, left) = t.find_text();
+        // À gauche : marge de 12 ; centré : celle d'une ligne.
+        let inner = rect.shrink2(egui::vec2(if left { t.spacing.item_x + t.spacing.item_y } else { t.spacing.item_x }, 0.0));
+        let text = RichText::new(label).size(t.typography.button).family(crate::ui::fonts::weighted(weight)).color(ink);
         let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), inner.width(), egui::TextStyle::Body);
-        let pos = egui::Align2::CENTER_CENTER.align_size_within_rect(galley.size(), inner).min;
-        p.galley(pos, galley, t.colors.text);
+        let pos = if left { egui::Align2::LEFT_CENTER } else { egui::Align2::CENTER_CENTER }.align_size_within_rect(galley.size(), inner).min;
+        p.galley(pos, galley, ink);
         super::keys::focus_ring(ui, t, &resp);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -415,7 +418,8 @@ impl App {
         }
         let t = &self.theme;
         let tip = if self.is_group(channel) { st::LEAVE_GROUP } else { st::CLOSE_DM }.get(self.lang);
-        let icon = crate::theme::Tokens::icon_side(t.typography.small);
+        // 16 dans le client, à 0,7 d'opacité au repos et pleine au survol.
+        let (icon, rest, hot) = t.dm_cross();
         let center = egui::pos2(row.rect.right() - t.spacing.item_x - icon / 2.0, row.rect.center().y);
         let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(icon + 2.0 * t.spacing.item_y));
         let resp = ui.interact(hit, ui.scope_id().with(("fermer-mp", channel)), Sense::click());
@@ -423,7 +427,8 @@ impl App {
         let under = if self.store.channel == Some(channel) { t.colors.selected } else { t.colors.row_hover };
         ui.painter().rect_filled(hit.expand2(egui::vec2(t.spacing.item_y, 0.0)), 0.0, under);
         let at = pixel_square(ui, center - egui::Vec2::splat(icon / 2.0), icon);
-        crate::theme::icons::paint(Icon::Close, ui.painter(), at, if resp.hovered() { t.colors.text_strong } else { t.colors.muted });
+        let ink = if resp.hovered() { t.colors.text_strong.gamma_multiply(hot) } else { t.colors.muted.gamma_multiply(rest) };
+        crate::theme::icons::paint(Icon::Close, ui.painter(), at, ink);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }

@@ -14,6 +14,7 @@ mod file;
 pub mod icons;
 mod legacy;
 mod presets;
+mod shell;
 // Thèmes partageables : fichiers `.ferrotheme` (lot E5).
 pub mod share;
 mod watch;
@@ -28,6 +29,7 @@ const MEDIA_VEIL_ALPHA: u8 = 178;
 pub const BOX_CONTRAST: f64 = 2.0;
 pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse_skipping, ThemeError};
 pub use presets::Preset;
+pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
 use crate::i18n::{tokens::Tok, Text};
@@ -854,10 +856,28 @@ impl Tokens {
             return;
         }
         let half = s.width / 2.0;
-        p.vline(rail.right() + half, rail.y_range(), s);
-        p.vline(channels.right() - half, channels.y_range(), s);
-        if self.titlebar_integrated() {
-            p.hline(rail.right()..=content.right(), content.top() + half, s);
+        // Coin haut gauche de la colonne arrondi au croisement du filet du rail et de celui du haut.
+        let corner = if self.titlebar_integrated() { self.channels_corner().min(channels.width()) } else { 0.0 };
+        let (x, top) = (rail.right() + half, content.top() + half);
+        if corner > 0.0 {
+            p.vline(x, (top + corner)..=rail.bottom(), s);
+            let points: Vec<egui::Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::FRAC_PI_2 * i as f32 / 12.0;
+                    egui::pos2(x + corner - corner * a.cos(), top + corner - corner * a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(points, s));
+            p.hline((x + corner)..=content.right(), top, s);
+        } else {
+            p.vline(x, rail.y_range(), s);
+            if self.titlebar_integrated() {
+                p.hline(rail.right()..=content.right(), top, s);
+            }
+        }
+        // Entre la colonne et la discussion : seulement quand leurs fonds ne se distinguent pas.
+        if self.channels_border_drawn() {
+            p.vline(channels.right() - half, channels.y_range(), s);
         }
     }
 
@@ -941,10 +961,13 @@ impl Tokens {
         self.typography.body.max(self.typography.title)
     }
 
-    /// Bouton « Rechercher ou lancer une conversation » : aussi haut que le
-    /// permet l'en-tête de la colonne (40 dans un en-tête de 48), sans
-    /// dépasser un bouton plein.
+    /// Bouton « Rechercher ou lancer une conversation » : un contrôle (32) dans
+    /// les préréglages calqués ; ailleurs, aussi haut que le permet l'en-tête de
+    /// la colonne (40 dans un en-tête de 48), sans dépasser un bouton plein.
     pub fn find_button_height(&self) -> f32 {
+        if self.calque() {
+            return self.spacing.control_height;
+        }
         (self.header_height() - 2.0 * self.spacing.item_y).min(self.layout.button_height).max(self.spacing.control_height)
     }
 
@@ -1068,18 +1091,19 @@ impl Tokens {
     }
 
     /// Ligne de la liste des membres : rectangle de l'avatar et début du nom, à 12
-    /// de l'avatar dans les préréglages calqués (comme une ligne de conversation privée ailleurs).
+    /// de l'avatar dans les préréglages calqués, comme une ligne de conversation privée.
     pub fn member_row_parts(&self, row: egui::Rect) -> (egui::Rect, f32) {
-        let (avatar, left) = self.dm_row_parts(row);
-        (avatar, if self.calque() { avatar.right() + self.spacing.item_x + self.spacing.item_y } else { left })
+        self.dm_row_parts(row)
     }
 
-    /// Ligne de conversation privée : rectangle de l'avatar et début du nom.
+    /// Ligne de conversation privée : rectangle de l'avatar et début du nom, à 12
+    /// de l'avatar dans les préréglages calqués (8 ailleurs).
     pub fn dm_row_parts(&self, row: egui::Rect) -> (egui::Rect, f32) {
         let side = self.small_avatar_in(row.height());
         let left = row.left() + self.spacing.item_x;
         let avatar = egui::Rect::from_center_size(egui::pos2(left + side / 2.0, row.center().y), egui::Vec2::splat(side));
-        (avatar, avatar.right() + self.spacing.item_x)
+        let gap = if self.calque() { self.spacing.item_x + self.spacing.item_y } else { self.spacing.item_x };
+        (avatar, avatar.right() + gap)
     }
 
     /// Liste des membres affichée à droite de la discussion.
@@ -1125,7 +1149,8 @@ impl Tokens {
 
     /// Contour de qui parle autour d'un avatar : écart, puis épaisseur.
     pub fn speaking_ring(&self) -> (f32, f32) {
-        (1.0, (self.shapes.unread_ring / 2.0).max(1.0))
+        // Client : un trait de 1, écarté de 2.
+        if self.calque() { (2.0, 1.0) } else { (1.0, (self.shapes.unread_ring / 2.0).max(1.0)) }
     }
 
     /// Avatar d'un participant dans la liste des salons : le petit avatar,
@@ -1406,7 +1431,7 @@ impl Tokens {
     /// Ligne de salon : rectangle de l'icône et début du nom, avec `indent`
     /// en plus pour les salons rangés dans une catégorie.
     pub fn channel_row_parts(&self, row: egui::Rect, indent: f32) -> (egui::Rect, f32) {
-        let side = Self::icon_side(self.typography.body);
+        let side = self.channel_icon_side();
         let left = row.left() + self.spacing.item_x + indent;
         let icon = egui::Rect::from_center_size(egui::pos2(left + side / 2.0, row.center().y), egui::Vec2::splat(side));
         (icon, icon.right() + self.spacing.item_x)

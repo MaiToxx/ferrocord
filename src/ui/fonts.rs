@@ -126,6 +126,15 @@ pub(crate) fn medium_font(size: f32) -> FontId {
     FontId::new(size, medium())
 }
 
+/// Famille d'une graisse choisie par le thème (`Tokens::…_weight`) ; `Regular` : la famille ordinaire.
+pub(crate) fn weighted(w: crate::theme::Weight) -> FontFamily {
+    match w {
+        crate::theme::Weight::Regular => FontFamily::Proportional,
+        crate::theme::Weight::Medium => medium(),
+        crate::theme::Weight::Demi => demi(),
+    }
+}
+
 /// Jeu d'essai des glyphes (scène `glyphes` de l'aperçu et test de
 /// couverture) : ce que les pseudos, noms de serveurs et messages de Discord
 /// contiennent couramment hors du latin de base.

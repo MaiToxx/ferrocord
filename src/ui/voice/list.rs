@@ -220,7 +220,8 @@ impl App {
         if s.request_to_speak.is_some() {
             marks.push(Mark::Drawn(VIcon::Hand, col.text, vt::HAND.get(lang)));
         }
-        let side = Tokens::icon_side(t.typography.small);
+        // Icônes d'état : 16 dans le client.
+        let side = t.voice_state_icon();
         let mut right = rect.right() - t.spacing.item_x / 2.0;
         for (i, m) in marks.into_iter().enumerate() {
             let (r, tip) = match m {

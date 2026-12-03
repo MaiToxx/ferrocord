@@ -48,28 +48,16 @@ enum Tile<'a> {
     Guild(&'a str, Option<ImageRef>),
 }
 
-/// Durée du déroulement d'un dossier (ouverture et fermeture).
+/// Durée du déroulement d'un dossier (ouverture et fermeture), hors préréglages calqués (`Tokens::rail_secs`).
 const FOLD_SECS: f32 = 0.18;
-/// Côté d'un serveur rangé dans un dossier déplié, en part de la pastille (40 pour 48).
-const FOLDER_TILE: f32 = 40.0 / 48.0;
 
-/// Part de la couleur choisie par l'utilisateur dans le fond sombre d'un dossier :
-/// très atténuée, elle reste reconnaissable sans écraser les icônes.
+/// Part de la couleur choisie par l'utilisateur dans le fond sombre d'un dossier
+/// déplié : très atténuée, elle reste reconnaissable sans écraser les icônes.
+/// Un dossier replié en prend davantage (`Tokens::folder_tint`).
 const FOLDER_TINT: f32 = 0.22;
-
-/// Hauteur de l'indicateur du rail, en part de la pastille : 40, 20 et 8
-/// pour une pastille de 48 (entrée ouverte, survolée, non lue).
-const MARK_OPEN: f32 = 40.0 / 48.0;
-const MARK_HOT: f32 = 20.0 / 48.0;
-const MARK_UNREAD: f32 = 8.0 / 48.0;
 /// Pastilles gardées prêtes au-dessus et au-dessous de la vue du rail (en hauteurs
 /// de pastille) : leur icône est déjà chargée quand le défilement les amène.
 const RAIL_MARGIN: f32 = 4.0;
-
-fn scaled(r: CornerRadius, k: f32) -> CornerRadius {
-    let s = |v: u8| (f32::from(v) * k).round().clamp(0.0, 255.0) as u8;
-    CornerRadius { nw: s(r.nw), ne: s(r.ne), sw: s(r.sw), se: s(r.se) }
-}
 
 impl App {
     pub(super) fn guild_rail(&mut self, ui: &mut egui::Ui) {
@@ -124,11 +112,11 @@ impl App {
                             // Ouverture et fermeture : les serveurs se déroulent vers le bas en
                             // glissant, puis se replient. L'animation s'arrête seule (rien n'est
                             // redessiné au repos) et le réglage « réduire les animations » la coupe.
-                            let k = super::motion::toward(ui.ctx(), egui::Id::unique(("dossier-du-rail", key)), open, FOLD_SECS);
+                            let k = super::motion::toward(ui.ctx(), egui::Id::unique(("dossier-du-rail", key)), open, self.theme.rail_secs(FOLD_SECS));
                             let shown = k > 0.0;
                             // Fond du dossier déplié, posé sous ses serveurs une fois leur place connue.
                             let bg = shown.then(|| ui.painter().add(egui::Shape::Noop));
-                            let resp = self.folder_entry(ui, name.as_deref(), shade, self.folder_fill(tint), &ids, shown);
+                            let resp = self.folder_entry(ui, name.as_deref(), shade, self.folder_fill(tint, true), &ids, shown);
                             hits.push((resp.rect, Spot::Top { entry: *entry, guild: None, open }));
                             if resp.drag_started() {
                                 drag = Some(Dragged::Folder(*entry));
@@ -174,9 +162,9 @@ impl App {
                             if let Some(idx) = bg {
                                 // Capsule gris neutre à fine bordure, comme dans le client.
                                 let t = &self.theme;
-                                let fill = self.folder_fill(tint);
+                                let fill = self.folder_fill(tint, false);
                                 let capsule = area.expand2(egui::vec2(0.0, (t.spacing.rail_gap * 0.25).round()));
-                                ui.painter().set(idx, egui::epaint::RectShape::new(capsule, self.folder_radius(), fill, self.folder_stroke(), egui::StrokeKind::Inside));
+                                ui.painter().set(idx, egui::epaint::RectShape::new(capsule, t.folder_radius(), fill, t.folder_stroke(), egui::StrokeKind::Inside));
                             }
                         }
                     }
@@ -418,20 +406,9 @@ impl App {
     fn folder_slot(&self) -> f32 {
         let t = &self.theme;
         match t.layout.rail_style {
-            RailStyle::Pills => (t.layout.rail_button * FOLDER_TILE).round(),
+            RailStyle::Pills => (t.layout.rail_button * t.folder_tile()).round(),
             RailStyle::List => t.layout.rail_list_row,
         }
-    }
-
-    /// Coins de la capsule d'un dossier (déplié, ou replié avec ses mini-icônes) : très arrondis.
-    fn folder_radius(&self) -> CornerRadius {
-        let r = self.theme.r_rail(false);
-        scaled(r, 1.15)
-    }
-
-    /// Fine bordure d'un dossier : un voile de la couleur du texte, à peine visible.
-    fn folder_stroke(&self) -> Stroke {
-        Stroke::new(1.0, self.theme.colors.text_strong.gamma_multiply(0.14))
     }
 
     /// Un dossier : replié (mini-icônes de ses serveurs) ou déplié (icône de
@@ -454,10 +431,11 @@ impl App {
         let t = &self.theme;
         let resp = match t.layout.rail_style {
             RailStyle::Pills => {
-                let side = t.layout.rail_button;
+                // Case du dossier : 48 dans une capsule de 48 dans le client, la pastille ailleurs.
+                let side = t.folder_side(t.layout.rail_button);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click_and_drag());
                 let hot = resp.hovered() || resp.has_focus();
-                let r = self.folder_radius();
+                let r = t.folder_radius();
                 if open {
                     // Déplié : l'icône de dossier seule, en tête de la capsule (son fond est celui de la capsule).
                     if hot {
@@ -467,10 +445,12 @@ impl App {
                 } else {
                     // Replié : tuile arrondie à fine bordure, quatre mini-icônes.
                     let fill = if hot { super::motion::mix(fill, t.colors.selected, 0.5) } else { fill };
-                    ui.painter().rect(rect, r, fill, self.folder_stroke(), egui::StrokeKind::Inside);
+                    ui.painter().rect(rect, r, fill, t.folder_stroke(), egui::StrokeKind::Inside);
                     self.mini_icons(ui, rect, guilds);
                 }
-                self.rail_mark(ui, resp.id, rect, holds_open && !open, hot, unread && !open);
+                // La marque garde la hauteur d'une pastille : 8, 20 et 40, quelle que soit la case.
+                let mark_tile = Rect::from_center_size(rect.center(), Vec2::splat(t.layout.rail_button));
+                self.rail_mark(ui, resp.id, mark_tile, holds_open && !open, hot, unread && !open);
                 if !open {
                     if ping && mentions == 0 {
                         self.ping_dot(ui, rect);
@@ -512,25 +492,25 @@ impl App {
     /// neutre et sombre, comme dans le client (la clarté des pastilles, sans
     /// leur teinte) ; `tint` (la couleur du dossier, s'il en a une) n'y entre
     /// que très atténuée.
-    fn folder_fill(&self, tint: Option<Color32>) -> Color32 {
+    fn folder_fill(&self, tint: Option<Color32>, folded: bool) -> Color32 {
         // À mi-chemin entre le fond du rail et une pastille : les tuiles sans icône s'y détachent.
         let luma = |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
         let c = &self.theme.colors;
         let pill = Color32::from_gray(((luma(c.bg0) + luma(c.pill)) / 2.0).round() as u8);
-        tint.map_or(pill, |c| super::motion::mix(pill, c, FOLDER_TINT))
+        tint.map_or(pill, |c| super::motion::mix(pill, c, if folded { self.theme.folder_tint() } else { FOLDER_TINT }))
     }
 
     /// Quatre premiers serveurs d'un dossier replié, en grille 2 × 2.
     fn mini_icons(&self, ui: &egui::Ui, rect: Rect, guilds: &[u64]) {
         let t = &self.theme;
         let side = rect.width();
-        let gap = (side * 0.11).round();
-        let mini = (side - 3.0 * gap) / 2.0;
+        let (pad, gap) = t.folder_minis(side);
+        let mini = (side - 2.0 * pad - gap) / 2.0;
         let r = CornerRadius::same((mini * 0.32).round() as u8);
         let shown = guilds.iter().filter_map(|id| self.store.guilds.iter().find(|g| g.id == *id)).take(4);
         for (i, g) in shown.enumerate() {
             let (cx, cy) = ((i % 2) as f32, (i / 2) as f32);
-            let cell = Rect::from_min_size(rect.min + egui::vec2(gap + cx * (mini + gap), gap + cy * (mini + gap)), Vec2::splat(mini));
+            let cell = Rect::from_min_size(rect.min + egui::vec2(pad + cx * (mini + gap), pad + cy * (mini + gap)), Vec2::splat(mini));
             if !paint_image(ui, &self.images, cell, g.icon, r) {
                 paint_initials(ui, t, cell, (t.colors.selected, t.colors.text_strong), super::words::guild_name(self.lang, &g.name));
             }
@@ -547,7 +527,7 @@ impl App {
         let galley = ui.painter().layout_no_wrap(text, super::fonts::demi_font(t.typography.small), t.colors.on_accent);
         // 16 de haut pour un texte de 12, large d'autant au moins.
         let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
-        let w = (galley.size().x + h * 0.5).round().max(h);
+        let w = t.mention_width(n, galley.size().x, h);
         // À cheval sur le coin, comme dans Discord : posée dedans, elle rognait la dernière initiale.
         let out = (h / 4.0).round();
         let pill = Rect::from_min_size(rect.right_bottom() - egui::vec2(w - out, h - out), egui::vec2(w, h));
@@ -561,19 +541,22 @@ impl App {
         span.end(ui, 1.0, super::motion::pop_scale(ui.ctx(), pill.center(), k));
     }
 
-    /// Bouton rond du bas du rail (« + », boussole) : vert, plein au survol,
-    /// du rond au carré arrondi en fondu comme les serveurs.
-    fn rail_action(&self, ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
+    /// Bouton rond du bas du rail (« + », boussole) : fond du survol au repos, accent
+    /// au survol et ouvert (`open`, ou son menu ouvert), du rond au carré arrondi en
+    /// fondu comme les serveurs ; vert, plein au survol, dans les autres préréglages.
+    fn rail_action(&self, ui: &mut egui::Ui, icon: Icon, tip: &str, open: bool) -> egui::Response {
         let t = &self.theme;
         let resp = match t.layout.rail_style {
             RailStyle::Pills => {
                 let side = t.layout.rail_button;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click());
-                let hot = resp.hovered() || resp.has_focus();
-                let k = super::motion::hover(ui.ctx(), resp.id, hot);
+                let menu = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+                let hot = resp.hovered() || resp.has_focus() || open || menu;
+                let k = super::motion::toward(ui.ctx(), resp.id, hot, t.rail_secs(super::motion::dur::HOVER));
                 let radius = super::motion::mix_radius(t.r_rail(false), t.r_rail(true), k);
-                ui.painter().rect_filled(rect, radius, super::motion::mix(t.colors.pill, t.colors.online, k));
-                icons::paint(icon, ui.painter(), rect.shrink(side * 0.32), super::motion::mix(t.colors.online, t.colors.on_accent, k));
+                let (fill, ink) = t.rail_action_colors(k);
+                ui.painter().rect_filled(rect, radius, fill);
+                icons::paint(icon, ui.painter(), rect.shrink(t.rail_action_inset(side)), ink);
                 self.rail_tip(&resp, tip, None);
                 resp
             }
@@ -599,7 +582,7 @@ impl App {
     /// serveurs (lot ND, `ui/discovery.rs`), en consultation.
     fn discover_button(&mut self, ui: &mut egui::Ui) {
         let tip = crate::i18n::table::nd::t::DISCOVER.get(self.lang);
-        if self.rail_action(ui, Icon::Compass, tip).clicked() {
+        if self.rail_action(ui, Icon::Compass, tip, self.quests.open && self.quests.discover).clicked() {
             self.show_discovery();
         }
     }
@@ -608,7 +591,7 @@ impl App {
     fn add_server_button(&mut self, ui: &mut egui::Ui) {
         let t = self.theme.clone();
         let lang = self.lang;
-        let resp = self.rail_action(ui, Icon::Plus, gx::ADD_SERVER.get(lang));
+        let resp = self.rail_action(ui, Icon::Plus, gx::ADD_SERVER.get(lang), false);
         let mut page = None;
         let mut discover = false;
         egui::Popup::menu(&resp).show(|ui| {
@@ -672,6 +655,9 @@ impl App {
         // soit la taille du texte des initiales.
         let side = t.layout.rail_button;
         let hot = resp.hovered() || resp.has_focus();
+        // Enfoncée, la pastille descend d'un point (client) ; la marque, elle, ne bouge pas.
+        let mark_tile = rect;
+        let rect = if t.calque() && resp.is_pointer_button_down_on() { rect.translate(egui::vec2(0.0, 1.0)) } else { rect };
         // Du rond au carré arrondi, en fondu de forme et de couleur.
         let k = super::motion::toward(ui.ctx(), resp.id, selected || hot, super::motion::dur::MORPH);
         let r = super::motion::mix_radius(t.r_rail(false), t.r_rail(true), k);
@@ -693,7 +679,7 @@ impl App {
                 }
             }
         }
-        self.rail_mark(ui, resp.id, rect, selected, hot, unread);
+        self.rail_mark(ui, resp.id, mark_tile, selected, hot, unread);
         if ping {
             self.ping_dot(ui, rect);
         }
@@ -706,12 +692,13 @@ impl App {
     /// un non-lu. Le rail centre ses pastilles : son bord s'en déduit.
     fn rail_mark(&self, ui: &egui::Ui, key: egui::Id, tile: Rect, selected: bool, hot: bool, unread: bool) {
         let t = &self.theme;
+        let (open, hot_share, unread_share) = t.rail_mark_shares();
         let target = if selected {
-            MARK_OPEN
+            open
         } else if hot {
-            MARK_HOT
+            hot_share
         } else if unread {
-            MARK_UNREAD
+            unread_share
         } else {
             0.0
         };
@@ -722,12 +709,9 @@ impl App {
         }
         let color = t.colors.text_strong;
         let edge = tile.center().x - t.rail_panel_width() / 2.0;
-        // Marque arrondie de tous les côtés (petit rond pour un non-lu, pilule sinon),
-        // un peu plus large que le filet du thème et décollée du bord, comme dans le client.
-        let (mark, r) = t.rail_mark(edge, tile, share);
-        let w = (mark.width() * 1.5).round();
-        let mark = Rect::from_min_size(egui::pos2(mark.left() + 1.0, mark.top()), egui::vec2(w, mark.height().max(w)));
-        let r = CornerRadius::same(r.ne.max((w / 2.0).round() as u8));
+        // Collée au bord, 4 de large, coins droits arrondis (client) ; ailleurs arrondie de
+        // tous les côtés, un peu plus large et décollée du bord.
+        let (mark, r) = t.rail_mark_rect(edge, tile, share);
         // La marge du rail est hors de la zone de défilement : le découpage y est élargi.
         let clip = ui.clip_rect();
         let clip = Rect::from_min_max(egui::pos2(clip.left().min(edge), clip.top()), clip.max);
@@ -758,9 +742,9 @@ impl App {
         }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(t.layout.rail_button, t.spacing.rail_gap + t.shapes.border), egui::Sense::hover());
         let y = rect.center().y;
-        // 32 de large pour une pastille de 48.
-        let half = (t.layout.rail_button / 3.0).round();
-        ui.painter().line_segment([egui::pos2(rect.center().x - half, y), egui::pos2(rect.center().x + half, y)], Stroke::new(t.shapes.border.max(1.0) * 2.0, t.colors.border));
+        // 32 × 1 dans le client ; un tiers de la pastille de chaque côté ailleurs.
+        let (half, width, color) = t.rail_divider(t.layout.rail_button);
+        ui.painter().line_segment([egui::pos2(rect.center().x - half, y), egui::pos2(rect.center().x + half, y)], Stroke::new(width, color));
     }
 
 

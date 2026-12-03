@@ -298,12 +298,40 @@ survol, haute pour le serveur ouvert. Les mentions sont comptées dans une
 pastille rouge en bas à droite. « Ajouter un serveur » est un « + » vert
 (`online`), plein au survol.
 
+Dans Sombre, Cendre, Onyx et Clair (valeurs relevées sur le client) : pastilles
+de 40 ; pilule de 4 collée au bord de la fenêtre, coins droits arrondis,
+haute de 8 (non lu), 20 (survol) ou 40 (ouvert) ; filet sous les messages
+privés de 32 × 1 en `panel_border`. « Ajouter un serveur » et « Découvrir »
+ne sont plus verts : fond du survol (`hover`) et icône `text` de 20 au repos,
+fond `accent` et icône `on_accent` au survol ou une fois ouverts, en 150 ms.
+Un serveur dans un dossier déplié garde ses 40 ; la capsule du dossier déplié
+fait 48 de large (rayon 16, bord de 1 à 4 %), le dossier replié une case de
+48 (rayon 16, marge de 4, mini-icônes écartées de 2, couleur du dossier à
+40 %) ; le dépliage dure 150 ms. Une pastille enfoncée descend d'un point.
+Pastille de mentions : 16 de large (moins de 10), 22 (moins de 100), 30 au-delà.
+
 ### Colonne des salons
 Fond `bg1`. En-tête : nom du serveur demi-gras et chevron ; il ouvre le menu
 du serveur (paramètres, inviter, marquer comme lu, quitter). Catégories en
 en-tête de groupe, précédées d'un petit chevron. Lignes de 32, rayon 6, en
 retrait de 8 ; icône puis nom. Ligne ouverte : fond `selected`. Non lu : nom
 en `text_strong` demi-gras et pilule au bord gauche. Mention : pastille rouge.
+
+Dans les préréglages calqués : pas de 34 entre deux lignes, icône de 20, nom en
+graisse moyenne (500) quand la ligne est ouverte ou non lue (icône `muted`
+si non lue), `text_strong` au survol, `faint` à 50 % pour un salon muet. Nom
+d'une catégorie à 16 du bord de la colonne en `channel_idle`, `text_strong`
+(nom et chevron de 12) au survol. Fils : lignes en retrait de 28, sans icône,
+le texte à 36 du bord de la liste ; un trait vertical de 2 (couleur de la barre
+de citation, bouts arrondis) à 24 du bord descend du salon jusqu'au dernier
+fil, avec un coude arrondi vers chacun. Nom du serveur en graisse moyenne,
+chevron `text_strong`. Messages privés : 12 entre l'avatar et le nom, nom en
+`text_strong` au survol, sous-titre en 12 graisse moyenne, croix de 16 (opacité
+0,7, puis 1) ; « Rechercher ou lancer une conversation » : 32 de haut, texte
+de 14 en graisse moyenne et `faint`, à gauche (marge de 12), fond noir à 12 %
+et bord à 20 % dans les thèmes sombres. Pas de filet entre la colonne et la
+discussion quand leurs fonds diffèrent (Sombre, Clair ; Onyx le garde) ; le
+coin haut gauche de la colonne est arrondi de 12 sous une barre de titre intégrée.
 Conversations privées : lignes de 44 avec avatar de 32 et pastille de présence.
 Ces listes bougent sous la main (un message remonte sa conversation, quelqu'un
 arrive en vocal) : chaque ligne a un identifiant tiré de ce qu'elle montre et
@@ -322,7 +350,14 @@ coupe ou rétablit ; seul le chevron ouvre le menu (périphérique en sous-menu,
 profil d'entrée, volume sur toute la largeur, « Paramètres vocaux »), ancré
 au-dessus du bouton. Coupé : icône barrée `danger` sur un fond rouge sombre
 (30 % de `danger` sur le fond) qui englobe icône et chevron. Survol : aplat
-`row_hover` arrondi par bouton. Colonne étroite : le nom et le statut se
+`row_hover` arrondi par bouton. Dans les préréglages calqués : nom en graisse
+moyenne (sans style de profil), statut en 12 graisse moyenne ; la zone avatar
+et nom prend au survol un aplat `hover` à 16 % de rayon 4, et chaque bouton le
+même en 200 ms ; coupé : rouge à 12 % (24 % au survol) ; l'icône et son
+chevron sont séparés d'un point, coins intérieurs droits. Panneau vocal : les
+boutons larges portent une icône de 20 ; actifs, ils sont en vert (`online`)
+à 12 % (24 % au survol), bord vert à 12 %, icône verte (l'aplat d'accent si
+le vert n'atteint pas 3:1). Colonne étroite : le nom et le statut se
 coupent (points de suspension), puis les chevrons disparaissent (le menu passe
 au clic droit), puis la manette ; micro, casque et engrenage ne sont jamais
 coupés. La déconnexion est en bas des paramètres.
@@ -357,7 +392,11 @@ sans Nitro est remplacé par la mention « Réservé à Nitro » (`faint`). Fen�
 
 ### Discussion
 Fond `bg2`. En-tête : icône du salon, nom demi-gras, actions en icônes à
-droite, champ de recherche ; filet dessous. Messages groupés par auteur :
+droite, champ de recherche ; filet dessous. Dans les préréglages calqués :
+icône du salon de 20 en `channel_idle`, nom en graisse moyenne, sujet de 14
+en graisse moyenne après un filet `panel_border` suivi de 4, icônes de la
+barre `faint` au repos, `muted` au survol, `text_strong` quand leur panneau est
+ouvert, marge droite de 8. Messages groupés par auteur :
 avatar de 40, nom demi-gras à la couleur du rôle, heure en `small` `faint` ;
 16 entre deux groupes, 2 dans un groupe. Survol : voile `hover` (la ligne
 s'assombrit) et barre d'actions flottante à droite ; entre deux messages, un
@@ -559,6 +598,11 @@ procédure de fenêtre : la barre répond `HTCAPTION` (déplacement, double-clic
 menu système, ancrage : faits par Windows), le bouton d'agrandissement
 `HTMAXBUTTON` (volet d'ancrage de Windows 11), les bords gardent leur
 redimensionnement. `mise_en_page.titlebar = "windows"` rend la barre du système.
+Dans les préréglages calqués, la boîte de réception et l'aide sont des cases de
+24 (rayon 6) écartées de 12, précédent et suivant des cases de 24 écartées de 8
+et centrées sur les 72 du rail ; icône `faint` (boîte, aide) ou `muted` au repos,
+`text_strong` et fond du survol au survol ; flèche inactive à 0,3. Réduire et
+agrandir prennent le survol (`hover`, 16 % enfoncé) posé sur le fond de la barre.
 
 ### Composants partagés
 - `ui/widgets.rs` : `button` (primaire, secondaire, danger, succès, lien ;
