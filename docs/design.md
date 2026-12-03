@@ -454,13 +454,46 @@ Dans les messages :
   translucide et contour `accent` ;
 - embed, fichier, sondage, invitation : carte de niveau 1 ; l'embed garde sa
   barre de couleur de 4 à gauche ;
-- image : rayon 6, jamais de contour.
+- image : rayon 6, jamais de contour ;
+- plusieurs images d'un message : mosaïque de `media_width` au plus, écart de
+  4, rangées de 280 au plus, images recadrées sans déformation ; 2 côte à
+  côte, 3 avec une grande à gauche (deux tiers) et deux empilées, 4 en 2 × 2,
+  puis des rangées de trois (5 = 2 + 3, 7 = 1 + 3 + 3, 8 = 2 + 3 + 3, 10 =
+  1 + 3 × 3). Les quatre coins extérieurs ont le rayon 8, les coins
+  intérieurs 2. Géométrie pure (`ui/mosaic.rs`), testée de 1 à 12 images ;
+  les vidéos gardent leur lecteur et restent hors de la mosaïque.
+
+Messages en cours d'envoi (`ui/pending.rs`) : ils sont dans la discussion,
+après le dernier message reçu, dans l'ordre d'envoi et pour leur salon
+seulement ; le fil reste collé en bas. Un envoi en cours est à 50 % d'opacité
+et sans actions ; un échec garde sa place à pleine opacité, texte en `danger`,
+avec « Non envoyé (raison) » et « Réessayer » / « Supprimer » ; un envoi non
+confirmé garde la couleur du texte, avec une ligne atténuée « Envoi non
+confirmé » et les mêmes actions (la ligne d'état finit sans deux-points). Les
+mentions d'un envoi portent déjà le nom que le message reçu aura. Les fichiers en cours gardent leur barre de
+progression, leurs tailles et « Annuler » à pleine opacité. Le message reçu
+remplace l'envoi dans le même événement : ni saut, ni doublon. Le pied de
+liste prend la hauteur de ces lignes ; chacune a sa propre clé de cache,
+distincte de celle d'un message reçu.
 
 ### Zone de saisie
 Carte de niveau 1 : fond `bg3`, rayon 8. À gauche, « + » dans un disque
 (joindre un fichier) ; à droite, sondage, message vocal et sélecteur d'emojis
 (qui contient aussi les autocollants). Les bandes d'état (« … écrit », réponse
-en cours, envois) se posent au-dessus, en `small`.
+en cours) se posent au-dessus, en `small`.
+
+Les fichiers pas encore envoyés sont des cartes en tête de la carte de saisie,
+au-dessus du champ, séparées de lui par un filet `panel_border` : 200 × 200,
+marge intérieure 8, rayon 8, contour `border` de 1, fond `bg2` ; aperçu recadré
+sans déformation (rayon 4) ou icône de fichier ; nom sur une ligne de 14,
+tronqué. Rangée : 24 entre les cartes, marges 20 en haut, 10 sur les côtés et
+en bas (10 exactement entre les cartes et le filet), défilement horizontal par
+une barre flottante fine, dans la marge basse : elle ne recouvre pas les cartes
+et ne grandit pas la carte de saisie. Les actions (spoiler, modifier, retirer) forment
+une petite barre en haut à droite, boutons de 28 au moins, visible au survol et
+quand la carte a le clavier ; l'état « spoiler » se lit sans survol (voile et
+mot « Spoiler »). Un fichier trop gros garde son erreur (« Plus de … ») en
+`danger` sur la carte.
 
 Choisir une conversation pour y écrire donne le clavier à la saisie, sans
 clic de plus : clic sur la ligne d'un salon ou d'un MP (ou fichier déposé

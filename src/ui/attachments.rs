@@ -43,12 +43,18 @@ pub(super) enum Action<'a> {
 /// Zones cliquables des pièces jointes et embeds d'un message.
 #[derive(Default)]
 pub(super) struct Hot<'a> {
-    zones: Vec<(Rect, Action<'a>, Option<&'a str>)>,
+    zones: Vec<(Rect, Action<'a>, Option<&'a str>, Option<egui::CornerRadius>)>,
 }
 
 impl<'a> Hot<'a> {
     pub(super) fn add(&mut self, rect: Rect, action: Action<'a>, tip: Option<&'a str>) {
-        self.zones.push((rect, action, tip));
+        self.zones.push((rect, action, tip, None));
+    }
+
+    /// Comme [`Hot::add`], pour une zone aux coins arrondis à sa façon (case
+    /// d'une mosaïque) : le survol suit ces rayons.
+    pub(super) fn add_round(&mut self, rect: Rect, action: Action<'a>, tip: Option<&'a str>, radius: egui::CornerRadius) {
+        self.zones.push((rect, action, tip, Some(radius)));
     }
 
     /// Rectangles des zones déclarées, dans l'ordre.
@@ -59,7 +65,7 @@ impl<'a> Hot<'a> {
 
     /// Rend les zones sensibles (à appeler après la zone du message).
     pub(super) fn interact(self, ui: &mut egui::Ui, t: &Tokens, msg: u64) {
-        for (i, (rect, action, tip)) in self.zones.into_iter().enumerate() {
+        for (i, (rect, action, tip, radius)) in self.zones.into_iter().enumerate() {
             let sense = if matches!(&action, Action::Media(h) if h.drags()) { Sense::click_and_drag() } else { Sense::click() };
             let mut resp = ui.interact(rect, Id::unique(("média", msg, i)), sense);
             if let Action::Media(hit) = &action {
@@ -75,7 +81,7 @@ impl<'a> Hot<'a> {
                 continue;
             }
             if resp.hovered() {
-                ui.painter().rect_filled(rect, t.r_media(), t.colors.hover);
+                ui.painter().rect_filled(rect, radius.unwrap_or_else(|| t.r_media()), t.colors.hover);
             }
             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if let Some(tip) = tip {
@@ -269,18 +275,14 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         tile_ui(ui, t, lang, images, rect, false, attachment_tile(one), hot);
     } else if !pics.is_empty() {
-        let cols = grid_columns(pics.len());
-        let width = ui.available_width().min(t.layout.embed_width);
-        let cell = grid_cell(width, cols, gap);
-        for (n, row) in pics.chunks(cols).enumerate() {
-            if n > 0 {
-                ui.add_space(gap);
-            }
-            let (line, _) = ui.allocate_exact_size(Vec2::new(width, cell), Sense::hover());
-            for (i, a) in row.iter().enumerate() {
-                let rect = Rect::from_min_size(line.min + Vec2::new(i as f32 * (cell + gap), 0.0), Vec2::splat(cell));
-                tile_ui(ui, t, lang, images, rect, true, attachment_tile(a), hot);
-            }
+        // Mosaïque du client : gabarit fixe selon le nombre d'images, sur la
+        // largeur des médias (ou ce qui reste), coins extérieurs arrondis.
+        let width = ui.available_width().min(t.layout.media_width);
+        let (size, cells) = super::mosaic::layout(pics.len(), width, gap, t.r_media().nw);
+        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        for (a, cell) in pics.iter().zip(&cells) {
+            let rect = Rect::from_min_size(area.min + cell.rect.min.to_vec2(), cell.rect.size());
+            tile_ui_round(ui, t, lang, images, rect, true, cell.radius, attachment_tile(a), hot);
         }
     }
     for a in list.iter().filter(|a| !inline || a.kind != MediaKind::Image) {
@@ -315,11 +317,16 @@ pub(super) fn attachment_tile(a: &Attachment) -> Tile<'_> {
 /// entière.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tile_ui<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, rect: Rect, cover: bool, tile: Tile<'a>, hot: &mut Hot<'a>) {
+    tile_ui_round(ui, t, lang, images, rect, cover, t.r_media(), tile, hot);
+}
+
+/// Comme [`tile_ui`], avec un rayon par coin (cases d'une mosaïque).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, rect: Rect, cover: bool, r: egui::CornerRadius, tile: Tile<'a>, hot: &mut Hot<'a>) {
     let Some(images) = images else { return };
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let r = t.r_media();
     let p = ui.painter();
     let key = reveal_key(tile.image);
     let sens = if tile.sensitive { sensitive(ui.ctx()) } else { Sensitive::Show };
@@ -334,7 +341,7 @@ pub(super) fn tile_ui<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<
         };
         badge(ui, t, rect, rect.center(), egui::Align2::CENTER_CENTER, label);
         if sens != Sensitive::Block {
-            hot.add(rect, Action::Reveal(key), tile.alt);
+            hot.add_round(rect, Action::Reveal(key), tile.alt, r);
         }
         return;
     }
@@ -375,9 +382,9 @@ pub(super) fn tile_ui<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<
     if let Some(mode) = veil {
         // Au clic : le premier clic dévoile, le suivant ouvre.
         if mode == super::stealth::Blur::Click {
-            hot.add(rect, Action::Reveal(veil_key), tile.alt);
+            hot.add_round(rect, Action::Reveal(veil_key), tile.alt, r);
         } else if let Some(click) = tile.click {
-            hot.add(rect, click, tile.alt);
+            hot.add_round(rect, click, tile.alt, r);
         }
         return;
     }
@@ -397,7 +404,7 @@ pub(super) fn tile_ui<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<
         badge(ui, t, rect, rect.left_bottom() + Vec2::new(pad, -pad), egui::Align2::LEFT_BOTTOM, tx::ALT_BADGE.get(lang));
     }
     if let Some(click) = tile.click {
-        hot.add(rect, click, tile.alt);
+        hot.add_round(rect, click, tile.alt, r);
     }
 }
 
@@ -427,7 +434,7 @@ fn request_size(cell: Vec2, cover: bool, w: u32, h: u32) -> Vec2 {
 }
 
 /// Partie de la texture visible dans une case de `cell` (recadrage centré).
-fn cover_uv(cell: Vec2, w: u32, h: u32) -> Rect {
+pub(super) fn cover_uv(cell: Vec2, w: u32, h: u32) -> Rect {
     let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     if w == 0 || h == 0 || cell.x <= 0.0 || cell.y <= 0.0 {
         return full;
@@ -488,11 +495,13 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             // Bouton à droite, mesuré d'abord pour laisser le reste au nom.
             let font = egui::TextStyle::Button.resolve(ui.style());
             let label = ui.painter().layout_no_wrap(tx::OPEN.get(lang).to_string(), font, t.colors.button_text);
-            let button = label.size() + 2.0 * ui.spacing().button_padding;
-            let text_w = (ui.available_width() - button.x - t.spacing.item_x).max(1.0);
+            // Fichier pas encore envoyé (sans adresse, voir `pending.rs`) : son nom seul, rien à ouvrir.
+            let openable = !a.url.is_empty();
+            let button = if openable { label.size() + 2.0 * ui.spacing().button_padding } else { Vec2::ZERO };
+            let text_w = (ui.available_width() - button.x - if openable { t.spacing.item_x } else { 0.0 }).max(1.0);
             let names = ui.vertical(|ui| {
                 ui.set_width(text_w);
-                let name = ui.add(egui::Label::new(RichText::new(a.display_name()).color(t.colors.link)).truncate());
+                let name = ui.add(egui::Label::new(RichText::new(a.display_name()).color(if openable { t.colors.link } else { t.colors.text })).truncate());
                 let size = file_size(lang, a.size);
                 let detail = match kind {
                     Some(k) => format!("{k} · {size}"),
@@ -501,6 +510,9 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
                 ui.label(RichText::new(detail).small().color(t.colors.faint));
                 name.rect
             });
+            if !openable {
+                return;
+            }
             let (brect, _) = ui.allocate_exact_size(button, Sense::hover());
             let brect = Rect::from_center_size(egui::pos2(brect.center().x, icon_rect.center().y), button).round_to_pixels(ui.pixels_per_point());
             ui.painter().rect_filled(brect, t.r_row(), t.colors.button_bg);
@@ -722,6 +734,55 @@ mod tests {
         assert!(no_embeds < no_media && no_media < all, "{no_embeds} < {no_media} < {all}");
         assert!(height(Shown { attachments: false, ..Default::default() }) < all, "images jointes réduites à leur carte");
         assert!(height(Shown { reactions: false, ..Default::default() }) < all, "réactions masquées");
+    }
+
+    /// Images d'un même message : la hauteur prise est celle du gabarit
+    /// (mesure = dessin), chaque case garde son nom accessible (zone cliquable
+    /// par image, dans l'ordre) et la mosaïque rétrécit avec la fenêtre.
+    #[test]
+    fn several_images_follow_the_mosaic() {
+        use super::super::message::{measure_ui, message_ui};
+        let doc = crate::state::markdown::Doc::default();
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        let images = Images::disabled(ctx.clone());
+        let message = |n: usize| {
+            let mut m = media_message();
+            m.content.clear();
+            m.embeds.clear();
+            m.attachments = (0..n)
+                .map(|i| {
+                    let url = format!("https://cdn.discordapp.com/attachments/8/{i}/image{i}.png?ex=0a&is=0b&hm=0c");
+                    Attachment { id: 100 + i as u64, name: format!("image{i}.png"), url: url.clone(), proxy_url: url, content_type: Some("image/png".into()), width: 400 + 300 * i as u32, height: 900 - 200 * (i as u32 % 3), description: Some(format!("Description {i}")), ..Attachment::default() }.analysed(0)
+                })
+                .collect();
+            m
+        };
+        let height = |n: usize| {
+            let m = message(n);
+            let drawn = pass(&ctx, &images, |ui, im| message_ui(ui, &t, Lang::Fr, im, &m, &doc, false, 0));
+            let measured = pass(&ctx, &images, |ui, _| measure_ui(ui, &t, Lang::Fr, &m, &doc, false, 0));
+            assert_eq!(drawn, measured, "{n} images : mesure = dessin");
+            drawn
+        };
+        let (h2, h5, h10) = (height(2), height(5), height(10));
+        assert!(h2 < h5 && h5 < h10, "{h2} < {h5} < {h10}");
+        let (size, _) = super::super::mosaic::layout(5, t.layout.media_width, t.spacing.media_gap, t.r_media().nw);
+        assert!(h5 >= size.y && h5 < size.y + 120.0, "hauteur du gabarit {size:?} dans {h5}");
+
+        // Une zone cliquable par case, chacune dans sa case, dans l'ordre des images.
+        let m = message(5);
+        let zones = std::cell::RefCell::new(Vec::new());
+        pass(&ctx, &images, |ui, im| {
+            let mut hot = Hot::default();
+            attachments_ui(ui, &t, Lang::Fr, Some(im), &m, &mut hot);
+            *zones.borrow_mut() = hot.rects();
+        });
+        let zones = zones.into_inner();
+        assert_eq!(zones.len(), 5, "{zones:?}");
+        assert!(zones.windows(2).all(|w| !w[0].intersects(w[1])), "{zones:?}");
+        let alts: Vec<_> = (0..5).map(|i| attachment_tile(&m.attachments[i]).alt.map(str::to_owned)).collect();
+        assert_eq!(alts[3].as_deref(), Some("Description 3"), "texte alternatif gardé par case");
     }
 
     #[test]

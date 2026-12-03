@@ -20,7 +20,7 @@ use crate::state::markdown::{parse_message, Doc};
 use crate::state::model::{snowflake_ms, Message};
 use crate::state::relations::{RelKind, RelationsCmd};
 use crate::state::store::{ChanState, Rev};
-use crate::state::{Problem, Status, UnsentState};
+use crate::state::{Problem, Status};
 use crate::theme::{icons, icons::Icon, Clock, Tokens};
 use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, Id, RichText};
@@ -31,7 +31,7 @@ use std::{
 };
 
 /// Deux messages du même auteur à moins de 7 min sont regroupés.
-const GROUP_WINDOW_MS: i64 = 7 * 60 * 1000;
+pub(super) const GROUP_WINDOW_MS: i64 = 7 * 60 * 1000;
 
 /// Ce qui, outre le texte, change la hauteur d'un message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -188,6 +188,10 @@ struct ChanView {
     scale: (f32, f32),
     /// Pages demandées automatiquement : vers le passé, vers le présent.
     pace: [Pacer; 2],
+    /// Envois en attente, à la suite des messages reçus (`pending.rs`) ; leur
+    /// hauteur s'ajoute à celle du pied (`foot_h`) dans la géométrie.
+    tail: super::pending::Tail,
+    foot_h: f32,
 }
 
 impl ChanView {
@@ -211,6 +215,8 @@ impl ChanView {
             wheel_frac: 0.0,
             pace: [Pacer::default(); 2],
             scale: (1.0, 0.0),
+            tail: Default::default(),
+            foot_h: 0.0,
         }
     }
 
@@ -228,6 +234,7 @@ impl ChanView {
             e.measured = None;
         }
         self.est = [(0.0, 0); 2];
+        self.tail.forget_heights();
         self.synced = None;
         self.head = None;
         self.foot = None;
@@ -238,6 +245,7 @@ impl ChanView {
         for e in self.cache.values_mut() {
             e.doc = None;
         }
+        self.tail.forget_docs();
     }
 
     /// Texte mis en forme du message (analysé ici la première fois).
@@ -465,57 +473,6 @@ impl App {
     /// Langue et horloge des textes de cette image.
     fn say(&self) -> Say {
         Say { lang: self.lang, h24: self.theme.layout.clock == Clock::H24 }
-    }
-
-    /// Messages non envoyés (ou non confirmés) du salon, au-dessus de la
-    /// saisie : le texte n'est jamais perdu, l'utilisateur réessaie ou supprime.
-    pub(super) fn unsent_list(&mut self, ui: &mut egui::Ui, cid: u64, can_send: bool) {
-        let t = self.theme.clone();
-        let say = self.say();
-        let lang = say.lang;
-        let Some(list) = self.store.unsent.get(&cid).filter(|l| !l.is_empty()) else { return };
-        let (mut retry, mut discard) = (None, None);
-        for u in list {
-            let (status, color) = match &u.state {
-                UnsentState::Failed(reason) => (f::not_sent_row(lang, words::problem(lang, reason, say.h24)), t.colors.danger),
-                UnsentState::Unconfirmed => (tx::UNCONFIRMED_ROW.get(lang).to_string(), t.colors.muted),
-                UnsentState::Retrying => (tx::RETRYING_ROW.get(lang).to_string(), t.colors.muted),
-            };
-            // Une ligne de la hauteur d'un contrôle : une mise en page centrée
-            // verticalement prendrait sinon toute la hauteur libre de la fenêtre.
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::ui::widgets::compact(ui, tx::DELETE.get(lang)).clicked() {
-                    discard = Some(u.nonce);
-                }
-                if can_send && u.state != UnsentState::Retrying && crate::ui::widgets::compact(ui, tx::RETRY.get(lang)).clicked() {
-                    retry = Some(u.nonce);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(status).small().color(color));
-                    ui.add(egui::Label::new(RichText::new(&u.content).color(t.colors.text)).truncate());
-                });
-            });
-        }
-        if let Some(n) = retry {
-            self.store.retry_unsent(cid, n);
-        }
-        if let Some(n) = discard {
-            self.store.discard_unsent(cid, n);
-        }
-        ui.add_space(t.spacing.chat_pad / 2.0);
-    }
-
-    /// Envois partis mais pas encore confirmés : leur texte, estompé, sous
-    /// le fil (comme Discord), jusqu'à la réponse.
-    pub(super) fn sending_list(&self, ui: &mut egui::Ui, cid: u64) {
-        let t = &self.theme;
-        for (_, nonce, text) in self.store.sending.iter().filter(|s| s.0 == cid) {
-            let k = super::motion::appear(ui.ctx(), egui::Id::unique(("envoi", nonce)), super::motion::dur::HOVER);
-            egui::Frame::new().inner_margin(t.avatar_indent()).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(t.colors.text.gamma_multiply(super::motion::SENDING * k))).wrap());
-            });
-        }
     }
 
     pub(super) fn chat(&mut self, ui: &mut egui::Ui) {
@@ -746,7 +703,7 @@ impl App {
             let h = measure(ui, origin, width, ("pied", cid), |ui| {
                 block_ui(ui, t, say, foot, view.foot_error.text(), false, None, &start);
             });
-            view.geo.set_foot(snap(h));
+            view.foot_h = snap(h);
             view.foot = Some(foot);
         }
         // Horodatages relatifs : remis en forme quand leur texte change.
@@ -756,6 +713,13 @@ impl App {
         // Réactions, réponse, modification : lus par le rendu des messages (lots T5/T6).
         let mut acts = Acts::new(&mut self.actions, &self.store, cid, ui.ctx().clone());
         acts.quick = quick;
+        // Envois en attente : à la suite des messages reçus, mesurés avant le dessin
+        // (leur hauteur est dans le pied de la géométrie, la vue reste collée en bas).
+        let can_send = self.store.send_block(cid).is_none();
+        view.tail.sync(&self.store, cid, cs.msgs.back(), say, !cs.newer && cs.loaded);
+        view.tail.measure(ui, t, say, origin, width, &snap, &self.store, can_send, &mut acts, &|m| super::keywords::marked(kw, m, parse_message(&self.store, m, say.lang, say.h24)));
+        view.geo.set_foot(snap(view.foot_h + view.tail.height()));
+        let mut tail_acts = Vec::new();
         // Les messages de la vue et d'une marge d'un écran de chaque côté sont
         // mesurés avant d'être dessinés : leur hauteur exacte est connue avant
         // qu'ils apparaissent, et la vue ne saute pas. Ceux de la vue (et d'un
@@ -909,8 +873,15 @@ impl App {
                             shown = Some((shown.map_or(m.id, |(lo, _)| lo), m.id));
                         }
                         let end = snap(view.geo.top(view.geo.len()));
-                        if viewport.max.y > end && foot != Block::Pad {
-                            let mut child = ui.new_child(item_builder(at(end, view.geo.total() - end), ("pied", cid)));
+                        let tail_h = view.tail.height();
+                        if tail_h > 0.0 {
+                            let (done, fixed) = view.tail.draw(ui, t, say, images, store, can_send, &mut acts, (viewport.min.y, viewport.max.y), end, &at, &snap);
+                            tail_acts.extend(done);
+                            corrected |= fixed;
+                        }
+                        let foot_top = snap(end + tail_h);
+                        if viewport.max.y > foot_top && foot != Block::Pad {
+                            let mut child = ui.new_child(item_builder(at(foot_top, view.geo.total() - foot_top), ("pied", cid)));
                             retry.1 |= block_ui(&mut child, t, say, foot, view.foot_error.text(), false, Some(images), &start);
                         }
                     })
@@ -1009,6 +980,22 @@ impl App {
         }
 
         self.store.set_viewing(cid, shown);
+        for (nonce, kind, act) in tail_acts {
+            use super::pending::{Act, Kind};
+            match (kind, act) {
+                (Kind::Text, Act::Retry) => {
+                    self.store.retry_unsent(cid, nonce);
+                }
+                (Kind::Text, Act::Discard) => self.store.discard_unsent(cid, nonce),
+                (Kind::Files, Act::Retry) => {
+                    self.store.retry_upload(nonce);
+                }
+                (Kind::Files, Act::Discard) => self.store.discard_upload(nonce),
+                (Kind::Files, Act::Cancel) => self.store.cancel_upload(nonce),
+                (Kind::Text, Act::Cancel) => {}
+            }
+            ui.ctx().request_repaint();
+        }
         match banner {
             Some(BannerClick::Jump(id)) => self.jump_to_message(cid, id),
             Some(BannerClick::MarkRead) => {
@@ -1106,17 +1093,17 @@ fn jump_label(cs: &ChanState, view: &ChanView, lang: Lang) -> Option<String> {
 
 /// Langue et horloge des textes d'une image.
 #[derive(Clone, Copy)]
-struct Say {
-    lang: Lang,
-    h24: bool,
+pub(super) struct Say {
+    pub(super) lang: Lang,
+    pub(super) h24: bool,
 }
 
-fn item_builder(rect: egui::Rect, salt: impl Hash + std::fmt::Debug) -> egui::UiBuilder {
+pub(super) fn item_builder(rect: egui::Rect, salt: impl Hash + std::fmt::Debug) -> egui::UiBuilder {
     egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)).scope_id(Id::unique(salt))
 }
 
 /// Hauteur de ce que `f` dessine sur `width` points, sans rien afficher.
-fn measure(ui: &mut egui::Ui, origin: egui::Pos2, width: f32, salt: impl Hash + std::fmt::Debug, f: impl FnOnce(&mut egui::Ui)) -> f32 {
+pub(super) fn measure(ui: &mut egui::Ui, origin: egui::Pos2, width: f32, salt: impl Hash + std::fmt::Debug, f: impl FnOnce(&mut egui::Ui)) -> f32 {
     let rect = egui::Rect::from_min_size(origin, egui::vec2(width, f32::INFINITY));
     let mut child = ui.new_child(item_builder(rect, salt).invisible());
     f(&mut child);
@@ -1154,7 +1141,7 @@ fn item_ui(ui: &mut egui::Ui, t: &Tokens, say: Say, images: &crate::images::Imag
 /// Filet sur toute la largeur : la date au milieu (`day`), et pour les
 /// nouveaux messages (`badge`) un filet rouge qui finit à droite par une
 /// étiquette pleine, pointe à gauche.
-fn separator(ui: &mut egui::Ui, t: &Tokens, day: Option<&str>, badge: Option<&str>) {
+pub(super) fn separator(ui: &mut egui::Ui, t: &Tokens, day: Option<&str>, badge: Option<&str>) {
     // Filet nu : 4 au-dessus et 4 au-dessous dans le client calqué ; sinon l'espace ordinaire entre groupes.
     let bare = day.is_none() && badge.is_none();
     let gaps = t.bare_divider_gaps().filter(|_| bare);
@@ -1516,12 +1503,12 @@ fn fingerprint(m: &Message) -> u64 {
 }
 
 /// Jour local (numéro depuis l'an 1) d'un instant en ms Unix.
-fn local_day(ms: i64) -> i32 {
+pub(super) fn local_day(ms: i64) -> i32 {
     crate::i18n::time::at(&Local, ms).map_or(0, |d| d.date_naive().num_days_from_ce())
 }
 
 /// « Aujourd'hui », « Hier », ou « jeudi 12 novembre 2026 ».
-fn day_label(lang: Lang, day: i32, today: i32) -> String {
+pub(super) fn day_label(lang: Lang, day: i32, today: i32) -> String {
     match (NaiveDate::from_num_days_from_ce_opt(day), NaiveDate::from_num_days_from_ce_opt(today)) {
         (Some(d), Some(today)) => time::day_label(lang, d, today),
         _ => String::new(),
@@ -1591,6 +1578,8 @@ mod tests {
         time: f64,
         /// Taille de la fenêtre (points).
         size: egui::Vec2,
+        /// Curseur demandé à la dernière image de `run`.
+        cursor: egui::CursorIcon,
     }
 
     impl Harness {
@@ -1606,7 +1595,7 @@ mod tests {
             app.theme = Tokens::default();
             // Liste des membres masquée : ces tests mesurent la discussion seule.
             app.theme.layout.members = crate::theme::MembersPanel::Hidden;
-            Harness { app, time: 0.0, size: egui::vec2(1000.0, 700.0) }
+            Harness { app, time: 0.0, size: egui::vec2(1000.0, 700.0), cursor: egui::CursorIcon::Default }
         }
 
         /// Une image de 1/60 s ; `wheel` : molette sur la liste (points, vers le haut si positif).
@@ -2293,9 +2282,9 @@ mod tests {
         assert_eq!(clip, free);
     }
 
-    /// Messages non envoyés au-dessus de la saisie, liste détachée du présent
-    /// (bande « Revenir au présent ») : chaque ligne non envoyée garde la
-    /// hauteur d'un contrôle et la liste garde l'essentiel de la fenêtre.
+    /// Messages non envoyés dans le fil, liste détachée du présent : la liste
+    /// garde toute sa hauteur (plus de lignes au-dessus de la saisie) ; les
+    /// messages en attente n'y paraissent qu'une fois le présent retrouvé.
     #[test]
     fn unsent_rows_leave_the_list_its_room() {
         let mut h = Harness::new();
@@ -2312,8 +2301,7 @@ mod tests {
             h.frame(0.0);
         }
         let with_unsent = h.app.list.views[&CHAN].last_h;
-        let row = h.app.theme.head_row();
-        assert!(full - with_unsent < 4.0 * row, "liste réduite de {full} à {with_unsent}");
+        assert!((full - with_unsent).abs() < 1.0, "liste réduite de {full} à {with_unsent}");
     }
 
     #[test]
@@ -2453,5 +2441,417 @@ mod tests {
         h.app.store.apply(Event::Relations(RelationsEvent::RelationRemove { id: 11 }));
         h.frame(0.0);
         assert_eq!(flags(&h)[3], Hide::No);
+    }
+
+    // ------------------------------------------------------------ envois en attente dans le fil
+
+    /// Ce qui est peint : texte, position, couleur du premier glyphe (opacité comprise).
+    fn painted(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos2, egui::Vec2, egui::Color32)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2, egui::Color32)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => {
+                    let glyph = t.galley.rows.iter().flat_map(|r| r.row.visuals.mesh.vertices.first()).map(|v| v.color).next().unwrap_or(egui::Color32::TRANSPARENT);
+                    // Texte sans couleur propre (boutons) : celle que la peinture lui donne.
+                    let color = if glyph == egui::Color32::PLACEHOLDER { t.override_text_color.unwrap_or(t.fallback_color) } else { glyph };
+                    out.push((t.galley.job.text.clone(), t.pos, t.galley.size(), color));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    fn find_text<'a>(texts: &'a [(String, egui::Pos2, egui::Vec2, egui::Color32)], needle: &str) -> Option<&'a (String, egui::Pos2, egui::Vec2, egui::Color32)> {
+        texts.iter().find(|t| t.0.contains(needle))
+    }
+
+    impl Harness {
+        /// Une image avec ces événements (plus un déplacement du pointeur sur `at`).
+        fn run(&mut self, at: egui::Pos2, mut events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            let ctx = self.app.ctx.clone();
+            events.insert(0, egui::Event::PointerMoved(at));
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            self.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| self.app.main_ui(ui));
+            out.textures_delta.clear();
+            self.cursor = out.platform_output.cursor_icon;
+            out.shapes
+        }
+
+        /// Fil de dix messages d'autres personnes, collé en bas.
+        fn with_history() -> Harness {
+            let mut h = Harness::new();
+            let server: Vec<Message> = (0..10u64).map(|i| msg(i, CHAN)).collect();
+            h.app.store.apply(Event::History { channel_id: CHAN, before: None, messages: server });
+            for _ in 0..4 {
+                h.frame(0.0);
+            }
+            h
+        }
+
+        fn settle(&mut self) -> Vec<(String, egui::Pos2, egui::Vec2, egui::Color32)> {
+            for _ in 0..3 {
+                self.frame(0.0);
+            }
+            painted(&self.shapes(0.0))
+        }
+    }
+
+    /// Un message en cours d'envoi est dans le fil, à la suite du dernier, à
+    /// 50 % d'opacité, sans la moindre commande ; le fil reste collé en bas.
+    #[test]
+    fn sending_message_is_in_the_thread_at_half_opacity() {
+        let mut h = Harness::with_history();
+        let before = painted(&h.shapes(0.0));
+        let normal = find_text(&before, "message 9").map(|t| t.3).unwrap_or_else(|| panic!("dernier message absent"));
+        assert_eq!(normal.a(), 255);
+        assert!(h.app.store.send_message(CHAN, "coucou toi".into()));
+        let texts = h.settle();
+        let sent = find_text(&texts, "coucou toi").unwrap_or_else(|| panic!("l'envoi n'est pas dans le fil : {texts:?}"));
+        assert!((100..=140).contains(&sent.3.a()), "50 % d'opacité : alpha {}", sent.3.a());
+        // À la suite du dernier message, dans la vue, avec son nom (nouveau groupe : un autre auteur).
+        let last = find_text(&texts, "message 9").unwrap_or_else(|| panic!("dernier message absent"));
+        assert!(sent.1.y > last.1.y && sent.1.y < h.size.y, "{} après {}", sent.1.y, last.1.y);
+        assert!(find_text(&texts, "Moi").is_some(), "avatar et nom du message de l'utilisateur");
+        // Aucune action ni ligne d'état.
+        assert!(find_text(&texts, "Réessayer").is_none() && find_text(&texts, "Supprimer").is_none() && find_text(&texts, "Annuler").is_none());
+        let view = &h.app.list.views[&CHAN];
+        assert_eq!(view.anchor, Anchor::Bottom, "le fil reste collé en bas");
+        assert!(view.tail.height() > 0.0);
+        assert_eq!(view.geo.max_offset(view.last_h), view.geo.offset_for(Anchor::Bottom, view.last_h));
+        // Rien au-dessus de la saisie : plus de texte brut sous la liste.
+        assert_eq!(texts.iter().filter(|t| t.0.contains("coucou toi")).count(), 1);
+    }
+
+    /// Une mention dans un envoi en attente porte déjà le nom que le message reçu
+    /// aura : pas de « @utilisateur » qui clignote ; un inconnu garde « @utilisateur ».
+    #[test]
+    fn pending_message_names_its_mentions_at_once() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "salut <@10> et <@424242>".into());
+        let texts = h.settle();
+        let sent = find_text(&texts, "salut").unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(sent.0.contains("@u10"), "mention nommée : {:?}", sent.0);
+        assert!(sent.0.matches("@utilisateur").count() == 1, "l'inconnu garde « @utilisateur » : {:?}", sent.0);
+    }
+
+    /// Les envois s'affichent dans l'ordre d'envoi ; un autre salon n'en montre aucun.
+    #[test]
+    fn pending_messages_keep_their_order_and_their_channel() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "premier envoi".into());
+        h.app.store.send_message(CHAN, "second envoi".into());
+        let texts = h.settle();
+        let (a, b) = (find_text(&texts, "premier envoi"), find_text(&texts, "second envoi"));
+        assert!(a.zip(b).is_some_and(|(a, b)| a.1.y < b.1.y), "{a:?} {b:?}");
+        h.app.store.select_channel(CHAN + 1);
+        let texts = h.settle();
+        assert!(find_text(&texts, "premier envoi").is_none() && find_text(&texts, "second envoi").is_none(), "{texts:?}");
+        h.app.store.select_channel(CHAN);
+        let texts = h.settle();
+        assert!(find_text(&texts, "premier envoi").is_some());
+    }
+
+    /// Le vrai message remplace l'envoi : ni doublon, ni trou, toujours collé en bas.
+    #[test]
+    fn received_message_replaces_the_pending_one() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "coucou toi".into());
+        h.settle();
+        let nonce = h.app.store.sending[0].1;
+        let height_with_tail = h.app.list.views[&CHAN].geo.total();
+        let mut real = msg(10, CHAN);
+        real.author_id = ME;
+        real.author = "Moi".into();
+        real.content = "coucou toi".into();
+        real.id = ((crate::state::store::now_ms() as u64 - DISCORD_EPOCH) << 22) | 5;
+        h.app.store.apply(Event::MessageCreate(real));
+        h.app.store.apply(Event::SendConfirmed { channel_id: CHAN, nonce });
+        let texts = h.settle();
+        assert_eq!(texts.iter().filter(|t| t.0.contains("coucou toi")).count(), 1, "pas de doublon : {texts:?}");
+        let view = &h.app.list.views[&CHAN];
+        assert_eq!(view.tail.height(), 0.0);
+        assert_eq!(view.anchor, Anchor::Bottom);
+        h.check(CHAN);
+        let line = h.app.theme.head_row();
+        assert!((view.geo.total() - height_with_tail).abs() < 2.0 * line, "hauteur {height_with_tail} -> {}", view.geo.total());
+        let real_ink = find_text(&texts, "coucou toi").map(|t| t.3.a()).unwrap_or(0);
+        assert_eq!(real_ink, 255, "le message reçu est à pleine opacité");
+    }
+
+    /// Échec : le message reste à sa place, texte en `danger`, et dessous
+    /// « Non envoyé (raison) » avec « Réessayer » et « Supprimer » ; « Réessayer »
+    /// relance l'envoi (même nonce), « Supprimer » l'abandonne.
+    #[test]
+    fn failed_message_stays_with_its_row_and_actions() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "important".into());
+        let nonce = h.app.store.sending[0].1;
+        h.app.store.apply(Event::SendError { channel_id: CHAN, nonce, content: "important".into(), error: Problem::Api("Trop de requêtes".into()), forbidden: false });
+        let texts = h.settle();
+        let danger = h.app.theme.colors.danger;
+        let body = find_text(&texts, "important").unwrap_or_else(|| panic!("{texts:?}"));
+        assert_eq!(body.3, danger, "texte en danger, pleine opacité");
+        let row = find_text(&texts, "Non envoyé").unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(row.0.contains("Trop de requêtes") && row.1.y > body.1.y);
+        let (retry, discard) = (find_text(&texts, "Réessayer").map(|t| (t.1, t.2)), find_text(&texts, "Supprimer").map(|t| (t.1, t.2)));
+        assert!(retry.is_some() && discard.is_some(), "{texts:?}");
+        // Clic sur « Réessayer ».
+        let at = retry.map(|(p, s)| p + s / 2.0).unwrap_or_default();
+        h.run(at, vec![]);
+        h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(h.app.store.unsent[&CHAN][0].state, crate::state::UnsentState::Retrying, "« Réessayer » relance l'envoi");
+        assert!(h.app.store.take_commands().iter().any(|c| matches!(c, Cmd::Send { nonce: n, .. } if *n == nonce)), "même nonce");
+        // L'erreur revient : « Supprimer » abandonne.
+        h.app.store.apply(Event::SendError { channel_id: CHAN, nonce, content: "important".into(), error: Problem::Api("Trop de requêtes".into()), forbidden: false });
+        let texts = h.settle();
+        let at = find_text(&texts, "Supprimer").map(|t| t.1 + t.2 / 2.0).unwrap_or_default();
+        h.run(at, vec![]);
+        h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(h.app.store.unsent.is_empty(), "« Supprimer » abandonne le message");
+        let texts = h.settle();
+        assert!(find_text(&texts, "important").is_none());
+    }
+
+    /// Un envoi en attente est inerte : ni barre d'actions, ni menu du clic droit,
+    /// ni lien ou fichier cliquable ; les boutons de sa ligne d'état, eux, restent
+    /// cliquables et atteignables au clavier. Le message reçu, lui, a tout cela.
+    #[test]
+    fn pending_messages_are_inert_but_their_status_buttons_are_not() {
+        use crate::state::upload::{OutFile, Source};
+        let mut h = Harness::with_history();
+        let mut real = msg(11, CHAN);
+        real.content = "temoin https://exemple.org/page".into();
+        h.app.store.apply(Event::MessageCreate(real));
+        h.app.store.send_message(CHAN, "envoi https://exemple.org/un".into());
+        h.app.store.send_message(CHAN, "echec https://exemple.org/deux".into());
+        let nonce = h.app.store.sending[1].1;
+        h.app.store.apply(Event::SendError { channel_id: CHAN, nonce, content: "echec https://exemple.org/deux".into(), error: Problem::Api("x".into()), forbidden: false });
+        let file = OutFile { source: Source::Memory(Arc::from(vec![1u8])), name: "rapport.pdf".into(), size: 2048, description: String::new(), spoiler: false };
+        h.app.store.send_files(CHAN, "avec fichier".into(), vec![file], None).unwrap_or_else(|e| panic!("{e:?}"));
+        h.settle();
+        let tail_end = |h: &mut Harness, needle: &str| {
+            let texts = painted(&h.shapes(0.0));
+            let t = find_text(&texts, needle).unwrap_or_else(|| panic!("{needle} : {texts:?}"));
+            egui::pos2(t.1.x + t.2.x - 6.0, t.1.y + 6.0)
+        };
+        let hover = |h: &mut Harness, at: egui::Pos2| {
+            h.run(at, vec![]);
+            h.run(at, vec![]);
+            (h.app.actions.bar_rect().is_some(), h.cursor)
+        };
+        let right_click = |h: &mut Harness, at: egui::Pos2| {
+            let ev = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+            h.run(at, vec![]);
+            h.run(at, vec![ev(true)]);
+            h.run(at, vec![ev(false)]);
+            h.run(at, vec![]);
+            egui::Popup::is_any_open(&h.app.ctx)
+        };
+        // Témoin : le message reçu a sa barre, son lien et son menu.
+        let at = tail_end(&mut h, "temoin");
+        let (bar, cursor) = hover(&mut h, at);
+        assert!(bar, "le message reçu a une barre d'actions");
+        assert_eq!(cursor, egui::CursorIcon::PointingHand, "le lien du message reçu est cliquable");
+        assert!(right_click(&mut h, at), "le message reçu a un menu");
+        h.run(egui::pos2(5.0, 5.0), vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        h.settle();
+        // Envoi en cours, envoi en échec, envoi de fichiers : rien.
+        for needle in ["envoi https", "echec https", "avec fichier"] {
+            let at = tail_end(&mut h, needle);
+            let (bar, cursor) = hover(&mut h, at);
+            assert!(!bar, "{needle} : pas de barre d'actions");
+            assert_ne!(cursor, egui::CursorIcon::PointingHand, "{needle} : lien cliquable");
+            assert!(!right_click(&mut h, at), "{needle} : un menu s'est ouvert");
+            h.settle();
+        }
+        let name = tail_end(&mut h, "rapport.pdf");
+        assert_ne!(hover(&mut h, name).1, egui::CursorIcon::PointingHand, "fichier cliquable");
+        assert!(h.app.actions.bar_rect().is_none());
+        // « Réessayer » : cliquable (au pointeur) et atteignable avec Tab.
+        let texts = painted(&h.shapes(0.0));
+        let retry = find_text(&texts, "Réessayer").map(|t| egui::Rect::from_min_size(t.1, t.2)).unwrap_or_else(|| panic!("{texts:?}"));
+        assert_eq!(hover(&mut h, retry.center()).1, egui::CursorIcon::PointingHand, "« Réessayer » se clique");
+        h.run(egui::pos2(5.0, 5.0), vec![]);
+        // Maj+Tab : depuis la fin de la page, la saisie puis le fil (Tab seul reste, dans cet essai, sur le champ de recherche de l’en-tête).
+        let tab = || egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+        let mut reached = false;
+        for _ in 0..80 {
+            h.run(egui::pos2(5.0, 5.0), vec![tab()]);
+            h.run(egui::pos2(5.0, 5.0), vec![]);
+            let ctx = h.app.ctx.clone();
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+            if focused.is_some_and(|r| r.intersects(retry)) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "« Réessayer » doit être atteignable avec Tab");
+    }
+
+    /// Les couleurs du texte en échec ne sont pas refaites à chaque image : une
+    /// fois, puis seulement quand le thème change.
+    #[test]
+    fn failed_colors_are_kept_until_the_theme_changes() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "important".into());
+        let nonce = h.app.store.sending[0].1;
+        h.app.store.apply(Event::SendError { channel_id: CHAN, nonce, content: "important".into(), error: Problem::Api("x".into()), forbidden: false });
+        h.settle();
+        let before = h.app.list.views[&CHAN].tail.failed_builds;
+        for _ in 0..10 {
+            h.frame(0.0);
+        }
+        assert_eq!(h.app.list.views[&CHAN].tail.failed_builds, before, "refait à chaque image");
+        assert_eq!(before, 1);
+        // Thème changé : refait, et le texte prend la nouvelle couleur.
+        h.app.theme.colors.danger = egui::Color32::from_rgb(1, 2, 3);
+        h.settle();
+        h.frame(0.0);
+        assert!(h.app.list.views[&CHAN].tail.failed_builds <= before + 2);
+        let texts = painted(&h.shapes(0.0));
+        assert_eq!(find_text(&texts, "important").map(|t| t.3), Some(egui::Color32::from_rgb(1, 2, 3)));
+        let after = h.app.list.views[&CHAN].tail.failed_builds;
+        for _ in 0..5 {
+            h.frame(0.0);
+        }
+        assert_eq!(h.app.list.views[&CHAN].tail.failed_builds, after);
+    }
+
+    /// Non confirmé : peut-être parti, donc ni en `danger` ni estompé ; ligne
+    /// atténuée « Envoi non confirmé » et les mêmes deux actions.
+    #[test]
+    fn unconfirmed_message_is_not_shown_as_failed() {
+        let mut h = Harness::with_history();
+        h.app.store.send_message(CHAN, "peut-être parti".into());
+        let nonce = h.app.store.sending[0].1;
+        h.app.store.apply(Event::SendUnconfirmed { channel_id: CHAN, nonce, content: "peut-être parti".into() });
+        let texts = h.settle();
+        let body = find_text(&texts, "peut-être parti").unwrap_or_else(|| panic!("{texts:?}"));
+        assert_eq!(body.3, h.app.theme.colors.text, "couleur ordinaire, pleine opacité");
+        assert!(find_text(&texts, "Envoi non confirmé").is_some());
+        assert!(find_text(&texts, "Réessayer").is_some() && find_text(&texts, "Supprimer").is_some());
+    }
+
+    /// Envoi de fichiers : le message est estompé, mais l'avancement, les
+    /// tailles et « Annuler » restent à pleine opacité sous lui ; les fichiers
+    /// y sont représentés par leur nom.
+    #[test]
+    fn upload_in_progress_keeps_its_controls_at_full_opacity() {
+        use crate::state::upload::{OutFile, Source};
+        let mut h = Harness::with_history();
+        let file = OutFile { source: Source::Memory(Arc::from(vec![1u8, 2, 3])), name: "rapport.pdf".into(), size: 2048, description: String::new(), spoiler: false };
+        h.app.store.send_files(CHAN, "voici le fichier".into(), vec![file], None).unwrap_or_else(|e| panic!("{e:?}"));
+        let nonce = h.app.store.uploads.of_channel(CHAN).next().map(|u| u.nonce).unwrap_or_default();
+        h.app.store.apply(Event::Upload(crate::state::upload::UploadEvent::Progress { nonce, sent: 1024, total: 2048 }));
+        let texts = h.settle();
+        let body = find_text(&texts, "voici le fichier").unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(body.3.a() < 200, "message estompé : {}", body.3.a());
+        assert!(find_text(&texts, "rapport.pdf").is_some_and(|t| t.3.a() < 255), "fichier représenté par son nom, estompé : {texts:?}");
+        let cancel = find_text(&texts, "Annuler").unwrap_or_else(|| panic!("{texts:?}"));
+        assert_eq!(cancel.3.a(), 255, "« Annuler » à pleine opacité");
+        let size = find_text(&texts, "1,0").or_else(|| find_text(&texts, "1.0")).unwrap_or_else(|| panic!("tailles absentes : {texts:?}"));
+        assert_eq!(size.3.a(), 255);
+        // Échec : texte en danger et ligne d'échec ; l'envoi vit encore dans le magasin.
+        h.app.store.apply(Event::Upload(crate::state::upload::UploadEvent::Failed { channel_id: CHAN, nonce, failure: crate::state::upload::Failure::TooLarge }));
+        let texts = h.settle();
+        let danger = h.app.theme.colors.danger;
+        assert_eq!(find_text(&texts, "voici le fichier").map(|t| t.3), Some(danger));
+        assert!(find_text(&texts, "Réessayer").is_some() && find_text(&texts, "Supprimer").is_some(), "{texts:?}");
+    }
+
+    /// Rectangles pleins ou cernés de cette taille, parmi ce qui est peint.
+    fn rects_of_size(shapes: &[egui::epaint::ClippedShape], size: egui::Vec2) -> usize {
+        fn walk(s: &egui::Shape, size: egui::Vec2, n: &mut usize) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, size, n)),
+                egui::Shape::Rect(r) if (r.rect.size() - size).abs().max_elem() < 0.6 => *n += 1,
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        shapes.iter().for_each(|s| walk(&s.shape, size, &mut n));
+        n
+    }
+
+    /// Bas des cartes de 200 × 200 et ordonnée du filet `panel_border` (le plus bas), tels que peints.
+    fn card_bottom_and_rule(shapes: &[egui::epaint::ClippedShape], rule: egui::Color32) -> (Option<f32>, Option<f32>) {
+        fn walk(s: &egui::Shape, rule: egui::Color32, bottom: &mut Option<f32>, line: &mut Option<f32>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rule, bottom, line)),
+                egui::Shape::Rect(r) if (r.rect.size() - egui::vec2(200.0, 200.0)).abs().max_elem() < 0.6 => *bottom = Some(bottom.unwrap_or(0.0).max(r.rect.max.y)),
+                egui::Shape::LineSegment { points, stroke } if stroke.color == rule && points[0].y == points[1].y => *line = Some(line.unwrap_or(0.0).max(points[0].y)),
+                _ => {}
+            }
+        }
+        let (mut bottom, mut line) = (None, None);
+        shapes.iter().for_each(|s| walk(&s.shape, rule, &mut bottom, &mut line));
+        (bottom, line)
+    }
+
+    /// Entre le bas des cartes et le filet : 10 exactement, que la rangée tienne
+    /// ou défile ; le défilement ne grandit pas la carte de saisie.
+    #[test]
+    fn staged_row_has_exactly_ten_below_the_cards() {
+        let rule = Tokens::default().colors.panel_border;
+        let mut tops = Vec::new();
+        for n in [1usize, 2, 7] {
+            let mut h = Harness::with_history();
+            for i in 0..n {
+                h.app.stage_for_test(CHAN, &format!("f{i}.png"), 4096, false);
+            }
+            h.settle();
+            let (bottom, line) = card_bottom_and_rule(&h.shapes(0.0), rule);
+            let (bottom, line) = (bottom.unwrap_or_else(|| panic!("{n} : pas de carte")), line.unwrap_or_else(|| panic!("{n} : pas de filet")));
+            assert!((line - bottom - 10.0).abs() < 0.51, "{n} cartes : {} entre le bas des cartes et le filet", line - bottom);
+            tops.push(bottom);
+        }
+        // Rangée qui défile ou non : les cartes restent à la même place (la carte de saisie ne change pas de hauteur).
+        assert!(tops.windows(2).all(|w| (w[0] - w[1]).abs() < 0.51), "{tops:?}");
+    }
+
+    /// Fichiers à envoyer : une rangée de cartes de 200 × 200 dans la carte de
+    /// saisie, au-dessus du champ ; la barre d'actions n'apparaît qu'au survol
+    /// ou avec le clavier ; le spoiler et l'erreur de taille restent lisibles.
+    #[test]
+    fn staged_files_are_cards_with_a_hover_and_keyboard_bar() {
+        let mut h = Harness::with_history();
+        h.app.stage_for_test(CHAN, "plan.png", 4096, false);
+        h.app.stage_for_test(CHAN, "secret.png", 4096, true);
+        h.app.stage_for_test(CHAN, "gros-fichier.zip", 80 << 20, false);
+        let texts = h.settle();
+        let shapes = h.shapes(0.0);
+        let card = egui::vec2(200.0, 200.0);
+        assert_eq!(rects_of_size(&shapes, card) / 2, 3, "trois cartes de 200 × 200 (fond et contour)");
+        for name in ["plan.png", "secret.png", "gros-fichier.zip"] {
+            assert!(find_text(&texts, name).is_some(), "{name} : {texts:?}");
+        }
+        // Les cartes sont dans la carte de saisie, au-dessus du champ.
+        let field = find_text(&texts, "Envoyer un message").unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(find_text(&texts, "plan.png").is_some_and(|t| t.1.y < field.1.y));
+        // Spoiler : lisible sans survol. Erreur de taille : en danger, sur la carte.
+        assert!(find_text(&texts, "Spoiler").is_some(), "{texts:?}");
+        let over = find_text(&texts, "Plus de").unwrap_or_else(|| panic!("{texts:?}"));
+        assert_eq!(over.3, h.app.theme.colors.danger);
+        // Barre d'actions : 3 boutons de 28 au moins, cachée au repos.
+        let bar = egui::vec2(84.0, 28.0);
+        assert_eq!(rects_of_size(&shapes, bar), 0, "pas de barre au repos");
+        let name = find_text(&texts, "plan.png").map(|t| t.1).unwrap_or_default();
+        let on_card = name + egui::vec2(40.0, -60.0);
+        let hovered = h.run(on_card, vec![]);
+        let hovered = [hovered, h.run(on_card, vec![])].concat();
+        assert!(rects_of_size(&hovered, bar) >= 2, "barre au survol (fond et contour)");
+        // Clavier : un bouton de la dernière carte reçoit le focus, la barre de cette carte se montre.
+        h.run(egui::pos2(5.0, 5.0), vec![]);
+        h.app.ctx.memory_mut(|m| m.request_focus(super::super::upload::action_id(CHAN, 2, 1)));
+        let a = h.run(egui::pos2(5.0, 5.0), vec![]);
+        let b = h.run(egui::pos2(5.0, 5.0), vec![]);
+        let seen = rects_of_size(&a, bar) + rects_of_size(&b, bar) > 0;
+        assert!(seen, "la barre d'actions apparaît quand le clavier arrive sur la carte");
     }
 }

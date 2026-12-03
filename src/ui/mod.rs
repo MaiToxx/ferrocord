@@ -18,6 +18,8 @@ mod game_card;
 mod rpc;
 mod appearance;
 mod attachments;
+mod mosaic;
+mod pending;
 mod channels;
 // « Modifier le salon » (phase 3, lot A2).
 mod channel_settings;

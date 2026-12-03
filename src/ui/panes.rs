@@ -458,8 +458,6 @@ impl App {
             .frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(t.composer_margin()))
             .show_separator_line(false)
             .show(ui, |ui| {
-                self.sending_list(ui, cid);
-                self.unsent_list(ui, cid, !blocked);
                 let replying = self.reply_bar(ui, cid, id);
                 let mut corners = t.r_composer();
                 if replying {

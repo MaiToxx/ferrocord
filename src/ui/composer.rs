@@ -347,10 +347,6 @@ impl App {
         let enter = block.is_none() && focused && !self.input.popup_open && !slash && ui.input_mut(|i| take_plain_key(i, Key::Enter));
 
         self.request_banner(ui, cid);
-        self.sending_list(ui, cid);
-        self.unsent_list(ui, cid, block.is_none());
-        // Envois de fichiers en cours ou en échec (lot T8).
-        self.upload_rows(ui, cid, block.is_none());
         if block.is_none() {
             self.info_row(ui, &t);
         }
@@ -367,7 +363,6 @@ impl App {
         if block.is_none() {
             let target = self.store.channel_name(cid).map(|n| format!("#{n}")).unwrap_or_else(|| self.store.dms.iter().find(|d| d.id == cid).map(|d| d.name.clone()).unwrap_or_default());
             self.upload_input(ui, cid, id, &target);
-            self.attachment_tray(ui, cid);
             // Message vocal en cours d'enregistrement (phase 6).
             self.voice_note_row(ui, cid);
         }
@@ -381,7 +376,20 @@ impl App {
         if replying {
             (corners.nw, corners.ne) = (0, 0);
         }
-        egui::Frame::new().fill(t.colors.bg3).stroke(t.border()).corner_radius(corners).inner_margin(t.composer_inner()).show(ui, |ui| match block {
+        // La rangée des fichiers à envoyer est dans la carte, au-dessus du champ, séparée de lui par un filet.
+        egui::Frame::new().fill(t.colors.bg3).stroke(t.border()).corner_radius(corners).inner_margin(egui::Margin::ZERO).show(ui, |ui| {
+            // Pas d'écart d'éléments sous la rangée : ses 10 de marge basse sont les seuls.
+            let spacing = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let tray = block.is_none() && self.attachment_tray(ui, cid);
+            ui.spacing_mut().item_spacing.y = spacing;
+            if tray {
+                let r = ui.max_rect();
+                let y = ui.min_rect().max.y;
+                ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, t.colors.panel_border));
+                ui.add_space(1.0);
+            }
+            egui::Frame::new().inner_margin(t.composer_inner()).show(ui, |ui| match block {
             // Bouton du sélecteur d'emojis à droite du champ (lot T4).
             None => {
                 let anchor = ui
@@ -438,6 +446,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(reason).color(t.colors.muted)).wrap());
                 });
             }
+            });
         });
         if enter {
             self.submit();
