@@ -436,8 +436,8 @@ impl App {
                     Stage::Form => {
                         line(ui, jt::EX_NOTE.get(lang), t.colors.muted);
                         ui.label(RichText::new(jt::EX_FORMAT.get(lang)).small().color(t.colors.faint));
-                        ui.radio_value(&mut job.format, Format::Html, jt::EX_HTML.get(lang));
-                        ui.radio_value(&mut job.format, Format::Text, jt::EX_TEXT.get(lang));
+                        crate::ui::choice::radio_value(ui, &t, &mut job.format, Format::Html, jt::EX_HTML.get(lang));
+                        crate::ui::choice::radio_value(ui, &t, &mut job.format, Format::Text, jt::EX_TEXT.get(lang));
                         ui.label(RichText::new(jt::EX_PERIOD.get(lang)).small().color(t.colors.faint));
                         ui.horizontal(|ui| {
                             for (label, value) in [(jt::EX_FROM, &mut job.from), (jt::EX_TO, &mut job.to)] {
@@ -447,8 +447,8 @@ impl App {
                             }
                             ui.label(RichText::new(jt::EX_PERIOD_TIP.get(lang)).small().color(t.colors.muted));
                         });
-                        ui.checkbox(&mut job.local_only, jt::EX_LOCAL_ONLY.get(lang)).on_hover_text(jt::EX_LOCAL_ONLY_TIP.get(lang));
-                        ui.checkbox(&mut job.files, jt::EX_FILES.get(lang));
+                        crate::ui::choice::check_box(ui, &t, &mut job.local_only, jt::EX_LOCAL_ONLY.get(lang)).on_hover_text(jt::EX_LOCAL_ONLY_TIP.get(lang));
+                        crate::ui::choice::check_box(ui, &t, &mut job.files, jt::EX_FILES.get(lang));
                         if job.files {
                             line(ui, jt::EX_FILES_TIP.get(lang), t.colors.muted);
                         }

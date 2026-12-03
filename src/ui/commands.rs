@@ -496,7 +496,7 @@ impl App {
                                 if v.is_none() && o.required {
                                     continue;
                                 }
-                                if ui.radio(fld.flag == v, text.get(lang)).clicked() {
+                                if crate::ui::choice::radio(ui, &t, fld.flag == v, text.get(lang)).clicked() {
                                     fld.flag = v;
                                 }
                             }

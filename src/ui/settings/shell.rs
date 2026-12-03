@@ -130,9 +130,10 @@ pub(in crate::ui) fn nav_divider(ui: &mut egui::Ui, t: &Tokens) {
 /// Titre de groupe en casse normale, à la façon des paramètres de Discord
 /// (utilisateur, serveur et salon).
 pub(in crate::ui) fn nav_title(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    let (size, weight) = t.settings_group_title();
     ui.horizontal(|ui| {
         ui.add_space(t.spacing.item_x + t.spacing.item_y);
-        ui.add(egui::Label::new(RichText::new(text).size(t.typography.small).family(crate::ui::fonts::demi()).color(t.colors.muted)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(t.colors.muted)).truncate().selectable(false));
     });
     ui.add_space(t.spacing.item_y);
 }

@@ -263,7 +263,7 @@ impl App {
         // À côté du formulaire, « Se souvenir de moi » est déjà à gauche.
         if !side && self.accounts.vault_name().is_some() {
             ui.add_space(t.spacing.login_field_gap);
-            ui.checkbox(&mut self.remember, vt::REMEMBER_ME.get(lang));
+            crate::ui::choice::check_box(ui, t, &mut self.remember, vt::REMEMBER_ME.get(lang));
         }
         ui.add_space(t.spacing.login_button_gap);
         let back = if side {

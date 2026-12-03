@@ -181,7 +181,9 @@ Règles :
 - trois graisses seulement : normale (texte), demi-grasse (noms, titres,
   ligne non lue), grasse (mise en forme `**…**` des messages) ;
 - les en-têtes de groupe (catégories, groupes de membres, groupes de la
-  colonne des paramètres) sont en `small`, capitales, demi-gras, `muted` ;
+  colonne des paramètres) sont en `small`, capitales, demi-gras, `muted` (dans
+  les préréglages calqués, les titres de la colonne des paramètres sont en 14,
+  graisse moyenne, et le libellé d'une entrée en graisse moyenne) ;
 - jamais de texte sous 12 points ; jamais de capitales hors de ces en-têtes
   (et de « ÉCHAP »).
 
@@ -248,7 +250,7 @@ quand il est posé (surface haute).
 | survol | fond `row_hover`, texte `text` | fond `control_bg` | — |
 | enfoncé | — | fond `selected` | — |
 | ouvert, sélectionné | fond `selected`, texte `text_strong` demi-gras | — | — |
-| clavier | contour `focus` de 2 points | idem | contour `accent` |
+| clavier | contour `focus` de 2 points | idem | contour `accent` ; calqués : anneau `accent` de 2 (`field_active_stroke`), sans que le champ change de taille |
 | inactif | — | contenu à 45 % | idem |
 | non lu | texte `text_strong` demi-gras, pilule à gauche | — | — |
 | mention | pastille rouge à droite | — | — |
@@ -584,8 +586,14 @@ contour léger, contour `accent` quand il a le clavier. Curseur : partie
 remplie en accent. Menu et infobulle : niveau 2, ligne survolée en `row_hover`. Dans les préréglages
 calqués, le menu a 8 de marge et de séparation, le texte au repos en
 `text_strong`, l'icône en `muted`, et une ligne dangereuse survolée est teintée
-de rouge à 8 % avec le texte `danger`. Case à cocher et radio : 20, écart 12
-(le rayon et la coche en accent d'egui ne sont pas réglables).
+de rouge à 8 % avec le texte `danger`. Case à cocher et radio (calqués, `ui/choice.rs`, un seul dessin pour les
+réglages, les fenêtres et les menus) : 20, écart 12 ; case de rayon 4, non
+cochée contour gris de 1 sur noir à 8 %, cochée aplat `accent` et coche
+`on_accent` ; radio à anneau gris de 2, choisi : disque `accent` et point
+`on_accent`. Le gris du contour (relevé : `#97979f` à 64 %, 80 % au survol)
+gagne en opacité, puis fonce en thème clair, quand il ne tient pas 3:1 sur un
+fond (`choice_edge`) ; un aplat d'accent qui ne tient pas 3:1 est bordé de ce
+gris (`choice_on_edge`). Les autres préréglages gardent le rendu d'egui.
 
 ### Appel
 Tuiles sur `bg3`, rayon 12 (l'image vidéo épouse les coins) ; celle de qui
@@ -611,13 +619,17 @@ Ce lot aligne le gabarit sur le client de 2025-2026. Ce qui précède décrit le
 préréglage d'origine, gardé sous le nom « Rouille » ; ce qui suit vaut pour les
 quatre préréglages au calque (`Preset::calque`) : Sombre, Cendre, Onyx, Clair.
 Les valeurs de Sombre, d'Onyx et de Clair sont celles relevées sur le client
-(lot « jetons exacts ») ; celles de Cendre restent d'avant, en attendant.
+(lot « jetons exacts ») ; Cendre a les textes et les menus relevés sur le client (`text`
+`#f3f3f4`, `text_strong` `#ffffff`, `muted` `#c5c6ca`, `faint` `#abacb2`, `link`
+`#76aff6`, `danger` `#ffa09b`, `channel_idle` `#999aa1`, menus `#3c3d45` et survol gris
+`#47484f`, spoiler `#7d7e87`, aplat rouge `#d22d39`, encre des menus du client), mais garde
+ses fonds d'origine.
 
 ### Préréglages
 | Clé | Nom | Fonds (`bg0` → `bg3`) | Remarque |
 |---|---|---|---|
 | `sombre` | Sombre (défaut) | `#121214`, `#121214`, `#1a1a1e`, `#222327` | texte `#efeff1`, liens `#4d96ee`, panneau `#202024`, filets `panel_border` `#97979f` à 12 % |
-| `cendre` | Cendre | ceux de Rouille | l'ancien gris-bleu ; ses fonds d'origine, plus clairs, ne tiennent pas 3:1 avec l'accent, ils ne sont donc pas repris |
+| `cendre` | Cendre | ceux de Rouille | l'ancien gris-bleu ; ses fonds d'origine, plus clairs, ne tiennent pas 3:1 avec l'accent, ils ne sont donc pas repris ; textes et menus relevés sur le client |
 | `onyx` | Onyx | `#000000`, `#000000`, `#000000`, `#101013` | noir (écrans OLED) ; `panel_border` `#97979f` à 20 %, panneau `#000000` |
 | `clair` | Clair | `#f3f3f4`, `#f3f3f4`, `#fbfbfb`, `#ffffff` | texte `#2e2e34`, panneau `#fbfbfb` ; `faint` et `idle` gardés (contraste) |
 | `rouille`, `minuit`, `contraste`, `compact`, `aere` | — | inchangés | géométrie d'avant ce lot |
@@ -643,7 +655,12 @@ Les valeurs de Sombre, d'Onyx et de Clair sont celles relevées sur le client
 Un `theme.toml` d'avant ce lot (`version` 2 ou absente) est mis à jour comme au
 § 8 : ce qui valait le préréglage d'avant prend la valeur du nouveau, `rouille`
 devient `sombre`, les réglages de l'utilisateur sont gardés ; il est réécrit en
-`version = 9`.
+`version = 10`.
+
+Version 10 : les textes et les menus de Cendre suivent les valeurs relevées sur le
+client (les fonds ne bougent pas). Même règle : une valeur restée celle de l'ancien
+préréglage prend la nouvelle, une valeur réglée par l'utilisateur est gardée ; les
+autres préréglages ne changent pas.
 
 Version 9 : la discussion et la saisie suivent les mesures relevées sur le client
 (bloc de code, retrait des listes, retrait du mode compact, marge intérieure de

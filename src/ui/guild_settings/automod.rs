@@ -182,7 +182,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                             let busy = app.store.moderation.busy(ModAction::SaveRule, guild);
                             let mut on = r.enabled;
                             let label = if on { tx::ENABLED } else { tx::DISABLED };
-                            if ui.add_enabled(editable && !busy, egui::Checkbox::new(&mut on, label.get(lang))).changed() {
+                            if ui.add_enabled_ui(editable && !busy, |ui| crate::ui::choice::check_box(ui, &t, &mut on, label.get(lang))).inner.changed() {
                                 let mut flipped = r.clone();
                                 flipped.enabled = on;
                                 toggle = Some(flipped);
@@ -212,7 +212,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                             let busy = app.store.moderation.busy(ModAction::SaveRule, guild);
                             let mut on = r.enabled;
                             let label = if on { tx::ENABLED } else { tx::DISABLED };
-                            if ui.add_enabled(editable && !busy, egui::Checkbox::new(&mut on, label.get(lang))).changed() {
+                            if ui.add_enabled_ui(editable && !busy, |ui| crate::ui::choice::check_box(ui, &t, &mut on, label.get(lang))).inner.changed() {
                                 let mut flipped = r.clone();
                                 flipped.enabled = on;
                                 toggle = Some(flipped);

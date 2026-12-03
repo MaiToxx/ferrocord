@@ -225,7 +225,7 @@ impl App {
         ui.add_space(t.spacing.login_field_gap);
         match self.accounts.vault_name() {
             Some(vault) => {
-                ui.checkbox(&mut self.remember, vt::REMEMBER_ME.get(lang));
+                crate::ui::choice::check_box(ui, t, &mut self.remember, vt::REMEMBER_ME.get(lang));
                 let note = if self.remember {
                     vf::saved_once_accepted(lang, vault)
                 } else {

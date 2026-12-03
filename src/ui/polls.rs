@@ -502,7 +502,7 @@ impl App {
                         }
                     });
                 });
-                ui.checkbox(&mut draft.multi, tx::MULTI.get(lang));
+                crate::ui::choice::check_box(ui, t, &mut draft.multi, tx::MULTI.get(lang));
             },
             |ui| {
                 use crate::ui::widgets::{button, Kind};

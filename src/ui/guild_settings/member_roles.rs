@@ -106,7 +106,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     let mut v = on;
                                     let label = RichText::new(&r.name).color(if r.color == 0 { t.colors.text } else { rgb(r.color) });
-                                    if ui.add_enabled(assignable[i] && !pending[i], egui::Checkbox::new(&mut v, label)).changed() {
+                                    if ui.add_enabled_ui(assignable[i] && !pending[i], |ui| crate::ui::choice::check_box(ui, &t, &mut v, label)).inner.changed() {
                                         toggle = Some((r.id, v));
                                     }
                                     if pending[i] {

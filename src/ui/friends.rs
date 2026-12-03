@@ -1138,7 +1138,7 @@ impl App {
             if let Some(chosen) = &self.friends.picking {
                 let mut on = chosen.contains(&id);
                 let full = chosen.len() + 1 >= MAX_GROUP && !on;
-                let resp = ui.add_enabled(!full, egui::Checkbox::without_text(&mut on));
+                let resp = ui.add_enabled_ui(!full, |ui| crate::ui::choice::check_box(ui, t, &mut on, ())).inner;
                 let resp = if full { resp.on_disabled_hover_text(st::GROUP_FULL.get(lang)) } else { resp };
                 if resp.clicked() {
                     action = Some(RowAction::Toggle(id));

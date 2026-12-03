@@ -91,8 +91,8 @@ impl App {
         ui.horizontal(|ui| {
             // De l'air entre les deux choix (même écart que ceux de l'élagage).
             ui.spacing_mut().item_spacing.x = 2.0 * self.theme.spacing.item_x;
-            ui.radio_value(&mut kind, ImageKind::Avatar, s2::AVATAR.get(lang));
-            ui.radio_value(&mut kind, ImageKind::Banner, s2::BANNER.get(lang));
+            crate::ui::choice::radio_value(ui, t, &mut kind, ImageKind::Avatar, s2::AVATAR.get(lang));
+            crate::ui::choice::radio_value(ui, t, &mut kind, ImageKind::Banner, s2::BANNER.get(lang));
         });
         let mut guild = d.guild;
         super::super::appearance::row(ui, s2::IMAGE_TARGET.get(lang), s2::IMAGE_TARGET_TIP.get(lang), |ui| {

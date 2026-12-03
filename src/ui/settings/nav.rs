@@ -221,7 +221,7 @@ pub(in crate::ui) fn entry_row(ui: &mut egui::Ui, t: &Tokens, icon: Icon, label:
     let chip = badge.map(|b| ui.painter().layout_no_wrap(b.to_uppercase(), crate::ui::fonts::demi_font((t.typography.small * 0.85).round()), t.colors.on_accent));
     let chip_w = chip.as_ref().map_or(0.0, |g| g.size().x + 2.0 * t.spacing.item_y + m.gap);
     let text_w = (width - 2.0 * m.pad - m.icon - m.gap - chip_w).max(1.0);
-    let galley = ui.painter().layout(label.to_owned(), crate::ui::fonts::demi_font(t.typography.body), Color32::PLACEHOLDER, text_w);
+    let galley = ui.painter().layout(label.to_owned(), egui::FontId::new(t.typography.body, crate::ui::fonts::weighted(t.settings_entry_weight())), Color32::PLACEHOLDER, text_w);
     let height = m.row.max(galley.size().y + 2.0 * t.spacing.item_y);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     if ui.is_rect_visible(rect) {

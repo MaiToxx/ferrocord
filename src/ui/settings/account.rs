@@ -231,7 +231,7 @@ impl App {
                 ui.add(egui::TextEdit::multiline(&mut draft.bio).char_limit(190).desired_rows(3).desired_width(f32::INFINITY));
                 super::super::appearance::row(ui, st::ACCENT.get(lang), st::ACCENT_TIP.get(lang), |ui| {
                     let mut on = draft.accent.is_some();
-                    if ui.add(egui::Checkbox::without_text(&mut on)).changed() {
+                    if crate::ui::choice::check_box(ui, t, &mut on, ()).changed() {
                         draft.accent = on.then_some(draft.accent.unwrap_or_default());
                     }
                     if let Some(c) = &mut draft.accent {

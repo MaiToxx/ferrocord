@@ -179,7 +179,7 @@ impl App {
                 super::mobile::row(ui, |ui| {
                     ui.add(egui::TextEdit::singleline(text).hint_text(tx::TOPIC_HINT.get(lang)).char_limit(TOPIC_MAX).desired_width(t.layout.card_width));
                     if instance.is_none() {
-                        ui.checkbox(notify, tx::NOTIFY_EVERYONE.get(lang));
+                        crate::ui::choice::check_box(ui, t, notify, tx::NOTIFY_EVERYONE.get(lang));
                     }
                     let label = if instance.is_none() { tx::START_STAGE } else { tx::SAVE };
                     if filled_button(ui, t, label.get(lang), t.colors.accent).clicked() {

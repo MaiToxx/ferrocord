@@ -174,7 +174,7 @@ impl App {
                             if s.max_values > 1 {
                                 for (value, label) in entries {
                                     let mut on = fl.picked.contains(&value);
-                                    if ui.checkbox(&mut on, label).changed() {
+                                    if crate::ui::choice::check_box(ui, &t, &mut on, label).changed() {
                                         if on {
                                             fl.picked.push(value);
                                         } else {

@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.65"
+version = "0.1.66"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -24,6 +24,10 @@ chrono = "0.4.45"
 # Sans « links » : les liens sont ouverts par `install::browser` (lot C6), qui
 # retire `DISCORD_TOKEN` de l'environnement du navigateur ; webbrowser retiré.
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+# Style des widgets par fournisseur (anneau d'un champ de texte actif, src/theme/field.rs) :
+# la fonctionnalité « experimental » ouvre `egui::theme`. Déjà présente par eframe : aucune
+# nouvelle crate, aucune autre fonctionnalité.
+egui = { version = "0.37.0", default-features = false, features = ["experimental"] }
 # Glyphes en couleur (COLR) : les emojis de Segoe UI Emoji dans les pseudos et les noms
 # (lot « glyphes »). Rien à télécharger : epaint et vello_cpu sont déjà là (eframe) ; seule
 # la partie texte de vello_cpu (glifo) s'ajoute à la compilation.

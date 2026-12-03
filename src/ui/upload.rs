@@ -417,7 +417,7 @@ impl App {
                 crate::ui::widgets::field_label(ui, &t, tx::ALT_TEXT.get(lang));
                 ui.add(egui::TextEdit::multiline(&mut item.file.description).hint_text(tx::ALT_HINT.get(lang)).char_limit(DESCRIPTION_MAX).desired_rows(3).desired_width(f32::INFINITY));
                 ui.add_space(t.spacing.item_y);
-                ui.checkbox(&mut item.file.spoiler, tx::SPOILER.get(lang));
+                crate::ui::choice::check_box(ui, &t, &mut item.file.spoiler, tx::SPOILER.get(lang));
             },
             |ui| close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Primary, tx::CLOSE.get(lang)).clicked(),
         );

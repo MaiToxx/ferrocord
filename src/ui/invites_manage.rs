@@ -178,7 +178,7 @@ impl App {
                     });
                     ui.end_row();
                 });
-                ui.checkbox(&mut d.temporary, tx::TEMPORARY.get(lang)).on_hover_text(tx::TEMPORARY_TIP.get(lang));
+                crate::ui::choice::check_box(ui, &t, &mut d.temporary, tx::TEMPORARY.get(lang)).on_hover_text(tx::TEMPORARY_TIP.get(lang));
                 if let Some(inv) = &created {
                     let url = inv.url();
                     let mut shown = url.clone();

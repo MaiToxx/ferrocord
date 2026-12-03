@@ -117,8 +117,8 @@ impl Window {
         title(ui, &t, it::SETUP_TITLE.get(lang));
         ui.label(RichText::new(f::setup_body(lang, self.places.programs.display())).color(t.colors.text));
         ui.add_space(t.spacing.item_y);
-        ui.checkbox(&mut self.options.desktop, RichText::new(it::SETUP_DESKTOP.get(lang)).color(t.colors.text));
-        ui.checkbox(&mut self.options.autostart, RichText::new(it::AUTOSTART.get(lang)).color(t.colors.text));
+        crate::ui::choice::check_box(ui, &t, &mut self.options.desktop, RichText::new(it::SETUP_DESKTOP.get(lang)).color(t.colors.text));
+        crate::ui::choice::check_box(ui, &t, &mut self.options.autostart, RichText::new(it::AUTOSTART.get(lang)).color(t.colors.text));
         self.error_line(ui, &t);
         let (mut install, mut portable) = (false, false);
         footer(ui, &t, |ui| {
@@ -140,7 +140,7 @@ impl Window {
         title(ui, &t, it::UNINSTALL_TITLE.get(lang));
         ui.label(RichText::new(it::UNINSTALL_BODY.get(lang)).color(t.colors.text));
         ui.add_space(t.spacing.item_y);
-        ui.checkbox(&mut self.wipe, RichText::new(it::UNINSTALL_WIPE.get(lang)).color(t.colors.text));
+        crate::ui::choice::check_box(ui, &t, &mut self.wipe, RichText::new(it::UNINSTALL_WIPE.get(lang)).color(t.colors.text));
         ui.add(egui::Label::new(RichText::new(it::UNINSTALL_TOKENS.get(lang)).small().color(t.colors.faint)).wrap());
         self.error_line(ui, &t);
         let (mut go, mut cancel) = (false, false);

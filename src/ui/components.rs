@@ -356,7 +356,7 @@ fn select(ui: &mut egui::Ui, cx: &Cx, m: &Message, s: &Select, acts: &mut Acts) 
             for (value, label) in select_entries(store, m.channel_id, s, &draft.query) {
                 if multi {
                     let mut on = draft.picked.contains(&value);
-                    if ui.checkbox(&mut on, label).changed() {
+                    if crate::ui::choice::check_box(ui, t, &mut on, label).changed() {
                         if on {
                             draft.picked.push(value);
                         } else {

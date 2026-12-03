@@ -142,7 +142,7 @@ pub(super) fn show(ui: &mut egui::Ui, t: &Tokens, lang: Lang, perms: &mut Permis
             ui.add_space(t.spacing.item_y);
             ui.horizontal(|ui| {
                 let label = RichText::new(name.get(lang)).color(t.colors.text_strong);
-                let resp = ui.add_enabled(can, egui::Checkbox::new(&mut on, label));
+                let resp = ui.add_enabled_ui(can, |ui| crate::ui::choice::check_box(ui, t, &mut on, label)).inner;
                 if editable && !grantable.contains(*p) {
                     resp.on_disabled_hover_text(rt::NOT_GRANTABLE.get(lang));
                 }

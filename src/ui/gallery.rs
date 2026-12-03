@@ -26,6 +26,8 @@ pub(super) enum Page {
 pub(super) struct Gallery {
     page: Page,
     text: String,
+    /// Champ qui garde le clavier, pour montrer son anneau.
+    active: String,
     on: bool,
     off: bool,
     check: bool,
@@ -35,7 +37,7 @@ pub(super) struct Gallery {
 
 impl Gallery {
     fn new(page: Page) -> Self {
-        Self { page, text: String::new(), on: true, off: false, check: true, value: 40.0, choice: 0 }
+        Self { page, text: String::new(), active: String::new(), on: true, off: false, check: true, value: 40.0, choice: 0 }
     }
 }
 
@@ -106,13 +108,29 @@ impl App {
                         title(ui, tx::GALLERY_FIELD.get(lang));
                         widgets::field_label(ui, t, tx::GALLERY_FIELD.get(lang));
                         ui.allocate_ui(vec2(wide, t.field_height()), |ui| widgets::field(ui, t, &mut g.text, tx::GALLERY_FIELD_HINT.get(lang)));
+                        // Un champ qui a le clavier (anneau du thème) : le focus est demandé à chaque image.
+                        let active = ui.allocate_ui(vec2(wide, t.field_height()), |ui| widgets::field(ui, t, &mut g.active, tx::GALLERY_FIELD_HINT.get(lang))).inner;
+                        ui.memory_mut(|m| m.request_focus(active.id));
                         title(ui, tx::GALLERY_CONTROLS.get(lang));
                         ui.horizontal(|ui| {
                             shell::switch(ui, &mut g.on);
                             shell::switch(ui, &mut g.off);
-                            ui.checkbox(&mut g.check, tx::GALLERY_OPTION.get(lang));
-                            ui.radio_value(&mut g.choice, 0, tx::GALLERY_OPTION.get(lang));
-                            ui.radio_value(&mut g.choice, 1, tx::GALLERY_MORE.get(lang));
+                        });
+                        // Cases et boutons radio : cochée ou non, choisi ou non, puis les mêmes désactivés.
+                        for enabled in [true, false] {
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.horizontal(|ui| {
+                                    crate::ui::choice::check_box(ui, t, &mut true, tx::GALLERY_OPTION.get(lang));
+                                    crate::ui::choice::check_box(ui, t, &mut false, tx::GALLERY_MORE.get(lang));
+                                    crate::ui::choice::radio(ui, t, true, tx::GALLERY_OPTION.get(lang));
+                                    crate::ui::choice::radio(ui, t, false, tx::GALLERY_MORE.get(lang));
+                                });
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            crate::ui::choice::check_box(ui, t, &mut g.check, tx::GALLERY_OPTION.get(lang));
+                            crate::ui::choice::radio_value(ui, t, &mut g.choice, 0, tx::GALLERY_OPTION.get(lang));
+                            crate::ui::choice::radio_value(ui, t, &mut g.choice, 1, tx::GALLERY_MORE.get(lang));
                         });
                         ui.add(egui::Slider::new(&mut g.value, 0.0..=100.0));
                         egui::ComboBox::from_id_salt("planche_liste").selected_text(tx::GALLERY_OPTION.get(lang)).show_ui(ui, |ui| {

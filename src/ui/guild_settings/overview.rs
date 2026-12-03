@@ -280,8 +280,8 @@ impl App {
 
         section(ui, t, tx::NOTIFS.get(lang));
         note(ui, t, tx::NOTIFS_TIP.get(lang));
-        ui.radio_value(&mut d.notifications, NOTIFY_ALL, tx::NOTIFY_ALL.get(lang));
-        ui.radio_value(&mut d.notifications, NOTIFY_MENTIONS, tx::NOTIFY_MENTIONS.get(lang));
+        crate::ui::choice::radio_value(ui, t, &mut d.notifications, NOTIFY_ALL, tx::NOTIFY_ALL.get(lang));
+        crate::ui::choice::radio_value(ui, t, &mut d.notifications, NOTIFY_MENTIONS, tx::NOTIFY_MENTIONS.get(lang));
 
         section(ui, t, tx::LOCALE.get(lang));
         row(ui, tx::LOCALE.get(lang), tx::LOCALE_TIP.get(lang), |ui| {

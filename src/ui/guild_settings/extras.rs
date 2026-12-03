@@ -212,7 +212,7 @@ impl App {
             // De l'air entre les deux choix (ils se touchaient presque).
             ui.spacing_mut().item_spacing.x = 2.0 * t.spacing.item_x;
             for (i, d) in PRUNE_DAYS.iter().enumerate() {
-                ui.radio_value(&mut x.days, i, p::days(lang, u64::from(*d)));
+                crate::ui::choice::radio_value(ui, t, &mut x.days, i, p::days(lang, u64::from(*d)));
             }
         });
         let days = PRUNE_DAYS[x.days];

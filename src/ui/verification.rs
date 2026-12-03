@@ -45,7 +45,7 @@ fn field_ui(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, index: usize
             for (i, rule) in f.rules.iter().enumerate() {
                 ui.add(egui::Label::new(RichText::new(format!("{}. {rule}", i + 1)).color(c.text)).wrap());
             }
-            ui.checkbox(ok, nt::VERIFY_AGREE.get(lang));
+            crate::ui::choice::check_box(ui, t, ok, nt::VERIFY_AGREE.get(lang));
         }
         (FieldKind::Text, Answer::Text(s)) => {
             crate::ui::widgets::field(ui, t, s, &f.placeholder);
@@ -57,7 +57,7 @@ fn field_ui(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, index: usize
         }
         (FieldKind::Choice, Answer::Choice(pick)) => {
             for (i, choice) in f.choices.iter().enumerate() {
-                if ui.radio(*pick == Some(i), choice).clicked() {
+                if crate::ui::choice::radio(ui, t, *pick == Some(i), choice).clicked() {
                     *pick = Some(i);
                 }
             }
