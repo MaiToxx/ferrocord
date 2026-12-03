@@ -545,33 +545,24 @@ impl App {
                 }
                 for (target, row, read, admin) in menus {
                     row.context_menu(|ui| {
-                        // MP à deux : le menu de l'utilisateur (lot U), sourdine comprise.
-                        let mut person = None;
-                        match read {
-                            ReadItem::Channel(c) => {
-                                if self.channel_menu(ui) {
-                                    mark_read = Some(c);
-                                }
-                                if self.summaries_entry(ui) {
-                                    summaries = Some(c);
-                                }
+                        // MP : le même menu que son entrée dans le rail (lot U : MP à deux, menu de l'utilisateur).
+                        if let ReadItem::Dm(c) = read {
+                            if let Some(m) = self.dm_context_menu(ui, c) {
+                                dm_menu = Some(m);
                             }
-                            ReadItem::Dm(c) => {
-                                // De qui il s'agit : la liste se réordonne à chaque message reçu.
-                                crate::ui::menu::title(ui, &self.theme, &self.dm_title(c));
-                                if let Some(m) = self.dm_menu(ui, c) {
-                                    dm_menu = Some(m);
-                                }
-                                person = self.dm_person(c);
-                            }
-                            ReadItem::None => {}
+                            return;
                         }
                         // Plugins locaux (lot E1) : mots-clés, export.
-                        if let ReadItem::Channel(c) | ReadItem::Dm(c) = read {
+                        if let ReadItem::Channel(c) = read {
+                            if self.channel_menu(ui) {
+                                mark_read = Some(c);
+                            }
+                            if self.summaries_entry(ui) {
+                                summaries = Some(c);
+                            }
                             self.local_plugins_menu(ui, c);
                             // Onglet, vue scindée, fenêtre détachée (lot E2).
-                            let guild = if matches!(read, ReadItem::Dm(_)) { None } else { self.store.guild };
-                            self.windows_menu(ui, crate::state::nav::Place { guild, channel: Some(c) });
+                            self.windows_menu(ui, crate::state::nav::Place { guild: self.store.guild, channel: Some(c) });
                         }
                         if read != ReadItem::None {
                             crate::ui::menu::separator(ui, &self.theme);
@@ -581,10 +572,7 @@ impl App {
                             let own = if cat { self.category_menu(ui, g, c) } else { self.invite_entry(ui, g, c) };
                             admin_pick = own.or(self.channel_admin_menu(ui, g, c, cat)).or(admin_pick);
                         }
-                        match person {
-                            Some((user, name)) => self.user_menu_items(ui, user, super::profile::Seen::Guild(None), &name),
-                            None => self.notif_menu(ui, target),
-                        }
+                        self.notif_menu(ui, target);
                     });
                 }
                 if let Some((gid, true)) = list_guild {

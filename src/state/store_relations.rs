@@ -100,6 +100,10 @@ impl Store {
                     self.clear_unread(channel_id);
                     if ping || !self.channel_muted(channel_id) {
                         self.mark_unread(channel_id, ping);
+                        // Marqué non lu ailleurs avec un compte : c'est lui qu'on garde (1 sinon).
+                        if let Some(n) = mentions {
+                            self.set_mention_count(channel_id, n);
+                        }
                     }
                 }
             }
@@ -212,15 +216,29 @@ impl Store {
         }
         let me = self.me.as_ref().map_or(0, |u| u.id);
         let mentions = self.chans.get(&channel).map_or(0, |cs| cs.msgs.iter().filter(|m| m.id >= id && m.author_id != me && (m.mention_everyone || m.mentions.iter().any(|(u, _)| *u == me))).count());
+        // MP non muet : chaque message d'un autre depuis ce point compte (1 au moins), comme
+        // dans le client, pour que la conversation reparaisse dans le rail. Ce compte est aussi
+        // celui que Discord reçoit ; muet ou serveur : le nombre de mentions, comme avant.
+        let all = if self.dms.iter().any(|d| d.id == channel) && !self.channel_muted(channel) {
+            let n = self.chans.get(&channel).map_or(0, |cs| cs.msgs.iter().filter(|m| m.id >= id && m.author_id != me).count());
+            Some(u32::try_from(n).unwrap_or(u32::MAX).max(1))
+        } else {
+            None
+        };
         let mentions = u32::try_from(mentions).unwrap_or(u32::MAX);
+        // Ce qui part est ce qui est gardé : sinon l'écho de Discord, ou le prochain READY, le ferait retomber.
+        let sent = all.unwrap_or(mentions);
         self.clear_unread(channel);
-        self.mark_unread(channel, mentions > 0);
+        self.mark_unread(channel, all.is_some() || mentions > 0);
+        if let Some(n) = all {
+            self.set_mention_count(channel, n);
+        }
         self.unread_from.insert(channel, id);
         if let Some(cs) = self.chans.get_mut(&channel) {
             cs.new_marker = Some(id);
             cs.rev.bump();
         }
-        self.outbox.push(Cmd::Relations(RelationsCmd::Unack { channel_id: channel, message_id: id, mentions }));
+        self.outbox.push(Cmd::Relations(RelationsCmd::Unack { channel_id: channel, message_id: id, mentions: sent }));
         true
     }
 

@@ -123,4 +123,4 @@ pub use event::{Cmd, DmKnown, Event, HISTORY_PAGE};
 pub use notice::{Cause, Notice, Problem, ProfileRefusal, Status, SystemKind};
 pub use people::PeopleHub;
 pub use perms::{Permissions, Verdict};
-pub use store::{Effect, SendBlock, Store, Unsent, UnsentState};
+pub use store::{Effect, Rev, SendBlock, Store, Unsent, UnsentState, RAIL_DMS_MAX};

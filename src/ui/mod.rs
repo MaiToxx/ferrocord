@@ -78,6 +78,7 @@ mod profile_edit_left;
 mod quick_profile;
 mod cosmetics;
 mod rail;
+mod rail_dms;
 mod rail_dnd;
 mod rail_voice;
 mod guild_create;

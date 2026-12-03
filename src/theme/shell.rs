@@ -133,6 +133,18 @@ impl Tokens {
         if self.shell() { (16.0, 1.0, self.colors.panel_border) } else { ((button / 3.0).round(), self.shapes.border.max(1.0) * 2.0, self.colors.border) }
     }
 
+    /// Écart entre deux entrées du rail en pastilles (accueil, MP non lus, serveurs, contenu d'un
+    /// dossier déplié) : 8 dans le client, l'écart ordinaire (`item_y`) ailleurs.
+    pub fn rail_step(&self) -> f32 {
+        if self.shell() { 8.0 } else { self.spacing.item_y }
+    }
+
+    /// Hauteur prise par le filet du rail : l'épaisseur du trait seule dans le client (les 8 d'écart de
+    /// chaque côté sont ceux du rail), l'écart du rail en plus ailleurs.
+    pub fn rail_divider_room(&self) -> f32 {
+        if self.shell() { self.rail_divider(0.0).1 } else { self.spacing.rail_gap + self.shapes.border }
+    }
+
     /// Côté d'un serveur dans un dossier déplié, en part de la pastille (40 comme dehors, sinon 40 pour 48).
     pub fn folder_tile(&self) -> f32 {
         if self.shell() { 1.0 } else { 40.0 / 48.0 }
@@ -559,6 +571,19 @@ mod tests {
         }
         let t = Preset::Rouille.tokens();
         assert_eq!((t.folder_side(48.0), t.rail_secs(0.18), t.folder_tint()), (48.0, 0.18, 0.22));
+    }
+
+    /// Rail en pastilles : 8 entre deux entrées dans le client (le filet garde ses 8 de chaque côté),
+    /// l'écart d'avant ailleurs.
+    #[test]
+    fn rail_entries_are_8_apart_in_the_client_presets() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!(t.rail_step(), 8.0, "{}", p.key());
+            assert_eq!(t.rail_divider_room(), 1.0, "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!((t.rail_step(), t.rail_divider_room()), (t.spacing.item_y, t.spacing.rail_gap + t.shapes.border));
     }
 
     /// Pastille de mentions : 16 sous 10, 22 sous 100, 30 au-delà.

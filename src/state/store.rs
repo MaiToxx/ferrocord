@@ -52,6 +52,10 @@ mod offline_glue;
 // Journal des messages supprimés et modifiés (plugin, lot E1).
 #[path = "store_journal.rs"]
 mod journal_glue;
+// MP non lus en haut du rail des serveurs.
+#[path = "store_rail.rs"]
+mod rail_glue;
+pub use rail_glue::RAIL_DMS_MAX;
 // Traduction affichée sous un message (plugin, lot E3).
 #[path = "store_translate.rs"]
 mod translate_glue;
@@ -338,6 +342,9 @@ pub struct Store {
     /// Mentions non lues par salon mentionné (pastille chiffrée des lignes de
     /// salon) : compte de Discord au READY, puis une par message reçu.
     mention_counts: HashMap<u64, u32>,
+    /// Version des non-lus, de leurs comptes et de la liste des MP : le rail en
+    /// tire ses MP non lus sans reparcourir les MP à chaque image (`rail_dms`).
+    unread_rev: Rev,
     pub status: Status,
     /// Heures des balises `<t:…>` en 12 h plutôt qu'en 24 h.
     clock12: bool,
@@ -516,6 +523,7 @@ impl Store {
     pub fn clear(&mut self) {
         self.me = None;
         self.guilds.clear();
+        self.unread_rev.bump();
         self.dms.clear();
         self.chans.clear();
         self.unread.clear();
@@ -609,6 +617,7 @@ impl Store {
             }
             Event::Ready { me, guilds, dms } => {
                 self.activity.on_ready();
+                self.unread_rev.bump();
                 self.me = Some(me);
                 self.guilds = guilds;
                 self.dms = dms;
@@ -745,21 +754,24 @@ impl Store {
                     return self.guild_changed(guild_id);
                 }
             }
-            Event::DmUpsert { dm, known } => match self.dms.iter_mut().find(|d| d.id == dm.id) {
-                // Seul ce que le paquet apporte remplace ce qui est connu.
-                Some(slot) => {
-                    if known.name {
-                        slot.name = dm.name;
+            Event::DmUpsert { dm, known } => {
+                self.unread_rev.bump();
+                match self.dms.iter_mut().find(|d| d.id == dm.id) {
+                    // Seul ce que le paquet apporte remplace ce qui est connu.
+                    Some(slot) => {
+                        if known.name {
+                            slot.name = dm.name;
+                        }
+                        if !dm.recipients.is_empty() {
+                            slot.recipients = dm.recipients;
+                        }
+                        if known.avatar {
+                            slot.avatar = dm.avatar;
+                        }
                     }
-                    if !dm.recipients.is_empty() {
-                        slot.recipients = dm.recipients;
-                    }
-                    if known.avatar {
-                        slot.avatar = dm.avatar;
-                    }
+                    None => self.dms.insert(0, dm),
                 }
-                None => self.dms.insert(0, dm),
-            },
+            }
             Event::ChannelUpsert { guild_id, channel } => {
                 if let Some(g) = self.guild_mut(guild_id) {
                     match g.channels.iter_mut().find(|c| c.id == channel.id) {
@@ -781,7 +793,10 @@ impl Store {
                             self.guild_changed(gid);
                         }
                     }
-                    None => self.dms.retain(|d| d.id != id),
+                    None => {
+                        self.dms.retain(|d| d.id != id);
+                        self.unread_rev.bump();
+                    }
                 }
                 self.chans.remove(&id);
                 if self.channel == Some(id) {
@@ -823,6 +838,7 @@ impl Store {
                     && let Some(pos) = self.dms.iter().position(|d| d.id == m.channel_id)
                 {
                     let mut dm = self.dms.remove(pos);
+                    self.unread_rev.bump();
                     dm.last_message = m.id;
                     self.dms.insert(0, dm);
                 }
@@ -1679,6 +1695,7 @@ impl Store {
     /// Compte de mentions annoncé par Discord pour un salon déjà marqué.
     pub(super) fn set_mention_count(&mut self, channel: u64, n: u32) {
         if n > 0 && self.mentioned.contains(&channel) {
+            self.unread_rev.bump();
             self.mention_counts.insert(channel, n);
         }
     }
@@ -1693,6 +1710,9 @@ impl Store {
         let g = self.counted_in(c);
         let new_unread = self.unread.insert(c);
         let new_ping = ping && self.mentioned.insert(c);
+        if new_unread || ping {
+            self.unread_rev.bump();
+        }
         if ping {
             let n = self.mention_counts.entry(c).or_insert(0);
             *n = n.saturating_add(1);
@@ -1711,6 +1731,9 @@ impl Store {
         self.mention_counts.remove(&c);
         let g = self.counted_in(c);
         let (was_unread, was_ping) = (self.unread.remove(&c), self.mentioned.remove(&c));
+        if was_unread || was_ping {
+            self.unread_rev.bump();
+        }
         if let Some(g) = g
             && let Some(e) = self.unread_index.get_mut(&g)
         {

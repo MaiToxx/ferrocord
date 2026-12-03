@@ -25,6 +25,7 @@ impl Store {
         self.me = Some(snap.me);
         self.guilds = snap.guilds;
         self.dms = snap.dms;
+        self.unread_rev.bump();
         self.offline = Shown { user: Some(me_id) };
         self.refresh_permissions();
         let now = Instant::now();
