@@ -135,6 +135,38 @@ pub(crate) fn weighted(w: crate::theme::Weight) -> FontFamily {
     }
 }
 
+/// Graisse (100 à 900) d'une famille d'egui, telle qu'un relevé de l'interface l'écrit
+/// (`font-weight`) : la graisse est portée par la famille, pas par la police. La jumelle
+/// « système d'abord » a celle de sa famille ; une police de nom a celle de son fichier.
+pub fn weight_of(family: &FontFamily) -> u16 {
+    let FontFamily::Name(name) = family else { return 400 };
+    let name = name.strip_suffix(TWIN).unwrap_or(name);
+    match name {
+        MEDIUM => 500,
+        DEMI => 600,
+        BOLD | BOLD_ITALIC => 700,
+        _ => match name.strip_prefix("ferrocord-nom-").and_then(|id| id.parse::<u16>().ok()) {
+            // Fichiers statiques en graisse normale : Bangers, Cherry Bomb One, Chicle, New Rocker.
+            Some(1 | 3 | 4 | 15) => 400,
+            Some(12) => 600,
+            Some(9) => 900,
+            // Les autres : « Bold » ou axe `wght` réglé à 700.
+            Some(_) => 700,
+            None => 400,
+        },
+    }
+}
+
+/// Nom générique de la police d'une famille (`figtree`, `segoe`, `consolas`), pour un
+/// relevé : il dit quelle police le thème a choisie, jamais une largeur.
+pub fn family_name(family: &FontFamily) -> &'static str {
+    match family {
+        FontFamily::Monospace => "consolas",
+        _ if FIGTREE_ON.load(std::sync::atomic::Ordering::Relaxed) => "figtree",
+        _ => "segoe",
+    }
+}
+
 /// Jeu d'essai des glyphes (scène `glyphes` de l'aperçu et test de
 /// couverture) : ce que les pseudos, noms de serveurs et messages de Discord
 /// contiennent couramment hors du latin de base.
@@ -1126,6 +1158,26 @@ pub(crate) fn install_quiet(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Graisse écrite dans un relevé : celle de la famille, jumelle « système » comprise.
+    #[test]
+    fn weight_of_follows_the_family() {
+        let name = |n: &str| FontFamily::Name(n.into());
+        assert_eq!(weight_of(&FontFamily::Proportional), 400);
+        assert_eq!(weight_of(&FontFamily::Monospace), 400);
+        assert_eq!(weight_of(&medium()), 500);
+        assert_eq!(weight_of(&demi()), 600);
+        assert_eq!(weight_of(&name(BOLD)), 700);
+        assert_eq!(weight_of(&name(BOLD_ITALIC)), 700);
+        assert_eq!(weight_of(&name(ITALIC)), 400);
+        assert_eq!(weight_of(&twin(&medium()).expect("jumelle")), 500);
+        assert_eq!(weight_of(&twin(&FontFamily::Proportional).expect("jumelle")), 400);
+        assert_eq!(weight_of(&name("ferrocord-nom-12")), 600, "Zilla Slab : demi-grasse");
+        assert_eq!(weight_of(&name("ferrocord-nom-16")), 700);
+        assert_eq!(weight_of(&name("ferrocord-nom-4")), 400);
+        assert_eq!(weight_of(&name("autre")), 400);
+        assert_eq!(family_name(&FontFamily::Monospace), "consolas");
+    }
 
     #[test]
     fn families_exist_without_files_and_with_them() {
