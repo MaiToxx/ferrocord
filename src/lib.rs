@@ -11,6 +11,8 @@ pub mod expr_pick;
 // Programme ajouté à la main comme jeu (lot C3).
 pub mod game_pick;
 pub mod avatar;
+// Banc de comparaison d'interface (relevés, ancres, écarts) : sans dépendance à `ui`.
+pub mod banc;
 // Rapport de plantage local (lot E5).
 pub mod crash;
 pub mod sharelog;
