@@ -15,14 +15,16 @@ pub(in crate::ui) const NAV_WIDTH: f32 = 218.0;
 /// entrée, des sous-entrées indentées).
 pub(in crate::ui) const USER_NAV_WIDTH: f32 = 264.0;
 /// Largeur maximale d'une page.
-pub(in crate::ui) const PAGE_WIDTH: f32 = 740.0;
+pub(in crate::ui) const PAGE_WIDTH: f32 = 660.0;
 /// Marge autour de la page, et au-dessus des deux colonnes.
 const GUTTER: f32 = 40.0;
 const TOP: f32 = 56.0;
 /// Côté du bouton de fermeture.
 const CLOSE: f32 = 36.0;
+/// Écart entre la page et le bouton de fermeture.
+const CLOSE_GAP: f32 = 40.0;
 /// Interrupteur : largeur, hauteur.
-const SWITCH: egui::Vec2 = egui::vec2(40.0, 24.0);
+const SWITCH: egui::Vec2 = egui::vec2(48.0, 24.0);
 
 /// Zones du gabarit, dans la fenêtre.
 pub(in crate::ui) struct Shell {
@@ -40,7 +42,7 @@ pub(in crate::ui) fn wide(ctx: &egui::Context) -> bool {
 
 /// [`wide`], pour une colonne de largeur `nav`.
 pub(in crate::ui) fn wide_for(ctx: &egui::Context, nav: f32) -> bool {
-    !crate::ui::mobile::is_active(ctx) && ctx.content_rect().width() >= NAV_WIDTH + nav + 2.0 * GUTTER + CLOSE
+    !crate::ui::mobile::is_active(ctx) && ctx.content_rect().width() >= NAV_WIDTH + nav + 2.0 * GUTTER + CLOSE + CLOSE_GAP - GUTTER / 2.0
 }
 
 /// Découpe `full` : la colonne et la page sont centrées ensemble.
@@ -50,7 +52,7 @@ pub(in crate::ui) fn layout(full: Rect) -> Shell {
 
 /// [`layout`], pour une colonne de largeur `nav_width`.
 pub(in crate::ui) fn layout_for(full: Rect, nav_width: f32) -> Shell {
-    let close_col = CLOSE + GUTTER / 2.0;
+    let close_col = CLOSE + CLOSE_GAP;
     let page_w = (full.width() - nav_width - 2.0 * GUTTER - close_col).clamp(1.0, PAGE_WIDTH);
     let side = ((full.width() - nav_width - 2.0 * GUTTER - page_w - close_col) / 2.0).max(0.0).floor();
     let nav_left = full.left() + side + GUTTER / 2.0;
@@ -59,13 +61,18 @@ pub(in crate::ui) fn layout_for(full: Rect, nav_width: f32) -> Shell {
     let nav = Rect::from_min_max(egui::pos2(nav_left, full.top() + TOP), egui::pos2(nav_right, full.bottom() - GUTTER / 2.0));
     let page_left = left.right() + GUTTER;
     let page = Rect::from_min_max(egui::pos2(page_left, full.top() + TOP), egui::pos2(page_left + page_w, full.bottom()));
-    let close = Rect::from_min_size(egui::pos2(page.right() + GUTTER / 2.0, full.top() + TOP), egui::Vec2::splat(CLOSE));
+    let close = Rect::from_min_size(egui::pos2(page.right() + CLOSE_GAP, full.top() + TOP), egui::Vec2::splat(CLOSE));
     Shell { left, nav, page, close }
+}
+
+/// Fond de la page : celui du panneau dans les préréglages calqués (quand le jeton est posé), le fond principal ailleurs.
+pub(in crate::ui) fn page_fill(t: &Tokens) -> Color32 {
+    if t.calque() && t.colors.panel_bg.a() > 0 { t.colors.panel_bg } else { t.colors.bg2 }
 }
 
 /// Fonds du gabarit : la page est sur le fond principal, la colonne sur celui des listes.
 pub(in crate::ui) fn backdrop(ui: &egui::Ui, t: &Tokens, full: Rect, s: &Shell) {
-    ui.painter().rect_filled(full, 0.0, t.colors.bg2);
+    ui.painter().rect_filled(full, 0.0, page_fill(t));
     ui.painter().rect_filled(s.left, 0.0, t.colors.bg1);
 }
 
@@ -210,8 +217,34 @@ pub(in crate::ui) fn section(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 #[derive(Clone, Copy)]
 struct SwitchColors {
     on: Color32,
+    /// Allumé et survolé.
+    on_hover: Color32,
     off: Color32,
     knob: Color32,
+    /// Contour de l'interrupteur éteint, au repos et survolé (aucun : transparent).
+    edge: Color32,
+    edge_hover: Color32,
+    /// Coche et croix dans le bouton, quand l'interrupteur est éteint.
+    off_ink: Color32,
+    /// Libellés en graisse moyenne et descriptions de cette taille (`None` : petit texte).
+    detail: Option<f32>,
+}
+
+/// Teinte d'accent des interrupteurs survolés : un cran plus sombre (valeur relevée sur le client).
+fn accent_hover(a: Color32) -> Color32 {
+    let k = |c: u8, f: f32| (f32::from(c) * f).round() as u8;
+    Color32::from_rgb(k(a.r(), 0.7727), k(a.g(), 0.8119), k(a.b(), 0.7727))
+}
+
+fn switch_colors(t: &Tokens) -> SwitchColors {
+    let detail = t.calque().then(|| (t.typography.body - 2.0).max(1.0));
+    if t.exact() {
+        let grey = Color32::from_rgb(0x97, 0x97, 0x9f);
+        let edge = |a: u8| Color32::from_rgba_unmultiplied(grey.r(), grey.g(), grey.b(), a);
+        SwitchColors { on: t.colors.accent, on_hover: accent_hover(t.colors.accent), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: edge(51), edge_hover: edge(102), off_ink: grey, detail }
+    } else {
+        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, off_ink: t.colors.offline, detail }
+    }
 }
 
 fn switch_id() -> egui::Id {
@@ -220,7 +253,7 @@ fn switch_id() -> egui::Id {
 
 /// À appeler quand le thème change (et au premier passage).
 pub(in crate::ui) fn remember(ctx: &egui::Context, t: &Tokens) {
-    let c = SwitchColors { on: t.colors.online, off: t.colors.offline, knob: Color32::WHITE };
+    let c = switch_colors(t);
     ctx.data_mut(|d| d.insert_temp(switch_id(), c));
 }
 
@@ -235,16 +268,29 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, ""));
     if ui.is_rect_visible(rect) {
         let v = ui.visuals();
-        let c = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).unwrap_or(SwitchColors { on: v.selection.bg_fill, off: v.widgets.inactive.bg_fill, knob: Color32::WHITE });
+        let c = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).unwrap_or(SwitchColors { on: v.selection.bg_fill, on_hover: v.selection.bg_fill, off: v.widgets.inactive.bg_fill, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, off_ink: v.widgets.inactive.bg_fill, detail: None });
         let how = crate::ui::motion::toward(ui.ctx(), resp.id, checked, crate::ui::motion::dur::MORPH);
         let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
         let mix = |a: Color32, b: Color32| Color32::from_rgb(egui::lerp(f32::from(a.r())..=f32::from(b.r()), how) as u8, egui::lerp(f32::from(a.g())..=f32::from(b.g()), how) as u8, egui::lerp(f32::from(a.b())..=f32::from(b.b()), how) as u8);
         let r = rect.height() / 2.0;
-        ui.painter().rect_filled(rect, r, mix(c.off, c.on).gamma_multiply(fade));
+        let hot = resp.hovered() && ui.is_enabled();
+        let on = if hot { c.on_hover } else { c.on };
+        let edge = if hot { c.edge_hover } else { c.edge };
+        // Éteint : fond translucide (il laisse voir la page) et contour ; allumé : aplat d'accent.
+        let body = |a: Color32, b: Color32| Color32::from_rgba_unmultiplied(
+            egui::lerp(f32::from(a.r())..=f32::from(b.r()), how) as u8,
+            egui::lerp(f32::from(a.g())..=f32::from(b.g()), how) as u8,
+            egui::lerp(f32::from(a.b())..=f32::from(b.b()), how) as u8,
+            egui::lerp(f32::from(a.a())..=f32::from(b.a()), how) as u8,
+        );
+        ui.painter().rect_filled(rect, r, body(c.off, on).gamma_multiply(fade));
+        if edge.a() > 0 {
+            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, edge.gamma_multiply(fade * (1.0 - how))), egui::StrokeKind::Inside);
+        }
         let x = egui::lerp((rect.left() + r)..=(rect.right() - r), how);
         ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 3.0, c.knob.gamma_multiply(fade));
         // Dans le bouton : coche (activé) ou croix (désactivé), de la couleur du fond (lot V1).
-        let (k, o, ink) = (r - 3.0, egui::pos2(x, rect.center().y), Stroke::new(1.6, mix(c.off, c.on).gamma_multiply(fade)));
+        let (k, o, ink) = (r - 3.0, egui::pos2(x, rect.center().y), Stroke::new(1.6, mix(c.off_ink, on).gamma_multiply(fade)));
         if how > 0.5 {
             ui.painter().line(vec![o + egui::vec2(-0.42 * k, 0.02 * k), o + egui::vec2(-0.12 * k, 0.32 * k), o + egui::vec2(0.42 * k, -0.28 * k)], ink);
         } else {
@@ -295,9 +341,17 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
     let control_w = control_w.max(need).min((full * 0.67).max(control_w));
     let text_w = (full - control_w - gap).max(1.0);
     let control_h = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button).max(ui.text_style_height(&egui::TextStyle::Body)) + 2.0 * ui.spacing().button_padding.y);
-    let name = egui::WidgetText::from(RichText::new(label).color(ui.visuals().strong_text_color())).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Body);
+    // Préréglages calqués : libellé en graisse moyenne, description en 14.
+    let detail_size = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).and_then(|c| c.detail);
+    let label_text = RichText::new(label).color(ui.visuals().strong_text_color());
+    let label_text = if detail_size.is_some() { label_text.family(crate::ui::fonts::medium()) } else { label_text };
+    let name = egui::WidgetText::from(label_text).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Body);
     let shown = !detail.is_empty() && detail != label;
-    let more = shown.then(|| egui::WidgetText::from(RichText::new(detail).small().color(ui.visuals().weak_text_color())).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Small));
+    let more = shown.then(|| {
+        let text = RichText::new(detail).color(ui.visuals().weak_text_color());
+        let text = match detail_size { Some(size) => text.size(size), None => text.small() };
+        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Small)
+    });
     let text_h = name.size().y + more.as_ref().map_or(0.0, |m| m.size().y + 2.0);
     let height = control_h.max(text_h) + 2.0 * pad;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(full, height), Sense::hover());
@@ -359,11 +413,30 @@ mod tests {
             assert!(s.nav.left() >= full.left() && s.close.right() <= full.right() + 0.5, "largeur {w} : {:?} {:?}", s.nav, s.close);
             assert!(s.nav.right() <= s.left.right() && s.left.right() < s.page.left() && s.page.right() < s.close.left(), "largeur {w}");
             assert!(s.page.width() <= PAGE_WIDTH && s.page.width() >= 1.0, "largeur {w}");
+            assert_eq!(s.close.left() - s.page.right(), 40.0, "la croix est à 40 de la page");
             assert_eq!(s.nav.width(), NAV_WIDTH);
             // Colonne plus large des paramètres utilisateur : mêmes garanties.
             let s = layout_for(full, USER_NAV_WIDTH);
             assert!(s.nav.left() >= full.left() && s.nav.right() <= s.left.right() && s.left.right() < s.page.left() && s.page.right() < s.close.left(), "largeur {w}");
             assert_eq!(s.nav.width(), USER_NAV_WIDTH);
         }
+    }
+
+    /// Interrupteur de 48 sur 24 ; allumé en accent (un cran plus sombre au survol), éteint
+    /// translucide à contour gris ; ailleurs, le vert et le gris d'avant.
+    #[test]
+    fn switch_follows_the_client() {
+        assert_eq!((SWITCH.x, SWITCH.y, PAGE_WIDTH), (48.0, 24.0, 660.0));
+        let t = crate::theme::Preset::Sombre.tokens();
+        let c = switch_colors(&t);
+        assert_eq!(c.on, t.colors.accent);
+        assert_eq!(c.on_hover, Color32::from_rgb(0x44, 0x52, 0xbb));
+        assert_eq!((c.off.a(), c.edge.a(), c.edge_hover.a()), (31, 51, 102));
+        assert_eq!(c.detail, Some(t.typography.body - 2.0));
+        let r = crate::theme::Preset::Rouille.tokens();
+        let c = switch_colors(&r);
+        assert_eq!((c.on, c.off, c.detail), (r.colors.online, r.colors.offline, None));
+        assert_eq!(page_fill(&crate::theme::Preset::Rouille.tokens()), r.colors.bg2);
+        assert_eq!(page_fill(&t), if t.colors.panel_bg.a() > 0 { t.colors.panel_bg } else { t.colors.bg2 });
     }
 }

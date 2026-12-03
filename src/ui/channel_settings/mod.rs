@@ -213,7 +213,7 @@ impl App {
         let screen = ui.ctx().content_rect();
         // Plein écran par-dessus l'application (`shell`).
         let size = screen.size();
-        let frame = egui::Frame::new().fill(t.colors.bg2);
+        let frame = egui::Frame::new().fill(shell::page_fill(&t));
         let mut close = false;
         egui::Window::new(tx::EDIT_CHANNEL.get(self.lang))
             .id(Id::unique("modifier-salon"))

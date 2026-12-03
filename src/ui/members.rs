@@ -195,7 +195,7 @@ impl App {
                     people.sort_by_cached_key(|u| crate::state::nav::sort_key(&u.name));
                     let len = u32::try_from(people.len() + 1).unwrap_or(u32::MAX);
                     member_view.sync(Key { list: (0, channel.to_string()), shape: 0, len, heights }, |i| i == 0);
-                    let label = f::member_group(*lang, tx::MEMBERS.get(*lang).to_uppercase(), people.len());
+                    let label = f::member_group(*lang, tx::MEMBERS.get(*lang).to_string(), people.len());
                     clicked = group_rows(ui, t, *lang, images, member_view, &label, &people).map(|u| (u, None));
                 }
             }
@@ -280,15 +280,48 @@ fn row_rect(ui: &egui::Ui, g: &Geometry, origin: f32, i: u32) -> Rect {
 }
 
 fn header(ui: &egui::Ui, t: &Tokens, rect: Rect, label: &str) {
-    let galley = WidgetText::from(RichText::new(label).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted)).into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        (rect.width() - 2.0 * t.spacing.item_x).max(1.0),
-        TextStyle::Small,
-    );
+    let (font, color) = header_look(t);
+    let galley = WidgetText::from(RichText::new(header_text(t, label)).font(font).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), (rect.width() - 2.0 * t.spacing.item_x).max(1.0), TextStyle::Small);
     // Calé en bas de sa ligne : l'espace au-dessus sépare les groupes.
     let pos = egui::pos2(rect.left() + t.spacing.item_x, rect.bottom() - galley.size().y - t.spacing.item_y);
-    ui.painter().galley(pos, galley, t.colors.muted);
+    ui.painter().galley(pos, galley, color);
+}
+
+/// Titre d'un groupe : casse d'origine dans les préréglages calqués, capitales ailleurs.
+fn header_text(t: &Tokens, label: &str) -> String {
+    if t.calque() { label.to_owned() } else { label.to_uppercase() }
+}
+
+/// Police et couleur d'un titre de groupe : 14 en graisse moyenne, couleur des
+/// salons au repos dans les préréglages calqués ; petit texte demi-gras atténué ailleurs.
+fn header_look(t: &Tokens) -> (egui::FontId, Color32) {
+    if t.calque() { (crate::ui::fonts::medium_font(t.typography.button), t.colors.channel_idle) } else { (crate::ui::fonts::demi_font(t.typography.small), t.colors.muted) }
+}
+
+/// Police du nom d'un membre (graisse moyenne dans les préréglages calqués).
+fn name_font(ui: &egui::Ui, t: &Tokens) -> egui::FontId {
+    if t.calque() { crate::ui::fonts::medium_font(t.typography.body) } else { TextStyle::Body.resolve(ui.style()) }
+}
+
+/// Police de la ligne d'activité (graisse moyenne dans les préréglages calqués).
+fn activity_font(ui: &egui::Ui, t: &Tokens) -> egui::FontId {
+    if t.calque() { crate::ui::fonts::medium_font(t.typography.small) } else { TextStyle::Small.resolve(ui.style()) }
+}
+
+/// Écart entre le nom et l'étiquette « BOT » : 4 dans les préréglages calqués, 8 ailleurs.
+fn bot_gap(t: &Tokens) -> f32 {
+    if t.calque() { t.spacing.item_y } else { t.spacing.item_x }
+}
+
+/// Pastille de l'étiquette « BOT » pour un texte de taille `text`, posée à `x` et
+/// centrée sur la ligne du nom (`top`, `name_h`) : 16 de haut dans les préréglages calqués.
+fn bot_pill(t: &Tokens, text: egui::Vec2, x: f32, top: f32, name_h: f32) -> Rect {
+    let pad = t.spacing.item_y;
+    if t.calque() {
+        Rect::from_center_size(egui::pos2(x + (text.x + 2.0 * pad) / 2.0, top + name_h / 2.0), egui::vec2(text.x + 2.0 * pad, 16.0))
+    } else {
+        Rect::from_min_size(egui::pos2(x, top + (name_h - text.y) / 2.0 - pad / 2.0), text + egui::vec2(2.0 * pad, pad))
+    }
 }
 
 /// Statut de la liste, dans le type du magasin de présences (`state::people`).
@@ -301,6 +334,11 @@ fn person_status(s: MemberStatus) -> Status {
     }
 }
 
+/// Fond réellement peint derrière une ligne : celui de la liste au repos, `row_hover` au survol.
+fn row_bg(t: &Tokens, hovered: bool) -> Color32 {
+    if hovered { t.colors.row_hover } else { t.members_bg() }
+}
+
 /// Une ligne de membre ; `true` si elle est cliquée.
 fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect, m: Line<'_>) -> bool {
     let c = &t.colors;
@@ -311,8 +349,8 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
         ui.painter().rect_filled(rect, t.r_row(), c.row_hover);
     }
     // Parures (lot P) : plaque derrière la ligne, décoration fixe sur l'avatar.
-    let look = super::cosmetics::row_look(ui, images, t, rect, m.user_id, m.roles, if resp.hovered() { c.row_hover } else { c.bg1 });
-    let (slot, text_left) = t.dm_row_parts(rect);
+    let look = super::cosmetics::row_look(ui, images, t, rect, m.user_id, m.roles, row_bg(t, resp.hovered()));
+    let (slot, text_left) = t.member_row_parts(rect);
     let slot = pixel_square(ui, slot.min, slot.width());
     if t.avatars_shown() {
         paint_avatar(ui, images, t, slot, m.avatar, m.name);
@@ -321,7 +359,7 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     // Présence connue du magasin (`state::people`), sinon le statut reçu avec la liste.
     let status = super::profile::known_status(ui.ctx(), m.user_id).or(m.status.map(person_status));
     if let Some(s) = status {
-        let bg = if resp.hovered() { c.row_hover } else { c.bg1 };
+        let bg = row_bg(t, resp.hovered());
         if t.avatars_shown() {
             t.paint_status(ui.painter(), slot, s, bg);
             super::motion::typing_pill(ui, egui::Id::unique(("membre-écrit", m.user_id)), super::motion::typists(ui.ctx()).here(m.user_id), t.status_dot(slot), t.status_color(s), bg);
@@ -331,12 +369,13 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     }
     let offline = status == Some(Status::Offline);
     let base = if m.color != 0 && !super::settings::local::display(ui.ctx()).role_colors_off { Color32::from_rgb((m.color >> 16) as u8, (m.color >> 8) as u8, m.color as u8) } else { c.text };
-    let name_color = if offline { t.readable(c.text, c.bg1) } else { t.readable(base, c.bg1) };
+    let name_color = if offline { t.readable(c.text, t.members_bg()) } else { t.readable(base, t.members_bg()) };
 
     let width = (rect.right() - t.spacing.item_x - text_left).max(1.0);
     let tag = m.bot.then(|| tx::BOT_TAG.get(lang));
     let tag_galley = tag.map(|s| WidgetText::from(RichText::new(s).small().family(crate::ui::fonts::demi()).strong().color(c.on_accent)).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small));
-    let tag_w = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 2.0 * t.spacing.item_y + t.spacing.item_x);
+    let tag_gap = bot_gap(t);
+    let tag_w = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 2.0 * t.spacing.item_y + tag_gap);
     // Tag de serveur et nom en dégradé (lot P).
     let chip = look.tag(ui, t);
     let chip_w = chip.as_ref().map_or(0.0, |c| c.size.x + t.spacing.item_x);
@@ -346,11 +385,11 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     let mark = Tokens::icon_side(t.typography.small);
     let marks_w = (f32::from(u8::from(crown)) + f32::from(u8::from(badge.is_some()))) * (mark + t.spacing.item_y);
     // Emojis du nom en image Twemoji, comme dans les messages.
-    let (name, name_spots) = super::emoji::name_galley(ui, look.name(ui, m.name, TextStyle::Body.resolve(ui.style()), name_color, offline), (width - tag_w - chip_w - marks_w).max(1.0));
+    let (name, name_spots) = super::emoji::name_galley(ui, look.name(ui, m.name, name_font(ui, t), name_color, offline), (width - tag_w - chip_w - marks_w).max(1.0));
     // Statut personnalisé : ses emojis en image (lot T4).
     // Sur une plaque (rayures claires), le gris du sous-texte ne se lisait plus : encre du texte.
     let sub_color = if look.plated() { c.text } else { c.muted };
-    let sub = m.line.map(|l| super::emoji::truncated(ui, l, &TextStyle::Small.resolve(ui.style()), sub_color, width));
+    let sub = m.line.map(|l| super::emoji::truncated(ui, l, &activity_font(ui, t), sub_color, width));
     let total = name.size().y + sub.as_ref().map_or(0.0, |(s, _)| s.size().y);
     let top = rect.top() + Tokens::centered_top(rect.height(), total);
     let name_pos = egui::pos2(text_left, top);
@@ -359,10 +398,10 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     super::emoji::paint_spots(ui, name_pos, &name, &name_spots);
     ui.painter().galley(name_pos, name, name_color);
     if let Some(g) = tag_galley {
-        let pad = t.spacing.item_y;
-        let pill = Rect::from_min_size(egui::pos2(name_pos.x + name_w + t.spacing.item_x, top + (name_h - g.size().y) / 2.0 - pad / 2.0), g.size() + egui::vec2(2.0 * pad, pad));
-        ui.painter().rect_filled(pill, t.r_row(), c.accent);
-        ui.painter().galley(pill.min + egui::vec2(pad, pad / 2.0), g, c.on_accent);
+        let pill = bot_pill(t, g.size(), name_pos.x + name_w + tag_gap, top, name_h);
+        // 4 de rayon dans les préréglages calqués (celui des lignes ailleurs).
+        ui.painter().rect_filled(pill, if t.calque() { egui::CornerRadius::same(4) } else { t.r_row() }, c.accent);
+        ui.painter().galley(pill.center() - g.size() / 2.0, g, c.on_accent);
     }
     if let Some(chip) = chip {
         let at = egui::pos2(name_pos.x + name_w + t.spacing.item_x + tag_w, top + (name_h - chip.size.y) / 2.0);
@@ -396,7 +435,7 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     }
     // Hors ligne : la ligne entière s'efface (avatar compris), sauf au survol.
     if offline && !resp.hovered() && !resp.has_focus() {
-        ui.painter().rect_filled(rect, t.r_row(), c.bg1.gamma_multiply(OFFLINE_VEIL));
+        ui.painter().rect_filled(rect, t.r_row(), t.members_bg().gamma_multiply(OFFLINE_VEIL));
     }
     // Nommée pour les lecteurs d'écran : nom, statut, activité.
     let status = status.map(|s| super::profile::status_text(s).get(lang));
@@ -417,7 +456,7 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
 
 /// Ligne pas encore reçue : silhouette discrète, sans texte.
 fn pending(ui: &egui::Ui, t: &Tokens, rect: Rect) {
-    let (slot, text_left) = t.dm_row_parts(rect);
+    let (slot, text_left) = t.member_row_parts(rect);
     let p = ui.painter();
     let fill = t.colors.row_hover;
     if t.avatars_shown() {
@@ -426,4 +465,48 @@ fn pending(ui: &egui::Ui, t: &Tokens, rect: Rect) {
     let h = (t.typography.body * 0.6).round();
     let bar = Rect::from_min_size(egui::pos2(text_left, rect.center().y - h / 2.0), egui::vec2(((rect.right() - text_left) * 0.6).max(0.0), h));
     p.rect_filled(bar, t.r_row(), fill);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Preset;
+
+    /// Fond d'une ligne : celui de la liste (`bg2` dans les calqués, `bg1` ailleurs), `row_hover` au survol.
+    #[test]
+    fn row_background_is_the_list_background() {
+        let s = Preset::Sombre.tokens();
+        assert_eq!((row_bg(&s, false), row_bg(&s, true)), (s.colors.bg2, s.colors.row_hover));
+        let r = Preset::Rouille.tokens();
+        assert_eq!((row_bg(&r, false), row_bg(&r, true)), (r.colors.bg1, r.colors.row_hover));
+    }
+
+    /// Titre de groupe : casse d'origine, 14 en graisse moyenne, couleur des salons au repos
+    /// dans les préréglages calqués ; capitales, petit texte atténué ailleurs.
+    #[test]
+    fn group_title_follows_the_client() {
+        let sombre = Preset::Sombre.tokens();
+        assert_eq!(header_text(&sombre, "Modérateurs — 3"), "Modérateurs — 3");
+        let (font, color) = header_look(&sombre);
+        assert_eq!((font.size, color), (14.0, sombre.colors.channel_idle));
+        assert_eq!(font.family, crate::ui::fonts::medium());
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!(header_text(&rouille, "Modérateurs — 3"), "MODÉRATEURS — 3");
+        let (font, color) = header_look(&rouille);
+        assert_eq!((font.size, color), (rouille.typography.small, rouille.colors.muted));
+        assert_eq!(font.family, crate::ui::fonts::demi());
+    }
+
+    /// Étiquette « BOT » : 16 de haut, à 4 du nom, dans les préréglages calqués.
+    #[test]
+    fn bot_tag_is_sixteen_high_and_four_from_the_name() {
+        let t = Preset::Sombre.tokens();
+        let text = egui::vec2(20.0, 15.0);
+        assert_eq!(bot_gap(&t), 4.0);
+        let pill = bot_pill(&t, text, 100.0, 10.0, 22.0);
+        assert_eq!((pill.height(), pill.left(), pill.center().y), (16.0, 100.0, 21.0));
+        let r = Preset::Rouille.tokens();
+        assert_eq!(bot_gap(&r), r.spacing.item_x);
+        assert_eq!(bot_pill(&r, text, 100.0, 10.0, 22.0).height(), text.y + r.spacing.item_y);
+    }
 }

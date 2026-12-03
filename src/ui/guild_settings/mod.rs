@@ -388,7 +388,7 @@ impl App {
         let mobile = self.mobile_active();
         // Plein écran par-dessus l'application (`shell`).
         let size = screen.size();
-        let frame = egui::Frame::new().fill(t.colors.bg2);
+        let frame = egui::Frame::new().fill(shell::page_fill(&t));
         let mut back = false;
         let mut close = false;
         egui::Window::new(tx::TITLE.get(self.lang))

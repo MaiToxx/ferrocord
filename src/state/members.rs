@@ -382,7 +382,8 @@ fn group_label(g: GroupId, count: u32, roles: &[Role], lang: Lang) -> String {
             _ => t::UNKNOWN_ROLE.get(lang).to_string(),
         },
     };
-    f::member_group(lang, name.to_uppercase(), count)
+    // Casse d'origine : l'interface met en capitales là où le thème le veut.
+    f::member_group(lang, name, count)
 }
 
 /// Couleur du rôle coloré le plus haut parmi `mine`.
@@ -782,8 +783,9 @@ mod tests {
         assert_eq!(activity_line(Some(&play), Lang::En).as_deref(), Some("Playing Jeu"));
         assert_eq!(pick_activity(vec![play.clone(), custom.clone()]), Some(custom));
         assert_eq!(pick_activity(vec![Activity { kind: ActivityKind::Custom, name: "x".into(), state: None }, play.clone()]), Some(play));
-        assert_eq!(group_label(GroupId::Role(2), 3, &roles, Lang::Fr), "R2 — 3");
-        assert_eq!(group_label(GroupId::Offline, 12, &roles, Lang::En), "OFFLINE — 12");
+        assert_eq!(group_label(GroupId::Role(2), 3, &roles, Lang::Fr), "r2 — 3");
+        assert_eq!(group_label(GroupId::Offline, 12, &roles, Lang::En), "Offline — 12");
+        assert_eq!(group_label(GroupId::Online, 4, &roles, Lang::Fr), "En ligne — 4");
     }
 
     #[test]
