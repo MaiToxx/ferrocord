@@ -328,8 +328,13 @@ fn name_backdrop(effect: NameEffect, color: Color32, size: f32) -> Vec<(egui::Ve
 /// utilisateur et l'éditeur de profil passent tous par ici. `size` : corps
 /// du nom ; `bg` : fond sur lequel il doit rester lisible.
 pub(super) fn styled_job(ctx: &egui::Context, text: &str, size: f32, style: Option<NameStyle>, bg: Color32, fallback: Color32) -> (LayoutJob, Vec<(egui::Vec2, Color32)>) {
+    styled_job_in(ctx, text, size, style, bg, fallback, super::fonts::demi())
+}
+
+/// [`styled_job`] dont la police, sans style de nom, est `plain` (la demi-grasse par défaut).
+pub(super) fn styled_job_in(ctx: &egui::Context, text: &str, size: f32, style: Option<NameStyle>, bg: Color32, fallback: Color32, plain: egui::FontFamily) -> (LayoutJob, Vec<(egui::Vec2, Color32)>) {
     let colors = style.map(|s| s.paint()).unwrap_or_default();
-    let mut job = name_job(text, name_font(ctx, size, style), colors, bg, fallback);
+    let mut job = name_job(text, FontId::new(size, style.map_or(plain, |s| super::fonts::styled(ctx, s.font_id))), colors, bg, fallback);
     let effect = style.map_or(NameEffect::Solid, |s| s.effect);
     let backdrop = if colors.primary == 0 { Vec::new() } else { name_backdrop(effect, legible(rgb(colors.primary), bg, MIN_MUTED), size) };
     if effect == NameEffect::Neon && !backdrop.is_empty() {
@@ -377,7 +382,13 @@ pub(super) fn styled_name(ui: &mut egui::Ui, text: &str, size: f32, style: Optio
 /// [`paint_styled`]. Pour une ligne dessinée au peintre (panneau
 /// utilisateur, tuiles et aperçu de l'éditeur de profil).
 pub(super) fn styled_line(ui: &egui::Ui, text: &str, size: f32, style: Option<NameStyle>, bg: Color32, fallback: Color32, width: f32) -> (std::sync::Arc<egui::Galley>, Vec<(egui::Vec2, Color32)>) {
-    let (mut job, backdrop) = styled_job(ui.ctx(), text, size, style, bg, fallback);
+    styled_line_in(ui, text, size, style, bg, fallback, width, super::fonts::demi())
+}
+
+/// [`styled_line`] dont la police, sans style de nom, est `plain`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn styled_line_in(ui: &egui::Ui, text: &str, size: f32, style: Option<NameStyle>, bg: Color32, fallback: Color32, width: f32, plain: egui::FontFamily) -> (std::sync::Arc<egui::Galley>, Vec<(egui::Vec2, Color32)>) {
+    let (mut job, backdrop) = styled_job_in(ui.ctx(), text, size, style, bg, fallback, plain);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
     (ui.fonts_mut(|f| f.layout_job(job)), backdrop)
 }

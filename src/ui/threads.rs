@@ -5,7 +5,7 @@
 //! l'en-tête et son panneau (fils actifs, fils archivés chargés à la
 //! demande), menu d'une ligne de fil (phase 10, lot S).
 
-use super::channels::RowIcon;
+use super::channels::{RowIcon, RowOpts};
 use super::msg_actions::{Acts, Hit};
 use super::util::inline_icon;
 use super::App;
@@ -98,10 +98,11 @@ fn action_word(lang: Lang, a: ThreadAction) -> &'static str {
 }
 
 impl App {
-    /// Fils de `parent` sous sa ligne. Salon ordinaire : fils actifs visibles
+    /// Fils de `parent` sous sa ligne `parent_row`. Salon ordinaire : fils actifs visibles
     /// (repliables) ; forum : seulement les publications rejointes (les autres
-    /// sont dans la vue forum).
-    pub(super) fn thread_rows(&self, ui: &mut egui::Ui, parent: u64, forum: bool) -> Rows {
+    /// sont dans la vue forum). Dans les préréglages calqués, les fils sont en retrait,
+    /// sans icône, reliés au salon par un trait vertical et un coude chacun.
+    pub(super) fn thread_rows(&self, ui: &mut egui::Ui, parent: u64, forum: bool, parent_row: egui::Rect) -> Rows {
         let mut out = Rows::default();
         let s = &self.store;
         let ids = s.threads.children(parent);
@@ -119,14 +120,17 @@ impl App {
         let lang = self.lang;
         // Lien discret pour replier ou déplier les fils de ce salon.
         let label = if collapsed { format!("{} ({})", tx::SHOW_THREADS.get(lang), visible.len()) } else { tx::HIDE_THREADS.get(lang).to_string() };
+        let tree = t.thread_tree_drawn();
         let head = ui.horizontal(|ui| {
-            ui.add_space(t.spacing.item_x * 2.0);
+            // Le lien commence où le texte des fils : le trait vertical ne le croise pas.
+            ui.add_space(if tree { t.thread_text_left() - ui.spacing().item_spacing.x } else { t.spacing.item_x * 2.0 });
             ui.add(egui::Label::new(RichText::new(label).small().color(t.colors.faint)).sense(egui::Sense::click()).selectable(false))
         });
         if head.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             out.toggled = Some(parent);
         }
         let mut others = 0;
+        let mut mids = Vec::new();
         for id in visible {
             let Some(th) = s.threads.get(id) else { continue };
             let always = th.joined || Some(id) == open || s.unread().contains(&id);
@@ -139,7 +143,8 @@ impl App {
                     continue;
                 }
             }
-            let row = self.channel_row_ex(ui, RowIcon::Drawn(Icon::Thread), &th.name, id, true, th.joined);
+            let row = self.channel_row_opts(ui, RowIcon::Drawn(Icon::Thread), &th.name, id, RowOpts { indented: true, emphasized: th.joined, tree, ..RowOpts::default() });
+            mids.push(row.rect.center().y);
             if row.clicked() {
                 out.clicked = Some(id);
             }
@@ -149,6 +154,17 @@ impl App {
                     ui.close();
                 }
             });
+        }
+        if tree && let Some(tree) = t.thread_tree(parent_row.left(), parent_row.bottom(), &mids) {
+            // Trait de 2 à bouts arrondis, puis un coude arrondi vers chaque fil.
+            let (p, color) = (ui.painter(), t.thread_tree_color());
+            p.rect_filled(tree.spine, 1.0, color);
+            for path in tree.elbows {
+                if let Some(end) = path.last().copied() {
+                    p.circle_filled(end, 1.0, color);
+                }
+                p.add(egui::Shape::line(path, egui::Stroke::new(2.0, color)));
+            }
         }
         out
     }

@@ -3,11 +3,13 @@
 //! et casque avec chacun son petit chevron, puis l'engrenage. Un clic sur
 //! l'icône coupe ou rétablit ; seul le chevron ouvre le menu (périphérique,
 //! profil d'entrée, volume, « Paramètres vocaux »). Micro ou casque coupé :
-//! icône barrée rouge sur un fond rouge sombre qui englobe le chevron.
+//! icône barrée rouge sur un fond rouge translucide (12 %, 24 % au survol) qui
+//! englobe le chevron.
 //!
 //! Les menus ne lisent que la liste des périphériques déjà connue du service
 //! audio local et les réglages existants (`AudioPrefs`) : aucune requête.
-//! Rien n'est animé : aucun redessin au repos.
+//! Seul le fondu du survol (200 ms dans les préréglages calqués, aucun
+//! ailleurs) demande des images, et il s'arrête seul : aucun redessin au repos.
 
 use super::menu::{self, Lead, Line, Mark};
 use super::settings::Page;
@@ -24,8 +26,6 @@ use eframe::egui::{self, Color32, Id, Rect, Sense, Vec2};
 
 /// Part du côté d'un bouton prise par son chevron.
 const CHEVRON: f32 = 0.5;
-/// Part de rouge du fond d'un bouton coupé.
-const OFF_TINT: f32 = 0.3;
 /// Largeur minimale d'un menu de périphériques.
 const MENU_WIDTH: f32 = 260.0;
 
@@ -38,16 +38,17 @@ pub(super) struct Fit {
     pub activity: bool,
 }
 
-/// Largeur d'une rangée de boutons de côté `side`, espacés de `gap`.
-fn row_width(side: f32, gap: f32, chevrons: bool, activity: bool) -> f32 {
+/// Largeur d'une rangée de boutons de côté `side`, espacés de `gap` ; `split` : l'écart
+/// entre l'icône du micro ou du casque et son chevron.
+fn row_width(side: f32, gap: f32, split: f32, chevrons: bool, activity: bool) -> f32 {
     let n = if activity { 4.0 } else { 3.0 };
-    let chevrons = if chevrons { 2.0 * (side * CHEVRON).round() } else { 0.0 };
+    let chevrons = if chevrons { 2.0 * ((side * CHEVRON).round() + split) } else { 0.0 };
     n * side + (n - 1.0) * gap + chevrons
 }
 
 /// Ce qui tient dans `width` en gardant `keep` au nom (avatar compris).
-pub(super) fn fit(width: f32, keep: f32, side: f32, gap: f32, activity: bool) -> Fit {
-    let room = |chevrons, activity| width - row_width(side, gap, chevrons, activity) - gap >= keep;
+pub(super) fn fit(width: f32, keep: f32, side: f32, gap: f32, split: f32, activity: bool) -> Fit {
+    let room = |chevrons, activity| width - row_width(side, gap, split, chevrons, activity) - gap >= keep;
     if room(true, activity) {
         Fit { chevrons: true, activity }
     } else if room(false, activity) {
@@ -125,8 +126,9 @@ pub(super) fn paint_gamepad(p: &egui::Painter, rect: Rect, color: Color32, hole:
 fn plain_button(ui: &mut egui::Ui, t: &Tokens, side: f32, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    if hot {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+    let k = super::motion::toward(ui.ctx(), resp.id, hot, t.panel_secs());
+    if k > 0.0 {
+        ui.painter().rect_filled(rect, t.r_row(), t.panel_hover_fill().gamma_multiply(k));
     }
     let icon = t.panel_icon();
     paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(icon)), if hot { t.colors.text_strong } else { t.colors.muted });
@@ -149,25 +151,44 @@ struct Group<'a> {
 /// Rend l'icône et, s'il est montré, le chevron.
 fn group(ui: &mut egui::Ui, t: &Tokens, side: f32, bg: Color32, g: Group<'_>) -> (egui::Response, Option<egui::Response>) {
     let cw = if g.chevron { (side * CHEVRON).round() } else { 0.0 };
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side + cw, side), Sense::hover());
+    // Un point d'écart entre l'icône et le chevron, coins intérieurs droits (préréglages calqués).
+    let split = if g.chevron { t.panel_split_gap() } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side + split + cw, side), Sense::hover());
     let icon_rect = Rect::from_min_size(rect.min, Vec2::splat(side));
-    let chev_rect = Rect::from_min_max(egui::pos2(icon_rect.right(), rect.top()), rect.max);
+    let chev_rect = Rect::from_min_max(egui::pos2(icon_rect.right() + split, rect.top()), rect.max);
     let icon = ui.interact(icon_rect, ui.scope_id().with((g.menu, "icone")), Sense::click());
     let chevron = g.chevron.then(|| ui.interact(chev_rect, ui.scope_id().with((g.menu, "chevron")), Sense::click()));
     let open = egui::Popup::is_id_open(ui.ctx(), g.menu);
-    let p = ui.painter();
-    let r = t.r_row();
-    if g.off {
-        p.rect_filled(rect, r, super::cosmetics::mix(bg, t.colors.danger, OFF_TINT));
-    }
     let hot_icon = icon.hovered() || icon.has_focus();
     let hot_chev = open || chevron.as_ref().is_some_and(|c| c.hovered() || c.has_focus());
-    if hot_icon {
-        p.rect_filled(icon_rect, r, t.colors.row_hover);
+    let r = t.r_row();
+    let p = ui.painter();
+    if t.calque() {
+        let (r_icon, r_chev) = if g.chevron { (egui::CornerRadius { ne: 0, se: 0, ..r }, egui::CornerRadius { nw: 0, sw: 0, ..r }) } else { (r, r) };
+        let half = |part: Rect, round: egui::CornerRadius, hot: bool, id: Id| {
+            let k = super::motion::toward(ui.ctx(), id, hot, t.panel_secs());
+            // Coupé : rouge à 12 %, 24 % au survol ; sinon le survol ordinaire, en fondu.
+            let fill = if g.off { super::motion::mix(t.panel_off_fill(bg, false), t.panel_off_fill(bg, true), k) } else { t.panel_hover_fill().gamma_multiply(k) };
+            if g.off || k > 0.0 {
+                ui.painter().rect_filled(part, round, fill);
+            }
+        };
+        half(icon_rect, r_icon, hot_icon, icon.id);
+        if let Some(c) = &chevron {
+            half(chev_rect, r_chev, hot_chev, c.id);
+        }
+    } else {
+        if g.off {
+            p.rect_filled(rect, r, t.panel_off_fill(bg, false));
+        }
+        if hot_icon {
+            p.rect_filled(icon_rect, r, t.colors.row_hover);
+        }
+        if hot_chev && g.chevron {
+            p.rect_filled(chev_rect, r, t.colors.row_hover);
+        }
     }
-    if hot_chev && g.chevron {
-        p.rect_filled(chev_rect, r, t.colors.row_hover);
-    }
+    let p = ui.painter();
     let ink = |hot: bool| if g.off { t.colors.danger } else if hot { t.colors.text_strong } else { t.colors.muted };
     let glyph = t.panel_icon();
     icons::paint(g.icon, p, Rect::from_center_size(icon_rect.center(), Vec2::splat(glyph)), ink(hot_icon));
@@ -226,7 +247,7 @@ impl App {
         let side = if super::mobile::is_active(ui.ctx()) { side.max(super::mobile::TOUCH) } else { side };
         let gap = t.spacing.item_y / 2.0;
         ui.spacing_mut().item_spacing.x = gap;
-        let fit = fit(ui.available_width(), keep, side, gap, false);
+        let fit = fit(ui.available_width(), keep, side, gap, t.panel_split_gap(), false);
         if plain_button(ui, &t, side, crate::i18n::table::s::t::GEAR_TIP.get(lang), |p, rect, color| icons::paint(Icon::Gear, p, rect, color)).clicked() {
             self.params.open = !self.params.open;
         }
@@ -349,15 +370,17 @@ mod tests {
     #[test]
     fn chevrons_go_first_then_the_activity_button() {
         let (side, gap, keep) = (28.0, 3.0, 90.0);
-        let all = row_width(side, gap, true, true);
-        assert_eq!(fit(all + gap + keep, keep, side, gap, true), Fit { chevrons: true, activity: true });
-        assert_eq!(fit(all + gap + keep - 1.0, keep, side, gap, true), Fit { chevrons: false, activity: true });
-        let bare = row_width(side, gap, false, true);
-        assert_eq!(fit(bare + gap + keep - 1.0, keep, side, gap, true), Fit { chevrons: false, activity: false });
-        assert_eq!(fit(10.0, keep, side, gap, true), Fit { chevrons: false, activity: false });
+        let all = row_width(side, gap, 0.0, true, true);
+        assert_eq!(fit(all + gap + keep, keep, side, gap, 0.0, true), Fit { chevrons: true, activity: true });
+        assert_eq!(fit(all + gap + keep - 1.0, keep, side, gap, 0.0, true), Fit { chevrons: false, activity: true });
+        let bare = row_width(side, gap, 0.0, false, true);
+        assert_eq!(fit(bare + gap + keep - 1.0, keep, side, gap, 0.0, true), Fit { chevrons: false, activity: false });
+        assert_eq!(fit(10.0, keep, side, gap, 0.0, true), Fit { chevrons: false, activity: false });
         // Sans activité : pas de manette, quelle que soit la place.
-        assert_eq!(fit(1000.0, keep, side, gap, false), Fit { chevrons: true, activity: false });
-        assert!(row_width(side, gap, false, false) < row_width(side, gap, true, false));
+        assert_eq!(fit(1000.0, keep, side, gap, 0.0, false), Fit { chevrons: true, activity: false });
+        assert!(row_width(side, gap, 0.0, false, false) < row_width(side, gap, 0.0, true, false));
+        // L'écart d'un point entre l'icône et son chevron compte dans la place prise.
+        assert_eq!(row_width(side, gap, 1.0, true, false), row_width(side, gap, 0.0, true, false) + 2.0);
     }
 
     /// Profil d'entrée : nommé d'après les trois traitements, appliqué d'un bloc.

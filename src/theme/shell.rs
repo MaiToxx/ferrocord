@@ -1,0 +1,766 @@
+//! Coque de l'application dans les préréglages calqués (Sombre, Cendre, Onyx,
+//! Clair) : barre de titre (hors boutons de fenêtre), rail des serveurs,
+//! colonne des salons, panneau utilisateur, panneau vocal et en-tête de salon,
+//! aux mesures relevées sur le client. Chaque valeur propre au calque passe
+//! par ici, en petite fonction pure essayée ; les autres préréglages gardent
+//! leur rendu d'avant (branche `else` de chaque fonction).
+
+use super::{contrast_ratio, Tokens};
+use eframe::egui::{pos2, vec2, Color32, CornerRadius, Pos2, Rect, Stroke};
+
+/// Graisse d'un texte : la normale, la moyenne (500) ou la demi-grasse (600).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Demi,
+}
+
+/// État d'une ligne de la colonne des salons.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowState {
+    pub selected: bool,
+    pub unread: bool,
+    pub muted: bool,
+    pub hovered: bool,
+    /// Texte plus visible au repos (fil rejoint).
+    pub emphasized: bool,
+    /// Conversation privée : nom en graisse moyenne même au repos.
+    pub dm: bool,
+}
+
+/// Ce qu'une ligne de la colonne des salons peint : texte, icône, graisse du nom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowInk {
+    pub text: Color32,
+    pub icon: Color32,
+    pub weight: Weight,
+}
+
+/// Arborescence des fils sous leur salon : le trait vertical, et pour chaque
+/// fil le chemin de son coude (points d'un quart de cercle puis un trait).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadTree {
+    pub spine: Rect,
+    pub elbows: Vec<Vec<Pos2>>,
+}
+
+/// Rayon du coude d'un fil.
+const ELBOW_RADIUS: f32 = 6.0;
+/// Fondu des boutons du bas du rail et déroulement d'un dossier dans le client : 150 ms.
+const RAIL_FADE: f32 = 0.15;
+/// Fondu de la zone avatar + nom et des boutons du panneau utilisateur dans le client : 200 ms.
+const PANEL_FADE: f32 = 0.2;
+
+/// Couleur entre `a` et `b`, à l'avancement `k`.
+fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    if k <= 0.0 {
+        return a;
+    }
+    if k >= 1.0 {
+        return b;
+    }
+    let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * k).round() as u8;
+    Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+/// Couleur `top` posée sur le fond opaque `bg`.
+pub fn over(top: Color32, bg: Color32) -> Color32 {
+    let k = u16::from(255 - top.a());
+    let f = |t: u8, b: u8| (u16::from(t) + (u16::from(b) * k + 127) / 255).min(255) as u8;
+    Color32::from_rgb(f(top.r(), bg.r()), f(top.g(), bg.g()), f(top.b(), bg.b()))
+}
+
+impl Tokens {
+    /// Le préréglage suit les mesures du client.
+    fn shell(&self) -> bool {
+        self.calque()
+    }
+
+    /// Le jeton `hover` (12 % dans le client) porté à `percent` pour cent, sans changer sa teinte.
+    fn hover_at(&self, percent: u32) -> Color32 {
+        let h = self.colors.hover;
+        // Les composantes de `Color32` sont prémultipliées : les mettre à l'échelle change l'opacité seule.
+        let f = |v: u8| ((u32::from(v) * percent + 6) / 12).min(255) as u8;
+        Color32::from_rgba_premultiplied(f(h.r()), f(h.g()), f(h.b()), f(h.a()))
+    }
+
+    /// Survol appuyé (16 % dans le client) : le jeton `hover`, un tiers plus dense.
+    pub fn press_fill(&self) -> Color32 {
+        self.hover_at(16)
+    }
+
+    // --- Rail ---
+
+    /// Hauteur de la marque du rail, en part de la pastille : ouverte, survolée, non lue.
+    /// 40, 20 et 8 pour une pastille de 40 dans le client (48 : 40, 20 et 8 avant).
+    pub fn rail_mark_shares(&self) -> (f32, f32, f32) {
+        if self.shell() { (1.0, 0.5, 0.2) } else { (40.0 / 48.0, 20.0 / 48.0, 8.0 / 48.0) }
+    }
+
+    /// Marque du rail contre le bord `edge` : 4 de large collée au bord, coins gauches droits
+    /// (client) ; ailleurs, un peu plus large, décollée d'un point et arrondie de tous côtés.
+    pub fn rail_mark_rect(&self, edge: f32, tile: Rect, share: f32) -> (Rect, CornerRadius) {
+        let (mark, r) = self.rail_mark(edge, tile, share);
+        if self.shell() {
+            return (mark, r);
+        }
+        let w = (mark.width() * 1.5).round();
+        let mark = Rect::from_min_size(pos2(mark.left() + 1.0, mark.top()), vec2(w, mark.height().max(w)));
+        (mark, CornerRadius::same(r.ne.max((w / 2.0).round() as u8)))
+    }
+
+    /// Boutons « Ajouter un serveur » et « Découvrir » à l'avancement `k` (0 : repos,
+    /// 1 : survolé ou ouvert) : fond et icône. Client : fond du survol translucide au repos,
+    /// accent ensuite, icône du texte puis `on_accent` ; ailleurs, vert.
+    pub fn rail_action_colors(&self, k: f32) -> (Color32, Color32) {
+        let c = &self.colors;
+        let mix = |a: Color32, b: Color32| lerp_color(a, b, k);
+        if self.shell() {
+            (mix(over(c.hover, c.bg0), c.accent), mix(c.text, c.on_accent))
+        } else {
+            (mix(c.pill, c.online), mix(c.online, c.on_accent))
+        }
+    }
+
+    /// Marge de l'icône dans un bouton du rail de côté `side` : icône de 20 dans le client.
+    pub fn rail_action_inset(&self, side: f32) -> f32 {
+        if self.shell() { ((side - 20.0) / 2.0).max(0.0) } else { side * 0.32 }
+    }
+
+    /// Séparateur du rail sous les messages privés : demi-largeur, épaisseur, couleur.
+    pub fn rail_divider(&self, button: f32) -> (f32, f32, Color32) {
+        if self.shell() { (16.0, 1.0, self.colors.panel_border) } else { ((button / 3.0).round(), self.shapes.border.max(1.0) * 2.0, self.colors.border) }
+    }
+
+    /// Côté d'un serveur dans un dossier déplié, en part de la pastille (40 comme dehors, sinon 40 pour 48).
+    pub fn folder_tile(&self) -> f32 {
+        if self.shell() { 1.0 } else { 40.0 / 48.0 }
+    }
+
+    /// Côté de la case d'un dossier (replié, ou sa tête une fois déplié) et largeur de sa capsule.
+    pub fn folder_side(&self, button: f32) -> f32 {
+        if self.shell() { 48.0 } else { button }
+    }
+
+    /// Rayon d'un dossier : 16 dans le client, le rayon du rail un peu agrandi ailleurs.
+    pub fn folder_radius(&self) -> CornerRadius {
+        if self.shell() { CornerRadius::same(16) } else { super::radius((self.shapes.rail * 1.15).round()) }
+    }
+
+    /// Bord d'un dossier : 1 à 4 % du texte dans le client, texte fort à 14 % ailleurs.
+    pub fn folder_stroke(&self) -> Stroke {
+        if self.shell() {
+            let tint = if self.is_light() { Color32::from_black_alpha(10) } else { Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 10) };
+            Stroke::new(1.0, tint)
+        } else {
+            Stroke::new(1.0, self.colors.text_strong.gamma_multiply(0.14))
+        }
+    }
+
+    /// Part de la couleur du dossier dans le fond d'un dossier replié : 40 % dans le client, 22 % ailleurs.
+    pub fn folder_tint(&self) -> f32 {
+        if self.shell() { 0.4 } else { 0.22 }
+    }
+
+    /// Marge et écart des mini-icônes d'un dossier replié de côté `side`.
+    pub fn folder_minis(&self, side: f32) -> (f32, f32) {
+        if self.shell() { (4.0, 2.0) } else { let g = (side * 0.11).round(); (g, g) }
+    }
+
+    /// Durée du déroulement d'un dossier, et fondu des boutons du bas du rail : 150 ms dans le client.
+    pub fn rail_secs(&self, before: f32) -> f32 {
+        if self.shell() { RAIL_FADE } else { before }
+    }
+
+    /// Durée du fondu de la zone avatar + nom et des boutons du panneau utilisateur : 200 ms dans le client, aucun fondu ailleurs.
+    pub fn panel_secs(&self) -> f32 {
+        if self.shell() { PANEL_FADE } else { 0.0 }
+    }
+
+    /// Largeur d'une pastille de mentions de hauteur `h` : 16 (moins de 10), 22 (moins de 100), 30
+    /// au-delà dans le client ; la largeur du texte et un peu d'air ailleurs.
+    pub fn mention_width(&self, n: u32, text_w: f32, h: f32) -> f32 {
+        if self.shell() {
+            if n < 10 { h } else if n < 100 { 22.0 } else { 30.0 }
+        } else {
+            (text_w + h * 0.5).round().max(h)
+        }
+    }
+
+    // --- Colonne des salons ---
+
+    /// Côté de l'icône d'une ligne de salon : 20 dans le client.
+    pub fn channel_icon_side(&self) -> f32 {
+        if self.shell() { 20.0 } else { Self::icon_side(self.typography.body) }
+    }
+
+    /// Écart vertical entre deux lignes d'un serveur : 2 dans le client (pas de 34), le pas ordinaire ailleurs.
+    pub fn channel_gap(&self) -> f32 {
+        if self.shell() { self.dm_gap() } else { self.spacing.item_y }
+    }
+
+    /// Retrait d'une ligne de fil sous son salon : 28 dans le client, aucun ailleurs (le jeton `channel_indent`).
+    pub fn thread_indent(&self) -> f32 {
+        if self.shell() { 28.0 } else { self.spacing.channel_indent }
+    }
+
+    /// Les lignes de fil se dessinent sans icône, sous un trait vertical (client).
+    pub fn thread_tree_drawn(&self) -> bool {
+        self.shell()
+    }
+
+    /// Début du texte d'un fil depuis le bord de la liste : 36 dans le client (28 de retrait et la marge de la ligne).
+    pub fn thread_text_left(&self) -> f32 {
+        self.thread_indent() + self.spacing.item_x
+    }
+
+    /// Trait vertical des fils et coudes. `list_left` : bord gauche de la liste, `from_y` : bas du
+    /// salon parent, `mids` : milieu de chaque ligne de fil. Trait de 2 à 24 du bord, du parent
+    /// jusqu'au milieu du dernier fil ; coude d'un quart de cercle de 6 puis trait horizontal
+    /// jusqu'à 4 avant le texte.
+    pub fn thread_tree(&self, list_left: f32, from_y: f32, mids: &[f32]) -> Option<ThreadTree> {
+        let last = *mids.last()?;
+        let x = list_left + 24.0;
+        let spine = Rect::from_min_max(pos2(x, from_y), pos2(x + 2.0, last - ELBOW_RADIUS));
+        let end = list_left + self.thread_text_left() - 4.0;
+        let cx = x + 1.0;
+        let elbows = mids
+            .iter()
+            .map(|&mid| {
+                let center = pos2(cx + ELBOW_RADIUS, mid - ELBOW_RADIUS);
+                let mut path: Vec<Pos2> = (0..=8)
+                    .map(|i| {
+                        let a = std::f32::consts::PI * (1.0 - i as f32 / 16.0);
+                        pos2(center.x + ELBOW_RADIUS * a.cos(), center.y + ELBOW_RADIUS * a.sin())
+                    })
+                    .collect();
+                if end > cx + ELBOW_RADIUS {
+                    path.push(pos2(end, mid));
+                }
+                path
+            })
+            .collect();
+        Some(ThreadTree { spine, elbows })
+    }
+
+    /// Couleur du trait des fils : celle de la barre de citation.
+    pub fn thread_tree_color(&self) -> Color32 {
+        self.markdown.quote_bar
+    }
+
+    /// Ce qu'une ligne de la colonne des salons peint, selon son état.
+    pub fn channel_row_ink(&self, s: RowState) -> RowInk {
+        let c = &self.colors;
+        let strong = s.selected || s.unread;
+        if !self.shell() {
+            let dim = c.channel_idle.gamma_multiply(0.7);
+            return RowInk {
+                text: if strong { c.text_strong } else if s.hovered || s.emphasized { c.text } else if s.muted { dim } else { c.channel_idle },
+                icon: if strong { c.text_strong } else if s.muted { dim } else { c.channel_idle },
+                weight: if strong { Weight::Demi } else if s.dm { Weight::Medium } else { Weight::Regular },
+            };
+        }
+        let faint = c.faint.gamma_multiply(0.5);
+        let text = if s.selected || s.unread || s.hovered { c.text_strong } else if s.emphasized { c.text } else if s.muted { faint } else { c.channel_idle };
+        let icon = if s.selected {
+            c.text_strong
+        } else if s.unread {
+            c.muted
+        } else if s.muted {
+            faint
+        } else {
+            c.channel_idle
+        };
+        RowInk { text, icon, weight: if strong || s.dm { Weight::Medium } else { Weight::Regular } }
+    }
+
+    /// Décalage de la marque « non lu » depuis le bord de la colonne : 1 vers la droite dans le client.
+    pub fn unread_mark_dx(&self) -> f32 {
+        if self.shell() { 1.0 } else { 0.0 }
+    }
+
+    /// Retrait du nom d'une catégorie depuis le bord de la liste (16 du bord de la colonne dans le client).
+    pub fn category_inset(&self) -> f32 {
+        if self.shell() { self.spacing.item_x } else { 0.0 }
+    }
+
+    /// Nom et chevron d'une catégorie : couleur des salons au repos, texte fort au survol (client) ; atténuée ailleurs.
+    pub fn category_ink(&self, hot: bool) -> Color32 {
+        match (self.shell(), hot) {
+            (true, true) => self.colors.text_strong,
+            (true, false) => self.colors.channel_idle,
+            _ => self.colors.muted,
+        }
+    }
+
+    /// Côté du chevron d'une catégorie : 12 dans le client.
+    pub fn category_chevron(&self) -> f32 {
+        if self.shell() { 12.0 } else { Self::icon_side(self.typography.small) * 0.75 }
+    }
+
+    /// Nom du serveur dans l'en-tête de la colonne : graisse moyenne (client), demi-grasse ailleurs.
+    pub fn guild_title_weight(&self) -> Weight {
+        if self.shell() { Weight::Medium } else { Weight::Demi }
+    }
+
+    /// Chevron de l'en-tête du serveur : texte fort dans le client, texte ailleurs.
+    pub fn guild_chevron_color(&self) -> Color32 {
+        if self.shell() { self.colors.text_strong } else { self.colors.text }
+    }
+
+    // --- Messages privés ---
+
+    /// Fond du bouton « Rechercher ou lancer une conversation » : noir à 12 % dans les thèmes
+    /// sombres du client (16 % au survol), le fond d'avant en clair et ailleurs.
+    pub fn find_fill(&self, hot: bool) -> Color32 {
+        if self.shell() && !self.is_light() { Color32::from_black_alpha(if hot { 41 } else { 31 }) } else if hot { self.colors.bg3 } else { self.colors.bg0 }
+    }
+
+    /// Bord du bouton de recherche : `#97979f` à 20 % dans les thèmes sombres du client.
+    pub fn find_stroke(&self) -> Stroke {
+        if self.shell() && !self.is_light() { Stroke::new(self.shapes.border, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51)) } else { self.border() }
+    }
+
+    /// Texte du bouton de recherche : couleur, graisse, et alignement à gauche (client) ou centré.
+    pub fn find_text(&self) -> (Color32, Weight, bool) {
+        if self.shell() { (self.colors.faint, Weight::Medium, true) } else { (self.colors.text, Weight::Demi, false) }
+    }
+
+    /// Côté de la croix de fermeture d'une ligne de MP, et son opacité (repos, survol).
+    pub fn dm_cross(&self) -> (f32, f32, f32) {
+        if self.shell() { (16.0, 0.7, 1.0) } else { (Self::icon_side(self.typography.small), 1.0, 1.0) }
+    }
+
+    // --- Panneau utilisateur ---
+
+    /// Nom dans le panneau : graisse moyenne sans style de profil (client), demi-grasse ailleurs.
+    pub fn panel_name_weight(&self) -> Weight {
+        if self.shell() { Weight::Medium } else { Weight::Demi }
+    }
+
+    /// Ligne de statut du panneau : en graisse moyenne dans le client.
+    pub fn panel_status_weight(&self) -> Weight {
+        if self.shell() { Weight::Medium } else { Weight::Regular }
+    }
+
+    /// Fond d'une zone ou d'un bouton du panneau survolé : le survol à 16 % (client), le fond de ligne ailleurs.
+    pub fn panel_hover_fill(&self) -> Color32 {
+        if self.shell() { self.press_fill() } else { self.colors.row_hover }
+    }
+
+    /// Rayon de la zone avatar + nom survolée : 4 dans le client.
+    pub fn panel_zone_radius(&self) -> CornerRadius {
+        if self.shell() { CornerRadius::same(4) } else { self.r_row() }
+    }
+
+    /// Fond d'un bouton coupé du panneau (micro, casque) : rouge à 12 %, 24 % au survol
+    /// dans le client ; `under` mélangé de rouge à 30 % ailleurs.
+    pub fn panel_off_fill(&self, under: Color32, hot: bool) -> Color32 {
+        if self.shell() {
+            let base = self.danger_fill();
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if hot { 62 } else { 31 })
+        } else {
+            let (a, b) = (under, self.colors.danger);
+            lerp_color(a, b, 0.3)
+        }
+    }
+
+    /// Écart entre l'icône et le chevron d'un bouton du panneau : 1 dans le client.
+    pub fn panel_split_gap(&self) -> f32 {
+        if self.shell() { 1.0 } else { 0.0 }
+    }
+
+    // --- Panneau vocal ---
+
+    /// Côté de l'icône d'un bouton large du panneau vocal : 20 dans le client.
+    pub fn voice_tool_icon(&self, button_icon: f32) -> f32 {
+        if self.shell() { 20.0 } else { button_icon }
+    }
+
+    /// Bouton large du panneau vocal, état actif : fond, bord et encre. Client : vert (`online`) à
+    /// 12 % (24 % au survol), bord vert à 12 %, icône verte ; si le vert n'atteint pas 3:1 sur
+    /// ce fond, l'aplat d'accent d'avant. Hors actif : `None` (l'appelant garde son rendu).
+    pub fn voice_tool_active(&self, hot: bool) -> (Color32, Stroke, Color32) {
+        let c = &self.colors;
+        if self.shell() {
+            let g = c.online;
+            let fill = Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), if hot { 62 } else { 31 });
+            if contrast_ratio(g, over(fill, self.panel_bg())) >= super::MIN_MUTED {
+                return (fill, Stroke::new(1.0, Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), 31)), g);
+            }
+        }
+        (c.accent, Stroke::NONE, c.on_accent)
+    }
+
+    // --- En-tête de salon ---
+
+    /// Marge droite de l'en-tête d'un salon : 8 dans le client, la marge latérale ailleurs.
+    pub fn chat_head_right(&self, x: f32) -> f32 {
+        if self.shell() { 8.0 } else { x }
+    }
+
+    /// Icône du salon dans l'en-tête : côté et couleur (20 en couleur des salons dans le client).
+    pub fn head_channel_icon(&self, side: f32) -> (f32, Color32) {
+        if self.shell() { (20.0, self.colors.channel_idle) } else { (side, self.colors.faint) }
+    }
+
+    /// Titre d'un salon dans l'en-tête : graisse moyenne (client), demi-grasse ailleurs.
+    pub fn head_title_weight(&self) -> Weight {
+        if self.shell() { Weight::Medium } else { Weight::Demi }
+    }
+
+    /// Sujet du salon : corps et graisse (14 en moyenne dans le client).
+    pub fn head_topic(&self) -> (f32, Weight) {
+        if self.shell() { (self.typography.button, Weight::Medium) } else { (self.typography.body - 1.0, Weight::Regular) }
+    }
+
+    /// Filet entre le titre et le sujet : couleur et écart qui le suit (4 dans le client).
+    pub fn head_rule(&self) -> (Color32, f32) {
+        if self.shell() { (self.colors.panel_border, 4.0) } else { (self.colors.border, self.spacing.item_x) }
+    }
+
+    /// Icône de la barre de l'en-tête : repos, survol, actif.
+    pub fn head_icon_ink(&self, hot: bool, active: bool) -> Color32 {
+        let c = &self.colors;
+        if self.shell() {
+            if active { c.text_strong } else if hot { c.muted } else { c.faint }
+        } else if active || hot {
+            c.text_strong
+        } else {
+            c.muted.lerp_to_gamma(c.text, 0.45)
+        }
+    }
+
+    // --- Barre de titre (hors boutons de fenêtre) ---
+
+    /// Case d'un bouton de la barre (boîte de réception, aide, flèches) : côté et rayon.
+    /// 24 de côté, rayon 6 dans le client ; la hauteur de la barre, sans rayon ailleurs.
+    pub fn bar_item(&self, bar: f32) -> (f32, f32) {
+        if self.shell() { (24.0, 6.0) } else { (bar, 0.0) }
+    }
+
+    /// Écart entre la boîte de réception et l'aide (12), puis entre les flèches (8).
+    pub fn bar_gaps(&self) -> (f32, f32) {
+        if self.shell() { (12.0, 8.0) } else { (0.0, 0.0) }
+    }
+
+    /// Bord gauche du groupe des flèches précédent / suivant : centré sur la largeur du rail
+    /// (72) dans le client, à une marge du bord ailleurs. `item` : côté d'une case.
+    pub fn bar_arrows_left(&self, bar_left: f32, item: f32) -> f32 {
+        if self.shell() { bar_left + ((self.rail_panel_width() - (2.0 * item + self.bar_gaps().1)) / 2.0).round() } else { bar_left + self.spacing.item_x }
+    }
+
+    /// Icône de la barre au repos : `faint` (boîte de réception, aide) ou `muted` (flèches) dans
+    /// le client ; `muted` partout ailleurs.
+    pub fn bar_rest_ink(&self, faint: bool) -> Color32 {
+        if self.shell() && faint { self.colors.faint } else { self.colors.muted }
+    }
+
+    /// Flèche sans pas à faire : opacité 0,3 dans le client, `faint` à 0,45 ailleurs.
+    pub fn bar_arrow_off(&self) -> Color32 {
+        if self.shell() { self.colors.muted.gamma_multiply(0.3) } else { self.colors.faint.gamma_multiply(0.45) }
+    }
+
+    /// Fond d'une case de la barre survolée ou appuyée ; transparent au repos. Le fond translucide
+    /// du survol est posé sur celui de la barre : le contraste se lit sur la couleur réelle.
+    pub fn bar_item_fill(&self, hot: bool, pressed: bool) -> Color32 {
+        if !self.shell() || !(hot || pressed) {
+            return Color32::TRANSPARENT;
+        }
+        over(if pressed { self.press_fill() } else { self.colors.hover }, self.colors.bg0)
+    }
+
+    /// Encre d'une icône de la barre : `rest` au repos, texte fort au survol ou actif.
+    pub fn bar_item_ink(&self, rest: Color32, hot: bool, on: bool) -> Color32 {
+        if hot || on { self.colors.text_strong } else if self.shell() { rest } else { self.colors.muted }
+    }
+
+    /// Réduire et agrandir : fond survolé (le survol, l'appui à 16 %) sur le fond de la barre dans le client.
+    pub fn bar_window_fill(&self, pressed: bool) -> Color32 {
+        if self.shell() { over(if pressed { self.press_fill() } else { self.colors.hover }, self.colors.bg0) } else if pressed { self.colors.selected } else { self.colors.row_hover }
+    }
+
+    // --- Filets ---
+
+    /// Le filet entre la colonne des salons et la discussion se dessine : pas quand leurs fonds
+    /// diffèrent dans le client (Sombre, Clair), si, quand tout est du même fond (Onyx).
+    pub fn channels_border_drawn(&self) -> bool {
+        !self.shell() || self.colors.bg1 == self.colors.bg2
+    }
+
+    /// Rayon du coin haut gauche de la colonne des salons, au croisement des filets : 12 dans le client.
+    pub fn channels_corner(&self) -> f32 {
+        if self.shell() { 12.0 } else { 0.0 }
+    }
+
+    // --- Occupants d'un salon vocal ---
+
+    /// Icônes d'état d'un occupant (muet, sourd) : 16 dans le client, un peu plus que le petit texte ailleurs.
+    pub fn voice_state_icon(&self) -> f32 {
+        if self.shell() { 16.0 } else { Self::icon_side(self.typography.small) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Preset;
+
+    const CALQUES: [Preset; 3] = [Preset::Sombre, Preset::Onyx, Preset::Clair];
+
+    fn tile() -> Rect {
+        Rect::from_min_size(pos2(16.0, 100.0), vec2(40.0, 40.0))
+    }
+
+    /// Pilule du rail : 4 de large contre le bord, hauteurs 8, 20 et 40 pour une pastille de 40.
+    #[test]
+    fn rail_mark_is_4_wide_on_the_edge_with_8_20_40() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let (open, hot, unread) = t.rail_mark_shares();
+            let want = [40.0, 20.0, 8.0];
+            for (share, h) in [open, hot, unread].into_iter().zip(want) {
+                let (mark, r) = t.rail_mark_rect(0.0, tile(), share);
+                assert_eq!((mark.left(), mark.width(), mark.height()), (0.0, 4.0, h), "{}", p.key());
+                assert_eq!((r.nw, r.sw, r.ne, r.se), (0, 0, 4, 4), "{}", p.key());
+            }
+        }
+        // Les autres préréglages gardent leur marque : 1,5 fois plus large, décollée d'un point.
+        let t = Preset::Rouille.tokens();
+        let (mark, _) = t.rail_mark_rect(0.0, Rect::from_min_size(Pos2::ZERO, vec2(48.0, 48.0)), t.rail_mark_shares().0);
+        assert_eq!((mark.left(), mark.width()), (1.0, 6.0));
+    }
+
+    /// « Ajouter » et « Découvrir » : plus de vert ; fond du survol au repos, accent ensuite.
+    #[test]
+    fn rail_actions_are_not_green_in_the_client_presets() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let (rest_fill, rest_ink) = t.rail_action_colors(0.0);
+            let (hot_fill, hot_ink) = t.rail_action_colors(1.0);
+            assert_eq!((rest_fill, rest_ink), (over(t.colors.hover, t.colors.bg0), t.colors.text), "{}", p.key());
+            assert_eq!((hot_fill, hot_ink), (t.colors.accent, t.colors.on_accent), "{}", p.key());
+            assert_eq!(t.rail_action_inset(40.0), 10.0, "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!(t.rail_action_colors(1.0).0, t.colors.online);
+    }
+
+    /// Séparateur du rail 32 × 1 en `panel_border` ; dossiers de 48 à rayon 16, serveurs de 40.
+    #[test]
+    fn rail_divider_and_folders_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!(t.rail_divider(40.0), (16.0, 1.0, t.colors.panel_border), "{}", p.key());
+            assert_eq!((t.folder_tile(), t.folder_side(40.0), t.folder_radius(), t.folder_tint(), t.folder_minis(48.0)), (1.0, 48.0, CornerRadius::same(16), 0.4, (4.0, 2.0)), "{}", p.key());
+            assert_eq!((t.rail_secs(0.18), t.panel_secs()), (0.15, 0.2));
+            assert_eq!(t.folder_stroke().color.a(), 10, "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!((t.folder_side(48.0), t.rail_secs(0.18), t.folder_tint()), (48.0, 0.18, 0.22));
+    }
+
+    /// Pastille de mentions : 16 sous 10, 22 sous 100, 30 au-delà.
+    #[test]
+    fn mention_badge_widths_are_16_22_30() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!([1, 9, 10, 99, 100, 999].map(|n| t.mention_width(n, 12.0, 16.0)), [16.0, 16.0, 22.0, 22.0, 30.0, 30.0]);
+        let r = Preset::Rouille.tokens();
+        assert_eq!(r.mention_width(5, 7.0, 16.0), 16.0);
+        assert_eq!(r.mention_width(50, 14.0, 16.0), 22.0);
+    }
+
+    /// Ligne de salon : pas de 34, icône de 20, graisse moyenne ouverte ou non lue,
+    /// icône grise non lue, muet à 50 %, texte fort au survol.
+    #[test]
+    fn channel_rows_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let c = &t.colors;
+            assert_eq!((t.spacing.channel_row + t.channel_gap(), t.channel_icon_side()), (34.0, 20.0), "{}", p.key());
+            let rest = t.channel_row_ink(RowState::default());
+            assert_eq!(rest, RowInk { text: c.channel_idle, icon: c.channel_idle, weight: Weight::Regular }, "{}", p.key());
+            let hover = t.channel_row_ink(RowState { hovered: true, ..Default::default() });
+            assert_eq!(hover.text, c.text_strong, "{}", p.key());
+            let open = t.channel_row_ink(RowState { selected: true, ..Default::default() });
+            assert_eq!(open, RowInk { text: c.text_strong, icon: c.text_strong, weight: Weight::Medium }, "{}", p.key());
+            let unread = t.channel_row_ink(RowState { unread: true, ..Default::default() });
+            assert_eq!(unread, RowInk { text: c.text_strong, icon: c.muted, weight: Weight::Medium }, "{}", p.key());
+            let muted = t.channel_row_ink(RowState { muted: true, ..Default::default() });
+            assert_eq!((muted.text, muted.icon), (c.faint.gamma_multiply(0.5), c.faint.gamma_multiply(0.5)), "{}", p.key());
+            let muted_hot = t.channel_row_ink(RowState { muted: true, hovered: true, ..Default::default() });
+            assert_eq!(muted_hot.text, c.text_strong, "{}", p.key());
+            assert_eq!(t.unread_mark_dx(), 1.0);
+        }
+        // Les autres préréglages : pas de 36, demi-gras ouvert, muet à 70 %.
+        let t = Preset::Rouille.tokens();
+        assert_eq!(t.spacing.channel_row + t.channel_gap(), 36.0);
+        assert_eq!(t.channel_row_ink(RowState { selected: true, ..Default::default() }).weight, Weight::Demi);
+        assert_eq!(t.channel_row_ink(RowState { muted: true, ..Default::default() }).text, t.colors.channel_idle.gamma_multiply(0.7));
+        assert_eq!(t.channel_row_ink(RowState { dm: true, ..Default::default() }).weight, Weight::Medium);
+    }
+
+    /// Catégories : nom à 16 du bord de la colonne (8 de la liste), couleur des salons, texte fort au survol.
+    #[test]
+    fn categories_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.category_inset() + t.spacing.channels_pad, t.category_chevron()), (16.0, 12.0), "{}", p.key());
+            assert_eq!((t.category_ink(false), t.category_ink(true)), (t.colors.channel_idle, t.colors.text_strong), "{}", p.key());
+            assert_eq!(t.guild_title_weight(), Weight::Medium);
+            assert_eq!(t.guild_chevron_color(), t.colors.text_strong);
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!((t.category_inset(), t.category_ink(true), t.guild_title_weight()), (0.0, t.colors.muted, Weight::Demi));
+    }
+
+    /// Fils : texte à 36 du bord de la liste, trait de 2 à 24, coude de 6, bout 4 avant le texte.
+    #[test]
+    fn thread_tree_follows_the_client() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!((t.thread_indent(), t.thread_text_left()), (28.0, 36.0));
+        let tree = t.thread_tree(8.0, 100.0, &[120.0, 154.0]).expect("arbre");
+        assert_eq!((tree.spine.left(), tree.spine.width(), tree.spine.top(), tree.spine.bottom()), (32.0, 2.0, 100.0, 154.0 - 6.0));
+        assert_eq!(tree.elbows.len(), 2);
+        for (path, mid) in tree.elbows.iter().zip([120.0, 154.0]) {
+            let (first, last) = (path[0], path[path.len() - 1]);
+            assert!((first.x - 33.0).abs() < 1e-3 && (first.y - (mid - 6.0)).abs() < 1e-3, "{first:?}");
+            assert!((last.x - (8.0 + 36.0 - 4.0)).abs() < 1e-3 && (last.y - mid).abs() < 1e-3, "{last:?}");
+        }
+        assert!(t.thread_tree(0.0, 0.0, &[]).is_none());
+        assert_eq!(t.thread_tree_color(), t.markdown.quote_bar);
+        assert!(!Preset::Rouille.tokens().thread_tree_drawn());
+        assert_eq!(Preset::Rouille.tokens().thread_indent(), 0.0);
+    }
+
+    /// Messages privés : bouton de recherche à gauche en graisse moyenne, croix de 16 à 0,7.
+    #[test]
+    fn dm_column_follows_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!(t.find_text(), (t.colors.faint, Weight::Medium, true), "{}", p.key());
+            assert_eq!(t.dm_cross(), (16.0, 0.7, 1.0), "{}", p.key());
+            assert_eq!(t.find_fill(false) == t.colors.bg0, t.is_light(), "{}", p.key());
+        }
+        let dark = Preset::Sombre.tokens();
+        assert_eq!(dark.find_fill(false), Color32::from_black_alpha(31));
+        assert_eq!(dark.find_stroke().color, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51));
+        let r = Preset::Rouille.tokens();
+        assert_eq!(r.find_text(), (r.colors.text, Weight::Demi, false));
+        assert_eq!(r.dm_cross().1, 1.0);
+    }
+
+    /// Panneau utilisateur : nom et statut en 500, survol à 16 %, coupé en rouge à 12 et 24 %.
+    #[test]
+    fn user_panel_follows_the_client() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!((t.panel_name_weight(), t.panel_status_weight()), (Weight::Medium, Weight::Medium));
+        // `#97979f` à 16 % (à un cran de prémultiplication près).
+        let (fill, want) = (t.panel_hover_fill(), Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 41));
+        assert!(fill.a() == 41 && [(fill.r(), want.r()), (fill.g(), want.g()), (fill.b(), want.b())].iter().all(|(a, b)| a.abs_diff(*b) <= 1), "{fill:?}");
+        assert_eq!(t.panel_zone_radius(), CornerRadius::same(4));
+        assert_eq!(t.panel_off_fill(t.panel_bg(), false), Color32::from_rgba_unmultiplied(0xd2, 0x2d, 0x39, 31));
+        assert_eq!(t.panel_off_fill(t.panel_bg(), true), Color32::from_rgba_unmultiplied(0xd2, 0x2d, 0x39, 62));
+        assert_eq!(t.panel_split_gap(), 1.0);
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.panel_name_weight(), r.panel_hover_fill(), r.panel_split_gap()), (Weight::Demi, r.colors.row_hover, 0.0));
+    }
+
+    /// Panneau vocal : bouton actif en vert à 12 % (24 % au survol) ; l'icône y tient 3:1
+    /// dans chaque préréglage calqué, sinon l'aplat d'accent d'avant.
+    #[test]
+    fn voice_tool_active_is_translucent_green_with_readable_icon() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            for hot in [false, true] {
+                let (fill, stroke, ink) = t.voice_tool_active(hot);
+                let under = over(fill, t.panel_bg());
+                assert!(contrast_ratio(ink, under) >= super::super::MIN_MUTED, "{} : icône {:.2}", p.key(), contrast_ratio(ink, under));
+                if fill.a() < 255 {
+                    assert_eq!((ink, stroke.width), (t.colors.online, 1.0), "{}", p.key());
+                    assert_eq!(fill.a(), if hot { 62 } else { 31 }, "{}", p.key());
+                } else {
+                    assert_eq!((fill, ink), (t.colors.accent, t.colors.on_accent), "{}", p.key());
+                }
+            }
+        }
+        let t = Preset::Sombre.tokens();
+        assert_eq!(t.voice_tool_active(false).0.a(), 31, "Sombre : le vert tient");
+        assert_eq!(t.voice_tool_icon(24.0), 20.0);
+        let r = Preset::Rouille.tokens();
+        assert_eq!(r.voice_tool_active(false).0, r.colors.accent);
+        assert_eq!(r.voice_tool_icon(24.0), 24.0);
+    }
+
+    /// En-tête de salon : icône de 20, titre et sujet en 500, filet de `panel_border` suivi de 4,
+    /// marge droite de 8, icônes faint / muted / text_strong.
+    #[test]
+    fn chat_head_follows_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let c = &t.colors;
+            assert_eq!(t.head_channel_icon(24.0), (20.0, c.channel_idle), "{}", p.key());
+            assert_eq!((t.head_title_weight(), t.head_topic()), (Weight::Medium, (14.0, Weight::Medium)), "{}", p.key());
+            assert_eq!(t.head_rule(), (c.panel_border, 4.0), "{}", p.key());
+            assert_eq!(t.chat_head_right(16.0), 8.0, "{}", p.key());
+            assert_eq!((t.head_icon_ink(false, false), t.head_icon_ink(true, false), t.head_icon_ink(true, true), t.head_icon_ink(false, true)), (c.faint, c.muted, c.text_strong, c.text_strong), "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.head_channel_icon(24.0), r.chat_head_right(16.0), r.head_title_weight()), ((24.0, r.colors.faint), 16.0, Weight::Demi));
+        assert_eq!(r.head_icon_ink(true, false), r.colors.text_strong);
+    }
+
+    /// Barre de titre : cases de 24 de rayon 6, écart 12, flèches écartées de 8 ; survol translucide.
+    #[test]
+    fn title_bar_items_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.bar_item(32.0), t.bar_gaps()), ((24.0, 6.0), (12.0, 8.0)), "{}", p.key());
+            assert_eq!(t.bar_item_fill(false, false), Color32::TRANSPARENT);
+            assert_eq!(t.bar_item_fill(true, false), over(t.colors.hover, t.colors.bg0), "{}", p.key());
+            assert_eq!(t.bar_item_fill(true, true), over(t.press_fill(), t.colors.bg0), "{}", p.key());
+            assert_eq!(t.bar_window_fill(false), over(t.colors.hover, t.colors.bg0), "{}", p.key());
+            assert_eq!(t.bar_item_ink(t.colors.faint, false, false), t.colors.faint);
+            assert_eq!(t.bar_item_ink(t.colors.faint, true, false), t.colors.text_strong);
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.bar_item(32.0), r.bar_gaps(), r.bar_item_fill(true, false)), ((32.0, 0.0), (0.0, 0.0), Color32::TRANSPARENT));
+        // Flèches : 24 + 8 + 24 centrés sur les 72 du rail, soit à 8 du bord ; éteintes à 0,3.
+        let t = Preset::Sombre.tokens();
+        assert_eq!(t.bar_arrows_left(0.0, 24.0), 8.0);
+        assert_eq!(t.bar_arrow_off(), t.colors.muted.gamma_multiply(0.3));
+        assert_eq!((t.bar_rest_ink(true), t.bar_rest_ink(false)), (t.colors.faint, t.colors.muted));
+        assert_eq!((r.bar_arrows_left(0.0, 32.0), r.bar_arrow_off(), r.bar_rest_ink(true)), (r.spacing.item_x, r.colors.faint.gamma_multiply(0.45), r.colors.muted));
+    }
+
+    /// Le filet entre colonne et discussion : absent en Sombre et en Clair (fonds différents), présent en Onyx.
+    #[test]
+    fn channels_border_only_when_both_backgrounds_match() {
+        assert!(!Preset::Sombre.tokens().channels_border_drawn());
+        assert!(!Preset::Clair.tokens().channels_border_drawn());
+        assert!(Preset::Onyx.tokens().channels_border_drawn());
+        assert!(Preset::Rouille.tokens().channels_border_drawn());
+        assert_eq!((Preset::Sombre.tokens().channels_corner(), Preset::Rouille.tokens().channels_corner()), (12.0, 0.0));
+    }
+
+    /// Anneau d'un occupant qui parle : 1 de large, écarté de 2 ; icônes d'état de 16.
+    #[test]
+    fn speaking_ring_and_state_icons() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!(t.speaking_ring(), (2.0, 1.0));
+        assert_eq!(t.voice_state_icon(), 16.0);
+        // L'avatar de l'occupant reste de 24 dans une ligne de 32.
+        assert_eq!(t.voice_avatar_in(32.0), 24.0);
+        assert_eq!(Preset::Rouille.tokens().speaking_ring(), (1.0, 2.0));
+    }
+
+    /// Le survol fort est le jeton `hover` à 16 % (un tiers plus dense que 12 %).
+    #[test]
+    fn press_fill_is_a_third_denser_than_hover() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!((t.colors.hover.a(), t.press_fill().a()), (31, 41));
+        assert_eq!(over(Color32::from_rgba_unmultiplied(255, 255, 255, 0), Color32::BLACK), Color32::BLACK);
+        assert_eq!(over(Color32::from_rgba_unmultiplied(255, 255, 255, 255), Color32::BLACK), Color32::WHITE);
+    }
+}

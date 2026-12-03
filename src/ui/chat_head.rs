@@ -28,6 +28,11 @@ pub(super) fn head_margin(t: &Tokens, x: f32) -> egui::Margin {
     egui::Margin::symmetric(x.round() as i8, pad_y(t) as i8)
 }
 
+/// Marge d'un en-tête dont les marges gauche (`left`) et droite (`right`) diffèrent.
+fn head_margin_lr(t: &Tokens, left: f32, right: f32) -> egui::Margin {
+    egui::Margin { left: left.round() as i8, right: right.round() as i8, ..head_margin(t, 0.0) }
+}
+
 /// Hauteur de la ligne à l'intérieur de `head_margin`.
 pub(super) fn head_row(t: &Tokens) -> f32 {
     (height(t) - 2.0 * pad_y(t)).max(t.head_row())
@@ -64,8 +69,9 @@ pub(super) fn head_icon(ui: &mut egui::Ui, t: &Tokens, tip: &str, active: bool, 
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { side.max(crate::ui::mobile::TOUCH) } else { side };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    // Au repos : gris clair, entre le texte estompé et le texte ; blanc au survol.
-    let color = if active || hot { t.colors.text_strong } else { t.colors.muted.lerp_to_gamma(t.colors.text, 0.45) };
+    // Calqués : `faint` au repos, `muted` au survol, texte fort quand l'état est actif. Ailleurs :
+    // gris clair au repos, entre le texte estompé et le texte ; blanc au survol.
+    let color = t.head_icon_ink(hot, active);
     // Le dessin est plus petit que sa case (20 dans 24), comme dans le client.
     let glyph = glyph_side(t);
     paint(ui.painter(), super::util::pixel_square(ui, rect.center() - Vec2::splat(glyph / 2.0), glyph), color);
@@ -109,7 +115,7 @@ impl App {
         // Sujet du salon ; dans un fil, celui du salon parent n'est pas montré.
         let topic = if is_dm || is_thread { None } else { self.store.threads.topic(cid).map(str::to_string) };
         egui::Panel::top("chat_head")
-            .frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(head_margin(&t, t.spacing.chat_head_x)))
+            .frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(head_margin_lr(&t, t.spacing.chat_head_x, t.chat_head_right(t.spacing.chat_head_x))))
             .show(ui, |ui| {
                 super::look::backdrop(ui, super::look::Zone::Chat);
                 ui.horizontal(|ui| {
@@ -130,15 +136,17 @@ impl App {
                     } else if is_dm {
                         ui.label(RichText::new("@").size(side).color(t.colors.faint));
                     } else {
-                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-                        let r = super::util::pixel_square(ui, slot.min, side);
+                        // Icône du salon : 20 en couleur des salons dans le client, 24 en `faint` ailleurs.
+                        let (icon_side, ink) = t.head_channel_icon(side);
+                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(icon_side), Sense::hover());
+                        let r = super::util::pixel_square(ui, slot.min, icon_side);
                         match self.store.voice.channel(cid).map(|c| c.stage) {
                             // Discussion d'un salon vocal : haut-parleur (conférence : porte-voix).
-                            Some(false) => icons::paint(Icon::Speaker, ui.painter(), r, t.colors.faint),
-                            Some(true) => icons::paint(Icon::Megaphone, ui.painter(), r, t.colors.faint),
+                            Some(false) => icons::paint(Icon::Speaker, ui.painter(), r, ink),
+                            Some(true) => icons::paint(Icon::Megaphone, ui.painter(), r, ink),
                             None => {
                                 let icon = if is_thread { Icon::Thread } else if self.store.is_announcement(cid) { Icon::Megaphone } else { Icon::Hash };
-                                icons::paint(icon, ui.painter(), r, t.colors.faint);
+                                icons::paint(icon, ui.painter(), r, ink);
                             }
                         }
                     }
@@ -208,10 +216,12 @@ impl App {
                         let ui = &mut left;
                         let typing = !mobile && is_dm && self.store.typing.active(cid, self.store.now()).next().is_some();
                         let dots = egui::vec2(side * 1.4, side * 0.7);
-                        // Nom d'un MP : graisse moyenne, comme dans le client ; un salon reste en demi-gras.
-                        let family = if is_dm { crate::ui::fonts::medium() } else { crate::ui::fonts::demi() };
+                        // Nom d'un MP : graisse moyenne, comme dans le client ; un salon aussi dans les
+                        // préréglages calqués, demi-gras ailleurs.
+                        let weight = if is_dm { crate::theme::Weight::Medium } else { t.head_title_weight() };
+                        let family = crate::ui::fonts::weighted(weight);
                         let title = RichText::new(name).family(family.clone()).size(t.typography.title).color(t.colors.text_strong);
-                        let title = if is_dm { title } else { title.strong() };
+                        let title = if weight == crate::theme::Weight::Demi { title.strong() } else { title };
                         // Le sujet ne se montre que s'il lui reste de quoi se lire après le titre.
                         let title_w = ui.painter().layout_no_wrap(name.to_owned(), egui::FontId::new(t.typography.title, family), t.colors.text_strong).size().x;
                         let room = ui.available_width() - if typing { dots.x + t.spacing.item_x } else { 0.0 };
@@ -257,8 +267,12 @@ impl App {
         let lang = self.lang;
         ui.spacing_mut().item_spacing.x = t.spacing.item_x;
         let (rule, _) = ui.allocate_exact_size(egui::vec2(t.shapes.border.max(1.0), icon_side(t)), Sense::hover());
-        ui.painter().rect_filled(rule, 0.0, t.colors.border);
-        let text = RichText::new(topic_line(topic)).size(t.typography.body - 1.0).color(t.colors.muted);
+        let (rule_ink, after) = t.head_rule();
+        ui.painter().rect_filled(rule, 0.0, rule_ink);
+        // Quatre points entre le filet et le sujet dans le client, l'écart ordinaire ailleurs.
+        ui.spacing_mut().item_spacing.x = after;
+        let (size, weight) = t.head_topic();
+        let text = RichText::new(topic_line(topic)).size(size).family(crate::ui::fonts::weighted(weight)).color(t.colors.muted);
         let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
         let tip = cx::TOPIC_TIP.get(lang);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));

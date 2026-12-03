@@ -48,6 +48,9 @@ pub(super) struct RowOpts {
     pub muted: bool,
     /// Icônes de fin de ligne au survol (inviter, modifier) : le nom leur laisse la place.
     pub tools: u8,
+    /// Ligne de fil dessinée dans l'arborescence (`Tokens::thread_tree_drawn`) : en retrait,
+    /// sans icône, son trait vertical est tracé par `threads.rs`.
+    pub tree: bool,
 }
 
 /// Chevron d'une catégorie : vers le bas, ou vers la droite si elle est repliée.
@@ -156,6 +159,8 @@ impl App {
                         let name = me.map(|u| u.name.clone()).unwrap_or_else(|| "…".into());
                         // Avatars masqués : rien n'est dessiné ni demandé.
                         let avatar = me.map(|u| u.avatar).filter(|_| t.avatars_shown());
+                        // Fond de la zone avatar + nom au survol : posé derrière, dimensionné après.
+                        let zone = ui.painter().add(egui::Shape::Noop);
                         let who = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = t.spacing.item_x;
                             if let Some(avatar) = avatar {
@@ -175,10 +180,14 @@ impl App {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), row_h), Sense::hover());
                             let width = rect.width();
                             let size = TextStyle::Body.resolve(ui.style()).size;
-                            let (name, glow) = super::cosmetics::styled_line(ui, &name, size, worn.look.name_style(), under, t.colors.text_strong, width);
+                            let (name, glow) = super::cosmetics::styled_line_in(ui, &name, size, worn.look.name_style(), under, t.colors.text_strong, width, super::fonts::weighted(t.panel_name_weight()));
                             let lead_side = if playing { Tokens::icon_side(t.typography.small) } else { 0.0 };
                             let lead_w = if playing { lead_side + t.spacing.item_y } else { 0.0 };
-                            let sub = sub.as_deref().map(|l| super::emoji::truncated(ui, l, &TextStyle::Small.resolve(ui.style()), t.colors.muted, (width - lead_w).max(1.0)));
+                            let mut status_font = TextStyle::Small.resolve(ui.style());
+                            if t.panel_status_weight() == crate::theme::Weight::Medium {
+                                status_font.family = super::fonts::medium();
+                            }
+                            let sub = sub.as_deref().map(|l| super::emoji::truncated(ui, l, &status_font, t.colors.muted, (width - lead_w).max(1.0)));
                             let name_h = name.size().y;
                             let top = rect.top() + Tokens::centered_top(rect.height(), name_h + sub.as_ref().map_or(0.0, |(s, _)| s.size().y));
                             super::cosmetics::paint_styled(ui.painter(), egui::pos2(rect.left(), top), name, glow, t.colors.text_strong);
@@ -193,7 +202,16 @@ impl App {
                                 ui.painter().galley(pos, s, t.colors.muted);
                             }
                         });
-                        let who = ui.interact(who.response.rect, ui.scope_id().with("account_switch"), Sense::click());
+                        let who_rect = who.response.rect;
+                        let who = ui.interact(who_rect, ui.scope_id().with("account_switch"), Sense::click());
+                        if t.calque() {
+                            let k = super::motion::toward(ui.ctx(), who.id, who.hovered() || who.has_focus(), t.panel_secs());
+                            if k > 0.0 {
+                                // 4 de marge à gauche, 5 en haut et en bas, rayon 4.
+                                let fill = egui::Rect::from_min_max(who_rect.min - egui::vec2(4.0, 5.0), who_rect.max + egui::vec2(0.0, 5.0));
+                                ui.painter().set(zone, egui::epaint::RectShape::filled(fill, t.panel_zone_radius(), t.panel_hover_fill().gamma_multiply(k)));
+                            }
+                        }
                         let who = who.on_hover_text(crate::i18n::table::quick::t::ACCOUNT_TIP.get(lang)).on_hover_cursor(egui::CursorIcon::PointingHand);
                         if who.clicked() {
                             self.toggle_account_card();
@@ -272,14 +290,14 @@ impl App {
                             return;
                         }
                         // Emojis du nom du serveur en image Twemoji.
-                        let font = egui::FontId::new(t.typography.title, crate::ui::fonts::demi());
+                        let font = egui::FontId::new(t.typography.title, super::fonts::weighted(t.guild_title_weight()));
                         let color = on_art.unwrap_or(t.colors.text_strong);
                         super::emoji::label_job(ui, egui::text::LayoutJob::simple_singleline(title, font, color), true);
                     });
                     if self.store.guild.is_some() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(chevron), Sense::hover());
-                            icons::paint(Icon::ChevronDown, ui.painter(), r, on_art.unwrap_or(t.colors.text));
+                            icons::paint(Icon::ChevronDown, ui.painter(), r, on_art.unwrap_or(t.guild_chevron_color()));
                         });
                     }
                 });
@@ -413,6 +431,8 @@ impl App {
                         }
                     }
                     Some(_) => {
+                        // Pas de 34 entre deux lignes (32 et 2 d'écart) dans le client.
+                        ui.spacing_mut().item_spacing.y = t.channel_gap();
                         if let Some(g) = s.current_guild() {
                             let manage = s.can_manage_channels(g.id);
                             list_guild = Some((g.id, manage));
@@ -441,20 +461,27 @@ impl App {
                                         in_category = true;
                                         ui.add_space(t.spacing.category_gap);
                                         let collapsed = rules.collapsed(c.id);
+                                        // Nom et chevron passent au texte fort sous le pointeur (lu à l'image d'avant).
+                                        let head_id = ui.scope_id().with(("categorie", c.id));
+                                        let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()));
                                         let head = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = t.spacing.item_y;
+                                            // Nom à 16 du bord de la colonne dans le client.
+                                            if t.category_inset() > 0.0 {
+                                                ui.add_space(t.category_inset() - t.spacing.item_y);
+                                            }
                                             // Comme dans le client : le nom dans sa casse d'origine, puis le chevron.
-                                            let chevron = Tokens::icon_side(t.typography.small) * 0.75;
-                                            let text = RichText::new(&c.name).size(t.typography.body - 2.0).family(crate::ui::fonts::medium()).color(t.colors.muted);
+                                            let chevron = t.category_chevron();
+                                            let text = RichText::new(&c.name).size(t.typography.body - 2.0).family(crate::ui::fonts::medium()).color(ink);
                                             // Le « + » (au survol) et le chevron gardent leur place : le nom se coupe avant.
                                             let room = (ui.available_width() - chevron - 3.0 * t.spacing.item_x - Tokens::icon_side(t.typography.button)).max(chevron);
                                             ui.allocate_ui_with_layout(egui::vec2(room, ui.text_style_height(&TextStyle::Body)), Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text).truncate().selectable(false)));
                                             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(chevron), Sense::hover());
-                                            paint_chevron(ui.painter(), r, t.colors.muted, collapsed);
+                                            paint_chevron(ui.painter(), r, ink, collapsed);
                                         });
                                         // Toute la largeur de la liste : le « + » se place à droite.
                                         let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
-                                        let head = ui.interact(row, ui.scope_id().with(("categorie", c.id)), Sense::click());
+                                        let head = ui.interact(row, head_id, Sense::click());
                                         let head = if manage { head.interact(Sense::drag()) } else { head };
                                         let label = if collapsed { cx::EXPAND_CATEGORY } else { cx::COLLAPSE_CATEGORY }.get(lang);
                                         head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} : {}", c.name, label)));
@@ -503,7 +530,7 @@ impl App {
                                             file_row = Some((c.id, row.rect));
                                         }
                                         // Fils du salon, en dessous (lot T10).
-                                        let rows = self.thread_rows(ui, c.id, c.kind.is_forum());
+                                        let rows = self.thread_rows(ui, c.id, c.kind.is_forum(), row.rect);
                                         clicked = rows.clicked.or(clicked);
                                         toggled = rows.toggled.or(toggled);
                                         thread_pick = rows.pick.or(thread_pick);
@@ -666,13 +693,8 @@ impl App {
         self.channel_row_opts(ui, icon, name, id, RowOpts { indented, ..RowOpts::default() })
     }
 
-    /// `emphasized` : texte plus visible au repos (fil rejoint, lot T10).
-    pub(super) fn channel_row_ex(&self, ui: &mut egui::Ui, icon: RowIcon, name: &str, id: u64, indented: bool, emphasized: bool) -> egui::Response {
-        self.channel_row_opts(ui, icon, name, id, RowOpts { indented, emphasized, ..RowOpts::default() })
-    }
-
     pub(super) fn channel_row_opts(&self, ui: &mut egui::Ui, icon: RowIcon, name: &str, id: u64, o: RowOpts) -> egui::Response {
-        let RowOpts { indented, emphasized, muted, tools } = o;
+        let RowOpts { indented, emphasized, muted, tools, tree } = o;
         let t = &self.theme;
         let c = &t.colors;
         let selected = self.store.channel == Some(id);
@@ -685,7 +707,17 @@ impl App {
         // Conversation privée : la ligne est plus haute, pour l'avatar.
         let height = if matches!(icon, RowIcon::Avatar(_)) { t.dm_row() } else { t.spacing.channel_row };
         let size = egui::vec2(ui.available_width(), height);
-        let (rect, resp) = super::util::keyed_row(ui, size, ("ligne-salon", id), Sense::click());
+        // Ligne de fil : retrait de 28, la ligne (fond, zone de clic) commence après lui.
+        let shift = if tree { t.thread_indent() } else { 0.0 };
+        let (rect, resp) = if tree {
+            let (_, full) = ui.allocate_space(size);
+            let rect = egui::Rect::from_min_max(egui::pos2(full.left() + shift, full.top()), full.max);
+            let mut resp = ui.interact(rect, ui.scope_id().with(("ligne-salon", id)), Sense::click());
+            resp.set_intrinsic_size(rect.size());
+            (rect, resp)
+        } else {
+            super::util::keyed_row(ui, size, ("ligne-salon", id), Sense::click())
+        };
         // Ligne loin de la vue (lot C10) : sa place, son identifiant et son nom
         // restent (clavier, lecteurs d'écran) ; ni texte, ni icône, ni avatar
         // ne sont préparés. La marge garde prêtes les lignes que le défilement amène.
@@ -705,19 +737,21 @@ impl App {
         if unread && !selected {
             // Contre le bord de la colonne, dans sa marge (hors de la zone de défilement).
             let (mark, r) = t.unread_mark(rect);
-            let mark = mark.translate(egui::vec2(-t.spacing.channels_pad, 0.0));
+            let mark = mark.translate(egui::vec2(t.unread_mark_dx() - t.spacing.channels_pad - shift, 0.0));
             let clip = ui.clip_rect();
             let clip = egui::Rect::from_min_max(egui::pos2(clip.left().min(mark.left()), clip.top()), clip.max);
             p.with_clip_rect(clip).rect_filled(mark, r, c.text_strong);
         }
 
         let strong = selected || unread;
-        let text_color = if strong { c.text_strong } else if hovered || emphasized { c.text } else if muted { c.channel_idle.gamma_multiply(0.7) } else { c.channel_idle };
-        let icon_color = if strong { c.text_strong } else if muted { c.channel_idle.gamma_multiply(0.7) } else { c.channel_idle };
-        let indent = if indented { t.spacing.channel_indent } else { Default::default() };
         let dm_row = matches!(icon, RowIcon::Avatar(_));
+        let ink = t.channel_row_ink(crate::theme::RowState { selected, unread, muted, hovered, emphasized, dm: dm_row });
+        let (text_color, icon_color) = (ink.text, ink.icon);
+        let indent = if indented { t.spacing.channel_indent } else { Default::default() };
         let mut dm_look = None;
         let text_left = match icon {
+            // Fil dans l'arborescence : ni icône, le trait vertical en tient lieu.
+            RowIcon::Drawn(_) if tree => rect.left() + t.spacing.item_x,
             RowIcon::Drawn(i) => {
                 let (icon_rect, text_left) = t.channel_row_parts(rect, indent);
                 icons::paint(i, p, icon_rect, icon_color);
@@ -748,7 +782,7 @@ impl App {
         let pill = ping.then(|| {
             let galley = p.layout_no_wrap(crate::state::notify::badge_text(self.store.mention_count(id)), super::fonts::demi_font(t.typography.small), c.on_accent);
             let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
-            let w = (galley.size().x + h * 0.5).round().max(h);
+            let w = t.mention_width(self.store.mention_count(id), galley.size().x, h);
             (egui::Rect::from_min_size(egui::pos2(rect.right() - t.spacing.item_x - w, (rect.center().y - h / 2.0).round()), egui::vec2(w, h)), galley)
         });
         let mut right = pill.as_ref().map_or(rect.right(), |(r, _)| r.left()) - t.spacing.item_x;
@@ -791,13 +825,11 @@ impl App {
         }
         let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(right.max(text_left), rect.bottom()));
         // Emojis du nom en image (lot T4).
-        // Ligne ouverte ou non lue : demi-gras.
+        // Graisse du nom : moyenne pour une ligne ouverte ou non lue dans le client (demi-grasse
+        // ailleurs) ; une conversation privée est en graisse moyenne même au repos.
         let mut font = TextStyle::Body.resolve(ui.style());
-        if strong {
-            font.family = super::fonts::demi();
-        } else if dm_row {
-            // Conversation privée : graisse moyenne au repos, comme dans le client.
-            font.family = super::fonts::medium();
+        if ink.weight != crate::theme::Weight::Regular {
+            font.family = super::fonts::weighted(ink.weight);
         }
         if dm_row {
             font.size = t.dm_text();
@@ -846,7 +878,8 @@ impl App {
         let lead_w = if lead_side > 0.0 { lead_side + t.spacing.item_y } else { 0.0 };
         let sub_color = if strong || plated { c.text } else { c.channel_idle };
         let sub = second.as_ref().map(|(_, line)| {
-            let font = FontId::proportional(t.typography.small);
+            // Sous-titre d'un MP : 12 en graisse moyenne dans le client.
+            let font = if t.calque() { super::fonts::medium_font(t.typography.small) } else { FontId::proportional(t.typography.small) };
             super::emoji::truncated(ui, line, &font, sub_color, (text_rect.width() - lead_w).max(1.0))
         });
         let sub_h = sub.as_ref().map_or(0.0, |(g, _)| g.size().y);

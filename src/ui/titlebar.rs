@@ -119,7 +119,7 @@ fn button_colors(t: &Tokens, glyph: Glyph, hot: bool, pressed: bool) -> (Color32
     match (hot || pressed, glyph) {
         (false, _) => (Color32::TRANSPARENT, t.colors.muted),
         (true, Glyph::Close) => (t.danger_fill(), t.colors.on_accent),
-        (true, _) => (if pressed { t.colors.selected } else { t.colors.row_hover }, t.colors.text_strong),
+        (true, _) => (t.bar_window_fill(pressed), t.colors.text_strong),
     }
 }
 
@@ -170,13 +170,22 @@ fn window_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, glyph: Glyph, name: 
     resp.clicked() || raw.is_some_and(|(_, _, clicked)| clicked)
 }
 
-/// Bouton à icône de la barre (boîte, aide).
-fn icon_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, icon: Icon, name: &str, on: bool) -> egui::Response {
+/// Côté du dessin d'une icône de la barre haute de `bar` : 20 pour 32.
+fn glyph_side(t: &Tokens, bar: f32) -> f32 {
+    (bar * 0.625).round().min(t.typography.icon).max(1.0)
+}
+
+/// Bouton à icône de la barre (boîte, aide, flèches) : case de `rect` (24 de côté, rayon 6 dans
+/// le client) au fond translucide au survol, dessin de `glyph` points ; `rest` : encre au repos.
+fn icon_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, (glyph, icon): (f32, Icon), name: &str, on: bool, rest: Color32) -> egui::Response {
     let resp = ui.interact(rect, Id::unique(("barre_de_titre", name)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     let hot = resp.hovered() || resp.has_focus();
-    let side = (rect.height() * 0.625).round().min(t.typography.icon).max(1.0);
-    icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), if hot || on { t.colors.text_strong } else { t.colors.muted });
+    let fill = t.bar_item_fill(hot, resp.is_pointer_button_down_on());
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, t.bar_item(rect.height()).1, fill);
+    }
+    icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), t.bar_item_ink(rest, hot, on));
     widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, name)
 }
 
@@ -229,11 +238,19 @@ impl App {
         let bw = (reserved * BUTTON_RATIO).round();
         let slot = |i: f32, w: f32, from: f32| Rect::from_min_size(pos2(from - (i + 1.0) * w, bar.top()), vec2(w, reserved));
         let (close_r, max_r, min_r) = (slot(0.0, bw, bar.right()), slot(1.0, bw, bar.right()), slot(2.0, bw, bar.right()));
-        let (help_r, inbox_r) = (slot(0.0, reserved, min_r.left() - t.spacing.item_x), slot(1.0, reserved, min_r.left() - t.spacing.item_x));
+        // Boîte de réception et aide : cases de 24 (rayon 6) écartées de 12 dans le client,
+        // de la hauteur de la barre et jointives ailleurs, centrées dans la barre.
+        let (item, _) = t.bar_item(reserved);
+        let (item_gap, arrow_gap) = t.bar_gaps();
+        let cell = |x: f32| Rect::from_min_size(pos2(x, bar.top() + ((reserved - item) / 2.0).round()), Vec2::splat(item));
+        let help_r = cell(min_r.left() - t.spacing.item_x - item);
+        let inbox_r = cell(help_r.left() - item_gap - item);
+        let draw = glyph_side(t, reserved);
 
         // Précédent / suivant, en haut à gauche comme dans le client : l'historique de
-        // navigation (Alt+← / Alt+→, `state::nav::History`).
-        let (back_r, fwd_r) = (Rect::from_min_size(pos2(bar.left() + t.spacing.item_x, bar.top()), vec2(reserved, reserved)), Rect::from_min_size(pos2(bar.left() + t.spacing.item_x + reserved, bar.top()), vec2(reserved, reserved)));
+        // navigation (Alt+← / Alt+→, `state::nav::History`), centré sur la largeur du rail.
+        let arrows = t.bar_arrows_left(bar.left(), item);
+        let (back_r, fwd_r) = (cell(arrows), cell(arrows + item + arrow_gap));
         let (can_back, can_fwd) = (self.nav.history.can_back(), self.nav.history.can_forward());
         let (mut back, mut forward) = (false, false);
         let (mut inbox, mut help, mut minimize, mut maximize, mut close) = (false, false, false, false, false);
@@ -278,16 +295,15 @@ impl App {
                 let nt = crate::i18n::table::nav::t::ACT_BACK.get(lang);
                 let arrow = |ui: &mut egui::Ui, rect: Rect, icon: Icon, name: &str, on: bool| {
                     if on {
-                        return icon_button(ui, t, rect, icon, name, false).clicked();
+                        return icon_button(ui, t, rect, (draw, icon), name, false, t.bar_rest_ink(false)).clicked();
                     }
-                    let side = (rect.height() * 0.625).round().min(t.typography.icon).max(1.0);
-                    icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), t.colors.faint.gamma_multiply(0.45));
+                    icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(draw)), t.bar_arrow_off());
                     false
                 };
                 back = arrow(ui, back_r, Icon::ArrowLeft, nt, can_back);
                 forward = arrow(ui, fwd_r, Icon::ArrowRight, crate::i18n::table::nav::t::ACT_FORWARD.get(lang), can_fwd);
-                inbox = icon_button(ui, t, inbox_r, Icon::Inbox, crate::i18n::table::nav::t::INBOX.get(lang), inbox_on).clicked();
-                help = icon_button(ui, t, help_r, Icon::Help, tx::HELP.get(lang), false).clicked();
+                inbox = icon_button(ui, t, inbox_r, (draw, Icon::Inbox), crate::i18n::table::nav::t::INBOX.get(lang), inbox_on, t.bar_rest_ink(true)).clicked();
+                help = icon_button(ui, t, help_r, (draw, Icon::Help), tx::HELP.get(lang), false, t.bar_rest_ink(true)).clicked();
             }
             if veiled {
                 // Le voile couvre toute la barre, fond des boutons de la fenêtre compris

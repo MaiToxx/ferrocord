@@ -49,18 +49,19 @@ fn record_tool(ui: &mut egui::Ui, t: &Tokens, tip: &str, recording: bool) -> egu
     crate::ui::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip)
 }
 
-/// Bouton large de la rangée du bas ; `on` : fonction active, en aplat d'accent.
+/// Bouton large de la rangée du bas ; `on` : fonction active, en vert translucide à
+/// bord vert dans les préréglages calqués (aplat d'accent ailleurs).
 fn wide(ui: &mut egui::Ui, t: &Tokens, width: f32, icon: Icon, tip: &str, on: bool) -> egui::Response {
     // Hauteur d'un bouton, pas celle des contrôles : à 24 de haut (Minuit), l'icône était minuscule.
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, crate::ui::widgets::button_height(t)), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    let (fill, ink) = match (on, hot) {
-        (true, _) => (t.colors.accent, t.colors.on_accent),
-        (false, true) => (t.colors.control_bg, t.colors.text_strong),
-        (false, false) => (t.colors.button_bg, t.colors.button_text),
+    let (fill, stroke, ink) = match (on, hot) {
+        (true, _) => t.voice_tool_active(hot),
+        (false, true) => (t.colors.control_bg, egui::Stroke::NONE, t.colors.text_strong),
+        (false, false) => (t.colors.button_bg, egui::Stroke::NONE, t.colors.button_text),
     };
-    ui.painter().rect_filled(rect, t.r_control(), fill);
-    let side = Tokens::icon_side(t.typography.icon).min(rect.height() - 2.0 * t.spacing.item_y);
+    ui.painter().rect(rect, t.r_control(), fill, stroke, egui::StrokeKind::Inside);
+    let side = t.voice_tool_icon(Tokens::icon_side(t.typography.icon)).min(rect.height() - 2.0 * t.spacing.item_y);
     crate::theme::icons::paint(icon, ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(side)), ink);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tip));
     crate::ui::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip)
