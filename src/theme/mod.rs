@@ -14,6 +14,7 @@ mod file;
 pub mod icons;
 mod legacy;
 mod presets;
+mod chat;
 mod shell;
 // Thèmes partageables : fichiers `.ferrotheme` (lot E5).
 pub mod share;
@@ -29,6 +30,7 @@ const MEDIA_VEIL_ALPHA: u8 = 178;
 pub const BOX_CONTRAST: f64 = 2.0;
 pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse_skipping, ThemeError};
 pub use presets::Preset;
+pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
 pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
@@ -794,17 +796,6 @@ impl Tokens {
         if self.base.calque() && !self.is_light() { Color32::BLACK } else { self.colors.bg0 }
     }
 
-    /// Hauteur d'une pastille de réaction : 24 pour un contrôle de 32, jamais
-    /// moins que son compte et un peu d'air.
-    pub fn reaction_height(&self) -> f32 {
-        (self.spacing.control_height - 2.0 * self.spacing.item_y).max((self.typography.button * 1.35).ceil() + self.spacing.item_y)
-    }
-
-    /// Côté de l'emoji d'une pastille de réaction (16 dans une pastille de 24).
-    pub fn reaction_emoji(&self) -> f32 {
-        (self.reaction_height() * 2.0 / 3.0).round()
-    }
-
     /// Cadre d'un élément flottant léger (barre d'actions, notification).
     pub fn float_frame(&self) -> egui::Frame {
         egui::Frame::new().fill(self.colors.bg3).stroke(self.border()).shadow(self.shadow(Elevation::Menu))
@@ -1215,8 +1206,12 @@ impl Tokens {
             bottom: px(s.message_gap_grouped),
         }
     }
+    /// Retrait des pièces jointes et réactions en mode compact. Dans les préréglages
+    /// calqués, `compact_indent` se mesure depuis le bord du message (80 dans le
+    /// client) : la marge du message en est retranchée.
     pub fn compact_indent(&self) -> Margin {
-        Margin { left: px(self.spacing.compact_indent), ..Margin::ZERO }
+        let from_edge = if self.calque() { self.spacing.compact_indent - self.spacing.message_x } else { self.spacing.compact_indent };
+        Margin { left: px(from_edge.max(0.0)), ..Margin::ZERO }
     }
     /// Retrait du contenu d'une citation : barre, puis écart.
     pub fn quote_indent(&self) -> Margin {

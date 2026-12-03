@@ -33,7 +33,7 @@ pub(super) struct EmbedText<'d> {
 #[allow(clippy::too_many_arguments)]
 fn embed_text(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, slot: usize, text: &str, et: &mut EmbedText) {
     match et.doc.embeds.iter().find(|(i, s, _)| *i == index && *s == slot) {
-        Some((_, _, d)) => super::markdown::doc_ui(ui, t, lang, msg, d, &[], false, et.zones),
+        Some((_, _, d)) => super::markdown::doc_ui_look(ui, t, lang, msg, d, &[], false, false, super::markdown::Look { embed: t.embed_text(), ..Default::default() }, et.zones),
         None => {
             ui.add(egui::Label::new(RichText::new(text).color(t.colors.text)).wrap());
         }
@@ -164,8 +164,9 @@ fn bare_media<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Ima
 }
 
 /// Petite icône (auteur, pied) : carrée, du côté d'une ligne de texte.
-fn small_icon<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, tile: Tile<'a>, hot: &mut Hot<'a>) {
-    let side = Tokens::icon_side(t.typography.body);
+fn small_icon<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, tile: Tile<'a>, footer: bool, hot: &mut Hot<'a>) {
+    let (author, foot) = t.embed_icons();
+    let side = if footer { foot } else { author };
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     tile_ui(ui, t, lang, images, rect, true, tile, hot);
 }
@@ -195,7 +196,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
     let mut margin = t.embed_card_margin();
     margin.left = margin.left.saturating_add(bar.round().clamp(0.0, f32::from(i8::MAX)) as i8);
     let inner_w = (width - margin.sum().x).max(1.0);
-    let gap = t.spacing.item_x;
+    let gap = t.embed_thumb_gap();
     // Vignette à droite (articles, liens, embeds riches) ; une vidéo la montre en grand.
     let side_thumb = e.thumbnail.as_ref().filter(|_| e.kind != EmbedKind::Video);
     let big = match (e.kind, &e.image, &e.thumbnail, &e.video) {
@@ -205,7 +206,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
         _ => None,
     };
     let thumb = t.layout.embed_thumb.min(inner_w / 2.0).floor();
-    let frame = egui::Frame::new().fill(t.card_fill()).stroke(t.border()).corner_radius(t.r_embed()).inner_margin(margin);
+    let frame = egui::Frame::new().fill(t.embed_fill()).stroke(t.border()).corner_radius(t.embed_card_radius()).inner_margin(margin);
     let resp = frame.show(ui, |ui| {
         ui.set_width(inner_w);
         let text_w = if side_thumb.is_some() { (inner_w - thumb - gap).max(1.0) } else { inner_w };
@@ -218,7 +219,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
                 if let Some(a) = &e.author {
                     ui.horizontal(|ui| {
                         if let Some(icon) = &a.icon {
-                            small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Author, icon, false), hot);
+                            small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Author, icon, false), false, hot);
                         }
                         link_label(ui, RichText::new(&a.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong), a.url.as_deref(), live, hot);
                     });
@@ -247,7 +248,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
         footer(ui, t, lang, images, msg, index, e, hot);
     });
     // Barre de couleur à gauche, dans les coins arrondis du cadre.
-    let r = t.r_embed();
+    let r = t.embed_card_radius();
     let rect = resp.response.rect;
     let bar_rect = Rect::from_min_size(rect.min, Vec2::new(bar.min(rect.width()), rect.height()));
     // La carte entière, découpée à la largeur de la barre : la barre épouse l'arrondi.
@@ -286,9 +287,11 @@ fn footer<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>
     };
     ui.horizontal(|ui| {
         if let Some(icon) = e.footer.as_ref().and_then(|f| f.icon.as_ref()) {
-            small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Footer, icon, false), hot);
+            small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Footer, icon, false), true, hot);
         }
-        ui.add(egui::Label::new(RichText::new(text).small().color(t.colors.faint)).wrap());
+        let (weight, color) = t.embed_footer();
+        let size = if t.calque() { 12.0 } else { ui.style().text_styles[&egui::TextStyle::Small].size };
+        ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(color)).wrap());
     });
 }
 

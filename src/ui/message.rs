@@ -89,34 +89,62 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                 msg_actions::reply_header(ui, t, lang, images, m, doc, acts, false);
                 super::components::header(ui, t, lang, m);
                 super::system_msgs::command_header(ui, t, lang, m);
+                // L'auteur ouvre sa carte (clic) ou son menu (clic droit).
+                let author = Some(markdown::Hot::User { id: m.author_id, name: m.author.clone() });
+                // En cours de modification, le texte est dans la zone d'édition.
+                let empty = Doc::default();
+                let shown = if editing { &empty } else { doc };
+                let (edited, versions) = (m.edited && !editing, super::journal::has_versions(m));
+                // Pièces jointes, réactions, embeds : au retrait des lignes renvoyées.
+                let rest = |ui: &mut egui::Ui, links: &mut Links, hot: &mut Hot<'a>, acts: &mut Acts| {
+                    super::journal::trace_ui(ui, t, lang, m);
+                    super::translate::under_ui(ui, t, lang, m, hot);
+                    msg_actions::edit_box(ui, t, lang, m, acts, live);
+                    msg_actions::forward_ui(ui, t, lang, images, m, doc, links, hot);
+                    extras_ui(ui, t, lang, images, m, doc, links, hot);
+                    super::components::body(ui, t, lang, images, m, doc, links, hot, acts);
+                    super::polls::extras(ui, t, lang, images, m, acts);
+                    reactions::pills(ui, t, m, acts);
+                    super::threads::thread_link(ui, t, lang, m, acts);
+                };
+                if t.compact_hang().is_some() {
+                    // Retrait suspendu comme dans le client : l'heure (boîte fixe, alignée à droite) et le
+                    // nom partent du bord, la première ligne du texte les suit, les lignes renvoyées et tout
+                    // ce qui suit sont au retrait.
+                    let (stamp_size, box_w, gap) = t.compact_stamp(h24);
+                    let worn = worn_of(ui.ctx());
+                    let hang = markdown::Hang {
+                        stamp: time::clock(lang, ts, false, h24),
+                        stamp_color: t.colors.faint,
+                        stamp_size,
+                        name: f::compact_author(lang, &m.author),
+                        name_font: super::cosmetics::message_name_font(ui.ctx(), t, egui::TextStyle::Body.resolve(ui.style()).size, worn.look.name_style()),
+                        name_color: super::cosmetics::author_color(ui.ctx(), t, m.author_id, &worn),
+                        name_hot: author,
+                        box_w,
+                        gap,
+                        off: f32::from(t.compact_indent().left),
+                    };
+                    let look = markdown::Look { embed: None, compact: true, hang: Some(&hang) };
+                    egui::Frame::new().inner_margin(t.compact_indent()).show(ui, |ui| {
+                        markdown::doc_ui_look(ui, t, lang, m.id, shown, &[], edited, versions, look, &mut links);
+                        rest(ui, &mut links, &mut hot, acts);
+                    });
+                    return;
+                }
                 // Heure, auteur et texte dans une seule mise en page : les lignes
                 // renvoyées repartent toutes du bord gauche, quelle que soit la
                 // largeur de l'heure ou du nom.
-                // L'auteur ouvre sa carte (clic) ou son menu (clic droit).
-                let author = Some(markdown::Hot::User { id: m.author_id, name: m.author.clone() });
                 let mut lead = vec![
                     (time::clock(lang, ts, false, h24), t.colors.faint, None),
                     (" ".to_string(), t.colors.text, None),
                     (f::compact_author(lang, &m.author), super::cosmetics::author_color(ui.ctx(), t, m.author_id, &worn_of(ui.ctx())), author),
                 ];
-                // En cours de modification, le texte est dans la zone d'édition.
-                let empty = Doc::default();
-                let shown = if editing { &empty } else { doc };
                 if !shown.is_empty() {
                     lead.push((" ".to_string(), t.colors.text, None));
                 }
-                markdown::doc_ui_versions(ui, t, lang, m.id, shown, &lead, m.edited && !editing, super::journal::has_versions(m), &mut links);
-                egui::Frame::new().inner_margin(t.compact_indent()).show(ui, |ui| {
-                    super::journal::trace_ui(ui, t, lang, m);
-                    super::translate::under_ui(ui, t, lang, m, &mut hot);
-                    msg_actions::edit_box(ui, t, lang, m, acts, live);
-                    msg_actions::forward_ui(ui, t, lang, images, m, doc, &mut links, &mut hot);
-                    extras_ui(ui, t, lang, images, m, doc, &mut links, &mut hot);
-                    super::components::body(ui, t, lang, images, m, doc, &mut links, &mut hot, acts);
-                    super::polls::extras(ui, t, lang, images, m, acts);
-                    reactions::pills(ui, t, m, acts);
-                    super::threads::thread_link(ui, t, lang, m, acts);
-                });
+                markdown::doc_ui_versions(ui, t, lang, m.id, shown, &lead, edited, versions, &mut links);
+                egui::Frame::new().inner_margin(t.compact_indent()).show(ui, |ui| rest(ui, &mut links, &mut hot, acts));
                 return;
             }
             // Réponse d'un message à avatar : la ligne citée passe au-dessus de
@@ -133,6 +161,10 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                 super::system_msgs::command_header(ui, t, lang, m);
                 if !grouped {
                     ui.horizontal(|ui| {
+                        // Écart de 4 entre le nom et l'heure dans le client.
+                        if let Some(gap) = t.header_gap() {
+                            ui.spacing_mut().item_spacing.x = gap;
+                        }
                         // Couleur ou dégradé du rôle, tag de serveur (lot P).
                         // Police du style de nom, couleur ou dégradé du rôle, tag de serveur (lot P) ;
                         // les couleurs du style ne se montrent que sur le message survolé.
@@ -145,7 +177,10 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                             super::cosmetics::app_tag(ui, t, lang);
                         }
                         // Comme dans le client : l'heure seule pour aujourd'hui ; la date complète en infobulle.
-                        let stamp = ui.label(RichText::new(time::message(lang, ts, h24)).small().color(t.colors.faint));
+                        let stamp_text = RichText::new(time::message(lang, ts, h24)).color(t.colors.faint);
+                        // Heure en graisse 500 dans le client.
+                        let stamp_text = if t.stamp_weight() == crate::theme::Weight::Regular { stamp_text.small() } else { stamp_text.size(t.typography.small).family(super::fonts::weighted(t.stamp_weight())) };
+                        let stamp = ui.label(stamp_text);
                         if live {
                             stamp.on_hover_ui(|ui| {
                                 ui.label(time::stamp(lang, ts, 0, 'F', h24));
@@ -230,20 +265,23 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
     // Dans la boîte de réception, toutes les mentions le seraient : pas de fond.
     if !acts.home && crate::state::notify::mentioned(acts.store, m) {
         // Message qui me mentionne, comme dans le client : fond ambre translucide sur tout le
-        // bloc (ligne de réponse comprise), un peu plus marqué au survol, et barre pleine à gauche.
+        // bloc (ligne de réponse comprise), allégé au survol (dans le client ; plus marqué ailleurs),
+        // et barre pleine à gauche.
         let row = t.markdown.mention_row;
+        let (base, extra) = t.mention_row_fills(k);
+        let corners = if t.calque() { t.message_veil_radius() } else { egui::CornerRadius::ZERO };
         let [r, g, b, _] = row.to_srgba_unmultiplied();
         let bar = egui::Rect::from_min_max(resp.rect.min, egui::pos2(resp.rect.left() + 2.0, resp.rect.bottom()));
         ui.painter().set(
             veil,
             egui::Shape::Vec(vec![
-                egui::epaint::RectShape::filled(resp.rect, 0.0, row).into(),
-                egui::epaint::RectShape::filled(resp.rect, 0.0, row.gamma_multiply(0.5 * k)).into(),
+                egui::epaint::RectShape::filled(resp.rect, corners, base).into(),
+                egui::epaint::RectShape::filled(resp.rect, corners, extra).into(),
                 egui::epaint::RectShape::filled(bar, 0.0, egui::Color32::from_rgb(r, g, b)).into(),
             ]),
         );
     } else if k > 0.0 {
-        ui.painter().set(veil, egui::epaint::RectShape::filled(resp.rect, t.r_hover(), t.colors.hover.gamma_multiply(k)));
+        ui.painter().set(veil, egui::epaint::RectShape::filled(resp.rect, t.message_veil_radius(), t.colors.hover.gamma_multiply(k)));
     }
     // Message groupé : son heure dans la marge, à la place de l'avatar, tant qu'il est survolé (V9).
     if grouped && avatars && !compact && m.system.is_none() && resp.contains_pointer() {
@@ -251,7 +289,8 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
         let g = ui.painter().layout_no_wrap(time::clock(lang, ts, false, h24), egui::FontId::proportional((t.typography.small - 1.0).max(8.0)), t.colors.faint);
         let left = resp.rect.left() + f32::from(margin.left);
         let line = ui.text_style_height(&egui::TextStyle::Body);
-        let x = (left + (t.message_indent() - g.size().x) / 2.0).max(resp.rect.left());
+        // Alignée à droite, à 4 du texte dans le client ; centrée dans le retrait ailleurs.
+        let x = t.grouped_stamp_x(left, g.size().x).max(resp.rect.left());
         let y = resp.rect.top() + f32::from(margin.top) + (line - g.size().y) / 2.0;
         ui.painter().galley(egui::pos2(x.round(), y.round()), g, t.colors.faint);
     }
@@ -313,6 +352,127 @@ mod tests {
             shapes = std::mem::take(&mut out.shapes);
         }
         shapes
+    }
+
+    fn bob(content: &str) -> Message {
+        Message {
+            id: 5 << 22,
+            channel_id: 1,
+            guild_id: None,
+            author_id: 3,
+            author: "Bob".into(),
+            author_avatar: Avatar::default_for(3),
+            content: content.into(),
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            mentions: Vec::new(),
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        }
+    }
+
+    /// Rangées de texte peintes : (rectangle, texte).
+    fn text_rows(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, String)> {
+        let mut out = Vec::new();
+        for s in shapes {
+            if let egui::Shape::Text(x) = &s.shape {
+                for r in &x.galley.rows {
+                    let left = r.glyphs.first().map_or(r.pos.x, |g| g.pos.x);
+                    out.push((egui::Rect::from_min_size(x.pos + egui::vec2(left, r.pos.y), egui::vec2(r.size.x - (left - r.pos.x), r.size.y)), r.glyphs.iter().map(|g| g.chr).collect::<String>()));
+                }
+            }
+        }
+        out
+    }
+
+    fn themed_pass(t: &Tokens, width: f32, pointer: Option<egui::Pos2>, mut f: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        t.apply(&ctx);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, &mut f);
+            out.textures_delta.clear();
+            shapes = std::mem::take(&mut out.shapes);
+        }
+        shapes
+    }
+
+    /// Mode compact : la première ligne part du bord (heure, nom, texte), les lignes renvoyées sont à 80
+    /// du bord ; l'heure est alignée à droite dans une boîte de largeur fixe ; l'émoji seul n'est pas en grand.
+    #[test]
+    fn compact_mode_hangs_wrapped_lines_at_80() {
+        let mut t = Tokens::default();
+        t.layout.messages = MessageMode::Compact;
+        let images = Images::disabled(egui::Context::default());
+        let words = "mot ".repeat(40);
+        let m = bob(&words);
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let shapes = themed_pass(&t, 420.0, None, |ui| message_ui(ui, &t, Lang::Fr, &images, &m, &doc, false, 3600 * 5));
+        let rows = text_rows(&shapes);
+        let body: Vec<_> = rows.iter().filter(|(_, s)| s.contains("mot")).collect();
+        assert!(body.len() >= 3, "{rows:?}");
+        // Lignes renvoyées : toutes à 80 du bord (la marge de 16 plus le retrait de 64).
+        assert!(body.iter().skip(1).all(|(r, _)| (r.left() - 80.0).abs() < 0.6), "{body:?}");
+        // Première ligne : après l'heure et le nom, donc plus loin que le retrait.
+        assert!(body[0].0.left() > 80.0, "{body:?}");
+        // Heure et nom partent du bord (marge de 16), dans la marge à gauche du texte.
+        let stamp = rows.iter().find(|(_, s)| s.contains(':') && s.len() <= 5).map(|(r, _)| *r);
+        let name = rows.iter().find(|(_, s)| s.contains("Bob")).map(|(r, _)| *r);
+        let (stamp, name) = (stamp.unwrap_or_else(|| panic!("heure {rows:?}")), name.unwrap_or_else(|| panic!("nom {rows:?}")));
+        assert!(stamp.left() < 80.0 && name.left() < 80.0 && stamp.right() <= name.left(), "{stamp:?} {name:?}");
+        // La boîte de l'heure a une largeur fixe : deux heures de largeurs différentes finissent au même endroit.
+        let (a, b) = (3600 * 5, 3600 * 5 + 11 * 60);
+        let right_of = |ts: i64| {
+            let shapes = themed_pass(&t, 420.0, None, |ui| message_ui(ui, &t, Lang::Fr, &images, &m, &doc, false, ts));
+            text_rows(&shapes).into_iter().find(|(_, s)| s.contains(':') && s.len() <= 5).map(|(r, _)| r.right())
+        };
+        assert_eq!(right_of(a).map(f32::round), right_of(b).map(f32::round));
+        // Un préréglage non calqué : lignes renvoyées au bord (ancien rendu).
+        let old = crate::theme::Preset::Rouille.tokens();
+        let mut old = old;
+        old.layout.messages = MessageMode::Compact;
+        let shapes = themed_pass(&old, 420.0, None, |ui| message_ui(ui, &old, Lang::Fr, &images, &m, &doc, false, 3600 * 5));
+        let body: Vec<_> = text_rows(&shapes).into_iter().filter(|(_, s)| s.contains("mot")).collect();
+        assert!(body.len() >= 3 && body.iter().skip(1).all(|(r, _)| (r.left() - f32::from(old.message_margin(true).left)).abs() < 0.6), "{body:?}");
+    }
+
+    /// En-tête : 4 entre le nom et l'heure (8 ailleurs) ; heure de survol d'un message groupé alignée à droite.
+    #[test]
+    fn header_gap_and_grouped_stamp_follow_the_client() {
+        let images = Images::disabled(egui::Context::default());
+        let m = bob("bonjour");
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let gap = |t: &Tokens| {
+            let shapes = themed_pass(t, 600.0, None, |ui| message_ui(ui, t, Lang::Fr, &images, &m, &doc, false, 3600 * 5));
+            let rows = text_rows(&shapes);
+            let name = rows.iter().find(|(_, s)| s.starts_with("Bob")).map(|(r, _)| r.right());
+            let stamp = rows.iter().find(|(_, s)| s.contains(':')).map(|(r, _)| r.left());
+            stamp.zip(name).map(|(s, n)| s - n)
+        };
+        assert_eq!(gap(&Tokens::default()).map(|g| g.round()), Some(4.0));
+        let old = crate::theme::Preset::Rouille.tokens();
+        assert_eq!(gap(&old).map(|g| g.round()), Some(old.spacing.item_x.max(8.0)));
+        // Suite d'un groupe survolée : l'heure finit à 4 avant le texte.
+        let t = Tokens::default();
+        let shapes = themed_pass(&t, 600.0, Some(egui::pos2(100.0, 12.0)), |ui| message_ui(ui, &t, Lang::Fr, &images, &m, &doc, true, 3600 * 5));
+        let rows = text_rows(&shapes);
+        let stamp = rows.iter().find(|(_, s)| s.contains(':') && s.len() <= 5).map(|(r, _)| r.right());
+        let text = rows.iter().find(|(_, s)| s == "bonjour").map(|(r, _)| r.left());
+        let (stamp, text) = (stamp.unwrap_or_else(|| panic!("{rows:?}")), text.unwrap_or_else(|| panic!("{rows:?}")));
+        assert!((text - stamp - 4.0).abs() < 0.6, "{} {}", stamp, text);
+        // Voile de survol : coins de droite arrondis de 4.
+        let veil = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == t.colors.hover => Some(r.corner_radius),
+            _ => None,
+        });
+        assert_eq!(veil, Some(egui::CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 }));
     }
 
     /// Voile de survol peint derrière le texte du message.

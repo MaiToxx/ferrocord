@@ -47,13 +47,11 @@ fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool,
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let fill = t.card_fill();
-    let (fill, stroke, color) = match (mine, burst) {
-        (true, _) => (t.accent_tint(), t.colors.accent, t.colors.text_strong),
-        (false, true) => (fill, t.colors.link, t.colors.text),
-        // Sans contour visible : il reste dans la mesure, la pastille ne bouge pas quand elle devient la mienne.
-        (false, false) => (fill, fill, t.colors.muted),
-    };
+    // Fond, contour et compte : au survol, fondu de 0,1 s dans le client calqué (ailleurs, d'un trait).
+    let k = if t.calque() { super::motion::toward(ui.ctx(), egui::Id::unique(("réaction-survol", rect.min.x.to_bits(), rect.min.y.to_bits(), mine, burst)), ui.rect_contains_pointer(rect), crate::theme::REACTION_FADE) } else { 0.0 };
+    let (fill, stroke, color) = t.reaction_ink(mine, burst, k);
+    // Sans contour visible : il reste dans la mesure, la pastille ne bouge pas quand elle devient la mienne.
+    let stroke = if stroke == egui::Color32::TRANSPARENT { fill } else { stroke };
     let painter = ui.painter();
     painter.rect(rect, t.r_row(), fill, egui::Stroke::new(t.shapes.border.max(1.0), stroke), egui::StrokeKind::Inside);
     let inner = rect.shrink2(egui::vec2(pill_pad(t), 0.0));

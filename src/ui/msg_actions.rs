@@ -267,14 +267,20 @@ pub(super) fn sense(acts: &Acts, m: &Message) -> Sense {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reply_header(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&crate::images::Images>, m: &Message, doc: &crate::state::markdown::Doc, acts: &mut Acts, spine: bool) {
     let Some(r) = &m.meta.reply else { return };
-    let small = t.typography.small;
+    // Corps de la ligne : 14 dans le client, le petit corps ailleurs.
+    let size = t.reply_size();
+    // Survol de la ligne (état de l'image précédente) : le texte et le trait s'éclaircissent en 50 ms.
+    let hover_id = Id::unique(("réponse-survol", m.id));
+    let was = images.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
+    let k = if images.is_some() && t.calque() { super::motion::toward(ui.ctx(), hover_id, was, crate::theme::REPLY_FADE) } else { 0.0 };
+    let spine_ink = t.reply_spine_ink(k);
     let row = ui
         .horizontal(|ui| {
             if !spine {
                 // Trait coudé qui relie la réponse au message cité.
-                let side = Tokens::icon_side(small);
+                let side = Tokens::icon_side(size);
                 let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-                let s = Stroke::new(t.shapes.border.max(1.0), t.colors.faint);
+                let s = Stroke::new(t.shapes.border.max(1.0), if t.calque() { spine_ink } else { t.colors.faint });
                 let (l, top, mid) = (rect.center().x, rect.center().y, rect.right());
                 ui.painter().line_segment([pos2(l, rect.bottom()), pos2(l, top)], s);
                 ui.painter().line_segment([pos2(l, top), pos2(mid, top)], s);
@@ -287,47 +293,56 @@ pub(super) fn reply_header(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Op
                     let avatar = super::profile::hub(ui.ctx()).and_then(|hub| hub.lock().user(*author_id).map(|u| u.avatar));
                     if let (Some(avatar), true) = (avatar, t.message_avatars()) {
                         // Place prise aussi à la mesure (sans images) : la ligne garde sa hauteur.
-                        let side = Tokens::icon_side(small);
+                        let side = t.reply_avatar();
                         let (slot, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
                         if let Some(images) = images {
                             let at = super::util::pixel_square(ui, slot.min, side);
                             super::util::paint_avatar(ui, images, t, at, &worn.avatar(*author_id, &avatar), author);
                         }
                     }
-                    let font = super::cosmetics::name_font(ui.ctx(), small, worn.look.name_style());
-                    let color = super::cosmetics::author_color(ui.ctx(), t, *author_id, &worn);
+                    let font = super::cosmetics::message_name_font(ui.ctx(), t, size, worn.look.name_style());
+                    // Le nom cité est atténué (64 % dans le client).
+                    let color = super::cosmetics::author_color(ui.ctx(), t, *author_id, &worn).gamma_multiply(t.reply_name_opacity());
                     super::emoji::label_job(ui, egui::text::LayoutJob::simple_singleline(f::reply_author(lang, author), font, color), false);
                     if let (Some(tag), Some(images)) = (worn.look.tag(), images) {
                         super::cosmetics::tag_ui(ui, images, t, &tag);
                     }
                     // Extrait mis en forme avec le message (une ligne), sinon son texte simple.
+                    let ink = t.reply_ink(k);
                     match doc.reply.as_deref().filter(|d| !d.is_empty()) {
                         Some(d) => {
-                            super::markdown::line_ui(ui, t, lang, m.id, d, small, t.colors.muted);
+                            super::markdown::line_ui(ui, t, lang, m.id, d, size, ink);
                         }
                         None => {
                             let text = if excerpt.is_empty() { tx::REPLY_ATTACHMENT.get(lang) } else { excerpt.as_str() };
-                            ui.add(egui::Label::new(RichText::new(text).size(small).color(t.colors.muted)).truncate());
+                            ui.add(egui::Label::new(RichText::new(text).size(size).color(ink)).truncate());
                         }
                     }
                 }
                 ReplyState::Deleted => {
-                    ui.label(RichText::new(tx::REPLY_DELETED.get(lang)).size(small).italics().color(t.colors.faint));
+                    ui.label(RichText::new(tx::REPLY_DELETED.get(lang)).size(size).italics().color(t.colors.faint));
                 }
                 ReplyState::Unknown => {
-                    ui.label(RichText::new(tx::REPLY_UNKNOWN.get(lang)).size(small).italics().color(t.colors.faint));
+                    ui.label(RichText::new(tx::REPLY_UNKNOWN.get(lang)).size(size).italics().color(t.colors.faint));
                 }
             }
         })
         .response
         .rect;
+    if images.is_some() && t.calque() {
+        let hot = ui.rect_contains_pointer(row);
+        if hot != was {
+            ui.ctx().data_mut(|d| d.insert_temp(hover_id, hot));
+            ui.ctx().request_repaint();
+        }
+    }
     if spine {
-        // Du milieu de l'avatar (dessous) au début de la ligne, coin arrondi.
-        let s = Stroke::new(2.0 * t.shapes.border.max(1.0), t.markdown.quote_bar);
+        // Du milieu de l'avatar (dessous) au début de la ligne, coin arrondi (de rayon 6 dans le client).
+        let s = Stroke::new(2.0 * t.shapes.border.max(1.0), spine_ink);
         let x = row.left() - t.spacing.avatar_gap - t.layout.avatar_size / 2.0;
         let (y, end) = (row.center().y, row.left() - t.spacing.item_x / 2.0);
         let bottom = row.bottom() + ui.spacing().item_spacing.y - s.width;
-        let k = t.shapes.row.min((bottom - y).max(0.0)).min((end - x).max(0.0));
+        let k = t.reply_spine_radius().min((bottom - y).max(0.0)).min((end - x).max(0.0));
         let p = ui.painter();
         p.line_segment([pos2(x, bottom), pos2(x, y + k)], s);
         p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([pos2(x, y + k), pos2(x, y), pos2(x + k, y)], false, egui::Color32::TRANSPARENT, s));
@@ -657,7 +672,7 @@ use crate::i18n::table::messages::t as mx;
 
 /// Côté d'un bouton de la barre de survol : une icône d'en-tête et la marge d'un bouton.
 fn bar_side(ui: &egui::Ui, t: &Tokens) -> f32 {
-    t.typography.icon + 2.0 * ui.spacing().button_padding.y
+    t.action_button(t.typography.icon + 2.0 * ui.spacing().button_padding.y).0
 }
 
 /// Bouton d'une réaction rapide : l'emoji (image, sinon son texte), nommé
@@ -665,7 +680,7 @@ fn bar_side(ui: &egui::Ui, t: &Tokens) -> f32 {
 fn emoji_button(ui: &mut egui::Ui, t: &Tokens, acts: &mut Acts, e: &Emoji, side: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::click());
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+        ui.painter().rect_filled(rect, t.action_button(side).2, t.colors.row_hover);
     }
     let inner = rect.shrink(ui.spacing().button_padding.y);
     let name = match e {
@@ -722,7 +737,8 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
     let side = bar_side(ui, t);
     let count = quick.len() + glyphs.len();
     // Filet entre les réactions rapides et les actions.
-    let rule = if quick.is_empty() { 0.0 } else { t.spacing.item_x };
+    let sep = t.action_separator();
+    let rule = if quick.is_empty() { 0.0 } else { sep.map_or(t.spacing.item_x, |s| s.0 + t.spacing.item_x) };
     let margin = egui::Vec2::splat(2.0 * t.shapes.border);
     let size = vec2(side * count as f32 + rule, side) + margin;
     // À cheval sur le bord haut du message, comme dans Discord ; jamais hors de la liste.
@@ -739,7 +755,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
     let area = egui::Area::new(bar_id()).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain(false).fade_in(false);
     let inner = area.show(ui.ctx(), |ui| {
         // Fond de la discussion : la barre s'en détache par son contour et son ombre.
-        t.float_frame().fill(t.colors.bg2).corner_radius(t.r_control()).inner_margin(margin / 2.0).show(ui, |ui| {
+        t.float_frame().fill(t.action_bar_fill()).corner_radius(t.r_control()).inner_margin(margin / 2.0).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal(|ui| {
                 for e in &quick {
@@ -749,7 +765,10 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
                 }
                 if !quick.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(rule, side), Sense::hover());
-                    ui.painter().vline(r.center().x, r.shrink2(vec2(0.0, side / 4.0)).y_range(), Stroke::new(t.shapes.border, t.colors.border));
+                    match sep {
+                        Some((w, h, c)) => ui.painter().vline(r.center().x, egui::Rangef::new(r.center().y - h / 2.0, r.center().y + h / 2.0), Stroke::new(w, c)),
+                        None => ui.painter().vline(r.center().x, r.shrink2(vec2(0.0, side / 4.0)).y_range(), Stroke::new(t.shapes.border, t.colors.border)),
+                    };
                 }
                 for (g, tip) in &glyphs {
                     let r = bar_button(ui, t, *g, tip.get(lang), side);
@@ -776,10 +795,15 @@ fn bar_button(ui: &mut egui::Ui, t: &Tokens, g: Glyph, tip: &str, side: f32) -> 
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     if hot {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+        ui.painter().rect_filled(rect, t.action_button(side).2, t.colors.row_hover);
     }
     let color = if hot { t.colors.text_strong } else { t.colors.muted };
-    paint_glyph(g, ui.painter(), rect.shrink(ui.spacing().button_padding.y), color);
+    // Client calqué : icône de 20 au centre, agrandie de 1,1 au survol.
+    let icon = match t.action_button(side).1 {
+        Some(s) => egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(s * if hot { t.action_icon_grow() } else { 1.0 })),
+        None => rect.shrink(ui.spacing().button_padding.y),
+    };
+    paint_glyph(g, ui.painter(), icon, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     resp.on_hover_text(tip)
 }
@@ -863,8 +887,9 @@ impl App {
         // Bande collée à la carte de saisie : coins du haut arrondis comme elle, bas droit.
         let rc = t.r_composer();
         let corners = egui::CornerRadius { nw: rc.nw, ne: rc.ne, sw: 0, se: 0 };
-        let pad = egui::Margin::symmetric(t.spacing.composer_inner_x.round() as i8, (t.spacing.item_y / 2.0).round() as i8);
-        egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(corners).inner_margin(pad).show(ui, |ui| {
+        let (reply_fill, reply_x) = t.reply_bar_look();
+        let pad = egui::Margin::symmetric(reply_x.round() as i8, (t.spacing.item_y / 2.0).round() as i8);
+        egui::Frame::new().fill(reply_fill).stroke(t.border()).corner_radius(corners).inner_margin(pad).show(ui, |ui| {
             let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel |= super::util::icon_button(ui, &t, crate::theme::icons::Icon::Close, tx::CANCEL_REPLY.get(lang)).clicked();

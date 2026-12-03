@@ -184,14 +184,15 @@ impl App {
     /// boutons-icônes voisins, `paint` dessine le pictogramme dans son carré.
     fn picker_button(&mut self, ui: &mut egui::Ui, t: &Tokens, tab: Tab, tip: &str, paint: impl FnOnce(&egui::Ui, egui::Rect, egui::Color32, f32)) -> egui::Rect {
         let side = emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
-        let hit = Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side);
+        let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
         let open = self.emojis.composer_open && self.emojis.tab == tab;
         let hot = resp.hovered() || resp.has_focus();
         // Fond et couleur en fondu ; `k` : de 0 (au repos) à 1 (survolé ou ouvert).
-        let k = crate::ui::motion::hover(ui.ctx(), resp.id, hot || open);
+        let k = crate::ui::motion::toward(ui.ctx(), resp.id, hot || open, t.composer_button_secs(crate::ui::motion::dur::HOVER));
         if k > 0.0 {
-            ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover.gamma_multiply(k));
+            let (fill, radius) = t.composer_button_fill();
+            ui.painter().rect_filled(rect, radius, fill.gamma_multiply(k));
         }
         let at = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
         paint(ui, crate::ui::util::pixel_square(ui, at.min, side), crate::ui::motion::mix(t.colors.muted, t.colors.text_strong, k), k);
@@ -224,11 +225,12 @@ impl App {
     pub(super) fn apps_button(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let tip = crate::i18n::table::ff::t::PLUS_APPS.get(self.lang);
         let side = emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
-        let hit = Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side);
+        let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
-        let k = crate::ui::motion::hover(ui.ctx(), resp.id, resp.hovered() || resp.has_focus());
+        let k = crate::ui::motion::toward(ui.ctx(), resp.id, resp.hovered() || resp.has_focus(), t.composer_button_secs(crate::ui::motion::dur::HOVER));
         if k > 0.0 {
-            ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover.gamma_multiply(k));
+            let (fill, radius) = t.composer_button_fill();
+            ui.painter().rect_filled(rect, radius, fill.gamma_multiply(k));
         }
         let at = crate::ui::util::pixel_square(ui, rect.center() - egui::Vec2::splat(side / 2.0), side);
         crate::theme::icons::paint(crate::theme::icons::Icon::Apps, ui.painter(), at.shrink(side * 0.06), crate::ui::motion::mix(t.colors.muted, t.colors.text_strong, k));

@@ -53,7 +53,7 @@ const RAIL_FADE: f32 = 0.15;
 const PANEL_FADE: f32 = 0.2;
 
 /// Couleur entre `a` et `b`, à l'avancement `k`.
-fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+pub(super) fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
     if k <= 0.0 {
         return a;
     }
@@ -78,7 +78,7 @@ impl Tokens {
     }
 
     /// Le jeton `hover` (12 % dans le client) porté à `percent` pour cent, sans changer sa teinte.
-    fn hover_at(&self, percent: u32) -> Color32 {
+    pub(super) fn hover_at(&self, percent: u32) -> Color32 {
         let h = self.colors.hover;
         // Les composantes de `Color32` sont prémultipliées : les mettre à l'échelle change l'opacité seule.
         let f = |v: u8| ((u32::from(v) * percent + 6) / 12).min(255) as u8;

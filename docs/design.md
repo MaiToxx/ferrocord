@@ -403,6 +403,35 @@ s'assombrit) et barre d'actions flottante à droite ; entre deux messages, un
 seul est survolé. Séparateur de jour : filet et date centrée. « Nouveaux
 messages » : filet et étiquette `danger`.
 
+Dans les préréglages calqués, le fil suit en plus les mesures du client :
+- code : bloc en 14 / 18, marge 7, rayon 4, au plus 90 % de la largeur ; code
+  en ligne à 85 % de la ligne, fond arrondi de 4, contour `border` ;
+- divulgâcheur : rayon 4, un cran plus clair au survol (fondu de 0,2 s) ; une
+  fois révélé, il garde le fond `hover` ; mention et heure `<t:…>` en pastilles
+  de rayon 3, la mention passe en accent au survol (0,05 s) ;
+- réaction : émoji de 20, pastille de 30, fond 12 % puis 16 % au survol, la
+  mienne en accent à 24 % avec contour (fondu de 0,1 s) ;
+- titres : 16 avant, 8 après ; citation en `muted` ; listes de 16 par niveau ;
+- réponse citée : corps 14, avatar de 16, nom atténué, barre plus claire au
+  survol ;
+- mode compact : première ligne depuis le bord, lignes suivantes (et fichiers,
+  réactions, embeds) à 80, heure de 11 dans une boîte de largeur fixe alignée
+  à droite, pas d'émojis en grand ;
+- en-tête : 4 entre le nom et l'heure, nom et heure en graisse moyenne ;
+  message survolé : voile à coins droits arrondis de 4, heure du message
+  groupé alignée à droite à 4 du texte ; message ciblé : fond d'accent à 16 %
+  et barre de 2 ;
+- embed : carte et média de rayon 4, texte 14 / 18, pied de 12 en graisse
+  moyenne, icônes de 24 et 20, 16 avant la vignette, fond de la surface des
+  fenêtres ; fichier joint : carte de 432, marge 16 ;
+- filets : étiquette « NOUVEAU » de 10 en gras, haute de 13, rayon 4 ; filet à
+  14 du bord droit, 4 avant et après un filet sans date ; bandeau du haut haut
+  de 32, graisse moyenne, « Marquer comme lu » en pastille de rayon 8 ;
+- saisie : boutons de droite de 32, à 8 les uns des autres et à 6 du bord,
+  fond `#97979f` à 20 % (rayon 8, 0,2 s) ; ligne « écrit… » de 24 ; barre
+  « Réponse à » sur `bg2` ; barre d'actions : boutons de 28, icône de 20
+  (agrandie de 1,1 au survol), rayon 6, séparateur de 1 × 24 en `panel_border`.
+
 Dans les messages :
 - citation : barre `quote_bar` de 3 à gauche ;
 - code : fond `code_bg`, contour `border`, rayon 6 ;
@@ -567,7 +596,12 @@ Les valeurs de Sombre, d'Onyx et de Clair sont celles relevées sur le client
 Un `theme.toml` d'avant ce lot (`version` 2 ou absente) est mis à jour comme au
 § 8 : ce qui valait le préréglage d'avant prend la valeur du nouveau, `rouille`
 devient `sombre`, les réglages de l'utilisateur sont gardés ; il est réécrit en
-`version = 8`.
+`version = 9`.
+
+Version 9 : la discussion et la saisie suivent les mesures relevées sur le client
+(bloc de code, retrait des listes, retrait du mode compact, marge intérieure de
+la saisie). Même règle : une valeur restée celle de l'ancien préréglage prend la
+nouvelle, une valeur réglée par l'utilisateur est gardée.
 
 Version 8 : le fond des fenêtres (jeton `window_bg`), le fond de `button_bg`
 du Sombre et les ombres relevées sur le client remplacent ceux de la version 7.
