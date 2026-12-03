@@ -111,8 +111,8 @@ pub mod t {
         PICK_CHANNEL = "Choisissez un salon ou une conversation", "Select a channel or a conversation";
 
         // Discussion.
-        UNCONFIRMED_ROW = "Envoi non confirmé\u{a0}:", "Not confirmed:";
-        RETRYING_ROW = "Nouvel essai en cours\u{a0}:", "Retrying:";
+        UNCONFIRMED_ROW = "Envoi non confirmé", "Not confirmed";
+        RETRYING_ROW = "Nouvel essai en cours", "Retrying";
         DELETE = "Supprimer", "Delete";
         RETRY = "Réessayer", "Retry";
         NO_PERMISSION_TO_SEND = "Vous n'avez pas la permission d'envoyer des messages dans ce salon", "You don't have permission to send messages in this channel";
@@ -345,7 +345,7 @@ pub mod f {
         in_time(duration) = "dans {duration}", "in {duration}";
 
         // Discussion.
-        not_sent_row(reason) = "Non envoyé ({reason})\u{a0}:", "Not sent ({reason}):";
+        not_sent_row(reason) = "Non envoyé ({reason})", "Not sent ({reason})";
         message_dm(name) = "Envoyer un message à @{name}", "Message @{name}";
         message_channel(name) = "Envoyer un message dans #{name}", "Message #{name}";
         timed_out_composer(until) = "Exclusion temporaire {until}\u{a0}: vous ne pouvez pas envoyer de messages", "Timed out {until}: you can't send messages";

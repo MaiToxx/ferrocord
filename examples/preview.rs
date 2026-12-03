@@ -58,12 +58,16 @@
 //!   `nouveaux` (ligne « Nouveaux messages » à l'ouverture de #général),
 //!   `bouton` (vue remontée puis messages arrivés : bouton du bas),
 //!   `present` (fenêtre du cache remontée : « Revenir au présent »),
-//!   `non-envoyes` (comme `present`, avec des messages non envoyés au-dessus
-//!   de la saisie : les deux bandes ensemble), `saisie` (zone de saisie :
+//!   `non-envoyes` (fil collé en bas, avec un message non envoyé et un message
+//!   non confirmé dedans), `envoi` (deux envois en cours dans le fil, estompés,
+//!   le second avec un fichier en cours d'envoi), `mosaique` (messages de
+//!   2, 3 et 4 images ; `--size 1400,1440`), `mosaique-grande` (10, 8 et 5 images, de haut en bas ;
+//!   essayer `--size 1400,2800`), `saisie` (zone de saisie :
 //!   « X et Y écrivent… », mode lent, autocomplétion de « @al », brouillon
 //!   dans #hors-sujet), `saisie-longue` (même chose, avec un long texte :
 //!   compteur de caractères et hauteur bornée), `fichiers` (plateau de trois
-//!   pièces jointes, un envoi en cours, un envoi en échec), `fichier-details`
+//!   pièces jointes dans la carte de saisie, un envoi en cours et un envoi en
+//!   échec dans le fil), `fichier-details`
 //!   (fenêtre des détails d'une pièce jointe), `parcourir` (fenêtre
 //!   « Parcourir les salons »), `recherche`
 //!   (champ de recherche et panneau des résultats, mots surlignés), `emojis` (vrai gras, emojis
@@ -1776,8 +1780,17 @@ enum Scene {
     Bouton,
     /// Fenêtre du cache remontée loin : bouton « Revenir au présent ».
     Present,
-    /// `Present` et des messages non envoyés au-dessus de la saisie.
+    /// Fil collé en bas, avec dedans un message non envoyé (texte en `danger`,
+    /// « Réessayer » / « Supprimer ») et un message non confirmé.
     NonEnvoyes,
+    /// Deux envois en cours dans le fil (estompés) : le premier groupé sous mon
+    /// message précédent, le second avec un fichier en cours d'envoi.
+    Envoi,
+    /// Messages portant 2, 3 et 4 images, de proportions variées
+    /// (dont une très haute et une très large) : les petits gabarits de la mosaïque.
+    Mosaique,
+    /// Messages portant 10, 8 et 5 images (de haut en bas ; les trois ne tiennent pas dans une capture de 1440 : le haut du 10 est rogné) : les grands gabarits.
+    MosaiqueGrande,
     /// Zone de saisie : « Alice et Bob écrivent… », mode lent en cours, texte
     /// « Salut @al » et ses propositions, brouillon dans #hors-sujet.
     Saisie,
@@ -2192,12 +2205,6 @@ fn sample_vault() -> MemoryVault {
 /// première conversation privée, ou sur le salon d'une vue de permissions).
 /// Renvoie aussi l'historique complet des salons servis page par page (scène `present`).
 fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Message>>) {
-    if scene == Some(Scene::NonEnvoyes) {
-        let (mut s, pages) = filled_store(view, Some(Scene::Present));
-        s.apply(Event::SendError { channel_id: GENERAL, nonce: 1, content: "Quelqu'un a les notes de la réunion ?".into(), error: Problem::Network("connection reset".into()), forbidden: false });
-        s.apply(Event::SendUnconfirmed { channel_id: GENERAL, nonce: 2, content: "Je les mets dans le dossier partagé".into() });
-        return (s, pages);
-    }
     let mut s = Store::new();
     s.apply(Event::PeopleHub(people()));
     if view.starts_offline() {
@@ -2249,6 +2256,17 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if scene == Some(Scene::MpSysteme) {
         hist.insert(DM_SYSTEME, Vec::new());
     }
+    // `envoi` : les messages datent d'il y a quelques heures (les envois en attente portent
+    // l'heure de maintenant, et ne se groupent qu'avec un message récent).
+    if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes))
+        && let Some(page) = hist.get_mut(&GENERAL)
+    {
+        page.sort_by_key(|m| m.id);
+        let (n, now) = (page.len() as u64, ferrocord::state::store::now_ms() as u64);
+        for (i, m) in page.iter_mut().enumerate() {
+            m.id = ((now - (n - i as u64 + 2) * 300_000 - ferrocord::state::model::DISCORD_EPOCH) << 22) | i as u64;
+        }
+    }
     for (channel_id, messages) in hist.drain() {
         s.apply(Event::History { channel_id, before: None, messages });
     }
@@ -2273,6 +2291,10 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     if scene != Some(Scene::Bouton) {
         for e in live_events() {
+            // `envoi` : le message en direct porte une date lointaine, qui passerait après les envois.
+            if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes)) && matches!(e, Event::MessageCreate(_)) {
+                continue;
+            }
             s.apply(e);
         }
         for e in profile_events() {
@@ -2389,6 +2411,72 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             s.apply(e);
         }
     }
+    if scene == Some(Scene::Envoi) {
+        // Mon message d'il y a deux minutes : le premier envoi s'y groupe (même auteur, moins de sept minutes).
+        if let Some(me) = s.me.clone() {
+            let id = ((ferrocord::state::store::now_ms() as u64 - 120_000 - ferrocord::state::model::DISCORD_EPOCH) << 22) | 7;
+            s.apply(Event::MessageCreate(Message {
+                id,
+                channel_id: GENERAL,
+                guild_id: Some(ALPHA),
+                author_id: me.id,
+                author: me.name.clone(),
+                author_avatar: me.avatar,
+                content: "Je regarde ça tout de suite.".into(),
+                attachments: Vec::new(),
+                embeds: Vec::new(),
+                mentions: Vec::new(),
+                mention_everyone: false,
+                edited: false,
+                system: None,
+                meta: Default::default(),
+            }));
+        }
+        s.take_commands();
+        let photo = |name: &str, n: u64| ferrocord::state::upload::OutFile {
+            source: ferrocord::state::upload::Source::Memory(Arc::from(vec![0u8; 16])),
+            name: name.into(),
+            size: n,
+            description: String::new(),
+            spoiler: false,
+        };
+        s.send_message(GENERAL, "Voilà le compte rendu de la réunion, avec les **trois** points à valider.".into());
+        let _ = s.send_files(GENERAL, "Et les photos de la sortie".into(), vec![photo("sortie-1.jpg", 3_400_000), photo("sortie-2.jpg", 2_900_000)], None);
+        let first = s.uploads.of_channel(GENERAL).next().map(|u| u.nonce);
+        if let Some(nonce) = first {
+            s.apply(Event::Upload(ferrocord::state::upload::UploadEvent::Progress { nonce, sent: 2_100_000, total: 6_300_000 }));
+        }
+        // Les commandes ne partent pas : les envois restent « en cours ».
+        s.take_commands();
+    }
+    if matches!(scene, Some(Scene::Mosaique | Scene::MosaiqueGrande)) {
+        use serde_json::json;
+        let last = s.chans.get(&GENERAL).and_then(|c| c.msgs.back()).map_or(0, |m| m.id);
+        // (largeur, hauteur) des images, de la plus large à la plus haute.
+        let shapes = [(1600, 900), (400, 1600), (1200, 800), (1600, 400), (800, 800), (900, 1200), (1500, 1000), (600, 900), (1920, 1080), (1000, 1000)];
+        let mut next = 9_100_000u64;
+        let counts: [usize; 3] = if scene == Some(Scene::Mosaique) { [2, 3, 4] } else { [10, 8, 5] };
+        for (k, n) in counts.into_iter().enumerate() {
+            let mut v = fixture("message_create_voice");
+            v["d"]["flags"] = json!(0);
+            v["d"]["id"] = json!((last + 1 + k as u64).to_string());
+            v["d"]["content"] = json!(format!("{n} images"));
+            let files: Vec<Value> = (0..n)
+                .map(|i| {
+                    next += 1;
+                    let (w, h) = shapes[(i + k) % shapes.len()];
+                    let name = format!("image-{next}.png");
+                    let path = format!("attachments/{GENERAL}/{next}/{name}?ex=00000000&is=00000000&hm=00");
+                    json!({ "id": next.to_string(), "filename": name, "size": 120_000, "url": format!("https://cdn.discordapp.com/{path}"), "proxy_url": format!("https://media.discordapp.net/{path}"), "content_type": "image/png", "width": w, "height": h, "description": format!("Image {} sur {n}", i + 1) })
+                })
+                .collect();
+            v["d"]["attachments"] = json!(files);
+            v["d"]["embeds"] = json!([]);
+            for e in packet(&v) {
+                s.apply(e);
+            }
+        }
+    }
     if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::Reponse)) {
         saisie_store(&mut s);
     }
@@ -2477,6 +2565,13 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         }
     }
     s.take_commands();
+    if scene == Some(Scene::NonEnvoyes) {
+        // Nonces de la forme réelle (instant de l'envoi, comme `Store::next_nonce`) : les envois se
+        // rangent à la suite du fil, sans séparateur de date.
+        let nonce = |ago_ms: u64, k: u64| ((ferrocord::state::store::now_ms() as u64 - ago_ms - ferrocord::state::model::DISCORD_EPOCH) << 22) | k;
+        s.apply(Event::SendError { channel_id: GENERAL, nonce: nonce(60_000, 1), content: "Quelqu'un a les notes de la réunion ?".into(), error: Problem::Network("connection reset".into()), forbidden: false });
+        s.apply(Event::SendUnconfirmed { channel_id: GENERAL, nonce: nonce(30_000, 2), content: "Je les mets dans le dossier partagé".into() });
+    }
     if matches!(scene, Some(Scene::Fichiers | Scene::FichierDetails)) {
         // Deux envois déjà partis (leurs commandes vont au faux réseau) : l'un
         // progresse, l'autre échoue.
@@ -2506,7 +2601,14 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         s.take_commands();
         s.apply(Event::History { channel_id: DM_GROUP, before: None, messages: Vec::new() });
     }
-    let pages = if scene == Some(Scene::Present) { HashMap::from([(GENERAL, deep)]) } else { HashMap::new() };
+    let pages = if scene == Some(Scene::Present) {
+        HashMap::from([(GENERAL, deep)])
+    } else if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes | Scene::Mosaique | Scene::MosaiqueGrande)) {
+        // Les messages ajoutés à la main survivent à la lecture de l'historique par le faux réseau.
+        HashMap::from([(GENERAL, s.chans.get(&GENERAL).map(|c| c.msgs.iter().cloned().collect()).unwrap_or_default())])
+    } else {
+        HashMap::new()
+    };
     // Lot ND : dans les scènes d'édition du profil, deux serveurs ont un tag que le compte peut afficher.
     if NITRO.load(std::sync::atomic::Ordering::Relaxed) {
         for (g, tag) in s.guilds.iter_mut().zip(["ALFA", "BÊTA"]) {
@@ -3946,6 +4048,9 @@ fn args() -> Result<Args, String> {
                     Some("bouton") => Scene::Bouton,
                     Some("present") => Scene::Present,
                     Some("non-envoyes") => Scene::NonEnvoyes,
+                    Some("envoi") => Scene::Envoi,
+                    Some("mosaique") => Scene::Mosaique,
+                    Some("mosaique-grande") => Scene::MosaiqueGrande,
                     Some("saisie") => Scene::Saisie,
                     Some("ecriture") => Scene::Ecriture(1),
                     Some("ecriture-deux") => Scene::Ecriture(2),

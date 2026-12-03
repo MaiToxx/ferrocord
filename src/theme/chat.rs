@@ -57,6 +57,23 @@ impl Tokens {
         self.calque()
     }
 
+    // --- Fichiers à envoyer (cartes de la saisie) ---
+
+    /// Rayon d'une carte : 8 dans le client, celui des embeds ailleurs.
+    pub fn upload_card_radius(&self) -> CornerRadius {
+        if self.chat() { CornerRadius::same(8) } else { self.r_embed() }
+    }
+
+    /// Rayon de l'aperçu dans la carte : 4 dans le client, celui des lignes ailleurs.
+    pub fn upload_preview_radius(&self) -> CornerRadius {
+        if self.chat() { CornerRadius::same(4) } else { self.r_row() }
+    }
+
+    /// Corps du nom du fichier : 14 dans le client, le corps du texte ailleurs.
+    pub fn upload_name_size(&self) -> f32 {
+        if self.chat() { 14.0 } else { self.typography.body }
+    }
+
     // --- Bloc de code et code en ligne ---
 
     /// Corps et interligne d'un bloc de code : 14 et 18 dans le client (le corps du message ailleurs).
@@ -454,6 +471,20 @@ mod tests {
         for p in OTHERS {
             let t = p.tokens();
             assert_eq!((t.code_block_text(), t.code_block_width(500.0), t.inline_code_size(16.0), t.inline_code_pill()), (None, 500.0, 16.0, None), "{}", p.key());
+        }
+    }
+
+    /// Carte d'un fichier à envoyer : rayon 8, aperçu 4, nom en 14 dans le client ;
+    /// ailleurs le rayon des embeds, celui des lignes et le corps du texte.
+    #[test]
+    fn staged_file_card_measures_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.upload_card_radius(), t.upload_preview_radius(), t.upload_name_size()), (CornerRadius::same(8), CornerRadius::same(4), 14.0), "{}", p.key());
+        }
+        for p in OTHERS {
+            let t = p.tokens();
+            assert_eq!((t.upload_card_radius(), t.upload_preview_radius(), t.upload_name_size()), (t.r_embed(), t.r_row(), t.typography.body), "{}", p.key());
         }
     }
 

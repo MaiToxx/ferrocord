@@ -9,12 +9,12 @@
 //! brouillons, pour au plus [`MAX_TRAYS`] salons (le moins récemment touché
 //! est oublié au-delà).
 
-use super::{attachments::file_size, util::icon_button, words, App};
+use super::{attachments::file_size, words, App};
 use crate::attach::{Attach, Staged};
-use crate::i18n::table::upload::{f, p, t as tx};
+use crate::i18n::table::upload::{f, t as tx};
 use crate::i18n::Lang;
-use crate::state::upload::{Failure, OutFile, Phase, Refusal, DESCRIPTION_MAX, MAX_FILES};
-use crate::theme::{icons::Icon, Clock, Tokens};
+use crate::state::upload::{Failure, OutFile, Refusal, DESCRIPTION_MAX, MAX_FILES};
+use crate::theme::{icons::Icon, Tokens};
 use eframe::egui::{self, Id, RichText, Sense, TextureHandle, Vec2};
 use std::{collections::HashMap, sync::Arc};
 
@@ -76,8 +76,71 @@ impl UploadUi {
     }
 }
 
+// ---------------------------------------------------------------- géométrie des cartes (valeurs relevées sur le client)
+
+/// Côté d'une carte de fichier à envoyer.
+pub(super) const CARD: f32 = 200.0;
+/// Marge intérieure d'une carte.
+pub(super) const CARD_PAD: f32 = 8.0;
+/// Écart entre deux cartes.
+pub(super) const CARD_GAP: f32 = 24.0;
+/// Marges de la rangée : en haut, sur les côtés, en bas.
+pub(super) const ROW_TOP: f32 = 20.0;
+pub(super) const ROW_SIDE: f32 = 10.0;
+pub(super) const ROW_BOTTOM: f32 = 10.0;
+/// Côté des boutons de la barre d'actions d'une carte, au moins.
+pub(super) const BAR_BUTTON: f32 = 28.0;
+/// Hauteur de la ligne du nom (14) et de celle de la taille, sous l'aperçu.
+const NAME_H: f32 = 18.0;
+/// Épaisseur de la barre de défilement de la rangée (elle tient dans la marge basse de 10).
+const BAR_WIDTH: f32 = 6.0;
+const INFO_H: f32 = 14.0;
+const TEXT_GAP: f32 = 4.0;
+
+/// Les parties d'une carte.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Parts {
+    pub preview: egui::Rect,
+    pub name: egui::Rect,
+    pub info: egui::Rect,
+    /// Barre d'actions, en haut à droite (sur l'aperçu).
+    pub bar: egui::Rect,
+}
+
+/// Parties de la carte `card`, qui porte `buttons` actions.
+pub(super) fn parts(card: egui::Rect, buttons: usize) -> Parts {
+    let inner = card.shrink(CARD_PAD);
+    let text = NAME_H + INFO_H;
+    let preview = egui::Rect::from_min_max(inner.min, egui::pos2(inner.max.x, inner.max.y - text - TEXT_GAP));
+    let name = egui::Rect::from_min_size(egui::pos2(inner.min.x, preview.max.y + TEXT_GAP), Vec2::new(inner.width(), NAME_H));
+    let info = egui::Rect::from_min_size(name.left_bottom(), Vec2::new(inner.width(), INFO_H));
+    let bar = egui::Rect::from_min_size(egui::pos2(preview.max.x - buttons as f32 * BAR_BUTTON, preview.min.y), Vec2::new(buttons as f32 * BAR_BUTTON, BAR_BUTTON));
+    Parts { preview, name, info, bar }
+}
+
+/// Taille du contenu d'une rangée de `n` cartes, marges comprises.
+pub(super) fn row_size(n: usize) -> Vec2 {
+    let n = n as f32;
+    Vec2::new(2.0 * ROW_SIDE + n * CARD + (n - 1.0).max(0.0) * CARD_GAP, ROW_TOP + CARD + ROW_BOTTOM)
+}
+
+/// Carte `i` d'une rangée dont le contenu commence en `origin`.
+pub(super) fn card_rect(origin: egui::Pos2, i: usize) -> egui::Rect {
+    egui::Rect::from_min_size(origin + Vec2::new(ROW_SIDE + i as f32 * (CARD + CARD_GAP), ROW_TOP), Vec2::splat(CARD))
+}
+
+/// Identifiant du bouton `k` de la barre de la carte `i` du plateau de `cid`.
+pub(super) fn action_id(cid: u64, i: usize, k: usize) -> Id {
+    Id::unique(("upload-carte-action", cid, i, k))
+}
+
+/// La barre d'actions est montrée : carte survolée, ou clavier sur l'un de ses boutons.
+pub(super) fn bar_visible(hovered: bool, focus_within: bool) -> bool {
+    hovered || focus_within
+}
+
 /// Raison d'un échec, en mots.
-fn failure_text(lang: Lang, f: &Failure, h24: bool) -> String {
+pub(super) fn failure_text(lang: Lang, f: &Failure, h24: bool) -> String {
     match f {
         Failure::Problem(p) => f::not_sent(lang, words::problem(lang, p, h24)),
         Failure::Unknown(_) => tx::MAYBE_SENT.get(lang).to_string(),
@@ -271,31 +334,35 @@ impl App {
     }
 
 
-    /// Plateau des pièces jointes du salon, au-dessus du champ.
-    pub(super) fn attachment_tray(&mut self, ui: &mut egui::Ui, cid: u64) {
+    /// Rangée des pièces jointes du salon, dans la carte de saisie, au-dessus du
+    /// champ. `true` si elle est dessinée (l'appelant trace alors le filet dessous).
+    pub(super) fn attachment_tray(&mut self, ui: &mut egui::Ui, cid: u64) -> bool {
         if !self.has_attachments(cid) {
-            return;
+            return false;
         }
         let t = self.theme.clone();
         let lang = self.lang;
         let limit = self.store.upload_limit_in(cid);
         let (mut remove, mut edit) = (None, None);
-        let side = t.layout.embed_thumb;
         let tray = self.uploads.tray(cid);
-        egui::ScrollArea::horizontal().id_salt("upload_tray").auto_shrink([false, true]).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                for (i, item) in tray.items.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        // Même fond, même rayon et même marge que la zone de saisie posée dessous.
-                        egui::Frame::new().fill(t.colors.bg3).stroke(t.border()).corner_radius(t.r_composer()).inner_margin(t.embed_margin()).show(ui, |ui| {
-                            ui.set_width(side);
-                            ui.vertical(|ui| tile(ui, &t, lang, item, side, limit, &mut remove, &mut edit, i));
-                        });
-                    });
+        let n = tray.items.len();
+        // Barre flottante, fine, qui tient dans les 10 de marge basse : elle ne recouvre pas les cartes
+        // et ne prend aucune place (la carte de saisie ne change pas de hauteur quand la rangée défile).
+        ui.scope(|ui| {
+            let s = &mut ui.spacing_mut().scroll;
+            *s = egui::style::ScrollStyle::floating();
+            s.floating_width = BAR_WIDTH;
+            s.bar_width = BAR_WIDTH;
+            s.bar_inner_margin = 1.0;
+            s.bar_outer_margin = 1.0;
+            s.floating_allocated_width = 0.0;
+            egui::ScrollArea::horizontal().id_salt("upload_tray").auto_shrink([false, true]).show(ui, |ui| {
+            let (area, _) = ui.allocate_exact_size(row_size(n), Sense::hover());
+            for (i, item) in tray.items.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| tile(ui, &t, lang, item, card_rect(area.min, i), limit, &mut remove, &mut edit, (cid, i)));
                 }
             });
         });
-        ui.add_space(t.spacing.chat_pad / 2.0);
         if let Some(i) = edit {
             self.uploads.editing = Some((cid, i));
         }
@@ -307,6 +374,14 @@ impl App {
             self.uploads.editing = None;
         }
         self.attachment_editor(ui.ctx(), cid);
+        true
+    }
+
+    /// Met un fichier fictif dans le plateau de `channel` (essais).
+    #[cfg(test)]
+    pub(super) fn stage_for_test(&mut self, channel: u64, name: &str, size: u64, spoiler: bool) {
+        let file = OutFile { source: crate::state::upload::Source::Memory(Arc::from(vec![0u8; 1])), name: name.into(), size, description: String::new(), spoiler };
+        self.uploads.tray(channel).items.push(Item { file, thumb: None });
     }
 
     /// Ouvre la fenêtre des détails de la pièce `index` du plateau de `channel` (aperçu).
@@ -351,76 +426,6 @@ impl App {
         }
     }
 
-    /// Envois du salon (en cours ou arrêtés), au-dessus de la saisie.
-    pub(super) fn upload_rows(&mut self, ui: &mut egui::Ui, cid: u64, can_send: bool) {
-        let t = self.theme.clone();
-        let lang = self.lang;
-        let h24 = t.layout.clock == Clock::H24;
-        let (mut cancel, mut retry, mut discard) = (None, None, None);
-        let mut any = false;
-        for u in self.store.uploads.of_channel(cid) {
-            any = true;
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match &u.phase {
-                    Phase::Sending => {
-                        if crate::ui::widgets::compact(ui, tx::CANCEL.get(lang)).clicked() {
-                            cancel = Some(u.nonce);
-                        }
-                    }
-                    Phase::Cancelling => {}
-                    Phase::Failed(_) | Phase::Cancelled => {
-                        if crate::ui::widgets::compact(ui, tx::DELETE.get(lang)).clicked() {
-                            discard = Some(u.nonce);
-                        }
-                        if can_send && crate::ui::widgets::compact(ui, tx::RETRY.get(lang)).clicked() {
-                            retry = Some(u.nonce);
-                        }
-                    }
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let (status, color) = match &u.phase {
-                        Phase::Sending if u.sent == 0 => (tx::WAITING.get(lang).to_string(), t.colors.muted),
-                        Phase::Sending => (f::progress(lang, file_size(lang, u.sent), file_size(lang, u.total)), t.colors.muted),
-                        Phase::Cancelling => (tx::CANCELLING.get(lang).to_string(), t.colors.muted),
-                        Phase::Failed(f @ Failure::Unknown(_)) => (failure_text(lang, f, h24), t.colors.muted),
-                        Phase::Failed(f) => (failure_text(lang, f, h24), t.colors.danger),
-                        Phase::Cancelled => (tx::CANCELLED.get(lang).to_string(), t.colors.muted),
-                    };
-                    super::util::inline_icon(ui, Icon::Paperclip, t.typography.small, t.colors.muted);
-                    ui.label(RichText::new(p::files(lang, u.files.len() as u64)).small().color(t.colors.muted));
-                    if u.phase == Phase::Sending && u.total > 0 {
-                        let frac = (u.sent as f32 / u.total as f32).clamp(0.0, 1.0);
-                        let width = (ui.available_width() / 4.0).max(ui.spacing().interact_size.x);
-                        ui.add(egui::ProgressBar::new(frac).desired_width(width).desired_height(t.typography.small).fill(t.colors.accent).corner_radius(t.r_row()));
-                    }
-                    if super::mobile::is_active(ui.ctx()) {
-                        // Disposition mobile : l'état, raccourci, ne passe plus sous les boutons ; le texte joint est omis faute de place.
-                        ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate());
-                        return;
-                    }
-                    // Coupé à la place qui reste : il ne passe jamais sous les boutons.
-                    ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate());
-                    if !u.content.is_empty() && ui.available_width() > ui.spacing().interact_size.x {
-                        ui.add(egui::Label::new(RichText::new(&u.content).color(t.colors.text)).truncate());
-                    }
-                });
-            });
-        }
-        if let Some(n) = cancel {
-            self.store.cancel_upload(n);
-        }
-        if let Some(n) = retry {
-            self.store.retry_upload(n);
-        }
-        if let Some(n) = discard {
-            self.store.discard_upload(n);
-        }
-        if any {
-            ui.add_space(t.spacing.chat_pad / 2.0);
-        }
-    }
-
     /// Envoie le texte et les pièces jointes du salon (réponse en cours
     /// comprise). `false` si rien ne part : la raison est affichée, tout
     /// reste dans la saisie.
@@ -444,42 +449,138 @@ impl App {
     }
 }
 
-/// Une pièce jointe du plateau : vignette (ou icône), nom, taille, spoiler,
-/// « Modifier » et « Retirer ».
+/// Une carte de la rangée : aperçu (ou icône), nom, taille ou erreur, et en
+/// haut à droite la barre d'actions (spoiler, modifier, retirer), montrée au
+/// survol et quand le clavier est sur l'un de ses boutons.
 #[allow(clippy::too_many_arguments)]
-fn tile(ui: &mut egui::Ui, t: &Tokens, lang: Lang, item: &mut Item, side: f32, limit: u64, remove: &mut Option<usize>, edit: &mut Option<usize>, i: usize) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+fn tile(ui: &mut egui::Ui, t: &Tokens, lang: Lang, item: &mut Item, card: egui::Rect, limit: u64, remove: &mut Option<usize>, edit: &mut Option<usize>, (cid, i): (u64, usize)) {
+    let (card_r, preview_r) = (t.upload_card_radius(), t.upload_preview_radius());
+    let parts = parts(card, 3);
+    let p = ui.painter().clone();
+    p.rect_filled(card, card_r, t.colors.bg2);
+    p.rect_stroke(card, card_r, egui::Stroke::new(t.shapes.border.max(1.0), t.colors.border), egui::StrokeKind::Inside);
+    // Aperçu, cadré sans déformation, ou icône du fichier.
     match &item.thumb {
         Some(tex) => {
-            ui.painter().add(crate::images::textured(rect, t.r_media(), tex.id()));
-            if item.file.spoiler {
-                ui.painter().rect_filled(rect, t.r_media(), t.colors.scrim);
-            }
+            let [w, h] = tex.size();
+            let uv = super::attachments::cover_uv(parts.preview.size(), w as u32, h as u32);
+            p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(parts.preview, preview_r, egui::Color32::WHITE).with_texture(tex.id(), uv)));
         }
         None => {
-            ui.painter().rect_filled(rect, t.r_media(), t.colors.bg2);
-            crate::theme::icons::paint(Icon::File, ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(side / 2.0)), t.colors.muted);
+            p.rect_filled(parts.preview, preview_r, t.colors.bg3);
+            crate::theme::icons::paint(Icon::File, &p, egui::Rect::from_center_size(parts.preview.center(), Vec2::splat(48.0)), t.colors.muted);
         }
     }
+    // Spoiler lisible sans survol : l'aperçu voilé, avec le mot.
+    if item.file.spoiler {
+        p.rect_filled(parts.preview, preview_r, t.media_veil());
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        p.text(parts.preview.center(), egui::Align2::CENTER_CENTER, tx::SPOILER.get(lang), font, t.on_media());
+    }
+    // Nom sur une ligne en 14, tronqué.
     let name = item.file.sent_name();
-    ui.add(egui::Label::new(RichText::new(&name).small().color(t.colors.text)).truncate()).on_hover_text(&name);
-    let size = file_size(lang, item.file.size);
-    if item.file.size > limit {
-        let over = f::over_limit(lang, file_size(lang, limit));
-        // Sur une ligne, comme la taille : toutes les vignettes ont la même hauteur.
-        ui.add(egui::Label::new(RichText::new(over).small().color(t.colors.danger)).truncate()).on_hover_text(f::too_large(lang, &name, file_size(lang, limit)));
-    } else {
-        ui.label(RichText::new(size).small().color(t.colors.muted));
+    let size = t.upload_name_size();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(parts.name), |ui| {
+        ui.add(egui::Label::new(RichText::new(&name).size(size).color(t.colors.text)).truncate()).on_hover_text(&name);
+    });
+    // Taille, ou raison du refus (« Plus de 10,0 Mo »), en `danger`, restée sur la carte.
+    ui.scope_builder(egui::UiBuilder::new().max_rect(parts.info), |ui| {
+        if item.file.size > limit {
+            let over = f::over_limit(lang, file_size(lang, limit));
+            ui.add(egui::Label::new(RichText::new(over).small().color(t.colors.danger)).truncate()).on_hover_text(f::too_large(lang, &name, file_size(lang, limit)));
+        } else {
+            ui.add(egui::Label::new(RichText::new(file_size(lang, item.file.size)).small().color(t.colors.muted)).truncate());
+        }
+    });
+    // Barre d'actions : toujours dans l'arbre (le clavier y entre), peinte quand elle est montrée.
+    let ids = [action_id(cid, i, 0), action_id(cid, i, 1), action_id(cid, i, 2)];
+    let hovered = ui.rect_contains_pointer(card);
+    let focus_within = ids.iter().any(|id| ui.memory(|m| m.has_focus(*id)));
+    let shown = bar_visible(hovered, focus_within);
+    if shown {
+        p.rect_filled(parts.bar, t.r_row(), t.colors.bg3);
+        p.rect_stroke(parts.bar, t.r_row(), t.border(), egui::StrokeKind::Inside);
     }
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut item.file.spoiler, RichText::new(tx::SPOILER.get(lang)).small());
-    });
-    ui.horizontal(|ui| {
-        if icon_button(ui, t, Icon::Pencil, tx::EDIT.get(lang)).clicked() {
-            *edit = Some(i);
+    let actions = [(Icon::Eye, tx::SPOILER.get(lang)), (Icon::Pencil, tx::EDIT.get(lang)), (Icon::Close, tx::REMOVE.get(lang))];
+    for (k, (icon, label)) in actions.into_iter().enumerate() {
+        let rect = egui::Rect::from_min_size(parts.bar.min + Vec2::new(k as f32 * BAR_BUTTON, 0.0), Vec2::splat(BAR_BUTTON));
+        let resp = ui.interact(rect, ids[k], Sense::click());
+        let on = k == 0 && item.file.spoiler;
+        if k == 0 {
+            // Case à cocher dans l'arbre d'accessibilité, comme avant.
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
+        } else {
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         }
-        if icon_button(ui, t, Icon::Close, tx::REMOVE.get(lang)).clicked() {
-            *remove = Some(i);
+        if shown {
+            let hot = resp.hovered() || resp.has_focus();
+            if hot {
+                p.rect_filled(rect.shrink(2.0), t.r_row(), t.colors.row_hover);
+            }
+            let color = if on { t.colors.accent } else if hot { t.colors.text_strong } else { t.colors.muted };
+            crate::theme::icons::paint(icon, &p, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)), color);
         }
-    });
+        let clicked = resp.clicked();
+        crate::ui::widgets::tip(resp, t, label);
+        if clicked {
+            match k {
+                0 => item.file.spoiler = !item.file.spoiler,
+                1 => *edit = Some(i),
+                _ => *remove = Some(i),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Rect};
+
+    #[test]
+    fn row_of_cards_follows_the_client() {
+        let origin = pos2(100.0, 50.0);
+        for n in 1..=10 {
+            let size = row_size(n);
+            assert_eq!(size, Vec2::new(2.0 * 10.0 + n as f32 * 200.0 + (n as f32 - 1.0) * 24.0, 20.0 + 200.0 + 10.0), "{n} cartes");
+            let cards: Vec<Rect> = (0..n).map(|i| card_rect(origin, i)).collect();
+            assert!(cards.iter().all(|c| c.size() == Vec2::splat(200.0)), "cartes de 200 × 200");
+            assert_eq!(cards[0].min, origin + Vec2::new(10.0, 20.0), "10 sur le côté, 20 en haut");
+            for w in cards.windows(2) {
+                assert_eq!(w[1].min.x - w[0].max.x, 24.0, "24 entre les cartes");
+                assert_eq!(w[1].min.y, w[0].min.y);
+            }
+            let last = cards[n - 1];
+            assert_eq!(origin.x + size.x - last.max.x, 10.0, "10 sur le côté droit");
+            assert_eq!(origin.y + size.y - last.max.y, 10.0, "10 en bas");
+        }
+    }
+
+    #[test]
+    fn card_parts_fit_inside_the_card() {
+        let card = card_rect(pos2(0.0, 0.0), 0);
+        for buttons in 1..=3 {
+            let p = parts(card, buttons);
+            let inner = card.shrink(8.0);
+            assert!(inner.contains_rect(p.preview) && inner.contains_rect(p.name) && inner.contains_rect(p.info), "tout dans la marge de 8 : {p:?}");
+            assert_eq!(p.preview.min, inner.min, "aperçu en haut à gauche");
+            assert_eq!(p.preview.width(), inner.width());
+            assert!(p.preview.height() > 100.0, "l'aperçu garde l'essentiel : {p:?}");
+            assert!(p.name.min.y >= p.preview.max.y && p.info.min.y >= p.name.max.y, "nom puis taille sous l'aperçu");
+            assert_eq!(p.name.height(), 18.0);
+            // Barre d'actions : en haut à droite, sur l'aperçu, boutons de 28 au moins.
+            assert!(p.preview.contains_rect(p.bar), "{p:?}");
+            assert_eq!(p.bar.max.x, p.preview.max.x, "contre le bord droit de l'aperçu");
+            assert_eq!(p.bar.min.y, p.preview.min.y, "contre le haut de l'aperçu");
+            assert!(p.bar.height() >= 28.0 && p.bar.width() >= 28.0 * buttons as f32);
+        }
+    }
+
+    #[test]
+    fn actions_show_on_hover_and_with_the_keyboard() {
+        assert!(!bar_visible(false, false));
+        assert!(bar_visible(true, false));
+        assert!(bar_visible(false, true), "le clavier sur un bouton de la carte suffit");
+        assert!(bar_visible(true, true));
+    }
 }

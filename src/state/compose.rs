@@ -123,6 +123,31 @@ impl Store {
         out
     }
 
+    /// Utilisateurs mentionnés (`<@id>` ou `<@!id>`) dans le texte d'un envoi
+    /// en attente de `channel`, avec le nom que leur donnera le message reçu
+    /// (celui de `known_people`, d'où viennent aussi les mentions choisies à la
+    /// saisie). Les identifiants inconnus sont omis : « @utilisateur ». Sans
+    /// balise, ni parcours ni allocation.
+    pub fn pending_mentions(&self, channel: u64, text: &str) -> Vec<(u64, String)> {
+        let mut ids: Vec<u64> = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("<@") {
+            let tail = &rest[start + 2..];
+            let Some(end) = tail.find('>') else { break };
+            if let Ok(id) = tail[..end].strip_prefix('!').unwrap_or(&tail[..end]).parse::<u64>()
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+            rest = &tail[end..];
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let people = self.known_people(channel);
+        people.into_iter().filter(|(id, _)| ids.contains(id)).collect()
+    }
+
     /// Rôles que je peux mentionner ici (mentionnables, ou tous si j'ai
     /// « Mentionner @everyone »), sans @everyone lui-même.
     pub fn mentionable_roles(&self, channel: u64) -> Vec<&Role> {
@@ -264,6 +289,25 @@ mod tests {
         assert_eq!(em, vec![1, 3]);
         // MP : rien de tout cela.
         assert!(s.visible_channels(4242).is_empty() && s.mentionable_roles(4242).is_empty());
+    }
+
+    /// Un envoi en attente nomme ses mentions comme le message reçu le fera ;
+    /// un identifiant inconnu est laissé de côté (« @utilisateur »).
+    #[test]
+    fn pending_mentions_use_the_known_names() {
+        let base = P::VIEW_CHANNEL | P::SEND_MESSAGES | P::READ_MESSAGE_HISTORY;
+        let mut s = store(base, Vec::new());
+        s.select_channel(CHAN);
+        s.take_commands();
+        let mut m = msg(10, 2, "Bob");
+        m.mentions = vec![(3, "Carol".into())];
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: vec![m] });
+        assert_eq!(s.pending_mentions(CHAN, "salut <@2> et <@!3>, <@3> encore"), vec![(2, "Bob".to_string()), (3, "Carol".to_string())]);
+        // Inconnu, rôle, salon, balise mal formée : rien.
+        assert!(s.pending_mentions(CHAN, "<@999> <@&2> <#2> <@abc>").is_empty());
+        assert!(s.pending_mentions(CHAN, "sans mention").is_empty());
+        // Moi-même : mon nom.
+        assert_eq!(s.pending_mentions(CHAN, &format!("<@{ME}>")), vec![(ME, "moi".to_string())]);
     }
 
     #[test]

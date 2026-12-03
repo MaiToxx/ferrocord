@@ -17,7 +17,19 @@ use eframe::egui::{self, Id, RichText};
 /// `acts` : réactions, réponse, modification et actions (lots T5/T6).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn message_ui_acts(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, m: &Message, doc: &Doc, grouped: bool, ts: i64, acts: &mut Acts) {
-    message_inner(ui, t, lang, Some(images), m, doc, grouped, ts, acts);
+    message_inner(ui, t, lang, Some(images), m, doc, grouped, ts, acts, false);
+}
+
+/// Message en attente d'envoi (`pending.rs`) : dessiné comme les autres, à
+/// l'opacité `opacity`, mais sans rien d'interactif (ni barre d'actions, ni
+/// menu, ni réaction, ni carte de profil, ni lien cliquable). `images` absent :
+/// mesure seule.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pending_message(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, m: &Message, doc: &Doc, grouped: bool, ts: i64, acts: &mut Acts, opacity: f32) {
+    ui.scope(|ui| {
+        ui.multiply_opacity(opacity);
+        message_inner(ui, t, lang, images, m, doc, grouped, ts, acts, true);
+    });
 }
 
 /// Comme `message_ui_acts`, avec un magasin vide (tests).
@@ -34,7 +46,7 @@ pub(super) fn message_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Ima
 /// avatar demandé, ni survol, ni menu (à appeler dans un `Ui` invisible).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn measure_message(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, doc: &Doc, grouped: bool, ts: i64, acts: &mut Acts) {
-    message_inner(ui, t, lang, None, m, doc, grouped, ts, acts);
+    message_inner(ui, t, lang, None, m, doc, grouped, ts, acts, false);
 }
 
 /// Comme `measure_message`, avec un magasin vide (tests).
@@ -56,7 +68,7 @@ type Links = Zones;
 
 /// `images` absent : mesure seule.
 #[allow(clippy::too_many_arguments)]
-fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, m: &'a Message, doc: &Doc, grouped: bool, ts: i64, acts: &mut Acts) {
+fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, m: &'a Message, doc: &Doc, grouped: bool, ts: i64, acts: &mut Acts, inert: bool) {
     let compact = t.layout.messages == MessageMode::Compact;
     let avatars = t.message_avatars();
     let h24 = t.layout.clock == Clock::H24;
@@ -235,7 +247,8 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
             egui::Frame::new().inner_margin(t.avatar_indent()).show(ui, |ui| body(ui, &mut links, &mut hot));
         })
         .response;
-    let Some(veil) = veil else { return };
+    // Message en attente : rien de ce qui suit (survol, barre, menu, zones cliquables) ne lui est offert.
+    let Some(veil) = veil.filter(|_| !inert) else { return };
     let resp = ui.interact(resp.rect, Id::unique(("msg", m.id)), msg_actions::sense(acts, m));
     // Nom lu par les lecteurs d'écran, sélection au clavier (lot C5).
     let selected = super::msg_select::row(ui, t, lang, m, doc, ts, &resp, !acts.browse);
