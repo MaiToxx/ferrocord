@@ -124,7 +124,7 @@ impl App {
                 // Le panneau des salons découpe à son bord : élargi jusque sous le rail.
                 let clip = ui.clip_rect();
                 let clip = egui::Rect::from_min_max(egui::pos2(clip.left() - reach, clip.top()), clip.max);
-                let round = if in_voice || game { egui::CornerRadius { nw: 0, ne: 0, ..t.r_card() } } else { t.r_card() };
+                let round = if in_voice || game { egui::CornerRadius { nw: 0, ne: 0, ..t.r_panel() } } else { t.r_panel() };
                 // `with_clip_rect` croise avec la découpe du panneau : la carte s'arrêtait au
                 // bord de la colonne. La découpe élargie est donc posée telle quelle.
                 let mut wide = ui.painter().clone();

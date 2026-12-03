@@ -105,11 +105,73 @@ impl Preset {
         t
     }
 
+    /// Ce que valait ce préréglage dans un fichier de version 6 : celui
+    /// d'aujourd'hui, avec les valeurs d'avant le relevé exact du client dans
+    /// les préréglages calqués (Sombre, Onyx, Clair pour les couleurs ; tous
+    /// pour les largeurs et la marge des messages). Les jetons `panel_bg` et
+    /// `danger_bg` n'existaient pas : transparents, donc calculés.
+    pub(super) fn tokens_v6(self) -> Tokens {
+        let mut t = self.tokens();
+        if !self.calque() {
+            return t;
+        }
+        (t.layout.channels_width, t.layout.members_width, t.spacing.message_right) = (240.0, 240.0, 48.0);
+        let r = rouille();
+        let (c, m) = (&mut t.colors, &mut t.markdown);
+        (c.panel_bg, c.danger_bg) = (Color32::TRANSPARENT, Color32::TRANSPARENT);
+        match self {
+            Preset::Sombre => {
+                c.selected = rgb(0x29292e);
+                c.row_hover = rgb(0x1f1f23);
+                c.text = rgb(0xdfe0e2);
+                c.danger = rgb(0xfa777c);
+                c.hover = Color32::from_white_alpha(8);
+                c.scrim = Color32::from_black_alpha(217);
+                c.panel_border = Color32::from_white_alpha(20);
+                (c.link, c.focus, c.online, c.idle, c.dnd, c.offline) = (r.colors.link, r.colors.focus, r.colors.online, r.colors.idle, r.colors.dnd, r.colors.offline);
+                m.code_bg = rgb(0x121214);
+                m.mention_bg = r.markdown.mention_bg;
+                m.mention_text = rgb(0xc9cdfb);
+                m.mention_row = r.markdown.mention_row;
+                m.spoiler = rgb(0x2e2e33);
+                (m.quote_bar, m.keyword, m.string, m.number, m.comment) = (r.markdown.quote_bar, r.markdown.keyword, r.markdown.string, r.markdown.number, r.markdown.comment);
+            }
+            Preset::Onyx => {
+                (c.bg1, c.bg2, c.bg3) = (rgb(0x070709), rgb(0x0a0a0c), rgb(0x131416));
+                c.text = rgb(0xdfe0e2);
+                c.text_strong = rgb(0xfbfbfb);
+                c.muted = rgb(0xaaaab1);
+                c.danger = rgb(0xfa777c);
+                c.link = r.colors.link;
+                c.panel_border = Color32::from_white_alpha(20);
+                c.menu_bg = rgb(0x131416);
+                c.channel_idle = rgb(0x82838b);
+            }
+            Preset::Clair => {
+                (c.bg0, c.bg1, c.bg2, c.bg3) = (rgb(0xe3e5e8), rgb(0xf2f3f5), rgb(0xffffff), rgb(0xebedef));
+                c.border = rgb(0xd0d2d6);
+                c.selected = rgb(0xd7d9dc);
+                c.row_hover = rgb(0xe1e3e6);
+                c.menu_hover = rgb(0xe1e3e6);
+                c.text = rgb(0x313338);
+                c.text_strong = rgb(0x060607);
+                c.muted = rgb(0x4e5058);
+                c.danger = rgb(0xad2222);
+                c.link = rgb(0x0068e0);
+                c.scrim = Color32::from_black_alpha(120);
+                (c.online, c.dnd, c.offline) = (rgb(0x248046), rgb(0xc62828), rgb(0x747780));
+                c.channel_idle = rgb(0x5c5e66);
+            }
+            _ => {}
+        }
+        t
+    }
+
     /// Ce que valait ce préréglage dans un fichier de version 5 : celui
     /// d'aujourd'hui, avec la zone de saisie des préréglages calqués à 16 des
     /// bords et du bas (8 depuis le lot « profils », comme le client).
     pub(super) fn tokens_v5(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v6();
         if t.spacing.composer_inner_y == 14.0 && t.spacing.composer_bottom == 8.0 {
             (t.spacing.composer_x, t.spacing.composer_bottom) = (16.0, 16.0);
         }
@@ -143,48 +205,62 @@ impl Preset {
                 c.bg3 = rgb(0x222327);
                 c.border = rgb(0x2f2f34);
                 c.pill = rgb(0x222327);
-                c.selected = rgb(0x29292e);
-                c.row_hover = rgb(0x1f1f23);
-                c.text = rgb(0xdfe0e2);
+                c.selected = rgb(0x2d2d30);
+                c.row_hover = rgb(0x222225);
+                c.text = rgb(0xefeff1);
                 c.text_strong = rgb(0xfbfbfb);
                 c.muted = rgb(0xaaaab1);
                 // Un cran plus clair que dans le client : 4,5:1 sur la ligne ouverte.
                 c.faint = rgb(0x94959c);
                 c.accent = rgb(0x5865f2);
-                c.danger = rgb(0xfa777c);
-                c.hover = Color32::from_white_alpha(8);
+                c.danger = rgb(0xf87e7a);
+                c.hover = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.widget_text = rgb(0xaaaab1);
                 c.button_bg = rgb(0x2c2c31);
                 c.button_text = rgb(0xfbfbfb);
                 c.control_bg = rgb(0x37373d);
                 c.separator = rgb(0x2c2c30);
-                c.scrim = Color32::from_black_alpha(217);
+                c.scrim = Color32::from_black_alpha(184);
                 c.shadow = Color32::from_black_alpha(140);
-                c.panel_border = Color32::from_white_alpha(20);
+                c.panel_border = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.menu_bg = rgb(0x28282d);
                 c.menu_hover = rgb(0x36363b);
                 c.channel_idle = rgb(0x82838b);
+                c.link = rgb(0x4d96ee);
+                c.focus = rgb(0x6aa8f4);
+                c.online = rgb(0x3d9e60);
+                c.idle = rgb(0xffcb6e);
+                c.dnd = rgb(0xdc4247);
+                c.offline = rgb(0x9d9ea5);
+                // Fond du panneau utilisateur et aplat rouge du client.
+                c.panel_bg = rgb(0x202024);
+                c.danger_bg = rgb(0xd22d39);
                 let m = &mut t.markdown;
-                m.code_bg = rgb(0x121214);
-                m.mention_text = rgb(0xc9cdfb);
-                m.spoiler = rgb(0x2e2e33);
+                m.code_bg = rgb(0x1f202f);
+                m.mention_bg = Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61);
+                m.mention_text = rgb(0xa9bbff);
+                m.mention_row = Color32::from_rgba_unmultiplied(0xf8, 0xa3, 0x00, 20);
+                m.spoiler = rgb(0x666770);
+                m.quote_bar = rgb(0x474851);
+                (m.keyword, m.string, m.number, m.comment) = (rgb(0xff9691), rgb(0x73c48b), rgb(0xefa275), rgb(0x999aa1));
             }
             Preset::Onyx => {
                 let c = &mut t.colors;
                 c.bg0 = rgb(0x000000);
-                c.bg1 = rgb(0x070709);
-                c.bg2 = rgb(0x0a0a0c);
-                c.bg3 = rgb(0x131416);
+                c.bg1 = rgb(0x000000);
+                c.bg2 = rgb(0x000000);
+                c.bg3 = rgb(0x101013);
                 c.border = rgb(0x26262b);
                 c.pill = rgb(0x131416);
                 c.selected = rgb(0x202024);
                 c.row_hover = rgb(0x151518);
-                c.text = rgb(0xdfe0e2);
-                c.text_strong = rgb(0xfbfbfb);
-                c.muted = rgb(0xaaaab1);
+                c.text = rgb(0xd4d5d8);
+                c.text_strong = rgb(0xdcdcdf);
+                c.muted = rgb(0x96979e);
                 c.faint = rgb(0x8b8c94);
                 c.accent = rgb(0x5865f2);
-                c.danger = rgb(0xfa777c);
+                c.danger = rgb(0xeb5f5e);
+                c.link = rgb(0x2781e7);
                 c.hover = Color32::from_white_alpha(10);
                 c.widget_text = rgb(0xaaaab1);
                 c.button_bg = rgb(0x222226);
@@ -193,10 +269,12 @@ impl Preset {
                 c.separator = rgb(0x1e1e1f);
                 c.scrim = Color32::from_black_alpha(217);
                 c.shadow = Color32::from_black_alpha(160);
-                c.panel_border = Color32::from_white_alpha(20);
-                c.menu_bg = rgb(0x131416);
+                c.panel_border = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51);
+                c.menu_bg = rgb(0x121214);
                 c.menu_hover = rgb(0x26262b);
-                c.channel_idle = rgb(0x82838b);
+                c.channel_idle = rgb(0x7a7b83);
+                c.panel_bg = rgb(0x000000);
+                c.danger_bg = rgb(0xd22d39);
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x131416);
                 m.mention_text = rgb(0xc9cdfb);
@@ -282,39 +360,40 @@ impl Preset {
             }
             Preset::Clair => {
                 let c = &mut t.colors;
-                c.bg0 = rgb(0xe3e5e8);
-                c.bg1 = rgb(0xf2f3f5);
-                c.bg2 = rgb(0xffffff);
-                c.bg3 = rgb(0xebedef);
-                c.border = rgb(0xd0d2d6);
+                c.bg0 = rgb(0xf3f3f4);
+                c.bg1 = rgb(0xf3f3f4);
+                c.bg2 = rgb(0xfbfbfb);
+                c.bg3 = rgb(0xffffff);
+                c.border = rgb(0xdfdfe1);
                 c.pill = rgb(0xffffff);
-                c.selected = rgb(0xd7d9dc);
-                c.row_hover = rgb(0xe1e3e6);
-                c.text = rgb(0x313338);
-                c.text_strong = rgb(0x060607);
-                c.muted = rgb(0x4e5058);
+                c.selected = rgb(0xdddde0);
+                c.row_hover = rgb(0xe8e8ea);
+                c.text = rgb(0x2e2e34);
+                c.text_strong = rgb(0x28282d);
+                c.muted = rgb(0x595a63);
                 c.faint = rgb(0x5c5e66);
                 c.accent = rgb(0x5865f2);
                 c.on_accent = rgb(0xffffff);
-                c.danger = rgb(0xad2222);
-                c.link = rgb(0x0068e0);
+                c.danger = rgb(0xb92733);
+                c.link = rgb(0x006dd4);
                 c.hover = Color32::from_black_alpha(8);
                 c.widget_text = rgb(0x4e5058);
                 c.button_bg = rgb(0xd9dbde);
                 c.button_text = rgb(0x313338);
                 c.control_bg = rgb(0xc7c9cd);
                 c.separator = rgb(0xe1e2e4);
-                c.scrim = Color32::from_black_alpha(120);
+                c.scrim = Color32::from_black_alpha(133);
                 c.shadow = Color32::from_black_alpha(46);
                 c.focus = rgb(0x0b5cd5);
-                c.online = rgb(0x248046);
+                c.online = rgb(0x01783e);
                 c.idle = rgb(0xa87708);
-                c.dnd = rgb(0xc62828);
-                c.offline = rgb(0x747780);
+                c.dnd = rgb(0xd22d39);
+                c.offline = rgb(0x5f606a);
                 c.panel_border = Color32::from_black_alpha(22);
                 c.menu_bg = rgb(0xffffff);
-                c.menu_hover = rgb(0xe1e3e6);
-                c.channel_idle = rgb(0x5c5e66);
+                c.menu_hover = rgb(0xf2f2f3);
+                c.channel_idle = rgb(0x666770);
+                c.panel_bg = rgb(0xfbfbfb);
                 c.authors = [
                     rgb(0xb24a16),
                     rgb(0x1b7a4b),
@@ -511,6 +590,9 @@ fn rouille() -> Tokens {
             menu_bg: rgb(0x2b2d31),
             menu_hover: rgb(0x5a5c66),
             channel_idle: rgb(0xa9aeb7),
+            // Transparents : fond du panneau et aplat rouge calculés.
+            panel_bg: Color32::TRANSPARENT,
+            danger_bg: Color32::TRANSPARENT,
         },
         typography: Typography { body: 15.0, small: 12.0, button: 14.0, title: 16.0, icon: 20.0, rail: 15.0, logo: 30.0, line_height: 0.0, family: FontFace::Figtree },
         shapes: Shapes {
@@ -667,7 +749,7 @@ fn discord() -> Tokens {
     s.composer_bottom = 8.0;
     // 17 entre deux groupes, plus les 2 de marge de chaque message.
     s.message_gap = 19.0;
-    s.message_right = 48.0;
+    s.message_right = 24.0;
     s.avatar_gap = 16.0;
     s.media_gap = 4.0;
     s.card_pad = 24.0;
@@ -677,6 +759,8 @@ fn discord() -> Tokens {
     l.media_height = 350.0;
     l.rail_button = 40.0;
     l.card_width = 440.0;
+    l.channels_width = 268.0;
+    l.members_width = 264.0;
     l.button_height = 44.0;
     l.profile_width = 300.0;
     let m = &mut t.markdown;
@@ -707,6 +791,55 @@ mod tests {
         }
         assert_eq!(Preset::from_name(" CLAIR "), Some(Preset::Clair));
         assert_eq!(Preset::from_name("inconnu"), None);
+    }
+
+    /// Valeurs relevées sur le client pour les préréglages calqués (Sombre,
+    /// Onyx, Clair) : quelques jetons clés de chacun, les largeurs et la marge
+    /// des messages, le fond du panneau utilisateur et l'aplat rouge.
+    #[test]
+    fn calque_presets_use_the_client_values() {
+        let grey = |a: u8| Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, a);
+        let s = Preset::Sombre.tokens();
+        let c = &s.colors;
+        assert_eq!((c.text, c.link, c.scrim, c.hover), (rgb(0xefeff1), rgb(0x4d96ee), Color32::from_black_alpha(184), grey(31)));
+        assert_eq!((c.online, c.idle, c.dnd, c.offline), (rgb(0x3d9e60), rgb(0xffcb6e), rgb(0xdc4247), rgb(0x9d9ea5)));
+        assert_eq!((c.danger, c.focus, c.selected, c.row_hover), (rgb(0xf87e7a), rgb(0x6aa8f4), rgb(0x2d2d30), rgb(0x222225)));
+        assert_eq!((c.panel_bg, c.danger_bg, c.panel_border), (rgb(0x202024), rgb(0xd22d39), grey(31)));
+        let m = &s.markdown;
+        assert_eq!(m.mention_bg, Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61));
+        assert_eq!((m.mention_text, m.mention_row, m.spoiler), (rgb(0xa9bbff), Color32::from_rgba_unmultiplied(0xf8, 0xa3, 0x00, 20), rgb(0x666770)));
+        assert_eq!((m.code_bg, m.keyword, m.string, m.number, m.comment, m.quote_bar), (rgb(0x1f202f), rgb(0xff9691), rgb(0x73c48b), rgb(0xefa275), rgb(0x999aa1), rgb(0x474851)));
+
+        let o = Preset::Onyx.tokens();
+        let c = &o.colors;
+        assert_eq!((c.bg0, c.bg1, c.bg2, c.bg3, c.menu_bg), (rgb(0x000000), rgb(0x000000), rgb(0x000000), rgb(0x101013), rgb(0x121214)));
+        assert_eq!((c.text, c.text_strong, c.muted, c.channel_idle), (rgb(0xd4d5d8), rgb(0xdcdcdf), rgb(0x96979e), rgb(0x7a7b83)));
+        assert_eq!((c.link, c.danger, c.panel_border, c.panel_bg, c.danger_bg), (rgb(0x2781e7), rgb(0xeb5f5e), grey(51), rgb(0x000000), rgb(0xd22d39)));
+        assert_eq!(c.faint, rgb(0x8b8c94), "faint reste celui d'avant : 4,5:1 sur la ligne ouverte");
+
+        let l = Preset::Clair.tokens();
+        let c = &l.colors;
+        assert_eq!((c.bg0, c.bg1, c.bg2, c.bg3), (rgb(0xf3f3f4), rgb(0xf3f3f4), rgb(0xfbfbfb), rgb(0xffffff)));
+        assert_eq!((c.selected, c.row_hover, c.menu_hover, c.border), (rgb(0xdddde0), rgb(0xe8e8ea), rgb(0xf2f2f3), rgb(0xdfdfe1)));
+        assert_eq!((c.text, c.text_strong, c.muted, c.channel_idle), (rgb(0x2e2e34), rgb(0x28282d), rgb(0x595a63), rgb(0x666770)));
+        assert_eq!((c.link, c.danger, c.online, c.dnd, c.offline), (rgb(0x006dd4), rgb(0xb92733), rgb(0x01783e), rgb(0xd22d39), rgb(0x5f606a)));
+        assert_eq!((c.scrim, c.panel_bg, c.danger_bg), (Color32::from_black_alpha(133), rgb(0xfbfbfb), Color32::TRANSPARENT));
+        assert_eq!((c.faint, c.idle), (rgb(0x5c5e66), rgb(0xa87708)), "faint et idle : le contraste les garde");
+
+        // Cendre garde ses couleurs : fond du panneau et aplat rouge calculés.
+        let a = Preset::Cendre.tokens();
+        assert_eq!((a.colors.panel_bg, a.colors.danger_bg, a.colors.bg2), (Color32::TRANSPARENT, Color32::TRANSPARENT, rgb(0x2b2d31)));
+
+        // Largeurs et marge des messages : toute la géométrie calquée ; les autres gardent les leurs.
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!((t.layout.members_width, t.layout.channels_width, t.spacing.message_right), (264.0, 268.0, 24.0), "{}", p.key());
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(t.layout.members_width, 240.0, "{}", p.key());
+            assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT, "{}", p.key());
+        }
     }
 
     /// WCAG : 4,5:1 pour le texte courant, 3:1 pour le texte atténué, sur

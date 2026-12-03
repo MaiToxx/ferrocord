@@ -46,7 +46,9 @@ impl ThemeError {
 /// visuelle ; les valeurs de l'ancien préréglage sont mises à jour à la lecture.
 /// 4 : icônes de serveur en carré arrondi dans les préréglages à la géométrie
 /// de Rouille.
-const VERSION: i64 = 6;
+/// 7 : valeurs exactes du client dans les préréglages calqués, fond du panneau
+/// utilisateur, largeurs des colonnes.
+const VERSION: i64 = 7;
 
 /// Texte qui fait paniquer l'analyseur dans les tests.
 #[cfg(test)]
@@ -98,6 +100,7 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         ..4 => base.tokens_v3(),
         4 => base.tokens_v4(),
         5 => base.tokens_v5(),
+        6 => base.tokens_v6(),
         _ => base.tokens(),
     };
     let mut fields = tokens.fields_mut();
@@ -152,6 +155,13 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         let new = tokens.base.tokens();
         migrate(&mut tokens, old, new);
     }
+    if version < 7 {
+        // Valeurs relevées sur le client (Sombre, Onyx, Clair), largeurs des colonnes et marge
+        // des messages : qui avait gardé celles de son préréglage suit les nouvelles.
+        let old = tokens.base.tokens_v6();
+        let new = tokens.base.tokens();
+        migrate(&mut tokens, old, new);
+    }
     Ok(tokens)
 }
 
@@ -162,7 +172,8 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
 /// préréglages calqués sur le client de bureau (lot V1). Version 3 : avant les
 /// icônes de serveur en carré arrondi (lot « amis »). Version 4 : avant le
 /// fil des messages sans pastille de statut (lot « chatmp »). Version 5 : avant
-/// la zone de saisie à 8 des bords (lot « profils »).
+/// la zone de saisie à 8 des bords (lot « profils »). Version 6 : avant les
+/// valeurs exactes du client (lot « jetons exacts »).
 fn migrate(tokens: &mut Tokens, mut old: Tokens, mut new: Tokens) {
     for ((cur, old), new) in tokens.fields_mut().into_iter().zip(old.fields_mut()).zip(new.fields_mut()) {
         match (cur.value, old.value, new.value) {
@@ -353,12 +364,21 @@ mod tests {
     /// avait réglé. Réécrit, il n'est plus touché.
     #[test]
     fn old_files_follow_the_new_presets() {
-        let v1_text = |t: &Tokens| export(t).replace("version = 6\n", "");
-        let v2_text = |t: &Tokens| export(t).replace("version = 6\n", "version = 2\n");
-        let v3_text = |t: &Tokens| export(t).replace("version = 6\n", "version = 3\n");
-        let v4_text = |t: &Tokens| export(t).replace("version = 6\n", "version = 4\n");
-        let v5_text = |t: &Tokens| export(t).replace("version = 6\n", "version = 5\n");
+        let v1_text = |t: &Tokens| export(t).replace("version = 7\n", "");
+        let v2_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 2\n");
+        let v3_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 3\n");
+        let v4_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 4\n");
+        let v5_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 5\n");
+        let v6_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 6\n");
         for p in Preset::ALL {
+            // Version 6 : chaque valeur restée celle du préréglage d'alors prend la nouvelle ;
+            // une valeur réglée par l'utilisateur est gardée.
+            assert_eq!(parse(&v6_text(&p.tokens_v6())), Ok(p.tokens()), "{}", p.key());
+            let mut own = p.tokens_v6();
+            (own.colors.text, own.colors.panel_bg, own.layout.members_width, own.spacing.message_right) = (Color32::from_rgb(1, 2, 3), Color32::from_rgb(4, 5, 6), 301.0, 30.0);
+            let mut want = p.tokens();
+            (want.colors.text, want.colors.panel_bg, want.layout.members_width, want.spacing.message_right) = (own.colors.text, own.colors.panel_bg, 301.0, 30.0);
+            assert_eq!(parse(&v6_text(&own)), Ok(want), "{}", p.key());
             // Version 5 : seules les marges de la zone de saisie restées celles du préréglage changent.
             assert_eq!(parse(&v5_text(&p.tokens_v5())), Ok(p.tokens()), "{}", p.key());
             let mut own = p.tokens_v5();
@@ -377,10 +397,9 @@ mod tests {
             assert_eq!(parse(&v3_text(&p.tokens_v3())), Ok(p.tokens()), "{}", p.key());
             let mut round = p.tokens_v3();
             (round.shapes.rail, round.shapes.rail_selected, round.layout.channels_width) = (30.0, 9.0, 301.0);
-            // Réglé à la main : gardé ; le reste suit les versions suivantes (pastille de statut, saisie).
-            let mut want = round.clone();
-            (want.layout.status_dots, want.spacing.composer_inner_y) = (p.tokens().layout.status_dots, p.tokens().spacing.composer_inner_y);
-            (want.spacing.composer_x, want.spacing.composer_bottom) = (p.tokens().spacing.composer_x, p.tokens().spacing.composer_bottom);
+            // Réglé à la main : gardé ; le reste suit les versions suivantes (pastille de statut, saisie, valeurs du client).
+            let mut want = p.tokens();
+            (want.shapes.rail, want.shapes.rail_selected, want.layout.channels_width) = (30.0, 9.0, 301.0);
             assert_eq!(parse(&v3_text(&round)), Ok(want), "{}", p.key());
             type Text<'a> = &'a dyn Fn(&Tokens) -> String;
             let cases: [(Tokens, Text<'_>); 2] = [(crate::theme::legacy::tokens(p), &v1_text), (p.tokens_v2(), &v2_text)];
@@ -400,10 +419,31 @@ mod tests {
                 assert_eq!(parse(&export(&old)), Ok(old), "{}", p.key());
             }
         }
-        for bad in ["version = 0\n", "version = 7\n","version = \"2\"\n"] {
+        for bad in ["version = 0\n", "version = 8\n", "version = \"2\"\n"] {
             let e = parse(bad).expect_err(bad);
             assert_eq!(e.line, Some(1));
             assert!(e.message.contains("version"), "{e}");
+        }
+    }
+
+    /// Fichier de version 6 : les trois préréglages calqués changent de valeurs
+    /// (Sombre, Onyx, Clair), l'ancien fond de panneau n'existait pas, et une
+    /// valeur d'un autre préréglage ne bouge pas.
+    #[test]
+    fn version_6_files_take_the_exact_client_values() {
+        let v6_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 6\n");
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let old = p.tokens_v6();
+            assert_ne!(old, p.tokens(), "{}", p.key());
+            assert_eq!(old.colors.panel_bg, Color32::TRANSPARENT, "{}", p.key());
+            assert_eq!((old.layout.members_width, old.layout.channels_width, old.spacing.message_right), (240.0, 240.0, 48.0), "{}", p.key());
+        }
+        assert_eq!(Preset::Sombre.tokens_v6().colors.text, Color32::from_rgb(0xdf, 0xe0, 0xe2));
+        let back = parse(&v6_text(&Preset::Sombre.tokens_v6())).unwrap_or_default();
+        assert_eq!((back.colors.text, back.layout.members_width, back.colors.panel_bg), (Color32::from_rgb(0xef, 0xef, 0xf1), 264.0, Color32::from_rgb(0x20, 0x20, 0x24)));
+        // Un préréglage non calqué ne change pas.
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens_v6(), p.tokens(), "{}", p.key());
         }
     }
 
@@ -529,7 +569,7 @@ mod tests {
         assert!(text.starts_with("# Thème Ferrocord."));
         assert!(text.contains("base = \"rouille\""));
         assert!(text.contains("[couleurs]\n# Fond 0"));
-        assert!(text.contains("version = 6\nbase = \"rouille\"\n"));
+        assert!(text.contains("version = 7\nbase = \"rouille\"\n"));
         assert!(text.contains("bg2 = \"#2b2d31\""));
         assert!(text.contains("body = 15\n"));
         assert!(text.contains("density = \"normal\""));

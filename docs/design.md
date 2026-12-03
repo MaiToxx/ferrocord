@@ -49,7 +49,8 @@ distinguent sans trait ; un filet (`separator`) ne sépare que les grandes zones
 | `shadow` | noir à 43 % | noir à 18 % | ombre portée |
 
 Le panneau utilisateur (et le panneau vocal) est à mi-chemin de `bg0` et de
-`bg1` (`Tokens::panel_bg`) : il se détache de la colonne sans filet.
+`bg1` (`Tokens::panel_bg`) : il se détache de la colonne sans filet. Les
+préréglages au calque (§ 9) posent le jeton `panel_bg`.
 
 ### Texte
 
@@ -475,15 +476,16 @@ l'utilisateur avait réglé lui-même est gardé. Le fichier réécrit porte
 Ce lot aligne le gabarit sur le client de 2025-2026. Ce qui précède décrit le
 préréglage d'origine, gardé sous le nom « Rouille » ; ce qui suit vaut pour les
 quatre préréglages au calque (`Preset::calque`) : Sombre, Cendre, Onyx, Clair.
-Les valeurs marquées ≈ sont lues sur des captures : à vérifier à la pipette.
+Les valeurs de Sombre, d'Onyx et de Clair sont celles relevées sur le client
+(lot « jetons exacts ») ; celles de Cendre restent d'avant, en attendant.
 
 ### Préréglages
 | Clé | Nom | Fonds (`bg0` → `bg3`) | Remarque |
 |---|---|---|---|
-| `sombre` | Sombre (défaut) | ≈ `#121214`, `#121214`, `#1a1a1e`, `#222327` | filets `panel_border` blancs à 8 % |
+| `sombre` | Sombre (défaut) | `#121214`, `#121214`, `#1a1a1e`, `#222327` | texte `#efeff1`, liens `#4d96ee`, panneau `#202024`, filets `panel_border` `#97979f` à 12 % |
 | `cendre` | Cendre | ceux de Rouille | l'ancien gris-bleu ; ses fonds d'origine, plus clairs, ne tiennent pas 3:1 avec l'accent, ils ne sont donc pas repris |
-| `onyx` | Onyx | `#000000`, ≈ `#070709`, `#0a0a0c`, `#131416` | noir (écrans OLED) |
-| `clair` | Clair | inchangés | géométrie du calque |
+| `onyx` | Onyx | `#000000`, `#000000`, `#000000`, `#101013` | noir (écrans OLED) ; `panel_border` `#97979f` à 20 %, panneau `#000000` |
+| `clair` | Clair | `#f3f3f4`, `#f3f3f4`, `#fbfbfb`, `#ffffff` | texte `#2e2e34`, panneau `#fbfbfb` ; `faint` et `idle` gardés (contraste) |
 | `rouille`, `minuit`, `contraste`, `compact`, `aere` | — | inchangés | géométrie d'avant ce lot |
 
 `presets_meet_wcag_aa` et `presets_meet_contrast` valent pour tous.
@@ -491,13 +493,15 @@ Les valeurs marquées ≈ sont lues sur des captures : à vérifier à la pipett
 ### Nouveaux jetons
 | Jeton | Rôle | Calque |
 |---|---|---|
-| `couleurs.panel_border` | filet entre rail, salons et discussion, et sous la barre de titre | blanc 8 % |
-| `couleurs.menu_bg`, `menu_hover` | fond des menus et infobulles, ligne survolée | ≈ `#28282d`, `#36363b` |
-| `couleurs.channel_idle` | nom d'un salon lu, au repos | ≈ `#82838b` |
+| `couleurs.panel_border` | filet entre rail, salons et discussion, et sous la barre de titre ; contour du panneau utilisateur | Sombre `#97979f` à 12 %, Onyx à 20 % |
+| `couleurs.menu_bg`, `menu_hover` | fond des menus et infobulles, ligne survolée | `#28282d`, `#36363b` |
+| `couleurs.channel_idle` | nom d'un salon lu, au repos | `#82838b` |
+| `couleurs.panel_bg` | fond du panneau utilisateur et du panneau vocal (transparent : milieu de `bg0` et `bg1`) | Sombre `#202024`, Onyx `#000000`, Clair `#fbfbfb` |
+| `couleurs.danger_bg` | aplat rouge (pastille de mentions, bouton destructeur) ; transparent : `danger` foncé | Sombre et Onyx `#d22d39` |
 | `typographie.line_height` | interligne du texte courant (0 : celui de la police) | 22 |
 | `typographie.family` | police du texte : `figtree` (embarquée) ou `systeme` | `figtree` |
 | `espacements.header_height` | hauteur des en-têtes (0 : d'après les marges) | 48 |
-| `espacements.message_right` | marge à droite d'un message | 48 |
+| `espacements.message_right` | marge à droite d'un message | 24 |
 | `espacements.control_height` | hauteur des boutons, champs et lignes de menu | 32 |
 | `mise_en_page.titlebar` | `integree` ou `windows` | `integree` |
 | `mise_en_page.titlebar_height` | hauteur de la barre de titre | 32 |
@@ -505,7 +509,13 @@ Les valeurs marquées ≈ sont lues sur des captures : à vérifier à la pipett
 Un `theme.toml` d'avant ce lot (`version` 2 ou absente) est mis à jour comme au
 § 8 : ce qui valait le préréglage d'avant prend la valeur du nouveau, `rouille`
 devient `sombre`, les réglages de l'utilisateur sont gardés ; il est réécrit en
-`version = 5`.
+`version = 7`.
+
+Version 7 : les valeurs relevées sur le client (Sombre, Onyx, Clair), le fond du
+panneau utilisateur et les largeurs des colonnes (salons 268, membres 264)
+remplacent celles de la version 6. Un fichier de version 6 dont une valeur est
+restée celle de son préréglage prend la nouvelle ; une valeur réglée par
+l'utilisateur est gardée.
 
 ### Typographie
 Texte courant 16, graisse moyenne (500) pour les boutons, lignes de menu et
@@ -539,7 +549,7 @@ redimensionnement. `mise_en_page.titlebar = "windows"` rend la barre du système
 
 ## 10. Structure et place (lot V2, `docs/ecarts-visuels.md` § 5)
 
-- **Colonnes** : rail 72, salons 240, membres 240. Les deux colonnes se
+- **Colonnes** : rail 72, salons 268, membres 264. Les deux colonnes se
   redimensionnent à la souris par leur bord ; la largeur est un réglage du
   thème (`channels_width`, `members_width`), donc retenue. Le bouton
   « Membres » de l'en-tête affiche ou masque la liste.
@@ -547,8 +557,8 @@ redimensionnement. `mise_en_page.titlebar = "windows"` rend la barre du système
   la liste des membres s'efface d'abord, puis la colonne des salons se
   resserre jusqu'à sa borne (160). Les réglages ne changent pas : tout revient
   avec la place.
-- **Panneau utilisateur** : carte `panel_bg` bordée (`panel_border`, rayon
-  `card`), à 8 des bords, qui passe sous le rail (le rail lui laisse le bas
+- **Panneau utilisateur** : carte `panel_bg` bordée (`panel_border`, rayon 8),
+  à 8 des bords, qui passe sous le rail (le rail lui laisse le bas
   libre). Deux lignes : nom demi-gras, puis statut personnalisé ou statut en
   mots (`small`, `muted`). Le filet entre le rail et la colonne s'arrête à la
   carte.
@@ -557,7 +567,8 @@ redimensionnement. `mise_en_page.titlebar = "windows"` rend la barre du système
   chiffres de 12 demi-gras, anneau de 3 à la couleur du rail. Filet sous les
   messages privés : 32 × 2. Dossier replié : teinte à 40 %.
 - **Colonne des salons** : marque de non-lu de 4 × 8, arrondie côté texte.
-- **Liste des membres** : pas de 44 (ligne de 42, écart de 2). Hors ligne : la
+- **Liste des membres** : fond de la discussion (`bg2`), filet de 1 à gauche
+  (`panel_border`), pas de 44 (ligne de 42, écart de 2). Hors ligne : la
   ligne entière à 30 % d'opacité, pleine au survol et au focus.
 
 ## 11. Animations (lot ANIM, `ui/motion.rs`)

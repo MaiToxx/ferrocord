@@ -355,6 +355,8 @@ tokens! {
         menu_bg: Color32;
         menu_hover: Color32;
         channel_idle: Color32;
+        panel_bg: Color32;
+        danger_bg: Color32;
     }
     typography: Typography = "typographie", SECTION_TYPOGRAPHY {
         body: f32 [8.0, 32.0, 0.5];
@@ -663,9 +665,10 @@ impl Tokens {
     /// Rouge des aplats qui portent du texte `on_accent` (bouton destructeur,
     /// pastille de mentions, « EN DIRECT ») : `danger` est réglé pour être lu
     /// comme texte sur les fonds, il est donc foncé (ou éclairci) ici jusqu'à
-    /// ce que le texte posé dessus atteigne 4,5:1.
+    /// ce que le texte posé dessus atteigne 4,5:1. Un jeton `danger_bg` posé
+    /// (non transparent) est pris tel quel : c'est l'aplat du client.
     pub fn danger_fill(&self) -> Color32 {
-        self.fill_under_text(self.colors.danger)
+        if self.colors.danger_bg.a() > 0 { self.colors.danger_bg } else { self.fill_under_text(self.colors.danger) }
     }
 
     /// Vert des aplats qui portent du texte `on_accent` (bouton « Rejoindre »,
@@ -733,6 +736,12 @@ impl Tokens {
     /// zone de saisie, un cran au-dessus, comme dans le client.
     pub fn card_fill(&self) -> Color32 {
         if self.base.calque() && !self.is_light() { self.colors.bg3 } else { self.colors.bg1 }
+    }
+
+    /// Fond de la liste des membres : celui de la discussion (`bg2`) dans les
+    /// thèmes calqués, comme dans le client ; celui de la colonne des salons (`bg1`) sinon.
+    pub fn members_bg(&self) -> Color32 {
+        if self.base.calque() { self.colors.bg2 } else { self.colors.bg1 }
     }
 
     /// Marge d'un embed : 8 en haut, 16 à droite et en bas, 12 à gauche (avant
@@ -815,6 +824,14 @@ impl Tokens {
         if self.titlebar_integrated() {
             p.hline(rail.right()..=content.right(), content.top() + half, s);
         }
+    }
+
+    /// Filet de 1 px à gauche de la liste des membres (`members` : son rectangle),
+    /// sur toute sa hauteur : abscisse, hauteur, trait. Seulement dans les thèmes
+    /// calqués, où la liste a le fond de la discussion ; sinon `None`.
+    pub fn members_border(&self, members: egui::Rect) -> Option<(f32, egui::Rangef, egui::Stroke)> {
+        let s = self.panel_stroke();
+        (self.base.calque() && s.color.a() > 0).then(|| (members.left() + s.width / 2.0, members.y_range(), s))
     }
 
     /// Barre de titre dessinée par Ferrocord (Windows seulement : ailleurs, celle du système).
@@ -1071,8 +1088,12 @@ impl Tokens {
         margin(self.spacing.rail_x, self.spacing.rail_y)
     }
     /// Fond du panneau utilisateur (et du panneau vocal) : entre le rail et
-    /// la colonne des salons, pour s'en détacher sans filet.
+    /// la colonne des salons, pour s'en détacher sans filet, sauf si le jeton
+    /// `panel_bg` est posé (non transparent : valeur relevée sur le client).
     pub fn panel_bg(&self) -> Color32 {
+        if self.colors.panel_bg.a() > 0 {
+            return self.colors.panel_bg;
+        }
         let (a, b) = (self.colors.bg0, self.colors.bg1);
         let mid = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
         Color32::from_rgb(mid(a.r(), b.r()), mid(a.g(), b.g()), mid(a.b(), b.b()))
@@ -1143,6 +1164,11 @@ impl Tokens {
 
     pub fn r_card(&self) -> CornerRadius {
         radius(self.shapes.card)
+    }
+    /// Panneau utilisateur (et vocal) : 8 dans les préréglages calqués, sans
+    /// dépasser le rayon des cartes ; celui des cartes ailleurs.
+    pub fn r_panel(&self) -> CornerRadius {
+        radius(if self.base.calque() { self.shapes.card.min(8.0) } else { self.shapes.card })
     }
     pub fn r_rail(&self, selected: bool) -> CornerRadius {
         radius(if selected { self.shapes.rail_selected } else { self.shapes.rail })
@@ -1440,6 +1466,57 @@ mod tests {
         }
         t.shapes.roundness = 2.0;
         assert_eq!(t.scaled().r_composer(), CornerRadius::same(16));
+    }
+
+    /// Fond du panneau utilisateur, aplat rouge, fond des membres et rayon du
+    /// panneau : le jeton posé gagne, sinon le calcul d'avant ; les calqués
+    /// mettent les membres sur la discussion et le panneau à 8.
+    #[test]
+    fn panel_fill_danger_fill_and_members_follow_the_preset() {
+        let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        for (p, panel) in [(Preset::Sombre, 0x202024), (Preset::Onyx, 0x000000), (Preset::Clair, 0xfbfbfb)] {
+            assert_eq!(p.tokens().panel_bg(), rgb(panel), "{}", p.key());
+        }
+        for p in [Preset::Sombre, Preset::Onyx] {
+            assert_eq!(p.tokens().danger_fill(), rgb(0xd22d39), "{}", p.key());
+        }
+        // Jeton transparent : fond moyen de `bg0` et `bg1`, rouge foncé depuis `danger`.
+        let mut t = Preset::Rouille.tokens();
+        assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT);
+        let (a, b) = (t.colors.bg0, t.colors.bg1);
+        assert_eq!(t.panel_bg(), Color32::from_rgb(((u16::from(a.r()) + u16::from(b.r())) / 2) as u8, ((u16::from(a.g()) + u16::from(b.g())) / 2) as u8, ((u16::from(a.b()) + u16::from(b.b())) / 2) as u8));
+        assert_eq!(t.danger_fill(), t.fill_under_text(t.colors.danger));
+        assert_ne!(Preset::Clair.tokens().danger_fill(), Color32::TRANSPARENT);
+        // Réglé à la main : le jeton passe devant le calcul.
+        t.colors.panel_bg = Color32::from_rgb(1, 2, 3);
+        assert_eq!(t.panel_bg(), Color32::from_rgb(1, 2, 3));
+        // Membres : la discussion (`bg2`) dans les calqués, la colonne des salons (`bg1`) ailleurs.
+        for p in Preset::ALL {
+            let t = p.tokens();
+            assert_eq!(t.members_bg(), if p.calque() { t.colors.bg2 } else { t.colors.bg1 }, "{}", p.key());
+            // Panneau utilisateur : rayon de 8 dans les calqués (12 ailleurs, ou le rayon des cartes s'il est plus petit).
+            let want = if p.calque() { 8.0_f32.min(t.shapes.card) } else { t.shapes.card };
+            assert_eq!(t.r_panel(), CornerRadius::same(want as u8), "{}", p.key());
+        }
+    }
+
+    /// Filet à gauche de la liste des membres : sur son bord gauche, toute sa
+    /// hauteur, dans les calqués seulement.
+    #[test]
+    fn members_border_hugs_the_left_edge_in_calque_presets() {
+        let rect = egui::Rect::from_min_max(egui::pos2(700.0, 40.0), egui::pos2(964.0, 900.0));
+        for p in Preset::ALL {
+            let t = p.tokens();
+            match t.members_border(rect) {
+                Some((x, y, s)) => {
+                    assert!(p.calque(), "{}", p.key());
+                    assert_eq!((x, y, s), (700.0 + s.width / 2.0, rect.y_range(), t.panel_stroke()), "{}", p.key());
+                }
+                None => assert!(!p.calque() || t.colors.panel_border.a() == 0, "{}", p.key()),
+            }
+        }
+        assert!(Preset::Sombre.tokens().members_border(rect).is_some());
+        assert!(Preset::Rouille.tokens().members_border(rect).is_none());
     }
 
     #[test]

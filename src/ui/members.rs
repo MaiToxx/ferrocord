@@ -149,14 +149,16 @@ impl App {
             return;
         };
         let t = &self.theme;
-        let frame = egui::Frame::new().fill(t.colors.bg1).inner_margin(t.channels_margin());
+        let frame = egui::Frame::new().fill(t.members_bg()).inner_margin(t.channels_margin());
+        // Dans les calqués, le thème trace son propre filet : celui d'egui s'y ajouterait.
+        let own_line = t.members_border(egui::Rect::ZERO).is_some();
         let mut clicked = None;
         let mut seen = None;
         let App { store, images, theme, member_view, lang, look, .. } = self;
         // Comme la colonne des salons : largeur imposée une image quand le
         // réglage change, sinon redimensionnable à la souris et retenue.
         let width = theme.layout.members_width;
-        let mut panel = egui::Panel::right("members").frame(frame);
+        let mut panel = egui::Panel::right("members").frame(frame).show_separator_line(!own_line);
         panel = if !desk {
             panel.exact_size(width).resizable(false)
         } else if look.members_shown != width {
@@ -197,7 +199,12 @@ impl App {
                     clicked = group_rows(ui, t, *lang, images, member_view, &label, &people).map(|u| (u, None));
                 }
             }
-        }).response.rect.width();
+        }).response.rect;
+        // Filet à gauche : la liste a le fond de la discussion dans les calqués.
+        if let Some((x, y, stroke)) = theme.members_border(shown) {
+            ui.painter().vline(x, y, stroke);
+        }
+        let shown = shown.width();
         if desk && ui.ctx().is_being_dragged(handle) {
             self.look.adopt_members_width(shown);
         }

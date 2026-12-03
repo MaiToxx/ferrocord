@@ -254,7 +254,7 @@ impl App {
                 let card = egui::Rect::from_min_max(outer.min, egui::pos2(outer.right(), bottom));
                 ui.allocate_rect(egui::Rect::from_min_max(avail.min, egui::pos2(avail.right(), bottom)), Sense::hover());
                 // Coins du haut seulement : la carte du panneau utilisateur la prolonge.
-                let r = t.r_card();
+                let r = t.r_panel();
                 let round = egui::CornerRadius { nw: r.nw, ne: r.ne, sw: 0, se: 0 };
                 painter.set(bg, egui::epaint::RectShape::new(card, round, t.panel_bg(), t.panel_stroke(), egui::StrokeKind::Inside));
                 card

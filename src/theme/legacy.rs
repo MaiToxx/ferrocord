@@ -270,6 +270,8 @@ fn rouille(new: Tokens) -> Tokens {
             menu_bg: new.colors.menu_bg,
             menu_hover: new.colors.menu_hover,
             channel_idle: new.colors.channel_idle,
+            panel_bg: new.colors.panel_bg,
+            danger_bg: new.colors.danger_bg,
         },
         // Tailles d'egui par défaut, pour un rendu identique à celui d'avant les jetons.
         typography: Typography { body: 13.0, small: 9.0, button: 13.0, title: 15.0, icon: 18.0, rail: 14.0, logo: 26.0, line_height: new.typography.line_height, family: new.typography.family },
