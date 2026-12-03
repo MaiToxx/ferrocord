@@ -876,7 +876,12 @@ impl App {
                             let rect = at(snap(view.geo.top(i)), view.geo.height(i));
                             // Message visé par un saut : surligné derrière son contenu (lot T12).
                             if flash.is_some_and(|(_, id, _)| id == m.id) {
-                                ui.painter().rect_filled(rect, t.r_hover(), t.markdown.mention_bg.gamma_multiply(flash_k));
+                                let (fill, bar) = t.flash_fills(flash_k);
+                                let corner = if t.calque() { t.message_veil_radius() } else { t.r_hover() };
+                                ui.painter().rect_filled(rect, corner, fill);
+                                if let Some(bar) = bar {
+                                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), egui::CornerRadius::ZERO, bar);
+                                }
                             }
                             // Message qui vient d'arriver : fond qui pulse une fois s'il nous mentionne, entrée en fondu.
                             let pulse = super::motion::pulse(ui.ctx(), m.id);
@@ -1150,25 +1155,33 @@ fn item_ui(ui: &mut egui::Ui, t: &Tokens, say: Say, images: &crate::images::Imag
 /// nouveaux messages (`badge`) un filet rouge qui finit à droite par une
 /// étiquette pleine, pointe à gauche.
 fn separator(ui: &mut egui::Ui, t: &Tokens, day: Option<&str>, badge: Option<&str>) {
-    ui.add_space(t.spacing.message_gap);
+    // Filet nu : 4 au-dessus et 4 au-dessous dans le client calqué ; sinon l'espace ordinaire entre groupes.
+    let bare = day.is_none() && badge.is_none();
+    let gaps = t.bare_divider_gaps().filter(|_| bare);
+    ui.add_space(gaps.map_or(t.spacing.message_gap, |g| g.0));
     let font = super::fonts::demi_font(t.typography.small);
     let red = t.danger_fill();
     let (text_color, line) = if badge.is_some() { (t.colors.danger, red) } else { (t.colors.faint, t.colors.separator) };
     let day = day.map(|d| ui.painter().layout_no_wrap(d.to_string(), font.clone(), text_color));
-    let badge = badge.map(|b| ui.painter().layout_no_wrap(b.to_string(), font.clone(), t.colors.on_accent));
+    // Étiquette « NOUVEAU » du client : corps 10 en gras.
+    let tag = t.new_tag();
+    let tag_font = tag.map_or_else(|| font.clone(), |(size, _, _)| super::fonts::font(size, super::fonts::Face { bold: true, italic: false }));
+    let badge = badge.map(|b| ui.painter().layout_no_wrap(b.to_string(), tag_font, t.colors.on_accent));
     let line_h = ui.fonts_mut(|f| f.row_height(&font));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), line_h), egui::Sense::hover());
     let pad = t.spacing.message_x;
-    let gap = t.spacing.item_x;
+    let pad_right = t.divider_right();
+    let gap = t.divider_gap();
     let y = rect.center().y;
     let stroke = egui::Stroke::new(t.shapes.border, line);
     let p = ui.painter();
-    let mut right = rect.right() - pad;
+    let mut right = rect.right() - pad_right;
     if let Some(g) = badge {
         // Étiquette : aplat rouge, coins droits arrondis, pointe vers le filet.
         let inner = t.spacing.item_x / 2.0;
-        let body = egui::Rect::from_min_max(egui::pos2(right - g.size().x - 2.0 * inner, rect.top()), egui::pos2(right, rect.bottom()));
-        let r = t.r_row();
+        let (top, bottom) = tag.map_or((rect.top(), rect.bottom()), |(_, h, _)| (y - h / 2.0, y + h / 2.0));
+        let body = egui::Rect::from_min_max(egui::pos2(right - g.size().x - 2.0 * inner, top), egui::pos2(right, bottom));
+        let r = tag.map_or_else(|| t.r_row(), |(_, _, r)| egui::CornerRadius::same(r));
         p.rect_filled(body, egui::CornerRadius { nw: 0, sw: 0, ne: r.ne, se: r.se }, red);
         let tip = body.height() / 2.0;
         p.add(egui::Shape::convex_polygon(vec![body.left_top(), egui::pos2(body.left() - tip, y), body.left_bottom()], red, egui::Stroke::NONE));
@@ -1186,6 +1199,9 @@ fn separator(ui: &mut egui::Ui, t: &Tokens, day: Option<&str>, badge: Option<&st
         None => {
             p.line_segment([egui::pos2(rect.left() + pad, y), egui::pos2(right, y)], stroke);
         }
+    }
+    if let Some((_, below)) = gaps {
+        ui.add_space(below);
     }
 }
 
@@ -1354,12 +1370,13 @@ fn new_banner(cs: &ChanState, shown: Option<(u64, u64)>, say: Say) -> Option<Ban
 /// Bandeau d'accent collé en haut de la liste : un clic va au premier
 /// message non lu, « Marquer comme lu » à droite.
 fn banner_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, list: egui::Rect, b: &Banner) -> BannerClick {
-    let font = super::fonts::demi_font(t.typography.button);
+    let look = t.banner_look();
+    let font = if look.is_some() { super::fonts::medium_font(t.typography.button) } else { super::fonts::demi_font(t.typography.button) };
     let fg = t.colors.on_accent;
     let mark = ui.painter().layout_no_wrap(mt::MARK_AS_READ.get(lang).to_string(), font.clone(), fg);
-    let pad = egui::vec2(t.spacing.message_x, t.spacing.item_y);
-    let h = (mark.size().y + 2.0 * pad.y).round();
-    let rect = egui::Rect::from_min_max(egui::pos2(list.left() + pad.x, list.top()), egui::pos2(list.right() - pad.x, list.top() + h));
+    let pad = look.map_or(egui::vec2(t.spacing.message_x, t.spacing.item_y), |l| egui::vec2(l.left, t.spacing.item_y));
+    let (pad_right, h) = look.map_or(((pad.x), (mark.size().y + 2.0 * pad.y).round()), |l| (l.right, l.height));
+    let rect = egui::Rect::from_min_max(egui::pos2(list.left() + pad.x, list.top()), egui::pos2(list.right() - pad_right, list.top() + h));
     let mark_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - mark.size().x - 2.0 * t.spacing.item_x, rect.top()), rect.max);
     let body = ui.interact(rect, Id::unique("bandeau-nouveaux"), egui::Sense::click());
     let read = ui.interact(mark_rect, Id::unique("bandeau-nouveaux-lu"), egui::Sense::click());
@@ -1367,7 +1384,9 @@ fn banner_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, list: egui::Rect, b: &Ba
     let p = ui.painter();
     p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: r.sw, se: r.se }, t.colors.accent);
     if read.hovered() {
-        p.rect_filled(mark_rect, egui::CornerRadius { se: r.se, ..egui::CornerRadius::ZERO }, t.colors.hover);
+        // Client calqué : pastille de 8 de rayon, un peu en retrait ; ailleurs, le coin bas droit du bandeau.
+        let (pill, corner) = if look.is_some() { (mark_rect.shrink2(egui::vec2(0.0, 4.0)), egui::CornerRadius::same(8)) } else { (mark_rect, egui::CornerRadius { se: r.se, ..egui::CornerRadius::ZERO }) };
+        p.rect_filled(pill, corner, t.colors.hover);
     }
     let room = (mark_rect.left() - rect.left() - 2.0 * t.spacing.item_x).max(1.0);
     let text = ui.painter().layout(b.text.clone(), font, fg, f32::INFINITY);

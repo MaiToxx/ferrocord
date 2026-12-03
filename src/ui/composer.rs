@@ -181,7 +181,7 @@ fn duration(lang: Lang, ms: i64) -> String {
 /// « X écrit… », « X et Y écrivent… », etc.
 /// Hauteur de la ligne « X écrit… », réservée sous le champ.
 fn typing_row_height(t: &Tokens) -> f32 {
-    (t.typography.small * 1.5).ceil()
+    t.typing_look().0
 }
 
 fn typing_text(lang: Lang, names: &[&str]) -> String {
@@ -386,6 +386,11 @@ impl App {
             None => {
                 let anchor = ui
                     .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        // Client calqué : boutons de 32, à 8 les uns des autres et à 6 du bord droit de la carte.
+                        if let Some(inset) = t.composer_buttons_inset() {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_space(inset - f32::from(t.composer_inner().right));
+                        }
                         // « + » (joindre) à gauche du champ, le reste à droite.
                         // De gauche à droite, comme le client : GIF, autocollants, emojis, applications.
                         self.apps_button(ui, &t);
@@ -398,7 +403,7 @@ impl App {
                             self.plus_button(ui, cid);
                             // La première ligne du texte sur l'axe des boutons-icônes, plus hauts qu'elle.
                             let row = super::emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
-                            let side = Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y);
+                            let side = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y));
                             let above = ((side - row) / 2.0).max(0.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -570,7 +575,7 @@ impl App {
         }
         let room = egui::Rect::from_min_max(egui::pos2(dots.right() + t.spacing.item_y, rect.top()), rect.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            ui.add(egui::Label::new(RichText::new(text).small().family(super::fonts::demi()).color(t.colors.muted.gamma_multiply(k))).truncate());
+            ui.add(egui::Label::new(RichText::new(text).small().family(super::fonts::weighted(t.typing_look().1)).color(t.colors.muted.gamma_multiply(k))).truncate());
         });
         if let Some(end) = self.store.typing.next_end(cid, now) {
             ui.ctx().request_repaint_after(Duration::from_millis(u64::try_from(end - now).unwrap_or(0)));

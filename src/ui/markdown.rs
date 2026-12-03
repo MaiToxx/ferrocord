@@ -83,16 +83,61 @@ pub(super) fn doc_ui_lead(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, d
 /// les versions précédentes gardées par le journal (lot E1).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn doc_ui_versions(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: &Doc, lead: &[Lead], edited: bool, versions: bool, zones: &mut Zones) {
+    doc_ui_look(ui, t, lang, msg, doc, lead, edited, versions, Look::default(), zones);
+}
+
+/// Variante du rendu d'un texte : dans un embed (corps et émojis plus petits) ou en mode compact
+/// (pas d'émojis en grand, début de ligne suspendu), dans les préréglages calqués.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Look<'a> {
+    pub embed: Option<crate::theme::EmbedText>,
+    pub compact: bool,
+    pub hang: Option<&'a Hang>,
+}
+
+/// Début de ligne suspendu du mode compact : l'heure dans une boîte de largeur fixe alignée à droite,
+/// puis le nom de l'auteur, peints dans la marge à gauche du texte ; la première ligne du texte
+/// reprend après eux, les suivantes au retrait `off`.
+pub(super) struct Hang {
+    pub stamp: String,
+    pub stamp_color: Color32,
+    pub stamp_size: f32,
+    pub name: String,
+    pub name_font: FontId,
+    pub name_color: Color32,
+    /// Cliquable : carte de profil au clic, menu au clic droit.
+    pub name_hot: Option<Hot>,
+    /// Largeur de la boîte de l'heure et marge qui la suit.
+    pub box_w: f32,
+    pub gap: f32,
+    /// Retrait du texte depuis le début de la ligne suspendue.
+    pub off: f32,
+}
+
+/// Comme [`doc_ui_versions`], avec la variante `look`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn doc_ui_look(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: &Doc, lead: &[Lead], edited: bool, versions: bool, look: Look<'_>, zones: &mut Zones) {
     let open = if doc.spoilers > 0 { revealed(ui.ctx(), msg) } else { Revealed::default() };
     let real = super::fonts::real(ui.ctx());
-    let mut r = Render { t, lang, doc, open: &open, zones, body: egui::TextStyle::Body.resolve(ui.style()), small: egui::TextStyle::Small.resolve(ui.style()), real, jumbo: jumbo(doc), versions };
+    let mut body = egui::TextStyle::Body.resolve(ui.style());
+    if let Some(e) = look.embed {
+        body.size = e.size;
+    }
+    let jumbo = jumbo(doc) && t.jumbo_allowed(look.compact) && look.embed.is_none();
+    let mut r = Render { t, lang, doc, open: &open, zones, body, small: egui::TextStyle::Small.resolve(ui.style()), real, jumbo, versions, embed: look.embed, pills: true, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
     let blocks = &doc.blocks;
     // Le début de ligne va dans le premier bloc s'il est du texte hors citation ; sinon, sur sa propre ligne.
     let lead_inline = blocks.first().is_some_and(|b| !b.quote && matches!(b.kind, BlockKind::Paragraph | BlockKind::Heading(_) | BlockKind::Subtext));
     let edited_inline = blocks.last().is_some_and(|b| !matches!(b.kind, BlockKind::Code { .. }));
-    if !lead.is_empty() && !lead_inline {
+    let hang = look.hang;
+    if (!lead.is_empty() || hang.is_some()) && !lead_inline {
         let mut line = Line::default();
         r.lead(&mut line, lead);
+        if let Some(h) = hang {
+            r.hang_start(ui, &mut line, h);
+            // Une ligne de texte vide porte le début suspendu.
+            line.append(" ", r.plain(r.body.clone(), t.colors.text), None);
+        }
         if blocks.is_empty() && edited {
             r.edited(&mut line);
         }
@@ -110,7 +155,8 @@ pub(super) fn doc_ui_versions(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u6
             let inner = egui::Frame::new().inner_margin(t.quote_indent()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (k, b) in blocks.iter().enumerate().take(end).skip(i) {
-                    r.block(ui, b, &[], edited && edited_inline && k == last);
+                    r.first = k == 0;
+                    r.block(ui, b, &[], None, edited && edited_inline && k == last);
                 }
             });
             let rect = inner.response.rect;
@@ -118,8 +164,9 @@ pub(super) fn doc_ui_versions(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u6
             ui.painter().rect_filled(bar, t.markdown.quote_width / 2.0, t.markdown.quote_bar);
             i = end;
         } else {
-            let lead = if i == 0 && lead_inline { lead } else { &[] };
-            r.block(ui, &blocks[i], lead, edited && edited_inline && i == last);
+            let (lead, hang) = if i == 0 && lead_inline { (lead, hang) } else { (&[][..], None) };
+            r.first = i == 0 && lead.is_empty() && hang.is_none();
+            r.block(ui, &blocks[i], lead, hang, edited && edited_inline && i == last);
             i += 1;
         }
     }
@@ -137,7 +184,7 @@ pub(super) fn line_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: 
     let open = if doc.spoilers > 0 { revealed(ui.ctx(), msg) } else { Revealed::default() };
     let mut zones = Zones::new();
     let font = FontId::new(size, FontFamily::Proportional);
-    let r = Render { t, lang, doc, open: &open, zones: &mut zones, body: font.clone(), small: font.clone(), real: super::fonts::real(ui.ctx()), jumbo: false, versions: false };
+    let r = Render { t, lang, doc, open: &open, zones: &mut zones, body: font.clone(), small: font.clone(), real: super::fonts::real(ui.ctx()), jumbo: false, versions: false, embed: None, pills: false, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
     let mut line = Line::default();
     for (i, b) in doc.blocks.iter().enumerate() {
         if i > 0 {
@@ -184,7 +231,8 @@ pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::pro
                 resp.on_hover_text(url);
             }
             Hot::Spoiler(n) => {
-                if resp.hovered() {
+                // Dans le client, le survol est le fondu de la pastille (peint avec le texte).
+                if resp.hovered() && !t.calque() {
                     ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, t.colors.hover);
                 }
                 if resp.clicked() {
@@ -210,7 +258,7 @@ pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::pro
                 }
             }
             Hot::Channel(id) => {
-                if resp.hovered() {
+                if resp.hovered() && !t.calque() {
                     ui.painter().rect_filled(rect, egui::CornerRadius::same(3), t.markdown.mention_bg);
                 }
                 if resp.clicked() {
@@ -249,6 +297,19 @@ struct Render<'a> {
     jumbo: bool,
     /// « (modifié) » déplie les versions gardées par le journal (lot E1).
     versions: bool,
+    /// Texte d'un embed : corps, interligne et émojis du client (préréglages calqués).
+    embed: Option<crate::theme::EmbedText>,
+    /// Fonds arrondis peints sous les passages (code en ligne, mention, divulgâcheur, heure) :
+    /// faux pour un extrait d'une ligne, qui garde les fonds de la police.
+    pills: bool,
+    /// Bloc en cours : un titre (son interligne vient du thème).
+    heading: bool,
+    /// Premier bloc du message, sans début de ligne devant lui.
+    first: bool,
+    /// Identifiant de l'`Ui` et du message : clé des fondus de survol des pastilles.
+    base: Id,
+    msg: u64,
+    seq: std::cell::Cell<u32>,
 }
 
 /// Emojis au plus dans un message pour qu'ils soient affichés en grand (comme Discord).
@@ -282,17 +343,55 @@ impl Render<'_> {
         }
     }
 
+    /// Début de ligne suspendu (mode compact) : mesure l'heure et le nom, et réserve leur place dans
+    /// la première ligne du texte, qui reprend après eux (au retrait au moins).
+    fn hang_start(&self, ui: &egui::Ui, line: &mut Line, h: &Hang) {
+        let lay = |text: &str, font: FontId, color: Color32| {
+            let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
+            super::fonts::route_marks(ui, &mut job);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let stamp = lay(&h.stamp, FontId::new(h.stamp_size, super::fonts::weighted(self.t.stamp_weight())), h.stamp_color);
+        let name = lay(&h.name, h.name_font.clone(), h.name_color);
+        let lead = h.box_w.max(stamp.size().x) + h.gap + name.size().x + h.gap;
+        line.pending = (lead - h.off).max(0.0);
+        line.hang = Some(Hanging { stamp, name, hot: h.name_hot.clone(), box_w: h.box_w, gap: h.gap, off: h.off });
+    }
+
     fn edited(&self, line: &mut Line) {
         line.append(" ", self.plain(self.body.clone(), self.t.colors.text), None);
         // Versions gardées par le journal : le mot devient un lien discret.
         let (color, hot) = if self.versions { (self.t.colors.muted, Some(Hot::Versions)) } else { (self.t.colors.faint, None) };
-        line.append(tx::EDITED.get(self.lang), self.plain(self.small.clone(), color), hot);
+        // Corps de 10 dans le client.
+        let font = FontId { size: self.t.edited_size(), ..self.small.clone() };
+        line.append(tx::EDITED.get(self.lang), self.plain(font, color), hot);
     }
 
-    /// Interligne du thème pour le texte courant (titres, petits textes et
-    /// extraits gardent celui de leur police).
+    /// Interligne du thème pour le texte courant (petits textes et extraits
+    /// gardent celui de leur police ; dans le client, un titre a 1,375 fois son corps et
+    /// le texte d'un embed 18).
     fn leading(&self, size: f32) -> Option<f32> {
+        if self.heading
+            && let Some(h) = self.t.heading_leading(size)
+        {
+            return Some(h);
+        }
+        if let Some(e) = self.embed.filter(|e| e.size == size) {
+            return Some(e.line);
+        }
         self.t.line_height().filter(|_| size == self.t.typography.body)
+    }
+
+    /// Fonds arrondis sous les passages : préréglages calqués, texte courant (pas un extrait).
+    fn pill_mode(&self) -> bool {
+        self.pills && self.t.calque()
+    }
+
+    /// Clé du fondu de survol de la pastille suivante du message.
+    fn mark_id(&self) -> Id {
+        let n = self.seq.get();
+        self.seq.set(n + 1);
+        self.base.with(("pastille", self.msg, n))
     }
 
     fn plain(&self, font_id: FontId, color: Color32) -> egui::TextFormat {
@@ -300,8 +399,16 @@ impl Render<'_> {
         egui::TextFormat { font_id, color, line_height, ..Default::default() }
     }
 
-    fn block(&mut self, ui: &mut egui::Ui, b: &Block, lead: &[Lead], edited: bool) {
+    fn block(&mut self, ui: &mut egui::Ui, b: &Block, lead: &[Lead], hang: Option<&Hang>, edited: bool) {
         let t = self.t;
+        self.heading = matches!(b.kind, BlockKind::Heading(_));
+        // Titre dans le client : 16 avant (8 s'il ouvre le message) et 8 après. Les blocs sont déjà
+        // séparés de l'écart ordinaire, qu'on en retranche.
+        let gaps = if self.heading { t.heading_gaps(self.first) } else { None };
+        let step = ui.spacing().item_spacing.y;
+        if let Some((before, _)) = gaps {
+            ui.add_space(if self.first { before } else { (before - step).max(0.0) });
+        }
         let (font, color) = match b.kind {
             BlockKind::Heading(level) => {
                 let size = match level {
@@ -313,10 +420,14 @@ impl Render<'_> {
                 (super::fonts::font(size, face), t.colors.text_strong)
             }
             BlockKind::Subtext => (self.small.clone(), t.colors.muted),
+            _ if b.quote => (self.body.clone(), t.quote_ink()),
             _ => (self.body.clone(), t.colors.text),
         };
         let mut line = Line::default();
         self.lead(&mut line, lead);
+        if let Some(h) = hang {
+            self.hang_start(ui, &mut line, h);
+        }
         for s in &b.spans {
             self.span(ui, &mut line, s, &font, color);
         }
@@ -327,10 +438,17 @@ impl Render<'_> {
             BlockKind::Code { spoiler, .. } => {
                 let frame = egui::Frame::new().fill(t.markdown.code_bg).stroke(t.border()).corner_radius(t.r_code()).inner_margin(t.code_margin());
                 let zones = &mut *self.zones;
-                let resp = frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    line.show(ui, t, zones);
-                });
+                // Au plus 90 % de la largeur du message dans le client.
+                let width = t.code_block_width(ui.available_width());
+                let resp = ui
+                    .scope(|ui| {
+                        ui.set_max_width(width);
+                        frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            line.show(ui, t, zones);
+                        })
+                    })
+                    .inner;
                 if let Some(n) = self.hidden(spoiler) {
                     let rect = resp.response.rect;
                     ui.painter().rect_filled(rect, t.r_code(), t.markdown.spoiler);
@@ -354,13 +472,15 @@ impl Render<'_> {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(indent * f32::from(depth));
                     let text = match marker {
-                        Marker::Bullet => "•".to_string(),
+                        Marker::Bullet => t.list_bullet(depth).to_string(),
                         Marker::Number(n) => format!("{n}."),
                     };
-                    let galley = ui.painter().layout_no_wrap(text, body, t.colors.muted);
+                    // Puce de la couleur du texte dans le client, atténuée ailleurs.
+                    let ink = t.list_bullet_ink();
+                    let galley = ui.painter().layout_no_wrap(text, body, ink);
                     let width = indent.max(galley.size().x + t.spacing.item_x);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), egui::Sense::hover());
-                    ui.painter().galley(rect.min, galley, t.colors.muted);
+                    ui.painter().galley(rect.min, galley, ink);
                     ui.vertical(|ui| {
                         line.show(ui, t, zones);
                     });
@@ -370,11 +490,17 @@ impl Render<'_> {
                 line.show(ui, t, self.zones);
             }
         }
+        self.heading = false;
+        // Titre : 8 après, moins l'écart ordinaire qui suit.
+        if let Some((_, after)) = gaps {
+            ui.add_space((after - step).max(0.0));
+        }
     }
 
     fn span(&self, ui: &egui::Ui, line: &mut Line, s: &Span, font: &FontId, base: Color32) {
         let t = self.t;
         let st = s.style;
+        let pills = self.pill_mode();
         let mono = || FontId::new(font.size, FontFamily::Monospace);
         // Vraie graisse et vraie italique si les polices sont là ; sinon le gras
         // se voit à sa couleur et l'italique est penché par egui.
@@ -388,14 +514,23 @@ impl Render<'_> {
             _ => None,
         };
         if let Some(img) = img {
-            let side = if self.jumbo { t.markdown.jumbo } else { t.markdown.emoji };
+            let side = if self.jumbo {
+                t.markdown.jumbo
+            } else if let Some(e) = self.embed {
+                e.emoji
+            } else {
+                t.markdown.emoji
+            };
             let row = super::emoji::row_height(ui, font).max(if self.jumbo { side } else { 0.0 }).max(self.leading(font.size).unwrap_or(0.0));
             let hidden = self.hidden(st.spoiler);
             let spot = super::emoji::append(ui, &mut line.job, line.chars, &s.text, font, side, row, img);
             line.chars = spot.chars.end;
+            line.pending = 0.0;
             match hidden {
                 Some(n) => {
-                    if let Some(sec) = line.job.sections.last_mut() {
+                    if pills {
+                        line.marks.push(Mark { chars: spot.chars.clone(), ink: Ink::Spoiler, id: Some(self.mark_id()) });
+                    } else if let Some(sec) = line.job.sections.last_mut() {
                         sec.format.background = t.markdown.spoiler;
                     }
                     line.hot.push((spot.chars.clone(), Hot::Spoiler(n)));
@@ -405,6 +540,15 @@ impl Render<'_> {
             return;
         }
         let mut hot = None;
+        // Fond arrondi du passage (préréglages calqués) : sa nature, et la clé de son fondu de survol.
+        let mut mark: Option<(Ink, Option<Id>)> = None;
+        // Où en était le fondu de survol d'une pastille à l'image précédente.
+        let seen = |id: Id| ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+        let medium = |f: &mut egui::TextFormat| {
+            if !st.bold && !st.italic && font.family == FontFamily::Proportional {
+                f.font_id = FontId::new(font.size, super::fonts::weighted(t.mention_weight()));
+            }
+        };
         match &s.kind {
             SpanKind::Text => {}
             SpanKind::Link(i) => {
@@ -426,24 +570,47 @@ impl Render<'_> {
             SpanKind::Mention(Mention::Role { color, id }) if *color != 0 && !super::settings::local::display(ui.ctx()).role_colors_off => {
                 let c = Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, *color as u8);
                 f.color = c;
-                f.background = t.role_mention_bg(c);
+                if pills {
+                    let key = self.mark_id();
+                    f.color = t.mention_ink(c, seen(key));
+                    medium(&mut f);
+                    mark = Some((Ink::Mention { fill: t.role_mention_bg(c), hover: true }, Some(key)));
+                } else {
+                    f.background = t.role_mention_bg(c);
+                }
                 hot = Some(Hot::Role { id: *id, name: s.text.clone() });
             }
             SpanKind::Mention(m) => {
                 f.color = t.markdown.mention_text;
-                f.background = t.markdown.mention_bg;
                 match m {
                     Mention::User(id) => hot = Some(Hot::User { id: *id, name: s.text.trim_start_matches('@').to_string() }),
                     Mention::Channel(id) => hot = Some(Hot::Channel(*id)),
                     Mention::Role { id, .. } => hot = Some(Hot::Role { id: *id, name: s.text.clone() }),
                     _ => {}
                 }
+                if pills {
+                    // Pastille arrondie, graisse 500 ; fond d'accent et texte `on_accent` au survol d'une mention cliquable.
+                    let key = self.mark_id();
+                    f.color = t.mention_ink(t.markdown.mention_text, if hot.is_some() { seen(key) } else { 0.0 });
+                    medium(&mut f);
+                    mark = Some((Ink::Mention { fill: t.markdown.mention_bg, hover: hot.is_some() }, Some(key)));
+                } else {
+                    f.background = t.markdown.mention_bg;
+                }
             }
-            SpanKind::Time(_) => f.background = t.markdown.code_bg,
+            SpanKind::Time(_) => match t.time_pill().filter(|_| pills) {
+                Some(p) => mark = Some((Ink::Plain(p), None)),
+                None => f.background = t.markdown.code_bg,
+            },
             // Traités plus haut (image).
             SpanKind::Emoji { .. } | SpanKind::Unicode(_) => {}
             SpanKind::Code(class) => {
                 f.font_id = mono();
+                // Bloc de code : 14 sur 18 dans le client.
+                if let Some((size, leading)) = t.code_block_text() {
+                    f.font_id = FontId::new(size, FontFamily::Monospace);
+                    f.line_height = Some(leading);
+                }
                 f.color = match class {
                     Class::Plain => t.colors.text,
                     Class::Keyword => t.markdown.keyword,
@@ -455,8 +622,17 @@ impl Render<'_> {
             }
         }
         if st.code {
-            f.font_id = mono();
-            f.background = t.markdown.code_bg;
+            match t.inline_code_pill().filter(|_| pills) {
+                // Client : 85 % du corps, fond arrondi à contour ; l'interligne du texte reste celui du paragraphe.
+                Some(p) => {
+                    f.font_id = FontId::new(t.inline_code_size(font.size), FontFamily::Monospace);
+                    mark = mark.or(Some((Ink::Plain(p), None)));
+                }
+                None => {
+                    f.font_id = mono();
+                    f.background = t.markdown.code_bg;
+                }
+            }
         }
         // Mot cherché (lot T12) : le fond des mentions, comme Discord.
         if st.mark {
@@ -470,14 +646,24 @@ impl Render<'_> {
             f.strikethrough = stroke;
         }
         if let Some(n) = self.hidden(st.spoiler) {
-            // Masqué : texte et fond de la même couleur, mise en page inchangée une fois révélé.
-            f.color = t.markdown.spoiler;
-            f.background = t.markdown.spoiler;
-            f.underline.color = t.markdown.spoiler;
-            f.strikethrough.color = t.markdown.spoiler;
+            // Masqué : mise en page inchangée une fois révélé. Dans le client, le texte disparaît sous un
+            // aplat arrondi, un cran plus clair au survol ; sinon texte et fond de la même couleur.
+            if pills {
+                let clear = Color32::TRANSPARENT;
+                (f.color, f.background, f.underline.color, f.strikethrough.color) = (clear, clear, clear, clear);
+                mark = Some((Ink::Spoiler, Some(self.mark_id())));
+            } else {
+                f.color = t.markdown.spoiler;
+                f.background = t.markdown.spoiler;
+                f.underline.color = t.markdown.spoiler;
+                f.strikethrough.color = t.markdown.spoiler;
+            }
             hot = Some(Hot::Spoiler(n));
+        } else if pills && st.spoiler.is_some() && mark.is_none() {
+            // Révélé : un fond léger reste.
+            mark = t.spoiler_pill(true, 0.0).map(|p| (Ink::Plain(p), None));
         }
-        line.append(&s.text, f, hot);
+        line.append_marked(&s.text, f, hot, mark);
     }
 }
 
@@ -498,6 +684,45 @@ fn wrapped_label(ui: &mut egui::Ui, mut job: LayoutJob) -> (egui::Pos2, std::syn
     egui::Label::new(galley).selectable(true).layout_in_ui(ui)
 }
 
+/// Nature du fond arrondi d'un passage.
+#[derive(Clone)]
+enum Ink {
+    /// Fond fixe (code en ligne, horodatage, divulgâcheur révélé).
+    Plain(crate::theme::Pill),
+    /// Mention : fond `fill`, qui devient d'accent au survol si `hover`.
+    Mention { fill: Color32, hover: bool },
+    /// Divulgâcheur masqué : un cran plus clair au survol.
+    Spoiler,
+}
+
+impl Ink {
+    /// Marge latérale réservée dans la ligne de chaque côté du passage.
+    fn pad(&self) -> f32 {
+        match self {
+            Ink::Plain(p) => p.pad,
+            Ink::Mention { .. } => crate::theme::MENTION_PAD,
+            Ink::Spoiler => 0.0,
+        }
+    }
+}
+
+/// Passage de la ligne qui porte un fond arrondi, `id` : clé de son fondu de survol.
+struct Mark {
+    chars: Range<usize>,
+    ink: Ink,
+    id: Option<Id>,
+}
+
+/// Début de ligne suspendu mis en page : l'heure, le nom et ce qu'il faut pour les poser.
+struct Hanging {
+    stamp: std::sync::Arc<egui::Galley>,
+    name: std::sync::Arc<egui::Galley>,
+    hot: Option<Hot>,
+    box_w: f32,
+    gap: f32,
+    off: f32,
+}
+
 /// Un bloc en une seule mise en page : interligne régulier, aucun espace
 /// égaré en début de ligne quand un lien passe à la ligne ; les passages
 /// cliquables sont retrouvés par leurs caractères après la mise en page.
@@ -509,16 +734,135 @@ struct Line {
     chars: usize,
     /// Emojis en image.
     spots: Vec<super::emoji::Spot>,
+    /// Passages à fond arrondi, dans l'ordre.
+    marks: Vec<Mark>,
+    /// Marge à laisser avant le prochain morceau (le passage qui vient de finir porte un fond arrondi).
+    pending: f32,
+    /// Heure et auteur du mode compact, peints dans la marge à gauche de la première ligne.
+    hang: Option<Hanging>,
+}
+
+/// Rectangle de chaque morceau de ligne des passages `ranges` (caractères, dans l'ordre et sans
+/// recouvrement) : (numéro du passage, rectangle). `font_box` : la boîte de la police (pour un
+/// fond) plutôt que la hauteur de la rangée (pour une zone de clic).
+fn spans_rects(galley: &egui::Galley, pos: egui::Pos2, ranges: &[Range<usize>], font_box: bool) -> Vec<(usize, egui::Rect)> {
+    let mut out = Vec::new();
+    // Un glyphe par caractère, sauf les retours à la ligne qui terminent une rangée.
+    let mut c = 0;
+    let mut k = 0;
+    for row in &galley.rows {
+        let mut current: Option<(usize, egui::Rect)> = None;
+        for g in &row.glyphs {
+            while k < ranges.len() && ranges[k].end <= c {
+                k += 1;
+            }
+            let hit = (k < ranges.len() && ranges[k].contains(&c)).then_some(k);
+            let rect = if font_box {
+                egui::Rect::from_min_size(pos + row.pos.to_vec2() + egui::vec2(g.pos.x, g.pos.y - g.font_ascent), egui::vec2(g.advance_width, g.font_height))
+            } else {
+                egui::Rect::from_min_size(pos + row.pos.to_vec2() + egui::vec2(g.pos.x, 0.0), egui::vec2(g.advance_width, row.size.y))
+            };
+            current = match (current, hit) {
+                (Some((a, r)), Some(h)) if a == h => Some((a, r.union(rect))),
+                (prev, hit) => {
+                    if let Some(p) = prev {
+                        out.push(p);
+                    }
+                    hit.map(|h| (h, rect))
+                }
+            };
+            c += 1;
+        }
+        if let Some(p) = current {
+            out.push(p);
+        }
+        if row.ends_with_newline {
+            c += 1;
+        }
+    }
+    out
+}
+
+/// Peint les fonds arrondis des passages `marks`, un rectangle par morceau de ligne, et fait
+/// avancer le fondu de survol de ceux qui en ont un (mention cliquable : 50 ms ; divulgâcheur : 200 ms).
+fn paint_marks(ui: &egui::Ui, t: &Tokens, pos: egui::Pos2, galley: &egui::Galley, marks: &[Mark]) {
+    let ranges: Vec<Range<usize>> = marks.iter().map(|m| m.chars.clone()).collect();
+    let rects = spans_rects(galley, pos, &ranges, true);
+    for (k, mark) in marks.iter().enumerate() {
+        let mine = || rects.iter().filter(move |(i, _)| *i == k).map(|(_, r)| *r);
+        let (hoverable, secs) = match mark.ink {
+            Ink::Mention { hover, .. } => (hover, crate::theme::MENTION_FADE),
+            Ink::Spoiler => (true, crate::theme::SPOILER_FADE),
+            Ink::Plain(_) => (false, 0.0),
+        };
+        let mut fade = 0.0;
+        if let (true, Some(id)) = (hoverable, mark.id) {
+            let hot = mine().any(|r| ui.rect_contains_pointer(r));
+            fade = super::motion::toward(ui.ctx(), id, hot, secs);
+            if matches!(mark.ink, Ink::Mention { .. }) {
+                // Le texte de la mention suit à l'image d'après : sa couleur vient de ce fondu.
+                let before = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+                if (before - fade).abs() > 1e-3 {
+                    ui.ctx().data_mut(|d| {
+                        if fade > 0.0 {
+                            d.insert_temp(id, fade);
+                        } else {
+                            d.remove::<f32>(id);
+                        }
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        let pill = match &mark.ink {
+            Ink::Plain(p) => Some(*p),
+            Ink::Mention { fill, .. } => t.mention_pill(*fill, fade),
+            Ink::Spoiler => t.spoiler_pill(false, fade),
+        };
+        let Some(pill) = pill else { continue };
+        for r in mine() {
+            let r = egui::Rect::from_min_max(egui::pos2((r.left() - pill.pad).round(), r.top().round()), egui::pos2((r.right() + pill.pad).round(), r.bottom().round()));
+            ui.painter().rect(r, egui::CornerRadius::same(pill.radius), pill.fill, pill.stroke, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// Peint l'heure (alignée à droite dans sa boîte) et le nom du début de ligne suspendu, centrés sur
+/// la première ligne du texte, dans la marge à gauche de `pos` ; le nom devient une zone cliquable.
+fn paint_hang(ui: &egui::Ui, pos: egui::Pos2, galley: &egui::Galley, h: &Hanging, zones: &mut Zones) {
+    let (top, height) = galley.rows.first().map_or((0.0, h.name.size().y), |r| (r.pos.y, r.size.y));
+    let origin = pos.x - h.off;
+    let centered = |g: &egui::Galley| pos.y + top + ((height - g.size().y) / 2.0).max(0.0);
+    let stamp_at = egui::pos2((origin + h.box_w - h.stamp.size().x).round(), centered(&h.stamp).round());
+    let name_at = egui::pos2((origin + h.box_w.max(h.stamp.size().x) + h.gap).round(), centered(&h.name).round());
+    if ui.is_rect_visible(egui::Rect::from_min_size(egui::pos2(origin, pos.y), egui::vec2(h.off, height))) {
+        ui.painter().galley(stamp_at, h.stamp.clone(), Color32::PLACEHOLDER);
+        ui.painter().galley(name_at, h.name.clone(), Color32::PLACEHOLDER);
+    }
+    if let Some(hot) = &h.hot {
+        zones.push((egui::Rect::from_min_size(name_at, h.name.size()), hot.clone()));
+    }
 }
 
 impl Line {
     fn append(&mut self, text: &str, format: egui::TextFormat, hot: Option<Hot>) {
+        self.append_marked(text, format, hot, None);
+    }
+
+    /// Comme `append`, avec un fond arrondi (`mark`) : la marge de ce fond est réservée dans la ligne.
+    fn append_marked(&mut self, text: &str, format: egui::TextFormat, hot: Option<Hot>, mark: Option<(Ink, Option<Id>)>) {
         if text.is_empty() {
             return;
         }
         let start = self.chars;
-        self.job.append(text, 0.0, format);
+        let pad = mark.as_ref().map_or(0.0, |(ink, _)| ink.pad());
+        let lead = std::mem::take(&mut self.pending) + pad;
+        self.job.append(text, lead, format);
         self.chars += text.chars().count();
+        if let Some((ink, id)) = mark {
+            self.pending = ink.pad();
+            self.marks.push(Mark { chars: start..self.chars, ink, id });
+        }
         if let Some(h) = hot {
             match self.hot.last_mut() {
                 Some((r, last)) if *last == h && r.end == start => r.end = self.chars,
@@ -531,37 +875,17 @@ impl Line {
     /// rectangles des passages cliquables sont ajoutés à `zones`.
     fn show(self, ui: &mut egui::Ui, t: &Tokens, zones: &mut Zones) -> std::sync::Arc<egui::Galley> {
         let (pos, galley, resp) = wrapped_label(ui, self.job);
+        // Fonds arrondis sous le texte et les emojis (le texte est peint en dernier, par la sélection).
+        if !self.marks.is_empty() && ui.is_rect_visible(resp.rect) {
+            paint_marks(ui, t, pos, &galley, &self.marks);
+        }
         super::emoji::paint_spots(ui, pos, &galley, &self.spots);
+        if let Some(h) = &self.hang {
+            paint_hang(ui, pos, &galley, h, zones);
+        }
         if !self.hot.is_empty() {
-            // Un glyphe par caractère, sauf les retours à la ligne qui terminent une rangée.
-            let mut c = 0;
-            let mut k = 0;
-            for row in &galley.rows {
-                let mut current: Option<(usize, egui::Rect)> = None;
-                for g in &row.glyphs {
-                    while k < self.hot.len() && self.hot[k].0.end <= c {
-                        k += 1;
-                    }
-                    let hit = (k < self.hot.len() && self.hot[k].0.contains(&c)).then_some(k);
-                    let rect = egui::Rect::from_min_size(pos + row.pos.to_vec2() + egui::vec2(g.pos.x, 0.0), egui::vec2(g.advance_width, row.size.y));
-                    current = match (current, hit) {
-                        (Some((a, r)), Some(h)) if a == h => Some((a, r.union(rect))),
-                        (prev, hit) => {
-                            if let Some((a, r)) = prev {
-                                zones.push((r, self.hot[a].1.clone()));
-                            }
-                            hit.map(|h| (h, rect))
-                        }
-                    };
-                    c += 1;
-                }
-                if let Some((a, r)) = current {
-                    zones.push((r, self.hot[a].1.clone()));
-                }
-                if row.ends_with_newline {
-                    c += 1;
-                }
-            }
+            let ranges: Vec<Range<usize>> = self.hot.iter().map(|(r, _)| r.clone()).collect();
+            zones.extend(spans_rects(&galley, pos, &ranges, false).into_iter().map(|(k, r)| (r, self.hot[k].1.clone())));
         }
         egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos, galley.clone(), t.colors.text, egui::Stroke::NONE);
         galley
@@ -682,8 +1006,8 @@ mod tests {
         assert!(starts.iter().all(|x| *x == starts[0]), "{starts:?}");
     }
 
-    /// Spoiler masqué : peint de sa couleur, cliquable ; révélé, le texte
-    /// reprend sa couleur, à la même place.
+    /// Spoiler masqué : texte invisible sous un aplat arrondi de la couleur du jeton, cliquable ;
+    /// révélé, le texte reparaît à la même place et un fond léger reste (préréglage calqué).
     #[test]
     fn spoiler_hidden_then_revealed() {
         let t = Tokens::default();
@@ -692,6 +1016,7 @@ mod tests {
         let frame = |events: Vec<egui::Event>| {
             let mut zones = Zones::new();
             let mut sections = Vec::new();
+            let mut fills = Vec::new();
             for _ in 0..2 {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
@@ -710,13 +1035,15 @@ mod tests {
                     .filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.job.sections.iter().map(|s| (s.format.color, s.format.background)).collect::<Vec<_>>()) } else { None })
                     .flatten()
                     .collect();
+                fills = out.shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = &s.shape { Some((r.fill, r.corner_radius)) } else { None }).collect();
             }
-            (zones, sections)
+            (zones, sections, fills)
         };
-        let (zones, sections) = frame(Vec::new());
+        let (zones, sections, fills) = frame(Vec::new());
         assert_eq!(zones.len(), 1, "{zones:?}");
         assert_eq!(zones[0].1, Hot::Spoiler(0));
-        assert!(sections.contains(&(t.markdown.spoiler, t.markdown.spoiler)), "{sections:?}");
+        assert!(sections.contains(&(Color32::TRANSPARENT, Color32::TRANSPARENT)), "{sections:?}");
+        assert!(fills.contains(&(t.markdown.spoiler, egui::CornerRadius::same(4))), "{fills:?}");
         let at = zones[0].0.center();
         let click = vec![
             egui::Event::PointerMoved(at),
@@ -724,9 +1051,173 @@ mod tests {
             egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
         ];
         frame(click);
-        let (zones, sections) = frame(Vec::new());
+        let (zones, sections, fills) = frame(Vec::new());
         assert!(zones.is_empty(), "{zones:?}");
-        assert!(!sections.iter().any(|(c, _)| *c == t.markdown.spoiler), "{sections:?}");
+        assert!(!sections.iter().any(|(c, _)| *c == Color32::TRANSPARENT), "{sections:?}");
+        assert!(!fills.iter().any(|(c, _)| *c == t.markdown.spoiler), "{fills:?}");
+        assert!(fills.contains(&(t.colors.hover, egui::CornerRadius::same(4))), "fond léger une fois révélé : {fills:?}");
+        // Un préréglage non calqué garde l'aplat de texte et de fond de la même couleur.
+        let old = crate::theme::Preset::Rouille.tokens();
+        let mut zones = Zones::new();
+        let shapes = pass(400.0, Vec::new(), |ui| {
+            zones.clear();
+            doc_ui(ui, &old, Lang::Fr, 10, &d, &[], false, &mut zones);
+        });
+        let sections: Vec<(Color32, Color32)> = shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.job.sections.iter().map(|s| (s.format.color, s.format.background)).collect::<Vec<_>>()) } else { None })
+            .flatten()
+            .collect();
+        assert!(sections.contains(&(old.markdown.spoiler, old.markdown.spoiler)), "{sections:?}");
+    }
+
+    /// Comme `pass`, avec les styles d'egui posés d'après `t` (corps, petit corps, interligne du thème).
+    fn themed(t: &Tokens, width: f32, mut f: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        t.apply(&ctx);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, &mut f);
+            out.textures_delta.clear();
+            shapes = std::mem::take(&mut out.shapes);
+        }
+        shapes
+    }
+
+    /// Sections de texte peintes : le texte et le format de chacune.
+    fn sections(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::TextFormat)> {
+        shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x) } else { None })
+            .flat_map(|x| x.galley.job.sections.iter().map(|s| (x.galley.job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(), s.format.clone())))
+            .collect()
+    }
+
+    /// Rectangles peints : (rectangle, fond, rayon, contour).
+    fn rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, Color32, egui::CornerRadius, egui::Stroke)> {
+        shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = &s.shape { Some((r.rect, r.fill, r.corner_radius, r.stroke)) } else { None }).collect()
+    }
+
+    /// Code en ligne : 85 % du corps, fond arrondi de 4 à contour de 1 peint sous le passage ;
+    /// un passage coupé en deux lignes a deux rectangles ; les autres préréglages gardent l'aplat.
+    #[test]
+    fn inline_code_is_a_rounded_pill_at_85_percent() {
+        let t = Tokens::default();
+        let d = parse("du `code` ici", &Fake);
+        let shapes = themed(&t, 500.0, |ui| doc_ui(ui, &t, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        let code = sections(&shapes).into_iter().find(|(s, _)| s == "code").map(|(_, f)| f);
+        let code = code.unwrap_or_else(|| panic!("passage de code"));
+        assert_eq!((code.font_id.size, code.font_id.family, code.background), (14.0, FontFamily::Monospace, Color32::TRANSPARENT));
+        let pills: Vec<_> = rects(&shapes).into_iter().filter(|r| r.1 == t.markdown.code_bg).collect();
+        assert_eq!(pills.len(), 1, "{pills:?}");
+        assert_eq!((pills[0].2, pills[0].3.width), (egui::CornerRadius::same(4), 1.0));
+        // Passage sur deux lignes : un rectangle par morceau.
+        let long = format!("`{}`", "mot ".repeat(40));
+        let d = parse(&long, &Fake);
+        let shapes = themed(&t, 240.0, |ui| doc_ui(ui, &t, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        let pieces = rects(&shapes).into_iter().filter(|r| r.1 == t.markdown.code_bg).count();
+        assert!(pieces >= 2, "{pieces}");
+        // Autre préréglage : fond de la police, taille du texte.
+        let old = crate::theme::Preset::Rouille.tokens();
+        let d = parse("du `code` ici", &Fake);
+        let shapes = themed(&old, 500.0, |ui| doc_ui(ui, &old, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        let code = sections(&shapes).into_iter().find(|(s, _)| s == "code").map(|(_, f)| f);
+        let code = code.unwrap_or_else(|| panic!("passage de code"));
+        assert_eq!((code.font_id.size, code.background), (old.typography.body, old.markdown.code_bg));
+        assert!(!rects(&shapes).iter().any(|r| r.1 == old.markdown.code_bg));
+    }
+
+    /// Mention : pastille arrondie de 3, graisse 500 ; au survol, fond d'accent et texte `on_accent`.
+    #[test]
+    fn mention_is_a_pill_that_turns_accent_under_the_pointer() {
+        let t = Tokens::default();
+        let d = parse("salut <@5> et @everyone", &Fake);
+        let run = |pointer: Option<egui::Pos2>| {
+            let ctx = egui::Context::default();
+            let mut last = Vec::new();
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| doc_ui(ui, &t, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+                out.textures_delta.clear();
+                last = out.shapes;
+            }
+            last
+        };
+        let rest = run(None);
+        let pills: Vec<_> = rects(&rest).into_iter().filter(|r| r.1 == t.markdown.mention_bg).collect();
+        assert_eq!(pills.len(), 2, "{pills:?}");
+        assert!(pills.iter().all(|p| p.2 == egui::CornerRadius::same(3)));
+        let mention = sections(&rest).into_iter().find(|(s, _)| s.contains("Alice")).map(|(_, f)| f);
+        let mention = mention.unwrap_or_else(|| panic!("mention"));
+        assert_eq!((mention.font_id.family, mention.color), (crate::ui::fonts::medium(), t.markdown.mention_text));
+        // Le pointeur sur la mention d'utilisateur : accent plein, texte `on_accent`.
+        let at = pills[0].0.center();
+        let hot = run(Some(at));
+        assert!(rects(&hot).iter().any(|r| r.1 == t.colors.accent), "{:?}", rects(&hot));
+        let mention = sections(&hot).into_iter().find(|(s, _)| s.contains("Alice")).map(|(_, f)| f);
+        assert_eq!(mention.map(|f| f.color), Some(t.colors.on_accent));
+        // @everyone n'est pas cliquable : il ne change pas.
+        let all = pills[1].0.center();
+        assert!(!rects(&run(Some(all))).iter().any(|r| r.1 == t.colors.accent));
+    }
+
+    /// Bloc de code : 14 sur 18, marge de 7, au plus 90 % de la largeur ; les autres préréglages gardent la pleine largeur.
+    #[test]
+    fn code_block_is_14_on_18_and_90_percent_wide() {
+        let t = Tokens::default();
+        let shapes = render(400.0, "```rust\nfn main() {}\n```", &[], &mut Zones::new());
+        let code = sections(&shapes).into_iter().find(|(s, _)| s.contains("fn")).map(|(_, f)| f);
+        let code = code.unwrap_or_else(|| panic!("code"));
+        assert_eq!((code.font_id.size, code.line_height), (14.0, Some(18.0)));
+        let boxes: Vec<_> = rects(&shapes).into_iter().filter(|r| r.1 == t.markdown.code_bg).collect();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let width = boxes[0].0.width();
+        assert!((350.0..=360.5).contains(&width), "{width}");
+        assert_eq!(boxes[0].2, egui::CornerRadius::same(4));
+        let old = crate::theme::Preset::Rouille.tokens();
+        let d = parse("```rust\nfn main() {}\n```", &Fake);
+        let shapes = pass(400.0, Vec::new(), |ui| doc_ui(ui, &old, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        let boxes: Vec<_> = rects(&shapes).into_iter().filter(|r| r.1 == old.markdown.code_bg).collect();
+        assert!(boxes.first().is_some_and(|b| b.0.width() > 390.0), "{boxes:?}");
+    }
+
+    /// Titres : 16 avant et 8 après, interligne 1,375 ; listes à 16 par niveau avec « ◦ » au deuxième ;
+    /// citation en `muted` ; « (modifié) » en 10.
+    #[test]
+    fn headings_lists_quotes_and_edited_follow_the_client() {
+        let t = Tokens::default();
+        let d = parse("texte\n# Titre\nsuite\n> cité\n- un\n  - deux", &Fake);
+        let shapes = themed(&t, 500.0, |ui| doc_ui(ui, &t, Lang::Fr, 1, &d, &[], true, &mut Zones::new()));
+        let lines = rows(&shapes);
+        let y = |w: &str| lines.iter().find(|(_, s)| s.contains(w)).map(|(p, _)| p.y).unwrap_or(f32::NAN);
+        let line = 22.0;
+        let title = (t.markdown.h1 * 1.375).round();
+        assert!((y("Titre") - (y("texte") + line) - 16.0).abs() < 0.6, "avant : {}", y("Titre") - y("texte") - line);
+        assert!((y("suite") - (y("Titre") + title) - 8.0).abs() < 0.6, "après : {}", y("suite") - y("Titre") - title);
+        let x = |w: &str| lines.iter().find(|(_, s)| s.contains(w)).map(|(p, _)| p.x).unwrap_or(f32::NAN);
+        assert!(((x("deux") - x("un")) - 16.0).abs() < 0.6, "{}", x("deux") - x("un"));
+        let all = sections(&shapes);
+        let color = |w: &str| all.iter().find(|(s, _)| s.contains(w)).map(|(_, f)| f.color);
+        assert_eq!(color("cité"), Some(t.colors.muted));
+        assert!(lines.iter().any(|(_, s)| s.contains('◦')) && lines.iter().any(|(_, s)| s.contains('•')), "{lines:?}");
+        let edited = all.iter().find(|(s, _)| s.contains(tx::EDITED.get(Lang::Fr))).map(|(_, f)| f.font_id.size);
+        assert_eq!(edited, Some(10.0));
+        // Titre en premier : 8 avant seulement.
+        let d = parse("# Titre\nsuite", &Fake);
+        let shapes = themed(&t, 500.0, |ui| doc_ui(ui, &t, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        assert!((rows(&shapes)[0].0.y - 8.0).abs() < 0.6, "{:?}", rows(&shapes)[0]);
+        // Autres préréglages : l'écart ordinaire.
+        let old = crate::theme::Preset::Rouille.tokens();
+        let d = parse("texte\n# Titre\nsuite", &Fake);
+        let shapes = themed(&old, 500.0, |ui| doc_ui(ui, &old, Lang::Fr, 1, &d, &[], false, &mut Zones::new()));
+        let lines = rows(&shapes);
+        let (a, b) = (lines[0].0.y, lines[1].0.y);
+        assert!(b - a < 30.0, "{}", b - a);
     }
 
     /// Blocs : code à chasse fixe sur son fond, citation avec sa barre,

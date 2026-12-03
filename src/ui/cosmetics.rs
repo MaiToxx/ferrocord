@@ -219,7 +219,7 @@ pub(super) fn author(ctx: &egui::Context, user_id: u64) -> Worn {
 pub(super) fn author_name(ui: &mut egui::Ui, t: &Tokens, images: Option<&Images>, name: &str, user_id: u64, worn: &Worn, hovered: bool) -> Rect {
     let size = egui::TextStyle::Body.resolve(ui.style()).size;
     let style = worn.look.name_style();
-    let font = name_font(ui.ctx(), size, style);
+    let font = message_name_font(ui.ctx(), t, size, style);
     let role = worn.role_colors(ui.ctx());
     let colors = worn.name_colors(ui.ctx());
     let rest = worn.plain_name(t, user_id);
@@ -350,6 +350,12 @@ pub(super) fn styled_job_in(ctx: &egui::Context, text: &str, size: f32, style: O
 /// sans style, la demi-grasse de l'interface.
 pub(super) fn name_font(ctx: &egui::Context, size: f32, style: Option<NameStyle>) -> FontId {
     FontId::new(size, style.map_or_else(super::fonts::demi, |s| super::fonts::styled(ctx, s.font_id)))
+}
+
+/// Police du nom d'un auteur dans un message : celle de son style ; sans style, la graisse du
+/// thème (moyenne dans le client, demi-grasse ailleurs).
+pub(super) fn message_name_font(ctx: &egui::Context, t: &Tokens, size: f32, style: Option<NameStyle>) -> FontId {
+    FontId::new(size, style.map_or_else(|| super::fonts::weighted(t.author_weight()), |s| super::fonts::styled(ctx, s.font_id)))
 }
 
 /// Formes du décor d'un nom stylé dont la galée est posée en `pos`.

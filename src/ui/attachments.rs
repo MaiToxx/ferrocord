@@ -471,10 +471,16 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
         MediaKind::Audio => Some(tx::AUDIO.get(lang)),
         MediaKind::Image | MediaKind::File => None,
     };
-    let width = ui.available_width().min(t.layout.embed_width);
-    let frame = t.card_frame();
+    // Client calqué : carte de 432 de large et 16 de marge intérieure.
+    let card = t.file_card();
+    let width = ui.available_width().min(card.map_or(t.layout.embed_width, |c| c.0));
+    let mut frame = t.card_frame();
+    let margin = card.map_or_else(|| t.embed_margin(), |c| egui::Margin::same(c.1.round() as i8));
+    if card.is_some() {
+        frame = frame.inner_margin(margin);
+    }
     frame.show(ui, |ui| {
-        ui.set_width((width - t.embed_margin().sum().x).max(1.0));
+        ui.set_width((width - margin.sum().x).max(1.0));
         ui.horizontal(|ui| {
             let side = Tokens::icon_side(t.typography.body) * 2.0;
             let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());

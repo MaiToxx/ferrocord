@@ -111,13 +111,31 @@ impl Preset {
         t
     }
 
+    /// Ce que valait ce préréglage dans un fichier de version 8 : celui
+    /// d'aujourd'hui, avec les valeurs d'avant le relevé du fil de discussion
+    /// et de la zone de saisie dans les préréglages calqués : bloc de code à
+    /// 8 de marge (et rayon 6 sauf Cendre), retrait des listes de 20, retrait
+    /// du mode compact de 48, retrait vertical de la saisie de 14.
+    pub(super) fn tokens_v8(self) -> Tokens {
+        let mut t = self.tokens();
+        if !self.calque() {
+            return t;
+        }
+        (t.markdown.code_pad, t.markdown.list_indent) = (8.0, 20.0);
+        (t.spacing.compact_indent, t.spacing.composer_inner_y) = (48.0, 14.0);
+        if self.exact() {
+            t.markdown.code_radius = 6.0;
+        }
+        t
+    }
+
     /// Ce que valait ce préréglage dans un fichier de version 7 : celui
     /// d'aujourd'hui, avec les valeurs d'avant le relevé des menus, fenêtres et
     /// ombres (Sombre, Onyx, Clair) : le jeton `window_bg` n'existait pas
     /// (transparent, donc le fond d'avant), le fond des boutons de Sombre et
     /// l'ombre étaient ceux d'avant.
     pub(super) fn tokens_v7(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v8();
         if !self.exact() {
             return t;
         }
@@ -775,14 +793,16 @@ fn discord() -> Tokens {
     s.guild_title_y = 8.0;
     s.chat_head_y = 8.0;
     s.header_height = 48.0;
-    // Zone de saisie de 56 de haut (une ligne de boutons de 28 et ses marges), comme le client.
-    s.composer_inner_y = 14.0;
+    // Zone de saisie de 56 de haut (une ligne de boutons de 32 et ses marges), comme le client.
+    s.composer_inner_y = 12.0;
     // Zone de saisie à 8 des bords et du bas de la fenêtre, alignée sur le panneau utilisateur.
     s.composer_x = 8.0;
     s.composer_bottom = 8.0;
     // 17 entre deux groupes, plus les 2 de marge de chaque message.
     s.message_gap = 19.0;
     s.message_right = 24.0;
+    // Mode compact : lignes renvoyées et pièces jointes à 80 du bord du message.
+    s.compact_indent = 80.0;
     s.avatar_gap = 16.0;
     s.media_gap = 4.0;
     s.card_pad = 24.0;
@@ -799,7 +819,10 @@ fn discord() -> Tokens {
     let m = &mut t.markdown;
     m.h3 = 16.0;
     m.quote_width = 4.0;
-    m.code_pad = 8.0;
+    // Bloc de code : marge de 7 et rayon de 4 ; listes à 16 par niveau (valeurs relevées sur le client).
+    m.code_pad = 7.0;
+    m.code_radius = 4.0;
+    m.list_indent = 16.0;
     m.emoji = 22.0;
     t
 }
@@ -824,6 +847,20 @@ mod tests {
         }
         assert_eq!(Preset::from_name(" CLAIR "), Some(Preset::Clair));
         assert_eq!(Preset::from_name("inconnu"), None);
+    }
+
+    /// Fil de discussion et saisie des préréglages calqués : bloc de code à 7 de
+    /// marge et rayon 4, listes à 16, mode compact à 80 du bord, saisie à 12 de
+    /// retrait vertical (cibles de 32). Rouille garde ses valeurs.
+    #[test]
+    fn calque_presets_use_the_chat_geometry() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!((t.markdown.code_pad, t.markdown.code_radius, t.markdown.list_indent), (7.0, 4.0, 16.0), "{}", p.key());
+            assert_eq!((t.spacing.compact_indent, t.spacing.composer_inner_y), (80.0, 12.0), "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.markdown.code_pad, r.markdown.code_radius, r.markdown.list_indent, r.spacing.compact_indent, r.spacing.composer_inner_y), (10.0, 6.0, 20.0, 48.0, 10.0));
     }
 
     /// Valeurs relevées sur le client pour les préréglages calqués (Sombre,
