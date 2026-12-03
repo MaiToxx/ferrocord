@@ -70,7 +70,7 @@ impl App {
             // Le panneau des salons découpe à son bord : élargi jusque sous le rail.
             let clip = ui.clip_rect();
             let clip = egui::Rect::from_min_max(egui::pos2(clip.left() - reach, clip.top()), clip.max);
-            let r = t.r_card();
+            let r = t.r_panel();
             let round = if in_voice { egui::CornerRadius::ZERO } else { egui::CornerRadius { nw: r.nw, ne: r.ne, sw: 0, se: 0 } };
             let mut wide = ui.painter().clone();
             wide.set_clip_rect(clip);

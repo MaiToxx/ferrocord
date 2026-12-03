@@ -107,6 +107,10 @@ token_texts! {
                      ["Menu: hover", "Background of a hovered menu row"];
         channel_idle = ["Salon au repos", "Nom et icône d'un salon ni ouvert, ni survolé, ni non lu"],
                        ["Idle channel", "Name and icon of a channel that is not open, hovered or unread"];
+        panel_bg = ["Fond du panneau", "Fond du panneau utilisateur et du panneau vocal (transparent\u{a0}: calculé entre le rail et les salons)"],
+                   ["Panel background", "Background of the user and voice panels (transparent: computed between the rail and the channels)"];
+        danger_bg = ["Aplat rouge", "Fond des pastilles de mentions et des boutons destructeurs (transparent\u{a0}: déduit du texte d'erreur)"],
+                    ["Red fill", "Background of mention badges and destructive buttons (transparent: derived from the error text)"];
     }
     typography {
         body = ["Taille du texte", "Texte courant\u{a0}: messages, salons, libellés"],
