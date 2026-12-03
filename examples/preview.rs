@@ -373,6 +373,31 @@ fn transfert_events() -> Vec<Event> {
     out
 }
 
+/// Scène `mp-rail` : après les événements ordinaires (un message non lu d'Alice), un second
+/// message d'Alice dans son MP (compte 2), puis deux messages dans le groupe (compte 2, le plus
+/// récent : en tête du rail). Le salon du serveur reste ouvert.
+fn mp_rail_store(s: &mut Store) {
+    use serde_json::json;
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = |minutes: i64| (((now - minutes * 60_000 - 1_420_070_400_000) as u64) << 22).to_string();
+    let alice = json!({ "id": "1000000000000000002", "username": "alice_fictive", "global_name": "Alice", "discriminator": "0", "avatar": "a11ce0000000000000000000000000a1" });
+    let bob = json!({ "id": "1000000000000000003", "username": "bob_fictif", "global_name": "Bob", "discriminator": "0", "avatar": null });
+    let line = |minutes: i64, channel: u64, author: &serde_json::Value, text: &str| {
+        packet(&json!({ "t": "MESSAGE_CREATE", "d": {
+            "id": id(minutes), "channel_id": channel.to_string(), "author": author.clone(), "content": text,
+            "timestamp": "2025-01-15T10:06:00.000000+00:00", "edited_timestamp": null, "tts": false,
+            "mention_everyone": false, "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+            "components": [], "pinned": false, "type": 0, "flags": 0
+        } }))
+    };
+    let mut events = line(3, DM, &alice, "Tu es là ?");
+    events.extend(line(2, DM_GROUP, &bob, "On se retrouve à quelle heure ?"));
+    events.extend(line(1, DM_GROUP, &bob, "Je ramène les boissons"));
+    for e in events {
+        s.apply(e);
+    }
+}
+
 /// Scène `mp-chat` : échange avec Alice, aujourd'hui et hier ; une réponse à l'un de mes
 /// messages qui me mentionne (fond ambre), une autre sans mention (aucun fond).
 fn mp_chat_events() -> Vec<Event> {
@@ -1908,6 +1933,9 @@ enum Scene {
     /// Lot « vocal » : salon vocal occupé (haut-parleur vert, boutons de survol), membres
     /// rangés comme dans le client, étiquette EN DIRECT et carte d'aperçu d'un direct.
     VocalSalon,
+    /// Lot « mp-rail » : MP non lus en haut du rail (avatar rond, pastille du nombre de messages,
+    /// marque de gauche) : Alice avec 2 messages et le groupe avec 2 (en tête), le serveur ouvert.
+    MpRail,
     /// Lot « chatmp » : conversation privée comparée au client (auteur au nom stylé et à
     /// tag, messages d'aujourd'hui et d'hier, réponse qui me mentionne, colonne des MP
     /// de la scène `amis` avec une activité doublée d'un statut).
@@ -2419,6 +2447,9 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     if scene == Some(Scene::VocalRail) {
         vocal_rail_store(&mut s);
+    }
+    if scene == Some(Scene::MpRail) {
+        mp_rail_store(&mut s);
     }
     if matches!(scene, Some(Scene::Salons | Scene::SalonsPermissions | Scene::SalonsCreer | Scene::SalonsServeur)) {
         salons_store(&mut s);
@@ -3956,6 +3987,7 @@ fn args() -> Result<Args, String> {
                     Some("vocal-amis") => Scene::VocalAmis,
                     Some("vocal-rail") => Scene::VocalRail,
                     Some("vocal-salon") => Scene::VocalSalon,
+                    Some("mp-rail") => Scene::MpRail,
                     Some("mp-chat") => Scene::MpChat,
                     Some("mp-systeme") => Scene::MpSysteme,
                     Some("transfert") => Scene::Transfert,

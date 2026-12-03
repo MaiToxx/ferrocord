@@ -304,12 +304,26 @@ haute de 8 (non lu), 20 (survol) ou 40 (ouvert) ; filet sous les messages
 privés de 32 × 1 en `panel_border`. « Ajouter un serveur » et « Découvrir »
 ne sont plus verts : fond du survol (`hover`) et icône `text` de 20 au repos,
 fond `accent` et icône `on_accent` au survol ou une fois ouverts, en 150 ms.
+Toutes les entrées du rail en pastilles (accueil, messages privés non lus, serveurs,
+serveurs d'un dossier déplié) sont espacées de 8 ; le filet garde 8 de chaque côté.
 Un serveur dans un dossier déplié garde ses 40 ; la capsule du dossier déplié
 fait 48 de large (rayon 16, bord de 1 à 4 %), le dossier replié une case de
 48 (rayon 16, marge de 4, mini-icônes écartées de 2, couleur du dossier à
 40 %) ; le dépliage dure 150 ms. Une pastille enfoncée descend d'un point.
 Pastille de mentions : 16 de large (moins de 10), 22 (moins de 100), 30 au-delà.
 
+Messages privés non lus : l'avatar de chaque conversation (MP à deux ou groupe) dont
+le compte de messages non lus est supérieur à 0 prend place entre le bouton
+d'accueil et le filet, du plus récent au plus ancien, 20 au plus (une demande de
+message n'y est jamais ; un MP muet n'y est que sur une @mention directe). Avatar
+rond de côté égal à celui d'une pastille de serveur, pilule de gauche comme un serveur
+non lu (8, 20 au survol, 40 pour la conversation ouverte), pastille rouge du nombre
+de messages au coin bas droit, infobulle du nom ; un clic ouvre la conversation, le
+clic droit ouvre le menu de sa ligne dans la colonne des salons. Le bouton d'accueil
+ne porte plus de point rouge ; il garde la petite marque « non lu » seulement pour un
+non-lu absent du rail (sans compte, ou au-delà de 20). L'entrée grandit de 0 à sa
+hauteur en 0,2 s (opacité et échelle de 0,5 à 1) et rétrécit de même en partant ; sans
+animation au premier affichage, fenêtre sans le focus ou animations réduites.
 ### Colonne des salons
 Fond `bg1`. En-tête : nom du serveur demi-gras et chevron ; il ouvre le menu
 du serveur (paramètres, inviter, marquer comme lu, quitter). Catégories en

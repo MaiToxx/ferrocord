@@ -78,6 +78,8 @@ pub(super) struct ServersUi {
     pub cache: RailCache,
     /// Amis en vocal par serveur (`rail_voice.rs`).
     pub voice: super::rail_voice::RailVoice,
+    /// MP non lus en haut du rail (`rail_dms.rs`).
+    pub dms: super::rail_dms::RailDms,
     pub dialog: Option<Dialog>,
     /// « Quitter le serveur » demandé : serveur à confirmer.
     pub leave: Option<u64>,

@@ -43,6 +43,8 @@ pub mod f {
         reaction(emoji, n) = "{emoji} {n}", "{emoji} {n}";
         attachments(list) = "Pièces jointes\u{a0}: {list}", "Attachments: {list}";
         row_mentions(n) = "{n} mentions", "{n} mentions";
+        dm_rail(name, n) = "{name}, {n} messages non lus", "{name}, {n} unread messages";
+        dm_rail_one(name) = "{name}, 1 message non lu", "{name}, 1 unread message";
         guild_menu(name) = "{name}\u{a0}: menu du serveur", "{name}: server menu";
         reaction_pill(emoji, n) = "Réaction {emoji}, {n}", "Reaction {emoji}, {n}";
     }

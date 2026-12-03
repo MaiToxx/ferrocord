@@ -94,6 +94,14 @@ pub(super) fn row_label(lang: Lang, name: &str, s: RowState) -> String {
     out
 }
 
+/// Nom lu pour un MP non lu du rail : « nom, N messages non lus » (« 1 message non lu » au singulier).
+pub(super) fn dm_rail_label(lang: Lang, name: &str, n: u32) -> String {
+    match n {
+        1 => f::dm_rail_one(lang, name),
+        n => f::dm_rail(lang, name, crate::i18n::number(lang, u64::from(n))),
+    }
+}
+
 /// Rôle, nom et état d'une ligne ; `open` : c'est l'endroit affiché (dit
 /// comme un bouton enfoncé).
 pub(super) fn row_info(lang: Lang, name: &str, s: RowState, open: bool) -> egui::WidgetInfo {
@@ -411,6 +419,17 @@ pub(super) mod tests {
             assert_eq!(menu_items(&out), 0, "Échap ferme le menu");
             assert_eq!(focused(&out).map(|(l, _)| l), Some(row), "le clavier revient au salon");
         }
+    }
+
+    /// MP non lu du rail : le nom, puis le nombre de messages (1 et N, deux langues, nombre mis en forme).
+    #[test]
+    fn dm_rail_label_says_the_name_and_the_count() {
+        assert_eq!(dm_rail_label(Lang::Fr, "Alice", 1), "Alice, 1 message non lu");
+        assert_eq!(dm_rail_label(Lang::Fr, "Alice", 2), "Alice, 2 messages non lus");
+        assert_eq!(dm_rail_label(Lang::En, "Alice", 1), "Alice, 1 unread message");
+        assert_eq!(dm_rail_label(Lang::En, "Alice", 12), "Alice, 12 unread messages");
+        assert_eq!(dm_rail_label(Lang::En, "Alice", 1234), format!("Alice, {} unread messages", crate::i18n::number(Lang::En, 1234)));
+        assert_ne!(dm_rail_label(Lang::Fr, "Alice", 1234), "Alice, 1234 messages non lus", "le nombre passe par le formateur");
     }
 
     #[test]

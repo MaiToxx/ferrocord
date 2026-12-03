@@ -6,7 +6,7 @@ use super::{
     guild_create::{color_of, folder_key, FolderEdit, Page},
     rail_dnd::{Dragged, Spot},
     settings::NotifTarget,
-    util::{initials, paint_image, paint_initials},
+    util::{initials, paint_avatar, paint_image, paint_initials},
     App,
 };
 use crate::i18n::table::guilds::t as gx;
@@ -35,6 +35,8 @@ enum Pick {
 /// Menu du clic droit à ouvrir après la liste.
 enum Menu {
     Dm(egui::Response),
+    /// MP non lu du rail : le même menu que sa ligne dans la colonne des salons.
+    DmChat(u64, egui::Response),
     Guild(u64, egui::Response),
     Folder { entry: usize, guilds: Vec<u64>, name: Option<String>, color: Option<u64>, resp: egui::Response },
 }
@@ -70,10 +72,23 @@ impl App {
         let room = (ui.available_height() - foot).max(0.0);
         egui::ScrollArea::vertical().max_height(room).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             let body = |ui: &mut egui::Ui| {
+                // Pastilles : même écart entre toutes les entrées (8 dans le client) ; les espaces que le
+                // rail ajoutait en plus d'un écart de `item_y` en tiennent compte.
+                let step = self.theme.rail_step();
+                let more = step - self.theme.spacing.item_y;
+                if !list {
+                    ui.spacing_mut().item_spacing.y = step;
+                }
+                // Les MP non lus ont leur avatar en haut du rail : l'accueil ne garde sa marque
+                // (sans rouge) que pour un non-lu qui n'y est pas (sans compte, ou au-delà de 20).
+                let animate = ui.ctx().input(|i| i.focused) && super::motion::level(ui.ctx()) != super::motion::Level::None;
+                let mut dms = std::mem::take(&mut self.servers.dms);
+                dms.refresh(&self.store, self.lang, animate, |c| self.dm_title(c));
+                let dm_unread = dms.unlisted_unread;
+                self.servers.dms = dms;
                 let s = &self.store;
-                let dm_unread = s.dms.iter().any(|d| s.unread().contains(&d.id));
                 let lang = self.lang;
-                let dm_pill = self.rail_item(ui, Tile::Home(t::DM_PILL.get(lang)), t::DIRECT_MESSAGES.get(lang), s.guild.is_none(), dm_unread, dm_unread);
+                let dm_pill = self.rail_item(ui, Tile::Home(t::DM_PILL.get(lang)), t::DIRECT_MESSAGES.get(lang), s.guild.is_none(), dm_unread, false);
                 dm_pill.widget_info(|| super::a11y::row_info(lang, t::DIRECT_MESSAGES.get(lang), super::a11y::RowState { unread: dm_unread, ..Default::default() }, s.guild.is_none()));
                 // Menus du clic droit, ouverts après la liste : « Marquer le serveur
                 // comme lu » (lot S3 + T9), actions du serveur (lot A1), puis
@@ -82,6 +97,7 @@ impl App {
                 if dm_pill.clicked() {
                     self.store.select_dms();
                 }
+                let dm_open = self.dm_entries(ui, &mut menus);
                 self.rail_divider(ui);
                 let mut clicked = None;
                 let mut toggled = None;
@@ -170,9 +186,9 @@ impl App {
                     }
                 }
                 self.servers.cache.items = items;
-                ui.add_space(self.theme.spacing.rail_gap);
+                ui.add_space((self.theme.spacing.rail_gap - if list { 0.0 } else { more }).max(0.0));
                 self.add_server_button(ui);
-                ui.add_space(self.theme.spacing.rail_gap);
+                ui.add_space((self.theme.spacing.rail_gap - if list { 0.0 } else { more }).max(0.0));
                 self.discover_button(ui);
 
                 if let Some(d) = drag {
@@ -187,6 +203,7 @@ impl App {
                 let mut pick = None;
                 // Événements, accueil, paramètres du serveur (lot A7).
                 let mut admin = None;
+                let mut dm_pick = None;
                 for m in menus {
                     match m {
                         Menu::Dm(resp) => {
@@ -196,6 +213,13 @@ impl App {
                                 }
                                 crate::ui::menu::separator(ui, &self.theme);
                                 self.notif_menu(ui, NotifTarget::Guild(None));
+                            });
+                        }
+                        Menu::DmChat(c, resp) => {
+                            resp.context_menu(|ui| {
+                                if let Some(m) = self.dm_context_menu(ui, c) {
+                                    dm_pick = Some(m);
+                                }
                             });
                         }
                         Menu::Guild(id, resp) => {
@@ -254,6 +278,18 @@ impl App {
                 if let Some((id, p)) = admin {
                     self.apply_events_pick(id, p);
                 }
+                if let Some(m) = dm_pick {
+                    self.apply_dm_menu(m);
+                }
+                // Clic sur un MP du rail : ouvert, ou mis dans un onglet (clic molette, Ctrl+clic) comme sa ligne.
+                if let Some((c, tab)) = dm_open {
+                    let place = crate::state::nav::Place { guild: None, channel: Some(c) };
+                    if tab {
+                        self.tab_open(place);
+                    } else {
+                        self.go(place);
+                    }
+                }
                 if let Some(key) = toggled
                     && !self.servers.open_folders.remove(&key)
                 {
@@ -271,6 +307,110 @@ impl App {
                 ui.vertical_centered(body);
             }
         });
+    }
+
+    /// MP non lus, entre le bouton d'accueil et le filet : l'avatar de chacun (rond, 40),
+    /// avec la marque de gauche, la pastille du nombre de messages et son infobulle.
+    /// Rend le MP à ouvrir au clic, et `true` s'il va dans un onglet (clic molette, Ctrl+clic).
+    /// La liste vient du cache `RailDms` (refait seulement quand les non-lus changent) ;
+    /// une entrée qui apparaît ou part grandit ou rétrécit en fondu, puis le rail se repose.
+    fn dm_entries(&mut self, ui: &mut egui::Ui, menus: &mut Vec<Menu>) -> Option<(u64, bool)> {
+        use super::rail_dms::{Intro, SCALE0, SECS};
+        let mut cache = std::mem::take(&mut self.servers.dms);
+        let (mut opened, mut gone) = (None, Vec::new());
+        let ctx = ui.ctx().clone();
+        let list = self.theme.layout.rail_style == RailStyle::List;
+        for e in &mut cache.entries {
+            let id = egui::Id::unique(("rail-dm", e.channel));
+            // Neuve : elle part de rien (animée), ou arrive d'un coup (premier affichage, sans focus).
+            match std::mem::take(&mut e.intro) {
+                Intro::Grow => {
+                    super::motion::toward(&ctx, id, false, SECS);
+                }
+                Intro::Snap => {
+                    super::motion::toward(&ctx, id, true, 0.001);
+                }
+                Intro::Done => {}
+            }
+            let k = super::motion::toward(&ctx, id, !e.leaving, SECS);
+            if k <= 0.0 {
+                if e.leaving {
+                    gone.push(e.channel);
+                }
+                continue;
+            }
+            let t = &self.theme;
+            let (side, row_h) = (t.layout.rail_button, t.layout.rail_list_row);
+            let (open_here, leaving) = (self.store.guild.is_none() && self.store.channel == Some(e.channel), e.leaving);
+            // Même écart qu'entre deux serveurs, qui grandit avec l'entrée : pas de saut.
+            ui.add_space(-ui.spacing().item_spacing.y * (1.0 - k));
+            let (slot, _) = ui.allocate_exact_size(egui::vec2(if list { ui.available_width() } else { side }, if list { row_h } else { side } * k), egui::Sense::hover());
+            // Sortante : ni cliquable ni annoncée.
+            let sense = if leaving { egui::Sense::hover() } else { egui::Sense::click() };
+            let resp = ui.interact(slot, id, sense);
+            let hot = !leaving && (resp.hovered() || resp.has_focus());
+            let span = super::motion::Span::begin(ui);
+            let tile = Rect::from_center_size(slot.center(), if list { egui::vec2(slot.width(), row_h) } else { Vec2::splat(side) });
+            if list {
+                self.dm_row(ui, tile, e, open_here, hot);
+            } else {
+                // Enfoncée, l'entrée descend d'un point (client) ; la marque, elle, ne bouge pas.
+                let face = if t.calque() && !leaving && resp.is_pointer_button_down_on() { tile.translate(egui::vec2(0.0, 1.0)) } else { tile };
+                paint_avatar(ui, &self.images, t, face, &e.avatar, &e.title);
+                // Posée sur le rail : son anneau est de la couleur du fond peint derrière elle.
+                self.mention_badge_for(ui, face, e.count, id, self.mica_fill(t.colors.bg0));
+            }
+            let full = super::motion::level(&ctx) == super::motion::Level::Full;
+            let scale = if full && k < 1.0 { super::motion::scale_about(slot.center(), SCALE0 + (1.0 - SCALE0) * k) } else { egui::emath::TSTransform::IDENTITY };
+            span.end(ui, k, scale);
+            if leaving {
+                continue;
+            }
+            // Pas de marque pendant l'apparition (client) ; « non lu » est toujours vrai ici.
+            if !list && k >= 1.0 {
+                self.rail_mark(ui, id, tile, open_here, hot, true);
+            }
+            super::keys::focus_ring(ui, &self.theme, &resp);
+            self.rail_tip(&resp, &e.title, None);
+            let (lang, title, count) = (self.lang, &e.title, e.count);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open_here, super::a11y::dm_rail_label(lang, title, count)));
+            if resp.clicked() {
+                opened = Some((e.channel, self.tab_gesture(ui)));
+            } else if resp.middle_clicked() {
+                opened = Some((e.channel, true));
+            }
+            menus.push(Menu::DmChat(e.channel, resp));
+        }
+        cache.forget(&gone);
+        self.servers.dms = cache;
+        opened
+    }
+
+    /// Ligne d'un MP non lu du rail en liste : avatar rond, nom, nombre de messages en fin de ligne.
+    fn dm_row(&self, ui: &mut egui::Ui, rect: Rect, e: &super::rail_dms::Entry, open: bool, hot: bool) {
+        let t = &self.theme;
+        let fill = if open {
+            t.colors.accent
+        } else if hot {
+            t.colors.row_hover
+        } else {
+            t.colors.bg0
+        };
+        ui.painter().rect_filled(rect, t.r_rail(true), fill);
+        let geo = t.rail_row();
+        let badge = Rect::from_min_size(rect.left_top() + Vec2::splat(geo.pad), Vec2::splat(geo.badge));
+        paint_avatar(ui, &self.images, t, badge, &e.avatar, &e.title);
+        let left = badge.right() + geo.pad;
+        // Le nombre de messages garde sa place : le nom se coupe avant.
+        let reserve = if e.count > 0 { t.typography.small * 3.0 } else { 0.0 };
+        let text_rect = Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2((rect.right() - geo.pad - reserve).max(left), rect.bottom()));
+        let mut font = egui::TextStyle::Body.resolve(ui.style());
+        font.family = crate::ui::fonts::demi();
+        let ink = if open { t.colors.on_accent } else { t.colors.text_strong };
+        let row = egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center));
+        ui.scope_builder(row, |ui| super::emoji::label_job(ui, egui::text::LayoutJob::simple_singleline(e.title.clone(), font, ink), true));
+        let (right, mid) = (rect.right() - geo.pad, rect.center().y);
+        self.mention_pill(ui, e.count, egui::Id::unique(("rail-dm", e.channel)), fill, |w, h| Rect::from_min_size(egui::pos2(right - w, mid - h / 2.0), egui::vec2(w, h)));
     }
 
     /// Menu du serveur ouvert, sous l'en-tête de la colonne des salons.
@@ -519,6 +659,21 @@ impl App {
 
     /// Nombre de salons mentionnés, en pastille au coin bas droit de `rect`.
     fn mention_badge(&self, ui: &egui::Ui, rect: Rect, n: u32) {
+        self.mention_badge_for(ui, rect, n, egui::Id::unique(rect.top().to_bits()), self.theme.colors.bg0);
+    }
+
+    /// [`Self::mention_badge`] avec sa clé d'animation (le « pop » du compte qui change) et la
+    /// couleur du fond peint derrière la pastille (son anneau).
+    fn mention_badge_for(&self, ui: &egui::Ui, rect: Rect, n: u32, key: egui::Id, ring: Color32) {
+        // À cheval sur le coin, comme dans Discord : posée dedans, elle rognait la dernière initiale.
+        self.mention_pill(ui, n, key, ring, |w, h| {
+            let out = (h / 4.0).round();
+            Rect::from_min_size(rect.right_bottom() - egui::vec2(w - out, h - out), egui::vec2(w, h))
+        });
+    }
+
+    /// Pastille du nombre `n` ; `place` donne son rectangle d'après sa largeur et sa hauteur.
+    fn mention_pill(&self, ui: &egui::Ui, n: u32, key: egui::Id, ring: Color32, place: impl FnOnce(f32, f32) -> Rect) {
         if n == 0 {
             return;
         }
@@ -528,15 +683,13 @@ impl App {
         // 16 de haut pour un texte de 12, large d'autant au moins.
         let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
         let w = t.mention_width(n, galley.size().x, h);
-        // À cheval sur le coin, comme dans Discord : posée dedans, elle rognait la dernière initiale.
-        let out = (h / 4.0).round();
-        let pill = Rect::from_min_size(rect.right_bottom() - egui::vec2(w - out, h - out), egui::vec2(w, h));
+        let pill = place(w, h);
         // Compte qui change : la pastille fait un « pop ».
-        let k = super::motion::watch(ui.ctx(), egui::Id::unique(("rail-mention", rect.top().to_bits())), u64::from(n), super::motion::dur::POP);
+        let k = super::motion::watch(ui.ctx(), egui::Id::unique(("rail-mention", key)), u64::from(n), super::motion::dur::POP);
         let span = super::motion::Span::begin(ui);
         let p = ui.painter();
         // Anneau de la couleur du rail : la pastille se détache de l'icône.
-        p.rect(pill, CornerRadius::same((h / 2.0).round() as u8), t.danger_fill(), Stroke::new(self.badge_ring(), t.colors.bg0), egui::StrokeKind::Outside);
+        p.rect(pill, CornerRadius::same((h / 2.0).round() as u8), t.danger_fill(), Stroke::new(self.badge_ring(), ring), egui::StrokeKind::Outside);
         p.galley(pill.center() - galley.size() / 2.0, galley, t.colors.on_accent);
         span.end(ui, 1.0, super::motion::pop_scale(ui.ctx(), pill.center(), k));
     }
@@ -740,7 +893,7 @@ impl App {
             ui.separator();
             return;
         }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.layout.rail_button, t.spacing.rail_gap + t.shapes.border), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.layout.rail_button, t.rail_divider_room()), egui::Sense::hover());
         let y = rect.center().y;
         // 32 × 1 dans le client ; un tiers de la pastille de chaque côté ailleurs.
         let (half, width, color) = t.rail_divider(t.layout.rail_button);
@@ -871,5 +1024,221 @@ mod tests {
         let out = settle(&mut app);
         assert!(resting(&out), "redessin au repos, dossier refermé");
         assert!(find(&out, "Phare").is_none(), "serveurs repliés");
+    }
+    const ALICE: u64 = 300;
+    const GROUP: u64 = 301;
+
+    /// Moi, deux serveurs dans un dossier, et `n` MP en plus d'Alice (300) et d'un groupe (301) ; les demandes de message sont `requests`.
+    fn dm_app(extra: u64, requests: &[u64]) -> super::super::App {
+        use crate::state::model::Dm;
+        use crate::state::relations::DmInfo;
+        let ctx = egui::Context::default();
+        let mut store = Store::new();
+        let mut dms = vec![Dm::new(ALICE, "Alice".into(), 5000), Dm::new(GROUP, "Les amis".into(), 4999)];
+        dms.extend((0..extra).map(|i| Dm::new(400 + i, format!("Ami {i}"), 4000 - i)));
+        let infos = dms.iter().map(|d| DmInfo { id: d.id, group: d.id == GROUP, owner: None, recipients: vec![2, 3], request: requests.contains(&d.id), spam: false }).collect();
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![Guild::new(10, "Forge".into(), vec![]), Guild::new(11, "Phare".into(), vec![])], dms });
+        store.apply(Event::Relations(crate::state::relations::RelationsEvent::Ready { relations: vec![], people: vec![], dms: infos, reads: Some(vec![]), heads: vec![] }));
+        store.select_dms();
+        let images = crate::images::Images::disabled(ctx.clone());
+        super::super::App::with_context(ctx, offline_boot(Box::new(Quiet), store, images))
+    }
+
+    fn message(id: u64, channel: u64, author: u64) -> crate::state::model::Message {
+        crate::state::model::Message {
+            id,
+            channel_id: channel,
+            guild_id: None,
+            author_id: author,
+            author: String::new(),
+            author_avatar: crate::state::model::Avatar::default_for(author),
+            content: "x".into(),
+            attachments: vec![],
+            embeds: vec![],
+            mentions: vec![],
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        }
+    }
+
+    fn receive(app: &mut super::super::App, channel: u64, from: u64, n: u64) {
+        for i in 0..n {
+            app.store.apply(Event::MessageCreate(message(from + i, channel, 2)));
+        }
+    }
+
+    /// Un MP non lu du rail : trouvé par son nom lu (« Alice, 2 messages non lus »), sous le
+    /// bouton d'accueil ; un clic ouvre le MP, l'entrée disparaît et le rail se repose.
+    #[test]
+    fn a_dm_in_the_rail_opens_it() {
+        let mut app = dm_app(0, &[]);
+        let out = settle(&mut app);
+        assert!(find(&out, "Alice, ").is_none(), "rien de non lu : pas d'entrée");
+        receive(&mut app, ALICE, 6000, 2);
+        let out = settle(&mut app);
+        assert!(resting(&out), "redessin au repos avec une entrée");
+        let entry = find(&out, "Alice, 2 messages non lus").unwrap_or_else(|| panic!("entrée du MP introuvable"));
+        let home = find(&out, "Messages privés").expect("bouton d'accueil");
+        assert!(entry.top() >= home.bottom(), "sous le bouton d'accueil : {entry:?} / {home:?}");
+        assert_eq!((entry.width(), entry.height()), (40.0, 40.0), "40 de côté, comme un serveur");
+        click(&mut app, "Alice, 2 messages non lus");
+        assert_eq!((app.store.guild, app.store.channel), (None, Some(ALICE)), "le MP est ouvert");
+        let out = settle(&mut app);
+        assert!(find(&out, "Alice, ").is_none(), "lu : plus d'entrée");
+        // (Le MP ouvert charge son historique : la roue de chargement redessine, hors du rail.)
+        assert!(app.servers.dms.entries.is_empty(), "l'entrée sortante est retirée une fois sa sortie finie");
+    }
+
+    /// Libellés : « 1 message non lu » au singulier, et le groupe est listé comme un MP à deux.
+    #[test]
+    fn rail_entries_are_named_with_their_count() {
+        let mut app = dm_app(0, &[]);
+        receive(&mut app, ALICE, 6000, 1);
+        receive(&mut app, GROUP, 6100, 3);
+        let out = settle(&mut app);
+        let alice = find(&out, "Alice, 1 message non lu").expect("singulier");
+        let group = find(&out, "Les amis, 3 messages non lus").expect("groupe");
+        assert!(group.top() < alice.top(), "le plus récent est en haut");
+        let unnamed: Vec<String> = super::super::a11y::tests::unnamed(&out).into_iter().filter(|c| c.starts_with("Button")).collect();
+        assert_eq!(unnamed, Vec::<String>::new(), "aucun bouton sans nom");
+    }
+
+    /// Le bouton d'accueil ne garde sa marque que pour un non-lu absent du rail.
+    #[test]
+    fn home_is_marked_only_for_an_unlisted_unread() {
+        // Listé : l'avatar le dit, l'accueil n'est pas « non lu ».
+        let mut app = dm_app(0, &[]);
+        receive(&mut app, ALICE, 6000, 1);
+        let out = settle(&mut app);
+        assert!(find(&out, "Messages privés, non lu").is_none(), "MP listé : accueil sans marque");
+        assert!(find(&out, "Alice, 1 message non lu").is_some());
+        // Demande de message non lue : pas dans le rail, l'accueil le dit.
+        let mut app = dm_app(0, &[ALICE]);
+        receive(&mut app, ALICE, 6000, 1);
+        let out = settle(&mut app);
+        assert!(find(&out, "Alice, ").is_none(), "demande : pas d'entrée");
+        assert!(find(&out, "Messages privés, non lu").is_some(), "non-lu hors du rail : accueil marqué");
+        // Au-delà de 20 : le vingt et unième est non lu hors du rail.
+        let mut app = dm_app(20, &[]);
+        for (i, id) in [ALICE, GROUP].into_iter().chain(400..420).enumerate() {
+            receive(&mut app, id, 6000 + 10 * i as u64, 1);
+        }
+        let out = settle(&mut app);
+        assert_eq!(app.servers.dms.entries.len(), crate::state::RAIL_DMS_MAX);
+        assert!(find(&out, "Messages privés, non lu").is_some(), "MP au-delà de 20 : accueil marqué");
+    }
+
+    /// Une entrée de MP ne se glisse pas et n'est pas une cible de dépôt : un dossier lâché dessus ne change rien.
+    #[test]
+    fn a_dm_entry_is_not_a_drop_target() {
+        let mut app = app();
+        app.store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: app.store.guilds.clone(), dms: vec![crate::state::model::Dm::new(ALICE, "Alice".into(), 5000)] });
+        app.store.select_dms();
+        receive(&mut app, ALICE, 6000, 1);
+        let out = settle(&mut app);
+        let (folder, entry) = (find(&out, "Atelier").expect("dossier").center(), find(&out, "Alice, 1 message non lu").expect("entrée").center());
+        let before = format!("{:?}", app.servers.cache.items);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(folder), button(folder, true)]);
+        for step in 1..=8 {
+            let at = folder + (entry - folder) * (step as f32 / 8.0);
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        }
+        frame(&mut app, vec![button(entry, false)]);
+        let out = settle(&mut app);
+        assert_eq!(format!("{:?}", app.servers.cache.items), before, "dossiers inchangés");
+        assert!(find(&out, "Atelier").is_some());
+        assert_eq!(app.store.channel, None, "le dépôt n'a pas ouvert le MP non plus");
+    }
+
+    /// Une entrée qui arrive s'anime (images demandées) puis le rail se repose ; sans le focus, elle arrive d'un coup.
+    #[test]
+    fn a_dm_entry_grows_in_then_rests() {
+        let mut app = dm_app(0, &[]);
+        settle(&mut app);
+        receive(&mut app, ALICE, 6000, 1);
+        let mut moving = 0;
+        let mut out = frame(&mut app, Vec::new());
+        for _ in 0..600 {
+            if resting(&out) {
+                break;
+            }
+            moving += 1;
+            out = frame(&mut app, Vec::new());
+        }
+        assert!(moving > 0, "l'apparition est animée");
+        // Au premier plan, la première image la montre plus petite qu'au repos.
+        let mut app2 = dm_app(0, &[]);
+        settle(&mut app2);
+        receive(&mut app2, ALICE, 6000, 1);
+        let first = find(&frame(&mut app2, Vec::new()), "Alice, 1 message non lu");
+        assert!(first.is_none_or(|r| r.height() < 40.0), "apparition : {first:?}");
+        assert!(resting(&settle(&mut app)));
+        // Fenêtre sans le focus : aucune animation.
+        let mut app = dm_app(0, &[]);
+        super::super::tests::frame_in(&mut app, Vec::new(), false);
+        receive(&mut app, ALICE, 6000, 1);
+        let first = super::super::tests::frame_in(&mut app, Vec::new(), false);
+        let at_once = find(&first, "Alice, 1 message non lu");
+        let mut out = first;
+        for _ in 0..10 {
+            out = super::super::tests::frame_in(&mut app, Vec::new(), false);
+        }
+        assert!(at_once.is_some_and(|r| r.height() == 40.0 && find(&out, "Alice, 1 message non lu") == Some(r)), "sans focus : entrée à sa place et à sa taille dès la première image");
+        assert!(find(&out, "Alice, 1 message non lu").is_some());
+    }
+
+    /// Une entrée sortante n'est plus cliquable ni annoncée, et le rail se repose après sa sortie.
+    #[test]
+    fn a_leaving_entry_is_not_announced() {
+        let mut app = dm_app(0, &[]);
+        receive(&mut app, ALICE, 6000, 1);
+        settle(&mut app);
+        app.store.mark_read(ALICE);
+        let out = frame(&mut app, Vec::new());
+        assert!(find(&out, "Alice, ").is_none(), "retirée : plus annoncée, même pendant sa sortie");
+        assert!(app.servers.dms.entries.iter().all(|e| e.leaving), "la sortante est gardée le temps du fondu");
+        assert!(resting(&settle(&mut app)));
+        assert!(app.servers.dms.entries.is_empty());
+    }
+
+    /// Rail en pastilles : 8 entre deux entrées dans un préréglage calqué (accueil, MP non lu,
+    /// serveurs), l'écart d'avant ailleurs.
+    #[test]
+    fn rail_entries_are_8_apart_in_a_client_preset() {
+        use crate::theme::Preset;
+        for (preset, calque) in [(Preset::Sombre, true), (Preset::Rouille, false)] {
+            let mut app = dm_app(0, &[]);
+            app.look.edited = preset.tokens();
+            let want = if calque { 8.0 } else { preset.tokens().spacing.item_y };
+            receive(&mut app, ALICE, 6000, 1);
+            let out = settle(&mut app);
+            let rect = |label: &str| find(&out, label).unwrap_or_else(|| panic!("« {label} » introuvable"));
+            let (home, dm, forge, phare) = (rect("Messages privés"), rect("Alice, 1 message non lu"), rect("Forge"), rect("Phare"));
+            assert_eq!(dm.top() - home.bottom(), want, "accueil puis MP ({preset:?})");
+            assert_eq!(phare.top() - forge.bottom(), want, "serveur puis serveur ({preset:?})");
+            // Le filet garde ses écarts : entre le MP et le premier serveur, deux écarts et le trait.
+            let between = forge.top() - dm.bottom();
+            assert!(between >= 2.0 * want && between <= 2.0 * want + preset.tokens().spacing.rail_gap + 2.0, "MP, filet, serveur : {between}");
+        }
+    }
+
+    /// Rail en liste : l'entrée d'un MP se trouve par son nom accessible et s'ouvre au clic.
+    #[test]
+    fn a_dm_row_in_the_list_rail_opens_it() {
+        let mut app = dm_app(0, &[]);
+        app.look.edited.layout.rail_style = crate::theme::RailStyle::List;
+        receive(&mut app, GROUP, 6000, 3);
+        let out = settle(&mut app);
+        let row = find(&out, "Les amis, 3 messages non lus").unwrap_or_else(|| panic!("ligne du MP introuvable"));
+        assert!(row.width() > 40.0, "une ligne, pas une pastille : {row:?}");
+        let unnamed: Vec<String> = super::super::a11y::tests::unnamed(&out).into_iter().filter(|c| c.starts_with("Button")).collect();
+        assert_eq!(unnamed, Vec::<String>::new(), "aucun bouton sans nom");
+        click(&mut app, "Les amis, 3 messages non lus");
+        assert_eq!((app.store.guild, app.store.channel), (None, Some(GROUP)));
+        settle(&mut app);
+        assert!(app.servers.dms.entries.is_empty(), "lu : l'entrée est partie");
     }
 }

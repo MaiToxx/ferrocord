@@ -338,6 +338,26 @@ impl App {
         out
     }
 
+    /// Menu du clic droit d'un MP, le même sur sa ligne dans la colonne et sur son entrée dans
+    /// le rail : le titre, « Marquer comme lu » et fermer ou quitter, les plugins locaux,
+    /// onglet ou fenêtre, puis le menu de l'utilisateur (MP à deux) ou les notifications
+    /// (groupe). Le choix du menu de la conversation est rendu, à appliquer après la liste.
+    pub(super) fn dm_context_menu(&mut self, ui: &mut egui::Ui, channel: u64) -> Option<DmMenu> {
+        // De qui il s'agit : la liste se réordonne à chaque message reçu.
+        crate::ui::menu::title(ui, &self.theme, &self.dm_title(channel));
+        let pick = self.dm_menu(ui, channel);
+        let person = self.dm_person(channel);
+        self.local_plugins_menu(ui, channel);
+        // Onglet, vue scindée, fenêtre détachée (lot E2).
+        self.windows_menu(ui, crate::state::nav::Place { guild: None, channel: Some(channel) });
+        crate::ui::menu::separator(ui, &self.theme);
+        match person {
+            Some((user, name)) => self.user_menu_items(ui, user, super::profile::Seen::Guild(None), &name),
+            None => self.notif_menu(ui, super::settings::NotifTarget::Channel { guild: None, channel }),
+        }
+        pick
+    }
+
     pub(super) fn apply_dm_menu(&mut self, choice: DmMenu) {
         match choice {
             DmMenu::MarkRead(c) => self.store.mark_read(c),
