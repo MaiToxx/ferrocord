@@ -62,6 +62,21 @@ pub(crate) fn button_height(t: &Tokens) -> f32 {
     t.spacing.control_height.max((t.typography.button * 1.35).ceil() + 2.0 * t.spacing.control_y)
 }
 
+/// Hauteur des boutons du pied d'une fenêtre modale : un champ de formulaire
+/// (40) dans les préréglages calqués, un bouton ordinaire ailleurs.
+pub(crate) fn footer_height(t: &Tokens) -> f32 {
+    if t.calque() { t.field_height() } else { button_height(t) }
+}
+
+/// Repère posé dans le contexte le temps de dessiner le pied d'une fenêtre modale.
+fn footer_mark() -> Id {
+    Id::unique("ferrocord-pied-de-fenetre")
+}
+
+fn in_footer(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(footer_mark())).unwrap_or(false)
+}
+
 /// Bouton plein (ou lien), en graisse moyenne. Désactivé si `ui` l'est.
 pub(crate) fn button(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str) -> Response {
     button_wide(ui, t, kind, text, 0.0)
@@ -74,9 +89,12 @@ pub(crate) fn button_wide(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, min_w
         (fill, ink) = disabled(t, kind);
         hover = fill;
     }
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), fonts::medium_font(t.typography.button), ink);
+    // Pied d'une fenêtre modale des préréglages calqués : bouton moyen (40 de haut, texte de 16).
+    let medium = t.calque() && in_footer(ui);
+    let font = fonts::medium_font(if medium { t.typography.body } else { t.typography.button });
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ink);
     let pad = if kind == Kind::Link { t.spacing.item_x } else { t.spacing.control_x };
-    let size = vec2((galley.size().x + 2.0 * pad).max(min_width), button_height(t));
+    let size = vec2((galley.size().x + 2.0 * pad).max(min_width), if medium { footer_height(t) } else { button_height(t) });
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
@@ -227,12 +245,12 @@ pub(crate) fn tip_at(resp: Response, t: &Tokens, text: &str, side: Side) -> Resp
     let p = ctx.layer_painter(layer);
     let r = t.r_embed();
     p.add(t.shadow(Elevation::Menu).as_shape(rect, r));
-    p.rect_filled(rect, r, t.colors.menu_bg);
+    p.rect_filled(rect, r, t.tip_fill());
     p.rect_stroke(rect, r, t.border(), egui::StrokeKind::Inside);
     // Flèche : triangle dont la base est sur le bord de la bulle.
     let across = vec2(dir.y, dir.x) * TIP_ARROW;
     let base = tip - dir * TIP_ARROW;
-    p.add(Shape::convex_polygon(vec![base - across, base + across, tip], t.colors.menu_bg, Stroke::NONE));
+    p.add(Shape::convex_polygon(vec![base - across, base + across, tip], t.tip_fill(), Stroke::NONE));
     p.galley(rect.min + pad, galley, t.colors.text);
     resp
 }
@@ -246,6 +264,9 @@ pub(crate) struct ModalOut<R> {
     pub closed: bool,
     /// Clic sur le voile (une fenêtre qui garde un brouillon peut alors rester ouverte).
     pub veil_clicked: bool,
+    /// Rectangle de la fenêtre.
+    #[allow(dead_code)]
+    pub rect: Rect,
 }
 
 /// Fenêtre modale au gabarit du client : titre et croix en haut, contenu,
@@ -268,15 +289,17 @@ pub(crate) fn sheet<R>(ctx: &egui::Context, t: &Tokens, id: Id, width: f32, titl
 fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, width: f32, title: &str, close_tip: &str, body: impl FnOnce(&mut Ui) -> R, footer: Option<F>) -> ModalOut<R> {
     let pad = t.spacing.card_pad;
     let r = t.r_card();
-    let frame = egui::Frame::new().fill(t.colors.bg2).stroke(t.border()).corner_radius(r).shadow(t.shadow(Elevation::Window));
+    let frame = egui::Frame::new().fill(t.window_fill()).stroke(t.border()).corner_radius(r).shadow(t.shadow(Elevation::Window));
     // Ce que la fenêtre laisse au contenu : sa hauteur, moins le titre, le pied et de l'air autour.
-    let foot = if footer.is_some() { 4.0 * t.spacing.item_x + button_height(t) } else { 0.0 };
+    let foot = if footer.is_some() { 4.0 * t.spacing.item_x + footer_height(t) } else { 0.0 };
     let chrome = pad / 2.0 + close_side(t) + t.spacing.item_x + pad + foot + 2.0 * pad;
     let room = (ctx.content_rect().height() - chrome).max(4.0 * button_height(t));
     let mut cross = false;
     let shown = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
-        ui.set_width(width + 2.0 * pad);
+        ui.set_width(modal_inner_width(t, width));
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Contenu : la largeur donnée, moins les marges latérales quand elle compte la fenêtre entière.
+        let width = modal_inner_width(t, width) - 2.0 * pad;
         let head = Margin { left: px(pad), right: px(pad / 2.0), top: px(pad / 2.0), bottom: px(t.spacing.item_x) };
         egui::Frame::new().inner_margin(head).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -287,8 +310,10 @@ fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, wi
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| cross = close_button(ui, t, close_tip).clicked());
             });
         });
+        // Avec un pied (préréglages calqués) : pas de marge basse, l'écart avec les boutons est celui du pied.
+        let bottom = if t.calque() && footer.is_some() { 0 } else { px(pad) };
         let inner = egui::Frame::new()
-            .inner_margin(Margin { left: px(pad), right: px(pad), top: 0, bottom: px(pad) })
+            .inner_margin(Margin { left: px(pad), right: px(pad), top: 0, bottom })
             .show(ui, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = t.spacing.item_y;
@@ -319,20 +344,38 @@ fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, wi
                 }
             })
             .inner;
-        // Pied : bande plus sombre sur toute la largeur, coins du bas arrondis avec la fenêtre.
+        // Pied : bande plus sombre sur toute la largeur, coins du bas arrondis avec la fenêtre
+        // (du fond de la fenêtre dans les préréglages calqués).
         if let Some(footer) = footer {
-            egui::Frame::new().fill(t.colors.bg1).corner_radius(CornerRadius { nw: 0, ne: 0, sw: r.sw, se: r.se }).inner_margin(Margin::symmetric(px(pad), px(t.spacing.item_x * 2.0))).show(ui, |ui| {
+            egui::Frame::new().fill(footer_fill(t)).corner_radius(CornerRadius { nw: 0, ne: 0, sw: r.sw, se: r.se }).inner_margin(Margin::symmetric(px(pad), px(t.spacing.item_x * 2.0))).show(ui, |ui| {
             // Mêmes marges de côté que le contenu : le bouton principal finit au bord droit des champs.
             let wide = width;
             ui.set_width(wide);
             ui.spacing_mut().item_spacing.y = t.spacing.item_y;
             // Hauteur donnée : centrés dans toute la place restante, les boutons étiraient le pied.
-            ui.allocate_ui_with_layout(vec2(wide, button_height(t)), Layout::right_to_left(Align::Center), footer);
+            ui.allocate_ui_with_layout(vec2(wide, footer_height(t)), Layout::right_to_left(Align::Center), |ui| {
+                ui.data_mut(|d| d.insert_temp(footer_mark(), true));
+                footer(ui);
+                ui.data_mut(|d| d.remove::<bool>(footer_mark()));
+            });
             });
         }
         inner
     });
-    ModalOut { closed: cross || shown.should_close(), veil_clicked: shown.backdrop_response.clicked(), inner: shown.inner }
+    ModalOut { closed: cross || shown.should_close(), veil_clicked: shown.backdrop_response.clicked(), inner: shown.inner, rect: shown.response.rect }
+}
+
+/// Largeur de la fenêtre, marges latérales comprises (contour exclu) : le contenu
+/// demandé et ses deux marges ; dans les préréglages calqués, la largeur donnée
+/// est celle de la fenêtre (440 donnent 442 avec le contour, comme le client).
+fn modal_inner_width(t: &Tokens, width: f32) -> f32 {
+    if t.calque() { width } else { width + 2.0 * t.spacing.card_pad }
+}
+
+/// Fond du pied d'une fenêtre modale : celui de la fenêtre dans les préréglages
+/// calqués, une bande plus sombre ailleurs.
+fn footer_fill(t: &Tokens) -> Color32 {
+    if t.calque() { Color32::TRANSPARENT } else { t.colors.bg1 }
 }
 
 /// Fenêtre nue, de taille fixe : même fond, même bord, même voile que [`modal`],
@@ -340,7 +383,7 @@ fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, wi
 /// ferme par Échap ou par un clic hors d'elle ; `name` est son nom pour les
 /// lecteurs d'écran. `body` reçoit le rectangle intérieur (marges retirées).
 pub(crate) fn pane<R>(ctx: &egui::Context, t: &Tokens, id: Id, size: Vec2, name: &str, body: impl FnOnce(&mut Ui, Rect) -> R) -> ModalOut<R> {
-    let frame = egui::Frame::new().fill(t.colors.bg2).stroke(t.border()).corner_radius(t.r_card()).shadow(t.shadow(Elevation::Window));
+    let frame = egui::Frame::new().fill(t.window_fill()).stroke(t.border()).corner_radius(t.r_card()).shadow(t.shadow(Elevation::Window));
     let shown = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, name));
@@ -348,7 +391,7 @@ pub(crate) fn pane<R>(ctx: &egui::Context, t: &Tokens, id: Id, size: Vec2, name:
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
         body(&mut child, inner)
     });
-    ModalOut { closed: shown.should_close(), veil_clicked: shown.backdrop_response.clicked(), inner: shown.inner }
+    ModalOut { closed: shown.should_close(), veil_clicked: shown.backdrop_response.clicked(), inner: shown.inner, rect: shown.response.rect }
 }
 
 fn px(v: f32) -> i8 {
@@ -361,7 +404,27 @@ pub(crate) fn close_side(t: &Tokens) -> f32 {
 
 /// Croix de fermeture d'une fenêtre (coin haut droit).
 pub(crate) fn close_button(ui: &mut Ui, t: &Tokens, tip_text: &str) -> Response {
+    if t.calque() {
+        return close_button_faded(ui, t, tip_text);
+    }
     close_button_inked(ui, t, tip_text, (t.colors.muted, t.colors.text_strong), t.colors.row_hover)
+}
+
+/// Côté de l'icône d'une croix de fenêtre : 24 dans les préréglages calqués, 16 ailleurs.
+fn close_icon(t: &Tokens) -> f32 {
+    if t.calque() { t.typography.icon } else { 16.0 }
+}
+
+/// Croix du client : icône de 24 dans une boîte de 32, sans fond au survol, à
+/// moitié opaque au repos et pleine au survol (fondu de 0,2 s).
+fn close_button_faded(ui: &mut Ui, t: &Tokens, tip_text: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(close_side(t)), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let k = motion::toward(ui.ctx(), resp.id, hot, motion::dur::CLOSE);
+    let ink = t.colors.text_strong.gamma_multiply(egui::lerp(0.5..=1.0, k));
+    icons::paint(Icon::Close, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(close_icon(t).min(rect.width()))), ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip_text));
+    tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip_text)
 }
 
 /// Croix posée sur une image (bannière d'un profil), sur le disque sombre
@@ -516,6 +579,54 @@ mod tests {
         assert_eq!(f, vec2(300.0, 40.0));
         // Rouille garde sa hauteur d'avant : le texte et ses marges.
         assert_eq!(button_height(&Preset::Rouille.tokens()), 31.0);
+    }
+
+    /// Fenêtre modale des préréglages calqués : 442 de large au total pour un contenu
+    /// de 440, pied du fond de la fenêtre (plus de bande), boutons du pied de 40 de
+    /// haut (les autres restent à 32), croix à icône de 24 dans une boîte de 32.
+    #[test]
+    fn modal_follows_the_client_measures() {
+        let ctx = egui::Context::default();
+        fonts::install_quiet(&ctx);
+        let t = Preset::Sombre.tokens().scaled();
+        t.apply(&ctx);
+        let (mut window, mut foot, mut outside, mut cross) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+        for _ in 0..3 {
+            pass(&ctx, |ui| {
+                let out = modal(
+                    ui.ctx(),
+                    &t,
+                    Id::unique("largeur"),
+                    440.0,
+                    "Titre",
+                    "Fermer",
+                    |ui| {
+                        outside = button(ui, &t, Kind::Secondary, "Corps").rect.size();
+                        cross = close_button(ui, &t, "Fermer").rect.size();
+                    },
+                    |ui| foot = button(ui, &t, Kind::Primary, "Oui").rect.size(),
+                );
+                window = out.rect.size();
+            });
+        }
+        assert_eq!(window.x, 442.0, "fenêtre : {window:?}");
+        assert_eq!((foot.y, outside.y, cross), (40.0, 32.0, Vec2::splat(32.0)));
+        assert_eq!((footer_fill(&t), close_icon(&t)), (Color32::TRANSPARENT, 24.0));
+        // Hors des calqués : la bande plus sombre, l'icône de 16 et la largeur d'avant.
+        let r = Preset::Rouille.tokens().scaled();
+        assert_eq!((footer_fill(&r), close_icon(&r)), (r.colors.bg1, 16.0));
+        assert_eq!(modal_inner_width(&r, 440.0), 440.0 + 2.0 * r.spacing.card_pad);
+        assert_eq!(modal_inner_width(&t, 440.0), 440.0);
+        assert_eq!(footer_height(&t), t.field_height());
+        assert_eq!(footer_height(&r), button_height(&r));
+    }
+
+    /// Infobulle : sur la surface haute du thème, pas sur le fond des menus.
+    #[test]
+    fn tooltip_uses_the_raised_surface() {
+        let t = Preset::Sombre.tokens();
+        assert_eq!(t.tip_fill(), Color32::from_rgb(0x24, 0x24, 0x29));
+        assert_ne!(t.tip_fill(), t.colors.menu_bg);
     }
 
     /// La fenêtre modale rend la valeur du contenu ; ni croix ni Échap : elle reste ouverte.

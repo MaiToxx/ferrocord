@@ -75,6 +75,12 @@ impl Preset {
         matches!(self, Preset::Sombre | Preset::Cendre | Preset::Onyx | Preset::Clair)
     }
 
+    /// Préréglage dont les couleurs sont celles relevées sur le client (Sombre,
+    /// Onyx, Clair) : Cendre garde les siennes, qui sont celles d'avant ce relevé.
+    pub(super) fn exact(self) -> bool {
+        matches!(self, Preset::Sombre | Preset::Onyx | Preset::Clair)
+    }
+
     pub fn tokens(self) -> Tokens {
         let mut t = if self.calque() { discord() } else { rouille() };
         t.base = self;
@@ -105,13 +111,36 @@ impl Preset {
         t
     }
 
-    /// Ce que valait ce préréglage dans un fichier de version 6 : celui
-    /// d'aujourd'hui, avec les valeurs d'avant le relevé exact du client dans
+    /// Ce que valait ce préréglage dans un fichier de version 7 : celui
+    /// d'aujourd'hui, avec les valeurs d'avant le relevé des menus, fenêtres et
+    /// ombres (Sombre, Onyx, Clair) : le jeton `window_bg` n'existait pas
+    /// (transparent, donc le fond d'avant), le fond des boutons de Sombre et
+    /// l'ombre étaient ceux d'avant.
+    pub(super) fn tokens_v7(self) -> Tokens {
+        let mut t = self.tokens();
+        if !self.exact() {
+            return t;
+        }
+        let c = &mut t.colors;
+        c.window_bg = Color32::TRANSPARENT;
+        match self {
+            Preset::Sombre => {
+                c.button_bg = rgb(0x2c2c31);
+                c.shadow = Color32::from_black_alpha(140);
+            }
+            Preset::Onyx => c.shadow = Color32::from_black_alpha(160),
+            _ => c.shadow = Color32::from_black_alpha(46),
+        }
+        t
+    }
+
+    /// Ce que valait ce préréglage dans un fichier de version 6 : celui de la
+    /// version 7, avec les valeurs d'avant le relevé exact du client dans
     /// les préréglages calqués (Sombre, Onyx, Clair pour les couleurs ; tous
     /// pour les largeurs et la marge des messages). Les jetons `panel_bg` et
     /// `danger_bg` n'existaient pas : transparents, donc calculés.
     pub(super) fn tokens_v6(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v7();
         if !self.calque() {
             return t;
         }
@@ -216,12 +245,12 @@ impl Preset {
                 c.danger = rgb(0xf87e7a);
                 c.hover = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.widget_text = rgb(0xaaaab1);
-                c.button_bg = rgb(0x2c2c31);
+                c.button_bg = rgb(0x323237);
                 c.button_text = rgb(0xfbfbfb);
                 c.control_bg = rgb(0x37373d);
                 c.separator = rgb(0x2c2c30);
                 c.scrim = Color32::from_black_alpha(184);
-                c.shadow = Color32::from_black_alpha(140);
+                c.shadow = Color32::from_black_alpha(61);
                 c.panel_border = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.menu_bg = rgb(0x28282d);
                 c.menu_hover = rgb(0x36363b);
@@ -235,6 +264,7 @@ impl Preset {
                 // Fond du panneau utilisateur et aplat rouge du client.
                 c.panel_bg = rgb(0x202024);
                 c.danger_bg = rgb(0xd22d39);
+                c.window_bg = rgb(0x242429);
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x1f202f);
                 m.mention_bg = Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61);
@@ -268,13 +298,14 @@ impl Preset {
                 c.control_bg = rgb(0x2e2e33);
                 c.separator = rgb(0x1e1e1f);
                 c.scrim = Color32::from_black_alpha(217);
-                c.shadow = Color32::from_black_alpha(160);
+                c.shadow = Color32::from_black_alpha(61);
                 c.panel_border = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51);
                 c.menu_bg = rgb(0x121214);
                 c.menu_hover = rgb(0x26262b);
                 c.channel_idle = rgb(0x7a7b83);
                 c.panel_bg = rgb(0x000000);
                 c.danger_bg = rgb(0xd22d39);
+                c.window_bg = rgb(0x0a0a0c);
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x131416);
                 m.mention_text = rgb(0xc9cdfb);
@@ -383,7 +414,7 @@ impl Preset {
                 c.control_bg = rgb(0xc7c9cd);
                 c.separator = rgb(0xe1e2e4);
                 c.scrim = Color32::from_black_alpha(133);
-                c.shadow = Color32::from_black_alpha(46);
+                c.shadow = Color32::from_black_alpha(31);
                 c.focus = rgb(0x0b5cd5);
                 c.online = rgb(0x01783e);
                 c.idle = rgb(0xa87708);
@@ -394,6 +425,7 @@ impl Preset {
                 c.menu_hover = rgb(0xf2f2f3);
                 c.channel_idle = rgb(0x666770);
                 c.panel_bg = rgb(0xfbfbfb);
+                c.window_bg = rgb(0xffffff);
                 c.authors = [
                     rgb(0xb24a16),
                     rgb(0x1b7a4b),
@@ -593,6 +625,7 @@ fn rouille() -> Tokens {
             // Transparents : fond du panneau et aplat rouge calculés.
             panel_bg: Color32::TRANSPARENT,
             danger_bg: Color32::TRANSPARENT,
+            window_bg: Color32::TRANSPARENT,
         },
         typography: Typography { body: 15.0, small: 12.0, button: 14.0, title: 16.0, icon: 20.0, rail: 15.0, logo: 30.0, line_height: 0.0, family: FontFace::Figtree },
         shapes: Shapes {
@@ -805,6 +838,8 @@ mod tests {
         assert_eq!((c.online, c.idle, c.dnd, c.offline), (rgb(0x3d9e60), rgb(0xffcb6e), rgb(0xdc4247), rgb(0x9d9ea5)));
         assert_eq!((c.danger, c.focus, c.selected, c.row_hover), (rgb(0xf87e7a), rgb(0x6aa8f4), rgb(0x2d2d30), rgb(0x222225)));
         assert_eq!((c.panel_bg, c.danger_bg, c.panel_border), (rgb(0x202024), rgb(0xd22d39), grey(31)));
+        // Menus et fenêtres : surface haute, fond des boutons secondaires, ombre à 24 %.
+        assert_eq!((c.window_bg, c.button_bg, c.shadow), (rgb(0x242429), rgb(0x323237), Color32::from_black_alpha(61)));
         let m = &s.markdown;
         assert_eq!(m.mention_bg, Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61));
         assert_eq!((m.mention_text, m.mention_row, m.spoiler), (rgb(0xa9bbff), Color32::from_rgba_unmultiplied(0xf8, 0xa3, 0x00, 20), rgb(0x666770)));
@@ -816,6 +851,7 @@ mod tests {
         assert_eq!((c.text, c.text_strong, c.muted, c.channel_idle), (rgb(0xd4d5d8), rgb(0xdcdcdf), rgb(0x96979e), rgb(0x7a7b83)));
         assert_eq!((c.link, c.danger, c.panel_border, c.panel_bg, c.danger_bg), (rgb(0x2781e7), rgb(0xeb5f5e), grey(51), rgb(0x000000), rgb(0xd22d39)));
         assert_eq!(c.faint, rgb(0x8b8c94), "faint reste celui d'avant : 4,5:1 sur la ligne ouverte");
+        assert_eq!((c.window_bg, c.shadow), (rgb(0x0a0a0c), Color32::from_black_alpha(61)));
 
         let l = Preset::Clair.tokens();
         let c = &l.colors;
@@ -825,10 +861,12 @@ mod tests {
         assert_eq!((c.link, c.danger, c.online, c.dnd, c.offline), (rgb(0x006dd4), rgb(0xb92733), rgb(0x01783e), rgb(0xd22d39), rgb(0x5f606a)));
         assert_eq!((c.scrim, c.panel_bg, c.danger_bg), (Color32::from_black_alpha(133), rgb(0xfbfbfb), Color32::TRANSPARENT));
         assert_eq!((c.faint, c.idle), (rgb(0x5c5e66), rgb(0xa87708)), "faint et idle : le contraste les garde");
+        assert_eq!((c.window_bg, c.shadow), (rgb(0xffffff), Color32::from_black_alpha(31)));
 
         // Cendre garde ses couleurs : fond du panneau et aplat rouge calculés.
         let a = Preset::Cendre.tokens();
         assert_eq!((a.colors.panel_bg, a.colors.danger_bg, a.colors.bg2), (Color32::TRANSPARENT, Color32::TRANSPARENT, rgb(0x2b2d31)));
+        assert_eq!((a.colors.window_bg, a.colors.shadow), (Color32::TRANSPARENT, Color32::from_black_alpha(110)));
 
         // Largeurs et marge des messages : toute la géométrie calquée ; les autres gardent les leurs.
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {

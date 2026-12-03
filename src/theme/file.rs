@@ -48,7 +48,9 @@ impl ThemeError {
 /// de Rouille.
 /// 7 : valeurs exactes du client dans les préréglages calqués, fond du panneau
 /// utilisateur, largeurs des colonnes.
-const VERSION: i64 = 7;
+/// 8 : menus, fenêtres, infobulles et ombres relevés sur le client (fond des
+/// fenêtres, fond des boutons de Sombre, ombres).
+const VERSION: i64 = 8;
 
 /// Texte qui fait paniquer l'analyseur dans les tests.
 #[cfg(test)]
@@ -101,6 +103,7 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         4 => base.tokens_v4(),
         5 => base.tokens_v5(),
         6 => base.tokens_v6(),
+        7 => base.tokens_v7(),
         _ => base.tokens(),
     };
     let mut fields = tokens.fields_mut();
@@ -159,6 +162,13 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         // Valeurs relevées sur le client (Sombre, Onyx, Clair), largeurs des colonnes et marge
         // des messages : qui avait gardé celles de son préréglage suit les nouvelles.
         let old = tokens.base.tokens_v6();
+        let new = tokens.base.tokens_v7();
+        migrate(&mut tokens, old, new);
+    }
+    if version < 8 {
+        // Fond des fenêtres, fond des boutons de Sombre et ombres des menus : qui avait gardé
+        // les valeurs de son préréglage suit celles du client.
+        let old = tokens.base.tokens_v7();
         let new = tokens.base.tokens();
         migrate(&mut tokens, old, new);
     }
@@ -173,7 +183,8 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
 /// icônes de serveur en carré arrondi (lot « amis »). Version 4 : avant le
 /// fil des messages sans pastille de statut (lot « chatmp »). Version 5 : avant
 /// la zone de saisie à 8 des bords (lot « profils »). Version 6 : avant les
-/// valeurs exactes du client (lot « jetons exacts »).
+/// valeurs exactes du client (lot « jetons exacts »). Version 7 : avant les
+/// menus, fenêtres et ombres du client (lot « menus et fenêtres »).
 fn migrate(tokens: &mut Tokens, mut old: Tokens, mut new: Tokens) {
     for ((cur, old), new) in tokens.fields_mut().into_iter().zip(old.fields_mut()).zip(new.fields_mut()) {
         match (cur.value, old.value, new.value) {
@@ -364,13 +375,22 @@ mod tests {
     /// avait réglé. Réécrit, il n'est plus touché.
     #[test]
     fn old_files_follow_the_new_presets() {
-        let v1_text = |t: &Tokens| export(t).replace("version = 7\n", "");
-        let v2_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 2\n");
-        let v3_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 3\n");
-        let v4_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 4\n");
-        let v5_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 5\n");
-        let v6_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 6\n");
+        let v1_text = |t: &Tokens| export(t).replace("version = 8\n", "");
+        let v2_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 2\n");
+        let v3_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 3\n");
+        let v4_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 4\n");
+        let v5_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 5\n");
+        let v6_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 6\n");
+        let v7_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 7\n");
         for p in Preset::ALL {
+            // Version 7 : une valeur restée celle du préréglage d'alors prend la nouvelle ;
+            // une valeur réglée par l'utilisateur est gardée.
+            assert_eq!(parse(&v7_text(&p.tokens_v7())), Ok(p.tokens()), "{}", p.key());
+            let mut own = p.tokens_v7();
+            (own.colors.window_bg, own.colors.shadow, own.colors.button_bg) = (Color32::from_rgb(7, 8, 9), Color32::from_black_alpha(99), Color32::from_rgb(1, 2, 3));
+            let mut want = p.tokens();
+            (want.colors.window_bg, want.colors.shadow, want.colors.button_bg) = (own.colors.window_bg, own.colors.shadow, own.colors.button_bg);
+            assert_eq!(parse(&v7_text(&own)), Ok(want), "{}", p.key());
             // Version 6 : chaque valeur restée celle du préréglage d'alors prend la nouvelle ;
             // une valeur réglée par l'utilisateur est gardée.
             assert_eq!(parse(&v6_text(&p.tokens_v6())), Ok(p.tokens()), "{}", p.key());
@@ -419,7 +439,7 @@ mod tests {
                 assert_eq!(parse(&export(&old)), Ok(old), "{}", p.key());
             }
         }
-        for bad in ["version = 0\n", "version = 8\n", "version = \"2\"\n"] {
+        for bad in ["version = 0\n", "version = 9\n", "version = \"2\"\n"] {
             let e = parse(bad).expect_err(bad);
             assert_eq!(e.line, Some(1));
             assert!(e.message.contains("version"), "{e}");
@@ -431,7 +451,7 @@ mod tests {
     /// valeur d'un autre préréglage ne bouge pas.
     #[test]
     fn version_6_files_take_the_exact_client_values() {
-        let v6_text = |t: &Tokens| export(t).replace("version = 7\n", "version = 6\n");
+        let v6_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 6\n");
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v6();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -444,6 +464,31 @@ mod tests {
         // Un préréglage non calqué ne change pas.
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             assert_eq!(p.tokens_v6(), p.tokens(), "{}", p.key());
+        }
+    }
+
+    /// Fichier de version 7 : Sombre, Onyx et Clair prennent le fond des fenêtres
+    /// et l'ombre du client (Sombre aussi le fond de ses boutons) ; Cendre et les
+    /// préréglages non calqués ne changent pas.
+    #[test]
+    fn version_7_files_take_the_menu_and_window_values() {
+        let v7_text = |t: &Tokens| export(t).replace("version = 8\n", "version = 7\n");
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let old = p.tokens_v7();
+            assert_ne!(old, p.tokens(), "{}", p.key());
+            assert_eq!(old.colors.window_bg, Color32::TRANSPARENT, "{}", p.key());
+            assert_ne!(old.colors.shadow, p.tokens().colors.shadow, "{}", p.key());
+        }
+        let (old, new) = (Preset::Sombre.tokens_v7().colors, Preset::Sombre.tokens().colors);
+        assert_eq!((old.button_bg, old.shadow.a()), (Color32::from_rgb(0x2c, 0x2c, 0x31), 140));
+        assert_eq!((new.button_bg, new.shadow.a(), new.window_bg), (Color32::from_rgb(0x32, 0x32, 0x37), 61, Color32::from_rgb(0x24, 0x24, 0x29)));
+        let back = parse(&v7_text(&Preset::Sombre.tokens_v7())).unwrap_or_default();
+        assert_eq!((back.colors.button_bg, back.colors.shadow.a(), back.colors.window_bg), (new.button_bg, 61, new.window_bg));
+        // Un fichier de version 6 passe par les deux étapes.
+        let back = parse(&export(&Preset::Onyx.tokens_v6()).replace("version = 8\n", "version = 6\n")).unwrap_or_default();
+        assert_eq!(back, Preset::Onyx.tokens());
+        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens_v7(), p.tokens(), "{}", p.key());
         }
     }
 
@@ -569,7 +614,7 @@ mod tests {
         assert!(text.starts_with("# Thème Ferrocord."));
         assert!(text.contains("base = \"rouille\""));
         assert!(text.contains("[couleurs]\n# Fond 0"));
-        assert!(text.contains("version = 7\nbase = \"rouille\"\n"));
+        assert!(text.contains("version = 8\nbase = \"rouille\"\n"));
         assert!(text.contains("bg2 = \"#2b2d31\""));
         assert!(text.contains("body = 15\n"));
         assert!(text.contains("density = \"normal\""));

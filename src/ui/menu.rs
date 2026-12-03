@@ -190,14 +190,25 @@ pub(crate) fn title(ui: &mut Ui, t: &Tokens, text: &str) {
     }
     let pad = t.spacing.item_x;
     let width = offered(ui).max(MIN_WIDTH);
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), fonts::demi_font(t.typography.small), Color32::PLACEHOLDER);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), title_font(t), Color32::PLACEHOLDER);
     job.wrap = egui::text::TextWrapping::truncate_at_width((width - 2.0 * pad).max(1.0));
     let galley = ui.painter().layout_job(job);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, title_height(t, galley.size().y)), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     if ui.is_rect_visible(rect) {
-        ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, t.colors.text);
+        ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, title_color(t));
     }
+}
+
+/// Police d'un titre de menu : 14 en graisse moyenne dans les préréglages
+/// calqués, le petit texte demi-gras ailleurs.
+fn title_font(t: &Tokens) -> egui::FontId {
+    if t.calque() { fonts::medium_font(t.typography.button) } else { fonts::demi_font(t.typography.small) }
+}
+
+/// Couleur d'un titre de menu : le texte atténué dans les préréglages calqués, le texte ailleurs.
+fn title_color(t: &Tokens) -> Color32 {
+    if t.calque() { t.colors.muted } else { t.colors.text }
 }
 
 /// Hauteur d'un titre de menu dont le texte fait `text` de haut : plus basse qu'une ligne.
@@ -207,9 +218,15 @@ fn title_height(t: &Tokens, text: f32) -> f32 {
 
 /// Filet entre deux groupes de lignes.
 pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
-    let (rect, _) = ui.allocate_exact_size(vec2(offered(ui), 2.0 * t.spacing.item_y + 1.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(offered(ui), 2.0 * separator_inset(t) + 1.0), Sense::hover());
     let y = rect.center().y.round();
-    ui.painter().line_segment([pos2(rect.left() + t.spacing.item_y, y), pos2(rect.right() - t.spacing.item_y, y)], Stroke::new(1.0, t.colors.separator));
+    ui.painter().line_segment([pos2(rect.left() + separator_inset(t), y), pos2(rect.right() - separator_inset(t), y)], Stroke::new(1.0, t.colors.separator));
+}
+
+/// Marge d'un séparateur, au-dessus, au-dessous et sur les côtés : 8 dans les
+/// préréglages calqués, le pas vertical ailleurs.
+fn separator_inset(t: &Tokens) -> f32 {
+    if t.calque() { t.spacing.item_x } else { t.spacing.item_y }
 }
 
 /// Largeur offerte à une ligne. À la passe de mesure d'un menu d'egui, la
@@ -222,11 +239,23 @@ fn offered(ui: &Ui) -> f32 {
 /// Couleurs d'une ligne : fond (survolée), texte.
 pub(crate) fn row_colors(t: &Tokens, hot: bool, danger: bool) -> (Color32, Color32) {
     match (hot, danger) {
-        (false, false) => (Color32::TRANSPARENT, t.colors.muted),
+        (false, false) => (Color32::TRANSPARENT, if t.exact() { t.colors.text_strong } else { t.colors.muted }),
         (false, true) => (Color32::TRANSPARENT, t.colors.danger),
         (true, false) => t.menu_hover(),
+        // Rouge à 8 % posé sur le fond du menu, texte qui reste rouge.
+        (true, true) if t.exact() => {
+            let red = t.danger_fill();
+            (Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 20), t.colors.danger)
+        }
         (true, true) => (t.danger_fill(), t.colors.on_accent),
     }
+}
+
+/// Couleur de l'icône d'une ligne : `muted` au repos dans les préréglages relevés
+/// sur le client (le texte est plus clair qu'elle), celle du texte sinon.
+pub(crate) fn row_icon(t: &Tokens, hot: bool, danger: bool) -> Color32 {
+    let (_, ink) = row_colors(t, hot, danger);
+    if t.exact() && !hot && !danger { t.colors.muted } else { ink }
 }
 
 fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Response {
@@ -253,6 +282,7 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus());
     let (fill, ink) = row_colors(t, hot, danger);
     let ink = ink.gamma_multiply(fade);
+    let icon_ink = row_icon(t, hot, danger).gamma_multiply(fade);
     let p = ui.painter();
     if hot {
         // Le texte change tout de suite (il doit rester lisible), l'aplat arrive en fondu.
@@ -265,8 +295,8 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let slot = Rect::from_center_size(pos2(rect.right() - pad - MARK / 2.0, rect.center().y), Vec2::splat(MARK));
     match mark {
         Mark::None | Mark::Slot => {}
-        Mark::Icon(icon) => icons::paint(icon, p, slot, ink),
-        Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), ink),
+        Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
+        Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), icon_ink),
         Mark::Check(on) => {
             let r = (slot.width() * 0.22).round();
             if on {
@@ -293,6 +323,14 @@ mod tests {
     use super::*;
     use crate::theme::{contrast_ratio, Preset, MIN_MUTED, MIN_TEXT};
 
+    /// Couleur `fg` (translucide) posée sur `bg`.
+    fn over(fg: Color32, bg: Color32) -> Color32 {
+        let a = f32::from(fg.a()) / 255.0;
+        let [r, g, b, _] = fg.to_srgba_unmultiplied();
+        let mix = |f: u8, b: u8| (f32::from(f) * a + f32::from(b) * (1.0 - a)).round() as u8;
+        Color32::from_rgb(mix(r, bg.r()), mix(g, bg.g()), mix(b, bg.b()))
+    }
+
     /// Texte d'une ligne lisible sur le fond des menus, au repos, survolée et en rouge.
     #[test]
     fn rows_are_readable_in_every_preset() {
@@ -305,9 +343,62 @@ mod tests {
                 let min = if danger { MIN_MUTED } else { MIN_TEXT };
                 assert!(contrast_ratio(ink, bg) >= min, "{} danger={danger} : {:.2}", p.key(), contrast_ratio(ink, bg));
                 let (fill, ink) = row_colors(&t, true, danger);
-                assert!(contrast_ratio(ink, fill) >= MIN_TEXT, "{} survol danger={danger} : {:.2}", p.key(), contrast_ratio(ink, fill));
+                // Fond translucide (le rouge à 8 %) : lu posé sur le fond du menu.
+                let under = if fill.a() < 255 { over(fill, bg) } else { fill };
+                assert!(contrast_ratio(ink, under) >= MIN_TEXT, "{} survol danger={danger} : {:.2}", p.key(), contrast_ratio(ink, under));
+                let (rest, _) = (row_icon(&t, false, danger), ());
+                assert!(contrast_ratio(rest, bg) >= MIN_MUTED, "{} icône danger={danger} : {:.2}", p.key(), contrast_ratio(rest, bg));
             }
         }
+    }
+
+    /// Préréglages relevés sur le client : texte des lignes au repos en `text_strong`,
+    /// icône en `muted` ; ligne dangereuse survolée : fond rouge à 8 % (le rouge de
+    /// l'aplat à l'opacité 20) et texte qui reste `danger`. Cendre et les non
+    /// calqués gardent le gris, l'aplat plein et le texte blanc.
+    #[test]
+    fn exact_presets_use_strong_text_and_a_tinted_danger_row() {
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!(row_colors(&t, false, false), (Color32::TRANSPARENT, t.colors.text_strong), "{}", p.key());
+            assert_eq!(row_icon(&t, false, false), t.colors.muted, "{}", p.key());
+            assert_eq!(row_icon(&t, false, true), t.colors.danger, "{}", p.key());
+            let (fill, ink) = row_colors(&t, true, true);
+            let red = t.danger_fill();
+            assert_eq!((fill, ink), (Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 20), t.colors.danger), "{}", p.key());
+            // Le texte hors survol et survolé ne change pas de couleur d'une ligne dangereuse.
+            assert_eq!(row_colors(&t, false, true).1, ink, "{}", p.key());
+        }
+        assert_eq!(row_colors(&Preset::Sombre.tokens(), true, true).0, Color32::from_rgba_unmultiplied(0xd2, 0x2d, 0x39, 20));
+        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(row_colors(&t, false, false), (Color32::TRANSPARENT, t.colors.muted), "{}", p.key());
+            assert_eq!(row_icon(&t, false, false), t.colors.muted, "{}", p.key());
+            assert_eq!(row_colors(&t, true, true), (t.danger_fill(), t.colors.on_accent), "{}", p.key());
+        }
+    }
+
+    /// Séparateur : 8 de marge au-dessus, au-dessous et sur les côtés dans les
+    /// calqués (le pas vertical de chaque côté ailleurs) ; titre de groupe en 14, moyen.
+    #[test]
+    fn separator_and_group_title_follow_the_client() {
+        let ctx = egui::Context::default();
+        fonts::install_quiet(&ctx);
+        let (sombre, rouille) = (Preset::Sombre.tokens().scaled(), Preset::Rouille.tokens().scaled());
+        let (mut a, mut b) = (Vec2::ZERO, Vec2::ZERO);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            a = ui.allocate_ui(vec2(100.0, 200.0), |ui| separator(ui, &sombre)).response.rect.size();
+            b = ui.allocate_ui(vec2(100.0, 200.0), |ui| separator(ui, &rouille)).response.rect.size();
+        });
+        out.textures_delta.clear();
+        assert_eq!(a.y, 17.0);
+        assert_eq!(b.y, 2.0 * rouille.spacing.item_y + 1.0);
+        assert_eq!(separator_inset(&sombre), 8.0);
+        assert_eq!(separator_inset(&rouille), rouille.spacing.item_y);
+        assert_eq!(title_font(&sombre).size, 14.0);
+        assert_eq!(title_font(&rouille).size, rouille.typography.small);
+        assert_eq!(title_color(&sombre), sombre.colors.muted);
+        assert_eq!(title_color(&rouille), rouille.colors.text);
     }
 
     /// Ligne de carte : lisible au repos et survolée, sur le fond de la carte

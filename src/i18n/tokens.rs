@@ -111,6 +111,8 @@ token_texts! {
                    ["Panel background", "Background of the user and voice panels (transparent: computed between the rail and the channels)"];
         danger_bg = ["Aplat rouge", "Fond des pastilles de mentions et des boutons destructeurs (transparent\u{a0}: déduit du texte d'erreur)"],
                     ["Red fill", "Background of mention badges and destructive buttons (transparent: derived from the error text)"];
+        window_bg = ["Fond des fenêtres", "Surface haute\u{a0}: fenêtres, infobulles et carte de profil (transparent\u{a0}: fond principal, fond des menus ou fond du profil selon l'usage)"],
+                    ["Window background", "Raised surface: windows, tooltips and the profile card (transparent: main background, menu background or profile background, depending on use)"];
     }
     typography {
         body = ["Taille du texte", "Texte courant\u{a0}: messages, salons, libellés"],

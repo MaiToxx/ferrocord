@@ -357,6 +357,7 @@ tokens! {
         channel_idle: Color32;
         panel_bg: Color32;
         danger_bg: Color32;
+        window_bg: Color32;
     }
     typography: Typography = "typographie", SECTION_TYPOGRAPHY {
         body: f32 [8.0, 32.0, 0.5];
@@ -710,18 +711,52 @@ impl Tokens {
     }
 
     /// Ombre portée d'un élément flottant (`docs/design.md`, élévation).
+    /// Dans les préréglages calqués, un menu porte l'ombre du client : 12 de
+    /// décalage et 24 de flou (36 en thème clair), le noir du jeton `shadow`.
     pub fn shadow(&self, e: Elevation) -> egui::Shadow {
         let (y, blur) = match e {
+            Elevation::Menu if self.calque() => (12, if self.is_light() { 36 } else { 24 }),
             Elevation::Menu => (6, 18),
             Elevation::Window => (12, 36),
         };
         egui::Shadow { offset: [0, y], blur, spread: 0, color: self.colors.shadow }
     }
 
-    /// Cadre d'une fenêtre (modale, sélecteur) : fond principal, contour,
-    /// grand rayon, marge de carte, ombre de fenêtre.
+    /// Préréglage à la géométrie du client de bureau (Sombre, Cendre, Onyx, Clair).
+    pub fn calque(&self) -> bool {
+        self.base.calque()
+    }
+
+    /// Préréglage aux couleurs relevées sur le client (Sombre, Onyx, Clair).
+    pub fn exact(&self) -> bool {
+        self.base.exact()
+    }
+
+    /// Surface haute (fenêtres, infobulles, carte de profil) : le jeton
+    /// `window_bg` s'il est posé, sinon `fallback`, le fond d'avant de l'usage.
+    fn surface_high(&self, fallback: Color32) -> Color32 {
+        if self.colors.window_bg.a() > 0 { self.colors.window_bg } else { fallback }
+    }
+
+    /// Fond d'une infobulle : la surface haute, sinon celui des menus.
+    pub fn tip_fill(&self) -> Color32 {
+        self.surface_high(self.colors.menu_bg)
+    }
+
+    /// Fond de la carte de profil : la surface haute, sinon celui de la colonne des salons.
+    pub fn profile_fill(&self) -> Color32 {
+        self.surface_high(self.colors.bg1)
+    }
+
+    /// Cadre d'une fenêtre (modale, sélecteur) : surface haute (fond principal
+    /// sans elle), contour, grand rayon, marge de carte, ombre de fenêtre.
     pub fn window_frame(&self) -> egui::Frame {
-        egui::Frame::new().fill(self.colors.bg2).stroke(self.border()).corner_radius(self.r_card()).inner_margin(self.card_margin()).shadow(self.shadow(Elevation::Window))
+        egui::Frame::new().fill(self.window_fill()).stroke(self.border()).corner_radius(self.r_card()).inner_margin(self.card_margin()).shadow(self.shadow(Elevation::Window))
+    }
+
+    /// Fond d'une fenêtre : la surface haute, sinon le fond principal.
+    pub fn window_fill(&self) -> Color32 {
+        self.surface_high(self.colors.bg2)
     }
 
     /// Cadre d'une carte posée dans le flux (embed, fichier, sondage) : fond
@@ -844,8 +879,12 @@ impl Tokens {
         egui::Frame::new().fill(self.colors.menu_bg).stroke(self.border()).corner_radius(self.r_embed()).inner_margin(self.menu_margin()).shadow(self.shadow(Elevation::Menu))
     }
 
-    /// Marge intérieure des menus.
+    /// Marge intérieure des menus : 8 dans les préréglages calqués (celle du
+    /// client), le pas vertical et la moitié de la marge d'un contrôle ailleurs.
     pub fn menu_margin(&self) -> Margin {
+        if self.calque() {
+            return Margin::same(px(self.spacing.item_x));
+        }
         Margin::same(px(self.spacing.item_y + self.spacing.control_y / 2.0))
     }
 
@@ -957,14 +996,26 @@ impl Tokens {
             // Infobulles immédiates, comme celles à flèche de `ui::widgets`.
             s.interaction.tooltip_delay = 0.0;
             s.interaction.show_tooltips_only_when_still = false;
-            s.spacing.icon_width = Self::icon_side(self.typography.body);
             // Libellé d'une case ou d'un bouton radio : écarté comme celui d'un interrupteur (4 par défaut, collé).
-            s.spacing.icon_spacing = self.spacing.item_x;
-            s.spacing.icon_width_inner = (Self::icon_side(self.typography.body) * 0.6).round();
+            s.spacing.icon_spacing = self.box_gap();
+            s.spacing.icon_width = self.box_side();
+            s.spacing.icon_width_inner = (self.box_side() * 0.6).round();
         });
         if (ctx.zoom_factor() - self.layout.zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(self.layout.zoom);
         }
+    }
+
+    /// Côté d'une case à cocher ou d'un bouton radio : 20 dans les préréglages
+    /// calqués (pour un texte de 16), celui d'une icône de texte ailleurs.
+    pub fn box_side(&self) -> f32 {
+        if self.calque() { (self.typography.body * 1.25).round() } else { Self::icon_side(self.typography.body) }
+    }
+
+    /// Écart entre une case (ou un bouton radio) et son libellé : 12 dans les
+    /// préréglages calqués, celui d'un interrupteur ailleurs.
+    pub fn box_gap(&self) -> f32 {
+        if self.calque() { self.spacing.item_x + self.spacing.item_y } else { self.spacing.item_x }
     }
 
     /// Rayon des coins d'un avatar de côté `side` (rond, ou carré arrondi).
@@ -1014,6 +1065,13 @@ impl Tokens {
     /// Marge qui décale le texte d'un message à droite de l'avatar.
     pub fn avatar_indent(&self) -> Margin {
         Margin { left: px(self.message_indent()), ..Margin::ZERO }
+    }
+
+    /// Ligne de la liste des membres : rectangle de l'avatar et début du nom, à 12
+    /// de l'avatar dans les préréglages calqués (comme une ligne de conversation privée ailleurs).
+    pub fn member_row_parts(&self, row: egui::Rect) -> (egui::Rect, f32) {
+        let (avatar, left) = self.dm_row_parts(row);
+        (avatar, if self.calque() { avatar.right() + self.spacing.item_x + self.spacing.item_y } else { left })
     }
 
     /// Ligne de conversation privée : rectangle de l'avatar et début du nom.
@@ -1170,6 +1228,20 @@ impl Tokens {
     pub fn r_panel(&self) -> CornerRadius {
         radius(if self.base.calque() { self.shapes.card.min(8.0) } else { self.shapes.card })
     }
+    /// Carte de profil, profil complet et leur bande de bannière : comme le panneau utilisateur.
+    pub fn r_profile(&self) -> CornerRadius {
+        self.r_panel()
+    }
+    /// Ombre de la carte de profil : celle d'une fenêtre dans les préréglages
+    /// relevés sur le client, aucune ailleurs.
+    pub fn profile_shadow(&self) -> egui::Shadow {
+        if self.exact() { self.shadow(Elevation::Window) } else { egui::Shadow::NONE }
+    }
+    /// Contour de la carte de profil : un filet blanc à 8 % dans les préréglages
+    /// sombres relevés sur le client, le contour ordinaire ailleurs.
+    pub fn profile_stroke(&self) -> egui::Stroke {
+        if self.exact() && !self.is_light() { egui::Stroke::new(1.0, Color32::from_white_alpha(20)) } else { self.border() }
+    }
     pub fn r_rail(&self, selected: bool) -> CornerRadius {
         radius(if selected { self.shapes.rail_selected } else { self.shapes.rail })
     }
@@ -1247,6 +1319,13 @@ impl Tokens {
     /// Pastille de statut sur un avatar : centre, rayon, et épaisseur de
     /// l'anneau (couleur du fond) qui la détache de l'image.
     pub fn status_dot(&self, avatar: egui::Rect) -> (egui::Pos2, f32, f32) {
+        if self.calque() {
+            // Barème du client : diamètre, découpe, décalage. C'est la pastille qui est à `décalage`
+            // du coin bas droit de l'avatar ; la découpe (l'anneau) déborde de la boîte.
+            let (d, ring, inset) = status_scale(avatar.width());
+            let r = d / 2.0;
+            return (avatar.max - egui::Vec2::splat(inset + r), r, ring);
+        }
         let r = (avatar.width() * 0.16).max(2.5);
         let ring = (r * 0.45).max(1.0).round();
         (avatar.max - egui::Vec2::splat(r * 0.85), r, ring)
@@ -1296,7 +1375,12 @@ impl Tokens {
     /// de Discord, 17:6), ou de la bande unie quand il n'y en a pas (60 pour
     /// un avatar de 80).
     pub fn profile_banner(&self, has_banner: bool) -> f32 {
-        if has_banner { (self.layout.profile_width * 6.0 / 17.0).round() } else { (self.layout.profile_avatar * 0.75).round() }
+        match (has_banner, self.calque()) {
+            // 105 pour 300 de large dans les calqués.
+            (true, true) => (self.layout.profile_width * 0.35).round(),
+            (true, false) => (self.layout.profile_width * 6.0 / 17.0).round(),
+            (false, _) => (self.layout.profile_avatar * 0.75).round(),
+        }
     }
 
     /// Profil complet : bannière de 210 pour une fenêtre de 600, ou bande unie.
@@ -1346,6 +1430,24 @@ impl Tokens {
     }
 }
 
+/// Pastille de statut d'un avatar de côté `side`, dans le barème du client :
+/// diamètre, épaisseur de la découpe, décalage vers l'intérieur. Entre deux
+/// paliers, le palier inférieur ; sous le premier, le premier.
+fn status_scale(side: f32) -> (f32, f32, f32) {
+    const SCALE: [(f32, (f32, f32, f32)); 9] = [
+        (0.0, (6.0, 2.0, 0.0)),
+        (24.0, (8.0, 3.0, 0.0)),
+        (32.0, (10.0, 3.0, 0.0)),
+        (40.0, (12.0, 4.0, 0.0)),
+        (56.0, (14.0, 4.0, 2.0)),
+        (72.0, (16.0, 6.0, 4.0)),
+        (96.0, (20.0, 8.0, 6.0)),
+        (120.0, (24.0, 8.0, 8.0)),
+        (152.0, (30.0, 10.0, 10.0)),
+    ];
+    SCALE.iter().rev().find(|(from, _)| side >= *from).map_or(SCALE[0].1, |(_, v)| *v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,7 +1473,10 @@ mod tests {
             assert_eq!((v.panel_fill, v.window_fill, v.extreme_bg_color), (c.bg2, c.menu_bg, c.bg0));
             assert_eq!((v.window_stroke, v.window_corner_radius), (t.border(), t.r_card()));
             assert_eq!((v.window_shadow.color, v.popup_shadow.color), (c.shadow, c.shadow));
-            assert!(v.window_shadow.blur > v.popup_shadow.blur, "une fenêtre est plus haute qu'un menu");
+            // Hors des calqués, une fenêtre est plus haute qu'un menu ; dans le client, les deux
+            // portent la même ombre.
+            let (w, m) = (v.window_shadow.blur, v.popup_shadow.blur);
+            assert!(if p.calque() { w >= m } else { w > m }, "{} : fenêtre {w}, menu {m}", p.key());
             assert_eq!(v.hyperlink_color, c.link);
             assert_eq!(v.weak_text_color(), c.faint);
             let w = &v.widgets;
@@ -1498,6 +1603,143 @@ mod tests {
             let want = if p.calque() { 8.0_f32.min(t.shapes.card) } else { t.shapes.card };
             assert_eq!(t.r_panel(), CornerRadius::same(want as u8), "{}", p.key());
         }
+    }
+
+    /// Menus : marge de 8 et ombre de 12 sur 24 (noir à 24 %) dans Sombre et
+    /// Onyx, de 12 sur 36 (noir à 12 %) dans Clair ; les préréglages non calqués
+    /// gardent la leur.
+    #[test]
+    fn menus_follow_the_client_measures() {
+        for (p, blur, alpha) in [(Preset::Sombre, 24, 61), (Preset::Onyx, 24, 61), (Preset::Clair, 36, 31)] {
+            let t = p.tokens().scaled();
+            assert_eq!(t.menu_margin(), Margin::same(8), "{}", p.key());
+            let s = t.shadow(Elevation::Menu);
+            assert_eq!((s.offset, s.blur, s.spread, s.color.a()), ([0, 12], blur, 0, alpha), "{}", p.key());
+            assert_eq!(t.menu_frame().stroke, t.border(), "{}", p.key());
+        }
+        // Les fenêtres gardent leur ombre de 12 sur 36, à la couleur du préréglage.
+        let t = Preset::Sombre.tokens();
+        assert_eq!((t.shadow(Elevation::Window).offset, t.shadow(Elevation::Window).blur), ([0, 12], 36));
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            let s = t.shadow(Elevation::Menu);
+            assert_eq!((s.offset, s.blur), ([0, 6], 18), "{}", p.key());
+            assert_eq!(t.menu_margin(), Margin::same(px(t.spacing.item_y + t.spacing.control_y / 2.0)), "{}", p.key());
+        }
+    }
+
+    /// Surface haute : fenêtres, infobulles et carte de profil prennent le jeton
+    /// `window_bg` des préréglages relevés sur le client ; sans lui (transparent),
+    /// chacun garde son fond d'avant.
+    #[test]
+    fn raised_surface_follows_the_token_or_falls_back() {
+        let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        for (p, hex) in [(Preset::Sombre, 0x242429), (Preset::Onyx, 0x0a0a0c), (Preset::Clair, 0xffffff)] {
+            let t = p.tokens();
+            assert_eq!(t.colors.window_bg, rgb(hex), "{}", p.key());
+            assert_eq!(t.window_frame().fill, rgb(hex), "{}", p.key());
+            assert_eq!((t.tip_fill(), t.profile_fill()), (rgb(hex), rgb(hex)), "{}", p.key());
+        }
+        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(t.colors.window_bg, Color32::TRANSPARENT, "{}", p.key());
+            assert_eq!((t.window_frame().fill, t.tip_fill(), t.profile_fill()), (t.colors.bg2, t.colors.menu_bg, t.colors.bg1), "{}", p.key());
+        }
+        // Réglé à la main : le jeton passe devant.
+        let mut t = Preset::Rouille.tokens();
+        t.colors.window_bg = rgb(0x010203);
+        assert_eq!((t.window_frame().fill, t.tip_fill(), t.profile_fill()), (rgb(0x010203), rgb(0x010203), rgb(0x010203)));
+    }
+
+    /// Pastille de statut des préréglages calqués : barème fixe (diamètre,
+    /// découpe, décalage vers l'intérieur) du client, palier inférieur entre
+    /// deux ; elle tient dans la boîte de l'avatar. Ailleurs : la règle de trois d'avant.
+    #[test]
+    fn status_dot_follows_the_client_scale() {
+        let sombre = Preset::Sombre.tokens();
+        // (côté, diamètre, découpe, décalage)
+        let table = [
+            (16.0, 6.0, 2.0, 0.0),
+            (20.0, 6.0, 2.0, 0.0),
+            (22.0, 6.0, 2.0, 0.0),
+            (24.0, 8.0, 3.0, 0.0),
+            (31.0, 8.0, 3.0, 0.0),
+            (32.0, 10.0, 3.0, 0.0),
+            (40.0, 12.0, 4.0, 0.0),
+            (44.0, 12.0, 4.0, 0.0),
+            (48.0, 12.0, 4.0, 0.0),
+            (52.0, 12.0, 4.0, 0.0),
+            (56.0, 14.0, 4.0, 2.0),
+            (72.0, 16.0, 6.0, 4.0),
+            (80.0, 16.0, 6.0, 4.0),
+            (96.0, 20.0, 8.0, 6.0),
+            (120.0, 24.0, 8.0, 8.0),
+            (152.0, 30.0, 10.0, 10.0),
+            (200.0, 30.0, 10.0, 10.0),
+        ];
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            for (side, d, ring, inset) in table {
+                let avatar = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::Vec2::splat(side));
+                let (center, r, w) = t.status_dot(avatar);
+                assert_eq!((r * 2.0, w), (d, ring), "{} côté {side}", p.key());
+                // Centre à `décalage + rayon` du coin bas droit : le disque tient dans la boîte, l'anneau déborde.
+                assert_eq!(avatar.max - center, egui::Vec2::splat(inset + r), "{} côté {side}", p.key());
+                assert!(avatar.expand(0.001).contains_rect(egui::Rect::from_center_size(center, egui::Vec2::splat(2.0 * r))), "{} côté {side}", p.key());
+                if inset == 0.0 {
+                    assert_eq!(center + egui::Vec2::splat(r), avatar.max, "le disque touche le coin");
+                }
+            }
+        }
+        // Hors des calqués : 16 % du côté, anneau à 45 % du rayon, centre à 0,85 rayon du coin.
+        let rouille = Preset::Rouille.tokens();
+        let avatar = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::Vec2::splat(80.0));
+        let (center, r, w) = rouille.status_dot(avatar);
+        assert!((r - 12.8).abs() < 1e-4 && w == 6.0 && (center.x - (80.0 - 12.8 * 0.85)).abs() < 1e-3, "{r} {w} {center:?}");
+        assert_eq!(sombre.status_dot(avatar).1, 8.0);
+    }
+
+    /// Liste des membres : 12 entre l'avatar et le nom dans les calqués (8 ailleurs,
+    /// comme la liste des messages privés) ; bannière de la carte à 35 % de sa largeur.
+    #[test]
+    fn member_rows_and_profile_banner_follow_the_client() {
+        let row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(264.0, 44.0));
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let (avatar, left) = t.member_row_parts(row);
+            assert_eq!(left - avatar.right(), 12.0, "{}", p.key());
+            assert_eq!(t.profile_banner(true), 105.0, "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        let (avatar, left) = t.member_row_parts(row);
+        assert_eq!((left - avatar.right(), t.dm_row_parts(row).1), (t.spacing.item_x, left));
+        assert_eq!(t.profile_banner(true), (t.layout.profile_width * 6.0 / 17.0).round());
+        // La carte de profil : rayon de 8 dans les calqués, contour blanc à 8 % en sombre.
+        for p in Preset::ALL {
+            let t = p.tokens();
+            assert_eq!(t.r_profile(), t.r_panel(), "{}", p.key());
+        }
+        let dark = Preset::Sombre.tokens().profile_stroke();
+        assert_eq!((dark.width, dark.color), (1.0, Color32::from_white_alpha(20)));
+        assert_eq!(Preset::Clair.tokens().profile_stroke(), Preset::Clair.tokens().border());
+        assert_eq!(Preset::Cendre.tokens().profile_stroke(), Preset::Cendre.tokens().border());
+    }
+
+    /// Cases et boutons radio d'egui : 20 de côté et 12 avant le libellé dans les
+    /// calqués ; la taille d'avant ailleurs.
+    #[test]
+    fn check_boxes_follow_the_client_measures() {
+        let ctx = egui::Context::default();
+        for (p, side, gap) in [(Preset::Sombre, 20.0, 12.0), (Preset::Onyx, 20.0, 12.0), (Preset::Clair, 20.0, 12.0)] {
+            let t = p.tokens().scaled();
+            t.apply(&ctx);
+            let s = ctx.global_style();
+            assert_eq!((s.spacing.icon_width, s.spacing.icon_spacing, s.spacing.icon_width_inner), (side, gap, 12.0), "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens().scaled();
+        t.apply(&ctx);
+        let s = ctx.global_style();
+        assert_eq!((s.spacing.icon_width, s.spacing.icon_spacing), (Tokens::icon_side(t.typography.body), t.spacing.item_x));
     }
 
     /// Filet à gauche de la liste des membres : sur son bord gauche, toute sa

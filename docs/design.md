@@ -207,7 +207,7 @@ compact × 0,6).
 | marge d'une fenêtre | 28 | `card_pad` |
 
 Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus, page de
-paramètres 740 au plus, colonne des paramètres 218.
+paramètres 660 au plus, colonne des paramètres 218.
 
 ## 5. Formes, élévation
 
@@ -234,7 +234,11 @@ Les avatars sont ronds (ou carrés arrondis, réglage).
 | 2 | ce qui flotte (menus, infobulles, barre d'actions, carte de profil, sélecteurs, modales) | contour `border`, ombre `shadow` (`window_frame`, `float_frame`) |
 
 Ombres : menus et infobulles, décalage 0 × 6, flou 18 ; fenêtres, 0 × 12,
-flou 36. Une modale pose en plus le voile `scrim`.
+flou 36. Une modale pose en plus le voile `scrim`. Dans les préréglages
+calqués, le menu a l'ombre 0 × 12, flou 24 (Sombre, Onyx) ou 36 (Clair), et
+les ombres sont plus légères (jeton `shadow`, valeurs relevées sur le client).
+Les fenêtres, infobulles et la carte de profil prennent le fond `window_bg`
+quand il est posé (surface haute).
 
 ## 6. États
 
@@ -392,10 +396,11 @@ avatar de 32 avec pastille de présence, nom à la couleur du rôle, activité e
 `small` `muted`. Hors ligne : nom estompé (`muted`).
 
 ### Carte de profil
-Niveau 2 : rayon 12, ombre. Bannière en 17:6 sur toute la largeur de la carte,
+Niveau 2 : surface haute, rayon 8 (bande de bannière comprise), ombre de
+fenêtre et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
 recadrée au centre (jamais déformée), coins du haut arrondis ; à défaut la
-couleur d'accent du compte. Dans le profil complet, bannière de 0,3 fois la
-largeur. Avatar de 80 à cheval sur le bas de la bannière, cerclé du fond de
+couleur d'accent du compte. Dans le profil complet, bannière de 0,35 fois la
+largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière, cerclé du fond de
 la carte, avec sa décoration (1,2 fois le côté de l'avatar). Thème du profil :
 fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
 contour de la couleur claire du thème, jetons de texte recalculés pour
@@ -427,13 +432,20 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   ensemble). Titres de groupe en en-tête de groupe, filets entre les groupes,
   lignes de 32 ; en bas, l'action rouge (« Déconnexion », « Supprimer le
   salon »).
-- **Page** sur `bg2`, large de 740 au plus : titre de page en grand
+- **Page** sur `bg2` (le fond du panneau, `panel_bg`, dans les préréglages
+  calqués), large de 660 au plus : titre de page en grand
   (20, demi-gras), sections titrées (`title`, demi-gras) sous un filet.
-- **Fermeture** : bouton rond « X » à droite de la page, « ÉCHAP » dessous.
+- **Fermeture** : bouton rond « X » à 40 à droite de la page, « ÉCHAP »
+  dessous. La page arrive de l'échelle 1,1 à 1 avec un fondu de 0,15 s et
+  repart vers 1,1 en se fermant.
 - **Ligne de réglage** (`shell::settings_row`) : libellé en `text_strong` et
-  description en `small` gris à gauche, réglage à droite, centré sur la ligne.
-  Interrupteur en pilule (`shell::switch`, 40 × 24, vert `online` quand il est
-  activé, gris `offline` sinon), liste de choix, curseur avec sa valeur, bouton.
+  description grise à gauche (libellé en graisse moyenne et description en 14
+  dans les préréglages calqués, `small` ailleurs), réglage à droite, centré sur
+  la ligne. Interrupteur en pilule (`shell::switch`, 48 × 24 ; Sombre, Onyx et
+  Clair : `accent` quand il est activé, un cran plus sombre au survol, noir à
+  12 % avec un contour gris à 20 % (40 % au survol) quand il est éteint ;
+  ailleurs : vert `online` et gris `offline`), liste de choix, curseur avec sa
+  valeur, bouton.
 - **Dans une page**, une ligne a d'emblée la hauteur d'un bouton
   (`shell::page_style`) : un libellé posé devant un bouton est centré sur lui.
 - Fenêtre étroite ou disposition mobile : une colonne (la liste des pages, ou
@@ -445,13 +457,20 @@ Les pages ne dessinent pas leurs lignes elles-mêmes : elles passent par
 une page devient `shell::switch_label` (interrupteur puis libellé).
 
 ### Modales, sélecteurs
-Niveau 2 : fond `bg2`, contour, rayon 12, ombre de fenêtre, voile. Marge 28.
-Titre en `title` demi-gras. Boutons en bas, le principal en premier.
+Niveau 2 : fond `window_bg` (à défaut `bg2`), contour, rayon 12, ombre de
+fenêtre, voile. Marge 28. Titre en `title` demi-gras. Boutons en bas, le
+principal en premier. Dans les préréglages calqués : 442 de large, contenu à 24
+des côtés, pied de 40 de haut du même fond que la fenêtre, croix à icône de 24
+dans une boîte de 32 (opacité 0,5, puis 1 au survol en 0,2 s, sans fond).
 
 ### Boutons, champs, menus
 Bouton : hauteur 33 (14 de texte, marge 12 × 6), rayon 8. Champ : fond `bg0`,
 contour léger, contour `accent` quand il a le clavier. Curseur : partie
-remplie en accent. Menu et infobulle : niveau 2, ligne survolée en `row_hover`.
+remplie en accent. Menu et infobulle : niveau 2, ligne survolée en `row_hover`. Dans les préréglages
+calqués, le menu a 8 de marge et de séparation, le texte au repos en
+`text_strong`, l'icône en `muted`, et une ligne dangereuse survolée est teintée
+de rouge à 8 % avec le texte `danger`. Case à cocher et radio : 20, écart 12
+(le rayon et la coche en accent d'egui ne sont pas réglables).
 
 ### Appel
 Tuiles sur `bg3`, rayon 12 (l'image vidéo épouse les coins) ; celle de qui
@@ -509,7 +528,12 @@ Les valeurs de Sombre, d'Onyx et de Clair sont celles relevées sur le client
 Un `theme.toml` d'avant ce lot (`version` 2 ou absente) est mis à jour comme au
 § 8 : ce qui valait le préréglage d'avant prend la valeur du nouveau, `rouille`
 devient `sombre`, les réglages de l'utilisateur sont gardés ; il est réécrit en
-`version = 7`.
+`version = 8`.
+
+Version 8 : le fond des fenêtres (jeton `window_bg`), le fond de `button_bg`
+du Sombre et les ombres relevées sur le client remplacent ceux de la version 7.
+Même règle : une valeur restée celle de l'ancien préréglage prend la nouvelle,
+une valeur réglée par l'utilisateur est gardée.
 
 Version 7 : les valeurs relevées sur le client (Sombre, Onyx, Clair), le fond du
 panneau utilisateur et les largeurs des colonnes (salons 268, membres 264)
@@ -545,6 +569,10 @@ redimensionnement. `mise_en_page.titlebar = "windows"` rend la barre du système
   gauche, icône ou marque à droite, ligne survolée en `menu_hover`, danger en
   rouge. Le cadre des menus d'egui vient de `Tokens::menu_frame`.
 - `settings/shell.rs` : l'interrupteur porte une coche ou une croix.
+- Liste des membres (préréglages calqués) : titre de groupe en casse d'origine,
+  14 demi-gras, couleur `channel_idle` ; 12 entre l'avatar et le nom ; étiquette
+  BOT de 16 de haut, rayon 4, à 4 du nom ; pastille de statut au barème fixe du
+  client selon la taille de l'avatar.
 - Planche : `preview --gallery composants` et `--gallery fenetre`.
 
 ## 10. Structure et place (lot V2, `docs/ecarts-visuels.md` § 5)

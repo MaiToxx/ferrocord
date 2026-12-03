@@ -434,7 +434,8 @@ impl App {
         let screen = ui.ctx().content_rect();
         let top = ui.cursor().top();
         let me = self.store.me.as_ref().map(|u| u.id);
-        let framed = egui::Frame::new().fill(c.bg1).stroke(t.border()).corner_radius(t.r_card()).show(ui, |ui| {
+        let fill = if themed.is_some() { c.bg1 } else { t.profile_fill() };
+        let framed = egui::Frame::new().fill(fill).stroke(t.profile_stroke()).corner_radius(t.r_profile()).shadow(t.profile_shadow()).show(ui, |ui| {
             // Place du fond en dégradé, derrière tout le contenu.
             let bg = ui.painter().add(egui::Shape::Noop);
             if let Some(th) = &themed {
@@ -510,10 +511,10 @@ impl App {
             bg
         });
         if let Some(th) = &themed {
-            themed_background(ui.painter(), th, framed.inner, framed.response.rect, t.r_card(), Some(th.edge(t)));
+            themed_background(ui.painter(), th, framed.inner, framed.response.rect, t.r_profile(), Some(th.edge(t)));
         }
         // Effet de profil (lot ND) : par-dessus la carte, sans prendre les clics.
-        self.paint_profile_effect(ui.painter(), s, framed.response.rect, t.r_card());
+        self.paint_profile_effect(ui.painter(), s, framed.response.rect, t.r_profile());
         action
     }
 
@@ -597,7 +598,8 @@ impl App {
         // carte, sinon la texture recadrée changerait de taille (et serait
         // redemandée) dès que la carte bouge d'une fraction de pixel.
         band.max = band.min + egui::vec2(on_pixels(width), on_pixels(height));
-        let band_r = egui::CornerRadius { sw: 0, se: 0, ..t.r_card() };
+        // Le panneau d'un message privé garde le rayon des cartes ; la carte et le profil complet, celui du profil.
+        let band_r = egui::CornerRadius { sw: 0, se: 0, ..if h.panel { t.r_card() } else { t.r_profile() } };
         let play = cosmetics::profile_play(ui);
         let member_avatar = member.and_then(|(guild_id, m)| Some(ImageRef::MemberAvatar { guild_id, user_id, hash: m.avatar? }));
         let base = user.map(|u| u.avatar).unwrap_or(fallback);
@@ -625,7 +627,8 @@ impl App {
         let over = if h.panel { (side * 0.6).round() } else { side / 2.0 };
         let avatar_rect = pixel_square(ui, egui::pos2(top.x + pad, band.bottom() - over), side);
         // Anneau de la couleur du fond à cet endroit (dégradé du thème compris).
-        let ring_color = h.themed.map_or(c.bg1, |th| th.at(h.window_top.unwrap_or(top.y), avatar_rect.center().y.max(band.bottom())));
+        let card_fill = if h.full || h.panel { c.bg1 } else { t.profile_fill() };
+        let ring_color = h.themed.map_or(card_fill, |th| th.at(h.window_top.unwrap_or(top.y), avatar_rect.center().y.max(band.bottom())));
         ui.painter().rect_filled(avatar_rect.expand(ring), t.r_avatar(side + 2.0 * ring), ring_color);
         let image = if h.avatar.is_some() { None } else { member_avatar.or(base.image) };
         match (h.avatar, image.map(|i| self.images.get_moving_still_first(i, side, play))) {
@@ -710,7 +713,7 @@ impl App {
                     if user.is_some() {
                         ui.label(RichText::new("•").size(size).color(c.faint));
                     }
-                    ui.label(RichText::new(p).size(size).color(c.muted));
+                    ui.label(RichText::new(p).size(size).color(pronouns_color(t)));
                 }
                 if let Some(tag) = tag {
                     ui.add_space(t.spacing.item_y);
@@ -1032,8 +1035,29 @@ const BIO_ROWS: f32 = 4.0;
 /// Longueur d'un message tapé sur la carte (limite d'un message sans Nitro).
 const CARD_MESSAGE_MAX: usize = 2000;
 
+/// Titre de section : en capitales et atténué, sauf dans les préréglages calqués
+/// (casse d'origine, couleur du texte).
 pub(super) fn section(ui: &mut egui::Ui, t: &Tokens, title: &str) {
-    ui.label(RichText::new(title.to_uppercase()).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
+    ui.label(RichText::new(section_text(t, title)).small().family(crate::ui::fonts::demi()).strong().color(if t.calque() { t.colors.text } else { t.colors.muted }));
+}
+
+fn section_text(t: &Tokens, title: &str) -> String {
+    if t.calque() { title.to_owned() } else { title.to_uppercase() }
+}
+
+/// Pronoms : en texte fort dans les préréglages calqués, atténués ailleurs.
+fn pronouns_color(t: &Tokens) -> Color32 {
+    if t.calque() { t.colors.text_strong } else { t.colors.muted }
+}
+
+/// Pastille de rôle : fond, contour et hauteur minimale. Dans les préréglages
+/// calqués : transparente, contour de 1 px, 24 de haut ; pleine ailleurs.
+fn role_chip_look(t: &Tokens) -> (Color32, egui::Stroke, f32) {
+    if t.calque() {
+        (Color32::TRANSPARENT, egui::Stroke::new(1.0, t.colors.border), 24.0)
+    } else {
+        (t.colors.bg3, egui::Stroke::NONE, 0.0)
+    }
 }
 
 pub(super) fn chip(ui: &mut egui::Ui, t: &Tokens, text: &str, fill: Color32, color: Color32) {
@@ -1050,8 +1074,12 @@ fn chip_response(ui: &mut egui::Ui, t: &Tokens, text: &str, fill: Color32, color
 fn role_chip(ui: &mut egui::Ui, t: &Tokens, r: &Role) -> egui::Response {
     let c = &t.colors;
     let dot = if r.color == 0 { c.faint } else { Color32::from_rgb((r.color >> 16) as u8, (r.color >> 8) as u8, r.color as u8) };
-    egui::Frame::new().fill(c.bg3).corner_radius(t.r_row()).inner_margin(t.profile_chip_margin()).show(ui, |ui| {
+    let (fill, stroke, height) = role_chip_look(t);
+    // Hauteur de la pastille entière : contour et marges comprises.
+    let inner = (height - 2.0 * (t.profile_chip_margin().top as f32) - 2.0 * stroke.width).max(0.0);
+    egui::Frame::new().fill(fill).stroke(stroke).corner_radius(t.r_row()).inner_margin(t.profile_chip_margin()).show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.set_min_height(inner);
             let side = t.shapes.mention_dot * 2.0;
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
             ui.painter().circle_filled(rect.center(), t.shapes.mention_dot, dot);
@@ -1331,7 +1359,7 @@ mod tests {
             assert!(text.contains(want), "« {want} » manque :\n{text}");
         }
         assert!(text.find("Modo").unwrap_or(usize::MAX) < text.find("Membre\n").unwrap_or(0), "rôles par position décroissante");
-        for absent in ["@everyone", "Bot", "BOOSTE", "Exclusion", "Inactif", "MEMBRE DEPUIS", "NOTE"] {
+        for absent in ["@everyone", "Bot", "BOOSTE", "Exclusion", "Inactif", "Membre du serveur depuis", "Note"] {
             assert!(!text.contains(absent), "« {absent} » ne devrait pas être affiché :\n{text}");
         }
         assert_eq!(app.store.take_commands(), vec![fetch(Some(GUILD)), Cmd::Profile(ProfileCmd::Note { user_id: ALICE })]);
@@ -1356,7 +1384,7 @@ mod tests {
         frame(&mut app, Vec::new());
         let text = frame(&mut app, Vec::new());
         assert!(text.contains("Ali\n") && text.contains("1 mars 2024"), "{text}");
-        for absent in ["En ligne", "Hors ligne", "Inactif", "RÔLES", "MEMBRE DU SERVEUR", "alice_fictive"] {
+        for absent in ["En ligne", "Hors ligne", "Inactif", "Rôles", "Membre du serveur", "alice_fictive"] {
             assert!(!text.contains(absent), "« {absent} » :\n{text}");
         }
         assert_eq!(app.store.take_commands(), vec![fetch(None), Cmd::Profile(ProfileCmd::Note { user_id: ALICE })]);
@@ -1518,7 +1546,7 @@ mod tests {
         let at = find(&mut app, "À propos").unwrap_or_else(|| panic!("onglet"));
         click(&mut app, at);
         let text = frame(&mut app, Vec::new());
-        for want in ["COMPTES LIÉS", "GitHub", "alice-fictive", "Steam", "Battle.net", "Vérifié", "MEMBRE DU SERVEUR DEPUIS", "NITRO DEPUIS", "1er février 2024", "NOTE", "Rencontrée au club."] {
+        for want in ["Comptes liés", "GitHub", "alice-fictive", "Steam", "Battle.net", "Vérifié", "Membre du serveur depuis", "Nitro depuis", "1er février 2024", "Note", "Rencontrée au club."] {
             assert!(text.contains(want), "« {want} » manque :\n{text}");
         }
         // Onglet des serveurs : le serveur connu, avec le pseudo.

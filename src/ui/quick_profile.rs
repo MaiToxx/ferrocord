@@ -454,7 +454,8 @@ impl App {
         // Ce qui suit l'en-tête défile dans la hauteur qui reste : la carte, ancrée
         // au-dessus du panneau, ne dépasse jamais sous la barre de titre et sa dernière
         // ligne n'est plus tranchée tant que la fenêtre a la place.
-        let framed = egui::Frame::new().fill(c.bg1).stroke(t.border()).corner_radius(t.r_card()).shadow(t.shadow(Elevation::Window)).show(ui, |ui| {
+        let fill = if themed.is_some() { c.bg1 } else { t.profile_fill() };
+        let framed = egui::Frame::new().fill(fill).stroke(t.profile_stroke()).corner_radius(t.r_profile()).shadow(t.shadow(Elevation::Window)).show(ui, |ui| {
             let bg = ui.painter().add(egui::Shape::Noop);
             if let Some(th) = themed {
                 th.apply(ui);
@@ -492,9 +493,9 @@ impl App {
             bg
         });
         if let Some(th) = themed {
-            super::profile::themed_background(ui.painter(), th, framed.inner, framed.response.rect, t.r_card(), Some(th.edge(t)));
+            super::profile::themed_background(ui.painter(), th, framed.inner, framed.response.rect, t.r_profile(), Some(th.edge(t)));
         }
-        self.paint_profile_effect(ui.painter(), s, framed.response.rect, t.r_card());
+        self.paint_profile_effect(ui.painter(), s, framed.response.rect, t.r_profile());
         pick
     }
 

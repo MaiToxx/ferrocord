@@ -219,7 +219,7 @@ impl App {
         let mut out = FullOut::default();
         let mut button = None;
         let mut edit = false;
-        let frame = if mobile { egui::Frame::new().fill(t.colors.bg1) } else { egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(t.r_card()) };
+        let frame = if mobile { egui::Frame::new().fill(t.colors.bg1) } else { egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(t.r_profile()) };
         let modal = egui::Modal::new(full_id()).frame(frame).show(&ctx, |ui| {
             // Place du fond en dégradé, derrière tout le contenu.
             let bg = (ui.painter().clone(), ui.painter().add(egui::Shape::Noop));
@@ -313,13 +313,13 @@ impl App {
         if let Some(th) = &themed {
             let (painter, idx) = &modal.inner;
             // Plein écran (mobile) : ni coins arrondis ni contour.
-            let (r, edge) = if mobile { (egui::CornerRadius::ZERO, None) } else { (t.r_card(), Some(t.border())) };
+            let (r, edge) = if mobile { (egui::CornerRadius::ZERO, None) } else { (t.r_profile(), Some(t.border())) };
             super::profile::themed_background(painter, th, *idx, modal.response.rect, r, edge);
         }
         // Effet de profil (lot ND), par-dessus la fenêtre.
         {
             let (painter, _) = &modal.inner;
-            let r = if mobile { egui::CornerRadius::ZERO } else { t.r_card() };
+            let r = if mobile { egui::CornerRadius::ZERO } else { t.r_profile() };
             self.paint_profile_effect(painter, &s, modal.response.rect, r);
         }
         if let Some(c) = button {

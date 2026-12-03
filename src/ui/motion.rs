@@ -49,6 +49,10 @@ pub(crate) mod dur {
     pub(crate) const POP: f32 = 0.14;
     /// Fenêtres modales et pages plein écran.
     pub(crate) const WINDOW: f32 = 0.16;
+    /// Fondu de la croix d'une fenêtre modale.
+    pub(crate) const CLOSE: f32 = 0.2;
+    /// Page plein écran (paramètres) : 150 ms, comme le client.
+    pub(crate) const PAGE: f32 = 0.15;
     /// Changement de forme (rail, pilule qui écrit, interrupteur).
     pub(crate) const MORPH: f32 = 0.18;
     /// Arrivée d'un message.
@@ -65,6 +69,8 @@ pub(crate) mod dur {
 
 /// Échelle de départ d'un élément qui apparaît (menu, fenêtre, pastille).
 pub(crate) const POP_SCALE: f32 = 0.95;
+/// Échelle de départ d'une page plein écran (paramètres) : elle arrive en rétrécissant, de 1,1 à 1.
+pub(crate) const PAGE_SCALE: f32 = 1.1;
 /// « Pop » d'une pastille : échelle de départ et dépassement.
 pub(crate) const POP_START: f32 = 0.6;
 pub(crate) const POP_OVER: f32 = 0.12;
@@ -154,6 +160,10 @@ struct Seen {
 struct Ghost {
     shapes: Vec<(Rect, Shape)>,
     origin: Pos2,
+    /// Échelle d'arrivée et de départ (`POP_SCALE`, ou `PAGE_SCALE` pour une page).
+    scale: f32,
+    /// Durée de la fermeture.
+    secs: f32,
     /// Formes du début qui ne changent pas d'échelle (voile).
     skip: usize,
     pass: u64,
@@ -201,6 +211,8 @@ struct Clock {
     newest: Option<(u64, u64)>,
     hooked: bool,
     ghosts: HashMap<LayerId, Ghost>,
+    /// Couches de pages plein écran : elles arrivent à l'échelle 1,1, en 0,15 s.
+    pages: std::collections::HashSet<LayerId>,
     trails: HashMap<Id, Trail>,
 }
 
@@ -455,11 +467,16 @@ fn apply(ctx: &egui::Context, layer: LayerId, from: usize, to: Option<usize>, al
 /// la couche qui ne changent pas d'échelle (voile d'une fenêtre modale).
 /// Appliqué en fin de passe, quand la couche est complète.
 pub(crate) fn pop(ctx: &egui::Context, layer: LayerId, key: Id, origin: Pos2, skip: usize, secs: f32) {
+    pop_from(ctx, layer, key, origin, skip, secs, POP_SCALE);
+}
+
+/// [`pop`], depuis l'échelle `from`.
+fn pop_from(ctx: &egui::Context, layer: LayerId, key: Id, origin: Pos2, skip: usize, secs: f32, from: f32) {
     let p = appear(ctx, key, secs);
     if p >= 1.0 {
         return;
     }
-    let tf = if level(ctx) == Level::Full { scale_about(origin, egui::lerp(POP_SCALE..=1.0, p)) } else { TSTransform::IDENTITY };
+    let tf = if level(ctx) == Level::Full { scale_about(origin, egui::lerp(from..=1.0, p)) } else { TSTransform::IDENTITY };
     with_clock(ctx, |c| {
         if !c.pops.iter().any(|x| x.layer == layer) {
             c.pops.push(Pop { layer, skip, alpha: p, tf });
@@ -467,10 +484,14 @@ pub(crate) fn pop(ctx: &egui::Context, layer: LayerId, key: Id, origin: Pos2, sk
     });
 }
 
-/// Apparition de la fenêtre plein écran qui contient `ui` (paramètres) : zoom depuis le centre.
+/// Apparition de la fenêtre plein écran qui contient `ui` (paramètres) : de 1,1 à 1
+/// depuis le centre, avec fondu, en 0,15 s ; la fermeture repart vers 1,1.
 pub(crate) fn pop_window(ui: &Ui) {
     let layer = ui.layer_id();
-    pop(ui.ctx(), layer, layer_key(layer), ui.ctx().content_rect().center(), 0, dur::WINDOW);
+    with_clock(ui.ctx(), |c| {
+        c.pages.insert(layer);
+    });
+    pop_from(ui.ctx(), layer, layer_key(layer), ui.ctx().content_rect().center(), 0, dur::PAGE, PAGE_SCALE);
 }
 
 fn layer_key(layer: LayerId) -> Id {
@@ -496,6 +517,9 @@ fn pop_new_layers(ctx: &egui::Context) {
         let Some(veil) = veil else { continue };
         let origin = if veil { screen.center() } else { rect.map_or(screen.center(), |r| r.center()) };
         remember(ctx, layer, origin, usize::from(veil));
+        if with_clock(ctx, |c| c.pages.contains(&layer)) {
+            continue;
+        }
         pop(ctx, layer, layer_key(layer), origin, usize::from(veil), if veil { dur::WINDOW } else { dur::POP });
     }
 }
@@ -510,7 +534,8 @@ fn remember(ctx: &egui::Context, layer: LayerId, origin: Pos2, skip: usize) {
     let pass = ctx.cumulative_pass_nr();
     with_clock(ctx, |c| match shapes {
         Some(shapes) => {
-            c.ghosts.insert(layer, Ghost { shapes, origin, skip, pass, closed: None });
+            let (scale, secs) = if c.pages.contains(&layer) { (PAGE_SCALE, dur::PAGE) } else { (POP_SCALE, if skip > 0 { dur::WINDOW } else { dur::POP }) };
+            c.ghosts.insert(layer, Ghost { shapes, origin, scale, secs, skip, pass, closed: None });
         }
         None => {
             c.ghosts.remove(&layer);
@@ -530,8 +555,7 @@ fn fade_closed(ctx: &egui::Context) {
                 return true;
             }
             let at = *g.closed.get_or_insert(now);
-            let secs = if g.skip > 0 { dur::WINDOW } else { dur::POP };
-            let p = ((now - at) / f64::from(secs)) as f32;
+            let p = ((now - at) / f64::from(g.secs)) as f32;
             if p < 1.0 {
                 out.push((*layer, g.clone(), ease_out(p)));
             }
@@ -548,7 +572,7 @@ fn fade_closed(ctx: &egui::Context) {
         for (clip, shape) in g.shapes {
             painter.with_clip_rect(clip).add(shape);
         }
-        let tf = if full { scale_about(g.origin, egui::lerp(1.0..=POP_SCALE, k)) } else { TSTransform::IDENTITY };
+        let tf = if full { scale_about(g.origin, egui::lerp(1.0..=g.scale, k)) } else { TSTransform::IDENTITY };
         apply(ctx, layer, 0, Some(g.skip), 1.0 - k, TSTransform::IDENTITY);
         apply(ctx, layer, g.skip, None, 1.0 - k, tf);
         ctx.request_repaint();
@@ -1160,6 +1184,26 @@ mod tests {
         assert!(show(1.1, false) >= REST);
         assert!(with_clock(&ctx, |c| c.seen.is_empty() && c.pops.is_empty()), "plus rien en mémoire");
         assert!(show(2.0, true) < REST, "rouvert : rejoué");
+    }
+
+    /// Une page plein écran arrive et repart à l'échelle 1,1 en 0,15 s ; le reste, à 0,95.
+    #[test]
+    fn full_screen_pages_scale_from_one_point_one() {
+        let ctx = ctx_at(Level::Full);
+        let _ = frame(&ctx, 0.0, |ui| {
+            egui::Area::new(Id::unique("page")).order(egui::Order::Foreground).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+                pop_window(ui);
+                ui.painter().rect_filled(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(80.0, 40.0)), 0.0, Color32::WHITE);
+            });
+            egui::Area::new(Id::unique("carte")).order(egui::Order::Foreground).fixed_pos(egui::pos2(0.0, 100.0)).show(ui.ctx(), |ui| {
+                ui.painter().rect_filled(Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(10.0, 10.0)), 0.0, Color32::WHITE);
+            });
+        });
+        let _ = frame(&ctx, 0.05, |_| {});
+        let all = with_clock(&ctx, |c| c.ghosts.values().map(|g| (g.scale, g.secs)).collect::<Vec<_>>());
+        assert!(all.contains(&(PAGE_SCALE, dur::PAGE)), "{all:?}");
+        assert!(all.iter().all(|(s, _)| *s == PAGE_SCALE || *s == POP_SCALE), "{all:?}");
+        assert_eq!((PAGE_SCALE, dur::PAGE), (1.1, 0.15));
     }
 
     #[test]

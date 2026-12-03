@@ -77,6 +77,14 @@ mod tests {
             check("text/menu_bg".into(), c.text, c.menu_bg, MIN_TEXT);
             check("muted/menu_bg".into(), c.muted, c.menu_bg, MIN_TEXT);
             check("menu_hover".into(), t.menu_hover().1, t.menu_hover().0, MIN_TEXT);
+            // Surface haute (fenêtres, infobulles, carte de profil) et texte fort des lignes de menu.
+            for (bg_name, bg) in [("window_fill", t.window_fill()), ("tip_fill", t.tip_fill()), ("profile_fill", t.profile_fill())] {
+                check(format!("text/{bg_name}"), c.text, bg, MIN_TEXT);
+                check(format!("text_strong/{bg_name}"), c.text_strong, bg, MIN_TEXT);
+                check(format!("muted/{bg_name}"), c.muted, bg, MIN_TEXT);
+                check(format!("link/{bg_name}"), c.link, bg, MIN_TEXT);
+            }
+            check("text_strong/menu_bg".into(), c.text_strong, c.menu_bg, MIN_TEXT);
             check("on_accent/success_fill".into(), c.on_accent, t.success_fill(), MIN_TEXT);
             for (i, a) in c.authors.iter().enumerate() {
                 check(format!("authors[{i}]/bg2"), *a, c.bg2, MIN_TEXT);

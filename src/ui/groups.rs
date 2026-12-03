@@ -199,7 +199,7 @@ impl App {
                 {
                     paint_avatar(ui, &self.images, &t, slot, &a, &name);
                     if !mine && self.store.relations.relation(id).is_some_and(|r| r.kind == RelKind::Friend) {
-                        paint_status(ui, &t, slot, presence(&self.store, id).status, t.colors.bg1);
+                        paint_status(ui, &t, slot, presence(&self.store, id).status, if row.hovered() { t.colors.row_hover } else { t.colors.bg1 });
                     }
                 }
                 let text = egui::Rect::from_min_max(egui::pos2(slot.right() + t.spacing.avatar_gap, rect.top()), rect.max);
