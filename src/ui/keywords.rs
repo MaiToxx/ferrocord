@@ -230,7 +230,7 @@ impl App {
             ui.push_id(("mot-cle", i), |ui| {
                 super::appearance::row(ui, &r.text, &scope, |ui| {
                     let mut on = r.whole;
-                    if ui.checkbox(&mut on, jt::KW_WHOLE.get(lang)).on_hover_text(jt::KW_WHOLE_TIP.get(lang)).changed() {
+                    if crate::ui::choice::check_box(ui, t, &mut on, jt::KW_WHOLE.get(lang)).on_hover_text(jt::KW_WHOLE_TIP.get(lang)).changed() {
                         whole = Some((i, on));
                     }
                     if super::util::icon_button(ui, t, Icon::Trash, jt::KW_REMOVE.get(lang)).clicked() {
@@ -259,7 +259,7 @@ impl App {
                 }
             });
             super::a11y::name(ui.ctx(), combo.response.id, jt::KW_SCOPE.get(lang));
-            ui.checkbox(&mut k.draft_whole, jt::KW_WHOLE.get(lang)).on_hover_text(jt::KW_WHOLE_TIP.get(lang));
+            crate::ui::choice::check_box(ui, t, &mut k.draft_whole, jt::KW_WHOLE.get(lang)).on_hover_text(jt::KW_WHOLE_TIP.get(lang));
             let ready = !kw::clean(&k.draft).is_empty() && prefs.rules.len() < kw::MAX_RULES;
             add |= ui.add_enabled_ui(ready, |ui| widgets::button(ui, t, Button::Primary, jt::KW_ADD.get(lang))).inner.clicked();
         });

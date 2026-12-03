@@ -558,6 +558,40 @@ mod tests {
         }
     }
 
+    /// Un champ qui prend le clavier garde sa taille, et son trait devient l'anneau du thème
+    /// (2 en accent dans les calqués, 1 en `link` ailleurs).
+    #[test]
+    fn focused_field_draws_the_theme_ring_without_resizing() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille] {
+            let t = p.tokens().scaled();
+            let ctx = egui::Context::default();
+            fonts::install_quiet(&ctx);
+            t.apply(&ctx);
+            let id = Id::unique("champ-essai");
+            let run = |focus: bool| {
+                let (mut size, mut text) = (Vec2::ZERO, String::new());
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let edit = egui::TextEdit::singleline(&mut text).id(id).desired_width(300.0).margin(Margin::symmetric(12, 0));
+                    let r = ui.add_sized(vec2(300.0, t.field_height()), edit);
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    size = r.rect.size();
+                });
+                out.textures_delta.clear();
+                let ring = t.field_active_stroke();
+                let drawn = out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke.width == ring.width && r.stroke.color == ring.color));
+                (size, drawn)
+            };
+            let (rest, drawn_rest) = run(false);
+            run(true);
+            let (focused, drawn_focused) = run(true);
+            assert_eq!(rest, focused, "{} : le champ change de taille", p.key());
+            assert!(drawn_focused, "{} : pas d'anneau au clavier", p.key());
+            assert!(!drawn_rest, "{} : anneau sans clavier", p.key());
+        }
+    }
+
     /// Hauteurs du client dans les thèmes calqués : bouton de 32, champ de 40.
     #[test]
     fn sizes_follow_the_client() {

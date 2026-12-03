@@ -21,6 +21,7 @@ mod attachments;
 mod mosaic;
 mod pending;
 mod channels;
+mod choice;
 // « Modifier le salon » (phase 3, lot A2).
 mod channel_settings;
 mod chat;

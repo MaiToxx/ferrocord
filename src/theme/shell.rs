@@ -512,6 +512,19 @@ impl Tokens {
     pub fn voice_state_icon(&self) -> f32 {
         if self.shell() { 16.0 } else { Self::icon_side(self.typography.small) }
     }
+
+    // --- Colonne des paramètres ---
+
+    /// Libellé d'une entrée de la colonne des paramètres : graisse moyenne (client), demi-grasse ailleurs.
+    pub fn settings_entry_weight(&self) -> Weight {
+        if self.shell() { Weight::Medium } else { Weight::Demi }
+    }
+
+    /// Titre de groupe de la colonne des paramètres : taille et graisse (14 en moyenne dans le client,
+    /// petite taille en demi-gras ailleurs).
+    pub fn settings_group_title(&self) -> (f32, Weight) {
+        if self.shell() { (14.0, Weight::Medium) } else { (self.typography.small, Weight::Demi) }
+    }
 }
 
 #[cfg(test)]
@@ -787,5 +800,19 @@ mod tests {
         assert_eq!((t.colors.hover.a(), t.press_fill().a()), (31, 41));
         assert_eq!(over(Color32::from_rgba_unmultiplied(255, 255, 255, 0), Color32::BLACK), Color32::BLACK);
         assert_eq!(over(Color32::from_rgba_unmultiplied(255, 255, 255, 255), Color32::BLACK), Color32::WHITE);
+    }
+
+    /// Colonne des paramètres : libellé d'entrée en graisse moyenne, titre de groupe de 14 en moyenne ;
+    /// les autres préréglages gardent le demi-gras et la petite taille.
+    #[test]
+    fn settings_column_follows_the_client() {
+        for p in Preset::ALL {
+            let t = p.tokens();
+            if t.calque() {
+                assert_eq!((t.settings_entry_weight(), t.settings_group_title()), (Weight::Medium, (14.0, Weight::Medium)), "{}", p.key());
+            } else {
+                assert_eq!((t.settings_entry_weight(), t.settings_group_title()), (Weight::Demi, (t.typography.small, Weight::Demi)), "{}", p.key());
+            }
+        }
     }
 }

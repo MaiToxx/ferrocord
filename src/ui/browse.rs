@@ -64,7 +64,7 @@ impl App {
             crate::ui::settings::shell::page_style(ui, &t);
             ui.add_enabled_ui(!busy, |ui| {
                 let mut all = show_all;
-                if ui.checkbox(&mut all, tx::BROWSE_SHOW_ALL.get(lang)).changed() {
+                if crate::ui::choice::check_box(ui, &t, &mut all, tx::BROWSE_SHOW_ALL.get(lang)).changed() {
                     act = Some(Act::ShowAll(all));
                 }
                 ui.label(RichText::new(tx::BROWSE_SHOW_ALL_TIP.get(lang)).small().color(t.colors.muted));
@@ -79,7 +79,7 @@ impl App {
                             ui.label(text);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let mut on = *followed;
-                                if ui.checkbox(&mut on, tx::BROWSE_FOLLOW.get(lang)).changed() {
+                                if crate::ui::choice::check_box(ui, &t, &mut on, tx::BROWSE_FOLLOW.get(lang)).changed() {
                                     act = Some(Act::Follow(*id, on));
                                 }
                             });

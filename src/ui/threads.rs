@@ -517,7 +517,7 @@ impl App {
                 entered = !name.trim().is_empty() && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if may_private {
                     ui.add_space(t.spacing.item_y);
-                    ui.checkbox(private, ft::THREAD_PRIVATE.get(lang));
+                    crate::ui::choice::check_box(ui, t, private, ft::THREAD_PRIVATE.get(lang));
                     ui.label(RichText::new(ft::THREAD_PRIVATE_NOTE.get(lang)).small().color(t.colors.muted));
                 }
             },

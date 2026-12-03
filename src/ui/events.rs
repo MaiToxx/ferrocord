@@ -626,7 +626,7 @@ impl App {
                 ui.label(RichText::new(tx::PLACE.get(lang)).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
                 ui.horizontal_wrapped(|ui| {
                     for (k, label) in [(PlaceKind::Stage, tx::STAGE), (PlaceKind::Voice, tx::VOICE), (PlaceKind::External, tx::EXTERNAL)] {
-                        if ui.radio_value(&mut ed.kind, k, label.get(lang)).changed() {
+                        if crate::ui::choice::radio_value(ui, &t, &mut ed.kind, k, label.get(lang)).changed() {
                             let stage = k == PlaceKind::Stage;
                             ed.channel = venues.iter().find(|v| v.stage == stage).map_or(0, |v| v.id);
                         }
@@ -666,7 +666,7 @@ impl App {
                     if external {
                         ui.label(tx::END_DATE.get(lang));
                     } else {
-                        ui.checkbox(&mut ed.has_end, tx::HAS_END.get(lang));
+                        crate::ui::choice::check_box(ui, &t, &mut ed.has_end, tx::HAS_END.get(lang));
                     }
                     if external || ed.has_end {
                         ui.add(egui::TextEdit::singleline(&mut ed.end_date).hint_text(tx::DATE_HINT.get(lang)).desired_width(date_w));

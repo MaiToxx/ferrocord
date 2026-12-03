@@ -284,7 +284,7 @@ impl App {
                         ui.add_space(t.spacing.item_y);
                         pick = ui.add_enabled_ui(!picking, |ui| widgets::button(ui, &t, Button::Secondary, xt::REC_PICK.get(lang))).inner.clicked();
                         ui.add_space(t.spacing.item_x);
-                        ui.checkbox(&mut tracks, xt::REC_TRACKS.get(lang)).on_hover_text(xt::REC_TRACKS_TIP.get(lang));
+                        crate::ui::choice::check_box(ui, &t, &mut tracks, xt::REC_TRACKS.get(lang)).on_hover_text(xt::REC_TRACKS_TIP.get(lang));
                         if !connected {
                             ui.add_space(t.spacing.item_y);
                             ui.label(RichText::new(xt::REC_NOT_CONNECTED.get(lang)).small().color(t.colors.muted));

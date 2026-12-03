@@ -239,11 +239,11 @@ fn offered(ui: &Ui) -> f32 {
 /// Couleurs d'une ligne : fond (survolée), texte.
 pub(crate) fn row_colors(t: &Tokens, hot: bool, danger: bool) -> (Color32, Color32) {
     match (hot, danger) {
-        (false, false) => (Color32::TRANSPARENT, if t.exact() { t.colors.text_strong } else { t.colors.muted }),
+        (false, false) => (Color32::TRANSPARENT, if t.menu_client_ink() { t.colors.text_strong } else { t.colors.muted }),
         (false, true) => (Color32::TRANSPARENT, t.colors.danger),
         (true, false) => t.menu_hover(),
         // Rouge à 8 % posé sur le fond du menu, texte qui reste rouge.
-        (true, true) if t.exact() => {
+        (true, true) if t.menu_client_ink() => {
             let red = t.danger_fill();
             (Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 20), t.colors.danger)
         }
@@ -251,11 +251,10 @@ pub(crate) fn row_colors(t: &Tokens, hot: bool, danger: bool) -> (Color32, Color
     }
 }
 
-/// Couleur de l'icône d'une ligne : `muted` au repos dans les préréglages relevés
-/// sur le client (le texte est plus clair qu'elle), celle du texte sinon.
+/// Couleur de l'icône d'une ligne : `muted` au repos dans les préréglages calqués (le texte est plus clair qu'elle), celle du texte sinon.
 pub(crate) fn row_icon(t: &Tokens, hot: bool, danger: bool) -> Color32 {
     let (_, ink) = row_colors(t, hot, danger);
-    if t.exact() && !hot && !danger { t.colors.muted } else { ink }
+    if t.menu_client_ink() && !hot && !danger { t.colors.muted } else { ink }
 }
 
 fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Response {
@@ -297,6 +296,9 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
         Mark::None | Mark::Slot => {}
         Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
         Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), icon_ink),
+        // Préréglages calqués : le dessin des cases et des radios des réglages, sur le fond du menu.
+        Mark::Check(on) if t.calque() => super::choice::paint_check(p, t, slot, on, hot, t.colors.menu_bg),
+        Mark::Radio(on) if t.calque() => super::choice::paint_radio(p, t, slot, on, hot, t.colors.menu_bg),
         Mark::Check(on) => {
             let r = (slot.width() * 0.22).round();
             if on {
@@ -352,14 +354,15 @@ mod tests {
         }
     }
 
-    /// Préréglages relevés sur le client : texte des lignes au repos en `text_strong`,
+    /// Préréglages calqués (Cendre compris) : texte des lignes au repos en `text_strong`,
     /// icône en `muted` ; ligne dangereuse survolée : fond rouge à 8 % (le rouge de
-    /// l'aplat à l'opacité 20) et texte qui reste `danger`. Cendre et les non
-    /// calqués gardent le gris, l'aplat plein et le texte blanc.
+    /// l'aplat à l'opacité 20) et texte qui reste `danger`. Les non calqués gardent
+    /// le gris, l'aplat plein et le texte blanc.
     #[test]
     fn exact_presets_use_strong_text_and_a_tinted_danger_row() {
-        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             let t = p.tokens();
+            assert!(t.menu_client_ink(), "{}", p.key());
             assert_eq!(row_colors(&t, false, false), (Color32::TRANSPARENT, t.colors.text_strong), "{}", p.key());
             assert_eq!(row_icon(&t, false, false), t.colors.muted, "{}", p.key());
             assert_eq!(row_icon(&t, false, true), t.colors.danger, "{}", p.key());
@@ -370,8 +373,9 @@ mod tests {
             assert_eq!(row_colors(&t, false, true).1, ink, "{}", p.key());
         }
         assert_eq!(row_colors(&Preset::Sombre.tokens(), true, true).0, Color32::from_rgba_unmultiplied(0xd2, 0x2d, 0x39, 20));
-        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             let t = p.tokens();
+            assert!(!t.menu_client_ink(), "{}", p.key());
             assert_eq!(row_colors(&t, false, false), (Color32::TRANSPARENT, t.colors.muted), "{}", p.key());
             assert_eq!(row_icon(&t, false, false), t.colors.muted, "{}", p.key());
             assert_eq!(row_colors(&t, true, true), (t.danger_fill(), t.colors.on_accent), "{}", p.key());
@@ -432,6 +436,32 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(size.y, 32.0);
         assert!(size.x >= MIN_WIDTH);
+    }
+
+    /// Dans les préréglages calqués, la case et le bouton radio d'un menu prennent le dessin des
+    /// réglages (aplat d'accent et coche, ou disque d'accent et point) ; ailleurs, celui d'avant.
+    #[test]
+    fn menu_marks_use_the_shared_box_look() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille] {
+            let ctx = egui::Context::default();
+            fonts::install_quiet(&ctx);
+            let t = p.tokens().scaled();
+            t.apply(&ctx);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                row(ui, &t, "Case", Mark::Check(true), false);
+                row(ui, &t, "Radio", Mark::Radio(true), false);
+            });
+            out.textures_delta.clear();
+            let shapes: Vec<_> = out.shapes.iter().map(|s| s.shape.clone()).collect();
+            let boxes = shapes.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(20.0) && r.fill == t.colors.accent)).count();
+            let discs = shapes.iter().filter(|s| matches!(s, egui::Shape::Circle(c) if c.radius >= 9.0 && c.fill == t.colors.accent)).count();
+            let dots = shapes.iter().filter(|s| matches!(s, egui::Shape::Circle(c) if c.radius < 9.0 && c.fill == t.colors.on_accent)).count();
+            if t.calque() {
+                assert_eq!((boxes, discs, dots), (1, 1, 1), "{}", p.key());
+            } else {
+                assert_eq!((boxes, discs, dots), (0, 0, 0), "{}", p.key());
+            }
+        }
     }
 
     /// Un titre de menu est plus bas qu'une ligne, n'élargit pas le menu

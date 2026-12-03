@@ -104,7 +104,7 @@ impl App {
                     // Rien de choisi : le réglage par défaut du serveur s'applique, il est montré coché.
                     let level = if settings.level == Level::Inherit { server_level } else { settings.level };
                     for (l, text) in [(Level::All, st::LEVEL_ALL), (Level::Mentions, st::LEVEL_MENTIONS), (Level::Nothing, st::LEVEL_NOTHING)] {
-                        if ui.radio(level == l, text.get(lang)).clicked() && level != l {
+                        if crate::ui::choice::radio(ui, &t, level == l, text.get(lang)).clicked() && level != l {
                             change = Some((None, Change::Level(l), 0));
                         }
                     }
@@ -181,7 +181,7 @@ impl App {
                                         removed = Some(id);
                                     }
                                     let mut muted = ch.mute.active(now);
-                                    if ui.checkbox(&mut muted, xt::COL_MUTE.get(lang)).changed() {
+                                    if crate::ui::choice::check_box(ui, &t, &mut muted, xt::COL_MUTE.get(lang)).changed() {
                                         let (c, window) = mute_change(muted);
                                         change = Some((Some(id), c, window));
                                     }

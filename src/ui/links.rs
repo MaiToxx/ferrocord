@@ -303,7 +303,7 @@ impl App {
                     ui.add(egui::Label::new(job));
                 });
                 if let Some(h) = &l.host {
-                    ui.checkbox(&mut l.trust, RichText::new(mf::trust_domain(lang, h)).color(t.colors.text));
+                    crate::ui::choice::check_box(ui, t, &mut l.trust, RichText::new(mf::trust_domain(lang, h)).color(t.colors.text));
                 }
             },
             |ui| {

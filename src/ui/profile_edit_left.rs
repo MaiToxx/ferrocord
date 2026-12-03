@@ -548,7 +548,7 @@ impl App {
             ui.horizontal(|ui| {
                 let d = &mut m.draft;
                 let mut on = d.accent.is_some();
-                let r = ui.checkbox(&mut on, qt::ED_BANNER_COLOR_ON.get(lang));
+                let r = crate::ui::choice::check_box(ui, t, &mut on, qt::ED_BANNER_COLOR_ON.get(lang));
                 super::a11y::name(ui.ctx(), r.id, qt::BANNER_COLOR.get(lang));
                 if r.changed() {
                     d.accent = on.then_some(d.accent.unwrap_or(rgb_bytes(DEFAULT_THEME[0])));
@@ -574,7 +574,7 @@ impl App {
             _ => return,
         };
         let mut on = theme.is_some();
-        let r = ui.checkbox(&mut on, qt::ED_THEME_ON.get(lang));
+        let r = crate::ui::choice::check_box(ui, t, &mut on, qt::ED_THEME_ON.get(lang));
         super::a11y::name(ui.ctx(), r.id, qt::THEME.get(lang));
         if r.changed() {
             *theme = on.then_some(theme.unwrap_or(DEFAULT_THEME.map(rgb_bytes)));

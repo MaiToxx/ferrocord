@@ -893,7 +893,7 @@ impl App {
             let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel |= super::util::icon_button(ui, &t, crate::theme::icons::Icon::Close, tx::CANCEL_REPLY.get(lang)).clicked();
-                ui.checkbox(&mut r.mention, tx::MENTION_AUTHOR.get(lang));
+                crate::ui::choice::check_box(ui, &t, &mut r.mention, tx::MENTION_AUTHOR.get(lang));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     glyph(ui, Glyph::Reply, t.typography.button, t.colors.muted);
                     // « Réponse à » en gris, le nom en clair et demi-gras.

@@ -111,13 +111,35 @@ impl Preset {
         t
     }
 
+    /// Ce que valait ce préréglage dans un fichier de version 9 : celui d'aujourd'hui,
+    /// avec les textes et les menus de Cendre d'avant leur relevé sur le client.
+    pub(super) fn tokens_v9(self) -> Tokens {
+        let mut t = self.tokens();
+        if self == Preset::Cendre {
+            let c = &mut t.colors;
+            c.text = rgb(0xdbdee1);
+            c.text_strong = rgb(0xf2f3f5);
+            c.muted = rgb(0xb5bac1);
+            c.faint = rgb(0xa2a7b0);
+            c.link = rgb(0x00a8fc);
+            c.danger = rgb(0xfb8389);
+            c.menu_bg = rgb(0x111214);
+            // Ligne de menu survolée : aplat d'accent, comme dans « Ash ».
+            c.menu_hover = c.accent;
+            c.danger_bg = Color32::TRANSPARENT;
+            c.channel_idle = rgb(0x949ba4);
+            t.markdown.spoiler = rgb(0x1e1f22);
+        }
+        t
+    }
+
     /// Ce que valait ce préréglage dans un fichier de version 8 : celui
     /// d'aujourd'hui, avec les valeurs d'avant le relevé du fil de discussion
     /// et de la zone de saisie dans les préréglages calqués : bloc de code à
     /// 8 de marge (et rayon 6 sauf Cendre), retrait des listes de 20, retrait
     /// du mode compact de 48, retrait vertical de la saisie de 14.
     pub(super) fn tokens_v8(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v9();
         if !self.calque() {
             return t;
         }
@@ -332,20 +354,25 @@ impl Preset {
             Preset::Cendre => {
                 // Les fonds d'« Ash » ne tiennent pas le contraste AA (accent et
                 // texte discret sur la discussion) : ce sont ceux de Rouille, un
-                // cran plus sombres. Le reste suit le client d'avant 2025 : pas de
+                // cran plus sombres. Les textes et les menus sont ceux relevés sur
+                // le client ; le reste suit le client d'avant 2025 : pas de
                 // filet entre les zones, petits rayons, pastilles rondes de 48.
                 let c = &mut t.colors;
-                c.text_strong = rgb(0xf2f3f5);
-                c.muted = rgb(0xb5bac1);
+                c.text = rgb(0xf3f3f4);
+                c.text_strong = rgb(0xffffff);
+                c.muted = rgb(0xc5c6ca);
+                c.faint = rgb(0xabacb2);
+                c.link = rgb(0x76aff6);
+                c.danger = rgb(0xffa09b);
                 c.button_bg = rgb(0x4e5058);
                 c.control_bg = rgb(0x62646e);
                 c.scrim = Color32::from_black_alpha(217);
                 c.panel_border = Color32::TRANSPARENT;
-                c.menu_bg = rgb(0x111214);
-                // Ligne de menu survolée : aplat d'accent, comme dans « Ash ».
-                c.menu_hover = c.accent;
-                c.channel_idle = rgb(0x949ba4);
-                t.markdown.spoiler = rgb(0x1e1f22);
+                c.menu_bg = rgb(0x3c3d45);
+                c.menu_hover = rgb(0x47484f);
+                c.danger_bg = rgb(0xd22d39);
+                c.channel_idle = rgb(0x999aa1);
+                t.markdown.spoiler = rgb(0x7d7e87);
                 let sh = &mut t.shapes;
                 sh.card = 8.0;
                 sh.rail = 24.0;
@@ -900,9 +927,9 @@ mod tests {
         assert_eq!((c.faint, c.idle), (rgb(0x5c5e66), rgb(0xa87708)), "faint et idle : le contraste les garde");
         assert_eq!((c.window_bg, c.shadow), (rgb(0xffffff), Color32::from_black_alpha(31)));
 
-        // Cendre garde ses couleurs : fond du panneau et aplat rouge calculés.
+        // Cendre garde ses fonds : fond du panneau calculé ; l'aplat rouge est celui du client.
         let a = Preset::Cendre.tokens();
-        assert_eq!((a.colors.panel_bg, a.colors.danger_bg, a.colors.bg2), (Color32::TRANSPARENT, Color32::TRANSPARENT, rgb(0x2b2d31)));
+        assert_eq!((a.colors.panel_bg, a.colors.danger_bg, a.colors.bg2), (Color32::TRANSPARENT, rgb(0xd22d39), rgb(0x2b2d31)));
         assert_eq!((a.colors.window_bg, a.colors.shadow), (Color32::TRANSPARENT, Color32::from_black_alpha(110)));
 
         // Largeurs et marge des messages : toute la géométrie calquée ; les autres gardent les leurs.
@@ -914,6 +941,31 @@ mod tests {
             let t = p.tokens();
             assert_eq!(t.layout.members_width, 240.0, "{}", p.key());
             assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT, "{}", p.key());
+        }
+    }
+
+    /// Cendre (« Ash ») : textes et menus relevés sur le client, fonds et formes inchangés.
+    #[test]
+    fn cendre_takes_the_client_text_and_menu_values() {
+        let a = Preset::Cendre.tokens();
+        let c = &a.colors;
+        assert_eq!((c.text, c.text_strong, c.muted, c.faint), (rgb(0xf3f3f4), rgb(0xffffff), rgb(0xc5c6ca), rgb(0xabacb2)));
+        assert_eq!((c.link, c.danger, c.channel_idle), (rgb(0x76aff6), rgb(0xffa09b), rgb(0x999aa1)));
+        assert_eq!(c.danger_bg, rgb(0xd22d39));
+        assert_eq!((c.menu_bg, c.menu_hover, a.markdown.spoiler), (rgb(0x3c3d45), rgb(0x47484f), rgb(0x7d7e87)));
+        // Ce qui ne bouge pas : les fonds, la sélection, le survol, l'accent, les formes de Cendre.
+        let old = Preset::Cendre.tokens_v9();
+        let o = &old.colors;
+        assert_eq!((c.bg0, c.bg1, c.bg2, c.bg3, c.selected, c.row_hover, c.accent), (o.bg0, o.bg1, o.bg2, o.bg3, o.selected, o.row_hover, o.accent));
+        assert_eq!((c.bg1, c.bg2, c.accent), (rgb(0x232428), rgb(0x2b2d31), rgb(0x5966f2)));
+        assert_eq!(a.shapes, old.shapes);
+        assert_eq!((a.layout.rail_button, a.spacing.rail_x), (48.0, 12.0));
+        // Les valeurs d'avant : celles d'« Ash » avant le relevé, dont l'aplat d'accent des menus.
+        assert_eq!((o.text_strong, o.muted, o.channel_idle, o.menu_bg, o.menu_hover, old.markdown.spoiler), (rgb(0xf2f3f5), rgb(0xb5bac1), rgb(0x949ba4), rgb(0x111214), o.accent, rgb(0x1e1f22)));
+        assert_eq!(o.danger_bg, Color32::TRANSPARENT, "l'aplat rouge était calculé");
+        // Les autres préréglages ne changent pas d'un octet.
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens_v9(), p.tokens(), "{}", p.key());
         }
     }
 

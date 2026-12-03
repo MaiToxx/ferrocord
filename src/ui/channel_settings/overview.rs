@@ -269,8 +269,8 @@ fn voice_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft, bitr
         ui.horizontal(|ui| {
             // De l'air entre les deux choix (même écart que ceux de l'élagage).
             ui.spacing_mut().item_spacing.x = 2.0 * t.spacing.item_x;
-            ui.radio_value(&mut d.video_quality, VIDEO_AUTO, tx::VIDEO_AUTO.get(lang));
-            ui.radio_value(&mut d.video_quality, VIDEO_FULL, tx::VIDEO_FULL.get(lang));
+            crate::ui::choice::radio_value(ui, t, &mut d.video_quality, VIDEO_AUTO, tx::VIDEO_AUTO.get(lang));
+            crate::ui::choice::radio_value(ui, t, &mut d.video_quality, VIDEO_FULL, tx::VIDEO_FULL.get(lang));
         });
         super::super::settings::note(ui, t, tx::VIDEO_QUALITY_TIP.get(lang));
     }

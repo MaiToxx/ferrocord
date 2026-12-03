@@ -9,7 +9,9 @@
 //!
 //! Ne dépend pas de `net/`. Les E/S disque vivent dans `watch` (fil à part).
 
+mod boxes;
 mod contrast;
+mod field;
 mod file;
 pub mod icons;
 mod legacy;
@@ -31,6 +33,7 @@ pub const BOX_CONTRAST: f64 = 2.0;
 pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse_skipping, ThemeError};
 pub use presets::Preset;
 pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
+pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
 pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
@@ -632,7 +635,8 @@ impl Tokens {
         v.error_fg_color = c.danger;
         v.weak_text_color = Some(c.faint);
         v.selection.bg_fill = c.accent.linear_multiply(0.25);
-        // Texte d'un bouton sélectionné et contour du champ qui a le clavier.
+        // Texte d'un bouton sélectionné et contour du champ qui a le clavier (dans les préréglages
+        // calqués, `field::install` pose à la place l'anneau de `field_active_stroke`).
         v.selection.stroke = egui::Stroke::new(1.0, c.link);
         v.text_cursor.stroke.color = c.accent;
         v.hyperlink_color = c.link;
@@ -706,6 +710,13 @@ impl Tokens {
             Color32::from_rgb(f(from.r(), to.r()), f(from.g(), to.g()), f(from.b(), to.b()))
         };
         (0..=10).map(|i| mix(i as f32 * 0.05)).find(|c| contrast_ratio(*c, page) >= BOX_CONTRAST).unwrap_or_else(|| mix(0.5))
+    }
+
+    /// Trait d'un champ de texte qui a le clavier : anneau de 2 en `accent` dans les
+    /// préréglages calqués (le client trace son contour ordinaire puis un anneau),
+    /// contour de 1 en `link` (celui d'egui) ailleurs.
+    pub fn field_active_stroke(&self) -> egui::Stroke {
+        if self.calque() { egui::Stroke::new(2.0, self.colors.accent) } else { egui::Stroke::new(1.0, self.colors.link) }
     }
 
     /// Filet des boutons et des champs : le texte fort, presque transparent
@@ -899,6 +910,12 @@ impl Tokens {
         Margin::same(px(self.spacing.item_y + self.spacing.control_y / 2.0))
     }
 
+    /// Encre des lignes de menu du client (texte fort au repos, icône `muted`, ligne dangereuse
+    /// survolée teintée de rouge à 8 %) : les quatre préréglages calqués ; ailleurs, l'encre d'avant.
+    pub fn menu_client_ink(&self) -> bool {
+        self.calque()
+    }
+
     /// Ligne de menu survolée : fond, et le texte le plus lisible dessus.
     pub fn menu_hover(&self) -> (Color32, Color32) {
         let (fill, c) = (self.colors.menu_hover, &self.colors);
@@ -1015,6 +1032,7 @@ impl Tokens {
             s.spacing.icon_width = self.box_side();
             s.spacing.icon_width_inner = (self.box_side() * 0.6).round();
         });
+        field::install(self, ctx);
         if (ctx.zoom_factor() - self.layout.zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(self.layout.zoom);
         }
@@ -1602,7 +1620,7 @@ mod tests {
         for (p, panel) in [(Preset::Sombre, 0x202024), (Preset::Onyx, 0x000000), (Preset::Clair, 0xfbfbfb)] {
             assert_eq!(p.tokens().panel_bg(), rgb(panel), "{}", p.key());
         }
-        for p in [Preset::Sombre, Preset::Onyx] {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx] {
             assert_eq!(p.tokens().danger_fill(), rgb(0xd22d39), "{}", p.key());
         }
         // Jeton transparent : fond moyen de `bg0` et `bg1`, rouge foncé depuis `danger`.
@@ -1760,6 +1778,34 @@ mod tests {
         t.apply(&ctx);
         let s = ctx.global_style();
         assert_eq!((s.spacing.icon_width, s.spacing.icon_spacing), (Tokens::icon_side(t.typography.body), t.spacing.item_x));
+    }
+
+    /// Trait d'un champ de texte qui a le clavier : anneau de 2 en accent dans les calqués,
+    /// 1 en `link` (le contour d'egui) ailleurs.
+    #[test]
+    fn active_field_stroke_is_a_2px_accent_ring_in_calque_presets() {
+        for p in Preset::ALL {
+            let t = p.tokens();
+            let s = t.field_active_stroke();
+            if p.calque() {
+                assert_eq!((s.width, s.color), (2.0, t.colors.accent), "{}", p.key());
+            } else {
+                assert_eq!((s.width, s.color), (1.0, t.colors.link), "{}", p.key());
+            }
+        }
+    }
+
+    /// Règle : l'anneau d'un champ actif se voit (3:1) sur le fond du champ et sur le fond qui l'entoure.
+    #[test]
+    fn field_ring_is_visible_on_the_field_and_around_it() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let ring = t.field_active_stroke().color;
+            for (name, bg) in [("champ (bg0)", t.colors.bg0), ("page (bg2)", t.colors.bg2), ("colonne (bg1)", t.colors.bg1)] {
+                let r = contrast_ratio(ring, bg);
+                assert!(r >= 3.0, "{} anneau sur {name} : {r:.2}", p.key());
+            }
+        }
     }
 
     /// Filet à gauche de la liste des membres : sur son bord gauche, toute sa
