@@ -8,6 +8,7 @@
 //! cargo run --example preview -- [--theme <préréglage|fichier.toml>] [--view <vue>]
 //!                                [--panel] [--hover-none] [--pointer x,y [--right-click]] [--notice]
 //!                                [--lang fr|en] [--screenshot <capture.png>] [--audit [--only section.clé,…]]
+//!                                [--releve <fichier.json> [--zone <nom>]] [--echelle <pixels par point>]
 //! ```
 //!
 //! - `--theme` : nom d'un préréglage (rouille, minuit, clair, contraste,
@@ -44,6 +45,16 @@
 //! - `--profile-full` : profil complet d'Alice ouvert (onglet « À propos ») ;
 //! - `--lang fr|en` : langue de l'interface (par défaut : celle du système) ;
 //! - `--screenshot` : attend que l'image soit stable, l'enregistre en PNG et quitte ;
+//! - `--releve <fichier.json>` : écrit le relevé de l'image stable, élément par élément
+//!   (géométrie et styles, au format du banc de comparaison : `src/ui/releve`), avec ou sans
+//!   `--screenshot` ; il décrit la même image que la capture (avec `--at`, à une image près).
+//!   Seule cette option enregistre le greffon et active AccessKit : sans elle rien n'est lu.
+//!   Le texte affiché n'y est jamais écrit. Coordonnées en points ; `meta.dpr` dit l'échelle ;
+//! - `--zone <nom>` : nom de l'écran-état écrit dans `meta.zone` (par défaut : la vue et la
+//!   scène, `amis` ou `guild~menu-serveur`) ;
+//! - `--echelle <dpr>` : règle le zoom pour que l'écran donne `dpr` pixels par point (1,5 par
+//!   exemple), puis rend à la fenêtre sa taille en points (`--size`) ; l'écran doit pouvoir
+//!   contenir la fenêtre agrandie ;
 //! - `--at <ms>` : avec `--screenshot`, capture à cet instant après le lancement sans
 //!   attendre une image stable (animations ; scènes `ecriture`, `ecriture-deux`,
 //!   `ecriture-plusieurs` : indicateur d'écriture et pastille qui écrit ; `transitions` :
@@ -211,6 +222,7 @@ use ferrocord::state::social::{Pin, Reactor, SendKind, SocialCmd, SocialEvent};
 use ferrocord::state::upload::{Failure, UploadCmd, UploadEvent};
 use ferrocord::state::search::{SearchCmd, SearchEvent};
 use ferrocord::theme::{FieldMut, Preset, ThemeLink, Tokens, WatchConfig};
+use ferrocord::ui::releve::{Meta as ReleveMeta, Releve as ReleveGreffon};
 use ferrocord::ui::{App, Backend, Boot, Wake};
 use serde_json::Value;
 use std::{
@@ -3923,6 +3935,12 @@ struct Args {
     avatar_image: bool,
     /// Disposition mobile imposée, sur cet écran (`--mobile`, phase 7).
     mobile: Option<String>,
+    /// Fichier JSON du relevé de l'image stable (`--releve`).
+    releve: Option<PathBuf>,
+    /// Nom de l'écran-état écrit dans le relevé (`--zone`).
+    zone: Option<String>,
+    /// Échelle d'affichage voulue (`--echelle`), en pixels par point.
+    echelle: Option<f32>,
 }
 
 fn args() -> Result<Args, String> {
@@ -3956,6 +3974,9 @@ fn args() -> Result<Args, String> {
         settings_page: None,
         avatar_image: false,
         mobile: None,
+        releve: None,
+        zone: None,
+        echelle: None,
     };
     let num = |v: Option<String>, opt: &str| v.and_then(|s| s.parse::<usize>().ok()).ok_or(format!("{opt} attend un nombre"));
     let mut it = std::env::args().skip(1);
@@ -4000,6 +4021,13 @@ fn args() -> Result<Args, String> {
             "--mobile" => a.mobile = Some(it.next().ok_or("--mobile attend salons, discussion, membres, messages, notifications, vous ou appui-long")?),
             "--hover-none" => a.hover_none = true,
             "--screenshot" => a.screenshot = Some(it.next().ok_or("--screenshot attend un fichier .png")?.into()),
+            "--releve" => a.releve = Some(it.next().ok_or("--releve attend un fichier .json")?.into()),
+            "--zone" => a.zone = Some(it.next().filter(|z| !z.trim().is_empty()).ok_or("--zone attend un nom (amis, salon~survol-message…)")?),
+            "--echelle" => {
+                let v = it.next().ok_or("--echelle attend un nombre de pixels par point (1,5)")?;
+                let dpr = v.trim().replace(',', ".").parse::<f32>().ok().filter(|d| (0.5..=4.0).contains(d)).ok_or_else(|| format!("--echelle : « {v} » n'est pas un nombre entre 0,5 et 4"))?;
+                a.echelle = Some(dpr);
+            }
             "--audit" => a.audit = true,
             "--only" => a.only = it.next().ok_or("--only attend des jetons séparés par des virgules")?.split(',').map(str::to_string).collect(),
             "--pointer" => {
@@ -4370,6 +4398,33 @@ struct Preview {
     long_press: Option<bool>,
     /// Début de l'image en cours (scène `hors-ligne` : coût de l'image où l'historique s'affiche, lot C9).
     frame_at: Option<Instant>,
+    /// Relevé demandé (`--releve`) : fichier et état du greffon.
+    releve: Option<ReleveEtat>,
+    /// Échelle d'affichage voulue (`--echelle`) et avancement du réglage.
+    echelle: Option<Echelle>,
+}
+
+/// Où en est le relevé de l'image stable (`--releve`).
+struct ReleveEtat {
+    path: PathBuf,
+    /// Le greffon est armé : l'image suivante est relevée.
+    armed: bool,
+    /// Image stable gardée pour la capture, le temps que le relevé s'écrive.
+    held: Option<Arc<egui::ColorImage>>,
+}
+
+/// Réglage de l'échelle d'affichage : `--echelle` donne les pixels par point voulus, quel
+/// que soit l'écran ; la fenêtre garde ensuite sa taille en points.
+struct Echelle {
+    dpr: f32,
+    /// Taille de la fenêtre en points avant le réglage, à retrouver après.
+    taille: Option<egui::Vec2>,
+    /// 0 : à régler ; 1 : zoom demandé ; 2 : taille demandée, à vérifier ; 3 : fait.
+    etape: u8,
+    /// Dernière taille demandée au système et nombre de demandes.
+    demande: egui::Vec2,
+    essais: u8,
+    quand: Instant,
 }
 
 /// Ancien fichier de jeton factice, dans un dossier temporaire. Vue
@@ -4439,6 +4494,45 @@ const AUDIT_SETTLE: Duration = Duration::from_millis(120);
 const GIVE_UP: Duration = Duration::from_secs(15);
 
 impl Preview {
+    /// Règle l'échelle d'affichage (`--echelle`) ; vrai tant que la fenêtre n'a pas retrouvé sa
+    /// taille en points, auquel cas aucune capture n'est demandée.
+    fn echelle_pending(&mut self, ctx: &egui::Context) -> bool {
+        let Some(e) = self.echelle.as_mut().filter(|e| matches!(e.etape, 1 | 2)) else { return false };
+        if e.etape == 1 {
+            // Le zoom demandé n'est effectif qu'au passage suivant : on attend qu'il le soit (le thème
+            // le borne : hors de ses bornes, on abandonne et le relevé dit le `dpr` obtenu).
+            if (ctx.pixels_per_point() - e.dpr).abs() > 0.005 {
+                if self.started.elapsed() < GIVE_UP / 3 {
+                    return true;
+                }
+                eprintln!("--echelle : {} pixels par point voulus, {} obtenus (zoom hors des bornes du thème)", e.dpr, ctx.pixels_per_point());
+            }
+            e.etape = 2;
+            e.quand = Instant::now() - Duration::from_secs(1);
+        }
+        // La fenêtre reprend sa taille en points. Le système peut rendre un peu moins (cadre d'une
+        // fenêtre sans bordure) : on redemande l'écart, trois fois au plus.
+        let Some(voulue) = e.taille else {
+            e.etape = 3;
+            return false;
+        };
+        let actuelle = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        let ecart = actuelle.map_or(egui::Vec2::ZERO, |a| voulue - a);
+        if e.essais > 0 && (ecart.x.abs() < 0.5 && ecart.y.abs() < 0.5 || e.essais >= 4) {
+            e.etape = 3;
+            self.started = Instant::now();
+            self.previous = None;
+            return false;
+        }
+        if e.quand.elapsed() > Duration::from_millis(200) {
+            e.demande = if e.essais == 0 { voulue } else { e.demande + ecart };
+            e.essais += 1;
+            e.quand = Instant::now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(e.demande));
+        }
+        true
+    }
+
     /// Image stable reçue : capture enregistrée, ou étape suivante de l'audit.
     fn stable(&mut self, ctx: &egui::Context, img: Arc<egui::ColorImage>) {
         if let Some(a) = self.audit.as_mut() {
@@ -4467,8 +4561,24 @@ impl Preview {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // Relevé : le greffon lit la passe qui suit cette image stable (la même, rien ne bouge) ;
+        // la capture et la fermeture attendent qu'il ait écrit.
+        if let Some(r) = self.releve.as_mut()
+            && !r.armed
+        {
+            r.armed = true;
+            r.held = Some(img);
+            ctx.with_plugin::<ReleveGreffon, _>(ReleveGreffon::armer);
+            ctx.request_repaint();
+            return;
+        }
+        self.finish(ctx, &img);
+    }
+
+    /// Capture enregistrée, fenêtre fermée.
+    fn finish(&mut self, ctx: &egui::Context, img: &egui::ColorImage) {
         if let Some(path) = &self.shot {
-            match save_png(path, &img) {
+            match save_png(path, img) {
                 Ok(()) => eprintln!("capture : {} ({}x{})", path.display(), img.size[0], img.size[1]),
                 Err(e) => eprintln!("capture impossible ({}) : {e}", path.display()),
             }
@@ -4487,6 +4597,15 @@ impl eframe::App for Preview {
         // Fenêtre secondaire (incrustation « qui parle ») : rien à simuler.
         if raw.viewport_id != egui::ViewportId::ROOT {
             return;
+        }
+        // `--echelle` : le zoom qui donne `dpr` pixels par point sur cet écran.
+        if let Some(e) = self.echelle.as_mut().filter(|e| e.etape == 0)
+            && let Some(native) = raw.viewports.get(&raw.viewport_id).and_then(|v| v.native_pixels_per_point)
+        {
+            e.taille = raw.screen_rect.map(|r| r.size());
+            ctx.set_zoom_factor(e.dpr / native);
+            e.etape = 1;
+            ctx.request_repaint();
         }
         if self.hover_none || self.pointer.is_some() {
             // La vraie souris est ignorée : hors de la fenêtre, ou immobile à
@@ -4619,11 +4738,40 @@ impl eframe::App for Preview {
             }
             ui.ctx().request_repaint();
         }
-        if (self.shot.is_none() && self.audit.is_none()) || self.done {
+        // `--echelle` : la fenêtre retrouve sa taille en points, avec ou sans capture ; rien n'est demandé avant.
+        if self.echelle.is_some() && self.echelle_pending(ui.ctx()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if (self.shot.is_none() && self.audit.is_none() && self.releve.is_none()) || self.done {
             return;
         }
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(50));
+        // Relevé armé : on attend que le greffon ait écrit, puis la capture et la fermeture suivent.
+        if let Some(r) = self.releve.as_mut().filter(|r| r.armed) {
+            match ctx.with_plugin::<ReleveGreffon, _>(ReleveGreffon::resultat).flatten() {
+                None => ctx.request_repaint(),
+                Some(res) => {
+                    match res {
+                        Ok(n) => {
+                            eprintln!("relevé : {} ({} nœuds : {} éléments, {} formes ; {} Ko)", r.path.display(), n.noeuds, n.elements, n.formes, n.octets.div_ceil(1024));
+                            if n.manquantes > 0 {
+                                eprintln!("relevé incomplet : {} formes peintes sur un calque que le greffon ne voit pas (`meta.formes_non_lues`)", n.manquantes);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("relevé impossible : {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                    if let Some(img) = r.held.take() {
+                        self.finish(&ctx, &img);
+                    }
+                }
+            }
+            return;
+        }
         let arrived = self.slot.lock().ok().and_then(|mut s| s.take());
         if let Some(img) = arrived {
             self.waiting = false;
@@ -4691,6 +4839,57 @@ fn save_png(path: &PathBuf, img: &egui::ColorImage) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let data: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     writer.write_image_data(&data).map_err(|e| e.to_string())
+}
+
+/// Valeur d'une option de la ligne de commande (`--view amis` donne `amis`).
+fn option_value(name: &str) -> Option<String> {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == name {
+            return it.next();
+        }
+    }
+    None
+}
+
+/// Ce que le relevé dit de l'image : écran-état, commande (sans chemins de fichiers), thème,
+/// langue et densité.
+fn releve_meta(args: &Args, theme: Option<&Tokens>, preset: Option<Preset>) -> ReleveMeta {
+    let zone = args.zone.clone().unwrap_or_else(|| {
+        let mut zone = option_value("--view").unwrap_or_else(|| "guild".into());
+        for (option, prefixe) in [("--scene", ""), ("--settings", "parametres-"), ("--gallery", "galerie-")] {
+            if let Some(v) = option_value(option) {
+                zone = format!("{zone}~{prefixe}{v}");
+            }
+        }
+        zone
+    });
+    let mut chemin = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if matches!(a.as_str(), "--releve" | "--screenshot") {
+            it.next();
+        } else {
+            chemin.push(a);
+        }
+    }
+    let nom_theme = match (&args.theme, preset) {
+        (_, Some(p)) => p.key().to_string(),
+        (Some(t), None) => std::path::Path::new(t).file_stem().map_or_else(|| t.clone(), |s| s.to_string_lossy().into_owned()),
+        (None, None) => Preset::DEFAULT.key().to_string(),
+    };
+    let densite = match theme.map(|t| t.layout.density) {
+        Some(ferrocord::theme::Density::Airy) => "aeree",
+        Some(ferrocord::theme::Density::Compact) => "compacte",
+        _ => "defaut",
+    };
+    ReleveMeta {
+        zone,
+        chemin: chemin.join(" "),
+        pointeur: args.pointer.map(|p| [p.x, p.y]),
+        classes_racine: vec![format!("theme:{nom_theme}"), format!("densite:{densite}"), format!("langue:{}", format!("{:?}", ferrocord::i18n::language()).to_lowercase())],
+        theme: nom_theme,
+    }
 }
 
 fn main() -> eframe::Result {
@@ -4770,6 +4969,7 @@ fn main() -> eframe::Result {
         (None, Some(ferrocord::theme::Update::Loaded(t))) => Some(t.clone()),
         _ => None,
     };
+    let releve_meta = args.releve.is_some().then(|| releve_meta(&args, first_theme.as_ref(), preset));
     let mut options = ferrocord::with_titlebar(ferrocord::native_options_for(&window), first_theme.as_ref());
     options.viewport = options.viewport.with_title("Ferrocord — aperçu hors ligne");
     // Mica (lot E5) : fenêtre transparente, comme l'application quand le plugin est activé.
@@ -4779,6 +4979,11 @@ fn main() -> eframe::Result {
         options,
         window,
         Box::new(move |cc| {
+            // Seul le relevé demandé enregistre le greffon et active AccessKit : sans `--releve`, rien de plus ne tourne.
+            if let (Some(path), Some(meta)) = (args.releve.clone(), releve_meta) {
+                cc.egui_ctx.enable_accesskit();
+                cc.egui_ctx.add_plugin(ReleveGreffon::new(Some(path), meta));
+            }
             let connected = !args.view.starts_offline();
             let mut queue = Vec::new();
             if args.notice {
@@ -5490,6 +5695,8 @@ fn main() -> eframe::Result {
                 pointer_released: false,
                 long_press: (args.mobile.as_deref() == Some("appui-long")).then_some(false),
                 frame_at: None,
+                releve: args.releve.clone().filter(|_| !args.audit).map(|path| ReleveEtat { path, armed: false, held: None }),
+                echelle: args.echelle.map(|dpr| Echelle { dpr, taille: None, etape: 0, demande: egui::Vec2::ZERO, essais: 0, quand: Instant::now() }),
             }))
         }),
     )

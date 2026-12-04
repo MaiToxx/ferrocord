@@ -263,7 +263,7 @@ impl App {
         let mut find = false;
         let banner = self.store.current_guild().and_then(|g| g.banner);
         egui::Panel::top("guild_title")
-            .frame(egui::Frame::new().fill(self.mica_inner(t.colors.bg1)).inner_margin(super::chat_head::head_margin(&t, t.spacing.guild_title_x)))
+            .frame(egui::Frame::new().fill(self.mica_inner(t.colors.bg1)).inner_margin(super::chat_head::head_margin(&t, if self.store.guild.is_none() { t.dm_head_x() } else { t.spacing.guild_title_x })))
             .show(ui, |ui| {
                 super::look::backdrop(ui, super::look::Zone::Side);
                 // Bannière du serveur (lot V) : derrière le nom, sur toute la largeur de
@@ -829,7 +829,7 @@ impl App {
         let plated = dm_look.as_ref().is_some_and(super::cosmetics::RowLook::plated);
         let text_color = if plated && !strong { c.text } else { text_color };
         let mut chip = dm_look.as_ref().and_then(|l| l.tag(ui, t));
-        let chip_w = chip.as_ref().map_or(0.0, |c| c.size.x + t.spacing.item_x);
+        let chip_w = chip.as_ref().map_or(0.0, |c| c.size.x + t.tag_chip_gap());
         // MP à deux : le nom se dessine en texte, comme dans le client (`friends::name_line`).
         let person = dm_look.as_ref().map(super::cosmetics::RowLook::name_style);
         let (galley, spots, backdrop) = match person {
@@ -864,7 +864,7 @@ impl App {
         let lead = second.as_ref().map_or(super::friends::Lead::None, |(lead, _)| *lead);
         let lead_side = if lead == super::friends::Lead::None { 0.0 } else { Tokens::icon_side(t.typography.small) };
         let lead_w = if lead_side > 0.0 { lead_side + t.spacing.item_y } else { 0.0 };
-        let sub_color = if strong || plated { c.text } else { c.channel_idle };
+        let sub_color = if strong || plated { c.text } else { t.dm_rest_ink() };
         let sub = second.as_ref().map(|(_, line)| {
             // Sous-titre d'un MP : 12 en graisse moyenne dans le client.
             let font = if t.calque() { super::fonts::medium_font(t.typography.small) } else { FontId::proportional(t.typography.small) };
@@ -876,8 +876,8 @@ impl App {
         let name_h = galley.size().y;
         if let Some(chip) = chip {
             let size = chip.size;
-            let at = egui::pos2(pos.x + galley.size().x + t.spacing.item_x, (pos.y + (name_h - size.y) / 2.0).round());
-            chip.paint(ui, &self.images, t, egui::Rect::from_min_size(at, size), c.bg3);
+            let at = egui::pos2(pos.x + galley.size().x + t.tag_chip_gap(), (pos.y + (name_h - size.y) / 2.0).round());
+            chip.paint(ui, &self.images, t, egui::Rect::from_min_size(at, size), t.tag_chip_fill());
         }
         if official {
             let size = super::official::tag_size(ui, self.lang, font.size);

@@ -111,10 +111,31 @@ impl Preset {
         t
     }
 
+    /// Ce que valait ce préréglage dans un fichier de version 10 : celui d'aujourd'hui,
+    /// avec les valeurs d'avant le relevé de la page Amis sur le client : marge haute du
+    /// rail de 12 dans les préréglages calqués ; pour Onyx, les fonds de survol et de ligne
+    /// choisie, et les couleurs de statut de Rouille.
+    pub(super) fn tokens_v10(self) -> Tokens {
+        let mut t = self.tokens();
+        if !self.calque() {
+            return t;
+        }
+        t.spacing.rail_y = 12.0;
+        if self == Preset::Onyx {
+            let r = rouille();
+            let c = &mut t.colors;
+            c.selected = rgb(0x202024);
+            c.row_hover = rgb(0x151518);
+            c.hover = Color32::from_white_alpha(10);
+            (c.online, c.idle, c.dnd, c.offline) = (r.colors.online, r.colors.idle, r.colors.dnd, r.colors.offline);
+        }
+        t
+    }
+
     /// Ce que valait ce préréglage dans un fichier de version 9 : celui d'aujourd'hui,
     /// avec les textes et les menus de Cendre d'avant leur relevé sur le client.
     pub(super) fn tokens_v9(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v10();
         if self == Preset::Cendre {
             let c = &mut t.colors;
             c.text = rgb(0xdbdee1);
@@ -322,8 +343,9 @@ impl Preset {
                 c.bg3 = rgb(0x101013);
                 c.border = rgb(0x26262b);
                 c.pill = rgb(0x131416);
-                c.selected = rgb(0x202024);
-                c.row_hover = rgb(0x151518);
+                // Ligne choisie et ligne survolée relevées sur la page Amis.
+                c.selected = rgb(0x242426);
+                c.row_hover = rgb(0x121213);
                 c.text = rgb(0xd4d5d8);
                 c.text_strong = rgb(0xdcdcdf);
                 c.muted = rgb(0x96979e);
@@ -331,7 +353,7 @@ impl Preset {
                 c.accent = rgb(0x5865f2);
                 c.danger = rgb(0xeb5f5e);
                 c.link = rgb(0x2781e7);
-                c.hover = Color32::from_white_alpha(10);
+                c.hover = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.widget_text = rgb(0xaaaab1);
                 c.button_bg = rgb(0x222226);
                 c.button_text = rgb(0xfbfbfb);
@@ -346,6 +368,8 @@ impl Preset {
                 c.panel_bg = rgb(0x000000);
                 c.danger_bg = rgb(0xd22d39);
                 c.window_bg = rgb(0x0a0a0c);
+                // Pastilles de statut relevées sur le client (Onyx n'avait que celles de Rouille).
+                (c.online, c.idle, c.dnd, c.offline) = (rgb(0x45a366), rgb(0xffc04e), rgb(0xda3e44), rgb(0x84858d));
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x131416);
                 m.mention_text = rgb(0xc9cdfb);
@@ -819,6 +843,8 @@ fn discord() -> Tokens {
     s.rail_x = 16.0;
     s.guild_title_y = 8.0;
     s.chat_head_y = 8.0;
+    // Rail collé à la barre de titre : la première pastille est au ras du haut.
+    s.rail_y = 0.0;
     s.header_height = 48.0;
     // Zone de saisie de 56 de haut (une ligne de boutons de 32 et ses marges), comme le client.
     s.composer_inner_y = 12.0;
@@ -890,6 +916,14 @@ mod tests {
         assert_eq!((r.markdown.code_pad, r.markdown.code_radius, r.markdown.list_indent, r.spacing.compact_indent, r.spacing.composer_inner_y), (10.0, 6.0, 20.0, 48.0, 10.0));
     }
 
+    /// Rail collé à la barre de titre dans les préréglages calqués (marge verticale nulle), 12 ailleurs.
+    #[test]
+    fn calque_presets_have_no_rail_margin() {
+        for p in Preset::ALL {
+            assert_eq!(p.tokens().spacing.rail_y, if p.calque() { 0.0 } else { 12.0 }, "{}", p.key());
+        }
+    }
+
     /// Valeurs relevées sur le client pour les préréglages calqués (Sombre,
     /// Onyx, Clair) : quelques jetons clés de chacun, les largeurs et la marge
     /// des messages, le fond du panneau utilisateur et l'aplat rouge.
@@ -914,7 +948,11 @@ mod tests {
         assert_eq!((c.bg0, c.bg1, c.bg2, c.bg3, c.menu_bg), (rgb(0x000000), rgb(0x000000), rgb(0x000000), rgb(0x101013), rgb(0x121214)));
         assert_eq!((c.text, c.text_strong, c.muted, c.channel_idle), (rgb(0xd4d5d8), rgb(0xdcdcdf), rgb(0x96979e), rgb(0x7a7b83)));
         assert_eq!((c.link, c.danger, c.panel_border, c.panel_bg, c.danger_bg), (rgb(0x2781e7), rgb(0xeb5f5e), grey(51), rgb(0x000000), rgb(0xd22d39)));
-        assert_eq!(c.faint, rgb(0x8b8c94), "faint reste celui d'avant : 4,5:1 sur la ligne ouverte");
+        assert_eq!(c.faint, rgb(0x8b8c94), "faint reste celui d'avant : #81828a ne tient pas 4,5:1 sur la ligne choisie (#242426)");
+        // Page Amis : ligne choisie, ligne survolée, survol translucide et pastilles de statut relevés.
+        assert_eq!((c.selected, c.row_hover, c.hover), (rgb(0x242426), rgb(0x121213), grey(31)));
+        assert_eq!((c.online, c.idle, c.dnd, c.offline), (rgb(0x45a366), rgb(0xffc04e), rgb(0xda3e44), rgb(0x84858d)));
+        assert!(contrast_ratio(rgb(0x81828a), c.selected) < 4.5, "la raison de garder faint : la valeur relevée casserait la règle");
         assert_eq!((c.window_bg, c.shadow), (rgb(0x0a0a0c), Color32::from_black_alpha(61)));
 
         let l = Preset::Clair.tokens();
@@ -965,7 +1003,7 @@ mod tests {
         assert_eq!(o.danger_bg, Color32::TRANSPARENT, "l'aplat rouge était calculé");
         // Les autres préréglages ne changent pas d'un octet.
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
-            assert_eq!(p.tokens_v9(), p.tokens(), "{}", p.key());
+            assert_eq!(p.tokens_v9(), p.tokens_v10(), "{}", p.key());
         }
     }
 

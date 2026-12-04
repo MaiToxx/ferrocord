@@ -630,11 +630,41 @@ ses fonds d'origine.
 |---|---|---|---|
 | `sombre` | Sombre (défaut) | `#121214`, `#121214`, `#1a1a1e`, `#222327` | texte `#efeff1`, liens `#4d96ee`, panneau `#202024`, filets `panel_border` `#97979f` à 12 % |
 | `cendre` | Cendre | ceux de Rouille | l'ancien gris-bleu ; ses fonds d'origine, plus clairs, ne tiennent pas 3:1 avec l'accent, ils ne sont donc pas repris ; textes et menus relevés sur le client |
-| `onyx` | Onyx | `#000000`, `#000000`, `#000000`, `#101013` | noir (écrans OLED) ; `panel_border` `#97979f` à 20 %, panneau `#000000` |
+| `onyx` | Onyx | `#000000`, `#000000`, `#000000`, `#101013` | noir (écrans OLED) ; `panel_border` `#97979f` à 20 %, panneau `#000000` ; ligne choisie `#242426`, ligne survolée `#121213`, survol `#97979f` à 12 %, statuts `#45a366` `#ffc04e` `#da3e44` `#84858d` (relevés sur la page Amis) |
 | `clair` | Clair | `#f3f3f4`, `#f3f3f4`, `#fbfbfb`, `#ffffff` | texte `#2e2e34`, panneau `#fbfbfb` ; `faint` et `idle` gardés (contraste) |
 | `rouille`, `minuit`, `contraste`, `compact`, `aere` | — | inchangés | géométrie d'avant ce lot |
 
 `presets_meet_wcag_aa` et `presets_meet_contrast` valent pour tous.
+
+### Page Amis, colonne des MP, menus (lot « amis-relevé », `theme/amis.rs`)
+Mesures relevées sur le client pour les quatre préréglages calqués (géométrie) ; les couleurs
+relevées ne valent que pour Onyx. Chaque valeur passe par une petite fonction de `Tokens`
+essayée, les autres préréglages gardent leur rendu (`before` ou branche `else`).
+- Rail : plus de marge haute (`rail_y` 0). Onglets : 32 de haut, marge 12, rayon des contrôles,
+  16 entre deux. En-tête : icône de 20 dans une case de 32, titre en 500, point de 4 entre deux
+  marges de 4. Champ de recherche : 40 de haut, rayon 8, loupe de 16 à 12, texte à 39 ; contour
+  `#242426` (Onyx).
+- Liste : marges de page 24 et 16, avatar à 24 de la colonne ; fond de survol à +10 à gauche et
+  −10 à droite ; filet de +6 à −20, qui disparaît aussi sous la ligne survolée ; boutons à 20 du bord ;
+  nom de 16, identifiant à 5 (couleur `text` pour Onyx), puce de tag à 4 sur `selected` (Onyx) ;
+  titre « En ligne — n » en 500 (`text` pour Onyx) à 24 du champ et 16 de la liste.
+- « Actifs en ce moment » : titre de 20, cartes de rayon 16, marge 16, écart 12 ; tête à 8 % de
+  gris et ombre `0 1 4` (Onyx) ; résumé de 14 ; salon de 14 et serveur de 12 ; image de serveur
+  ronde ; visages recouverts de 2 ; activité de rayon 4 et icône de 24 ; insigne sur `menu_bg` (Onyx).
+- Messages privés : bande de recherche à 8 du bord, texte centré en 500 (`text_strong` pour Onyx) ;
+  entrées du haut de 38, icône de 20 à 8 et texte à 40, toujours en 500 ; en-tête « Messages
+  privés » entre deux espaces de 12 et un filet en retrait de 8, « + » de 16 à 16 du bord ;
+  croix dans un rond de 18 au survol.
+- Texte discret d'Onyx : `faint` reste `#8b8c94` (le `#81828a` du client ne tient pas 4,5:1 sur
+  la ligne choisie) ; la valeur du client n'est appliquée qu'aux endroits relevés
+  (`Tokens::client_faint` : entrées et lignes de MP, seconde ligne des amis, titre et « + » des MP,
+  colonne « En ligne »), et pas si l'utilisateur a réglé `faint`.
+- Page : 12 entre le haut de la page et le champ de recherche (`friend_page_top`) ; l'avatar des
+  amis est remonté de 2,75 (`friend_avatar_lift`, texte de 37,5 centré, avatar aligné en haut).
+- Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20) qui se
+  touchent (pas d'écart entre deux lignes, `menu_row_gap`), séparateur de 8 + 1 + 8, rayon 2,
+  contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
+- Migration : `theme.toml` passe en version 11 (`tokens_v10`).
 
 ### Nouveaux jetons
 | Jeton | Rôle | Calque |

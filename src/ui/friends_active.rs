@@ -29,15 +29,18 @@ use crate::state::Store;
 use crate::theme::{icons, icons::Icon, Tokens};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
 
-/// Marge intérieure d'une carte.
-const PAD: f32 = 14.0;
-/// Rayon des coins d'une carte, et de l'icône de serveur ou d'activité.
-const RADIUS: u8 = 14;
+/// Rayon des coins de l'icône de serveur ou d'activité (celui des cartes, de leur marge et de leur
+/// écart, vient de `Tokens::active_card`).
 const TILE_RADIUS: u8 = 8;
-/// Avatars des participants d'une carte vocale : côté, recouvrement, nombre au plus.
+/// Avatars des participants d'une carte vocale : côté, recouvrement (avant le relevé), nombre au plus.
 const FACE: f32 = 24.0;
 const FACE_OVERLAP: f32 = 6.0;
 const FACES: usize = 4;
+
+/// Marge intérieure d'une carte.
+fn pad(t: &Tokens) -> f32 {
+    t.active_card(f32::from(PAGE_Y)).pad
+}
 
 /// Une carte de la colonne.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +152,7 @@ impl App {
     /// Colonne « En ligne » : titre, puis les cartes (ou la phrase d'attente).
     pub(super) fn active_column(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
-        ui.label(RichText::new(ut::ACTIVE_NOW.get(lang)).family(crate::ui::fonts::demi()).strong().size(t.typography.title).color(t.colors.text_strong));
+        ui.label(RichText::new(ut::ACTIVE_NOW.get(lang)).family(crate::ui::fonts::demi()).strong().size(t.active_title_size()).color(t.colors.text_strong));
         ui.add_space(f32::from(PAGE_Y));
         let list = self.friends.active.cards(&self.store);
         if list.is_empty() {
@@ -162,7 +165,7 @@ impl App {
         }
         let mut open = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = f32::from(PAGE_Y);
+            ui.spacing_mut().item_spacing.y = t.active_card(f32::from(PAGE_Y)).gap;
             for card in &list {
                 let (who, resp) = match card {
                     Card::Voice { guild, channel, friends } => (friends.first().copied(), self.voice_card(ui, t, *guild, *channel, friends)),
@@ -197,19 +200,26 @@ impl App {
     /// Place et fond d'une carte : le haut (clair) et le bas (sombre), coins
     /// arrondis, bordure fine. Rend les deux zones utiles et la réponse.
     fn card_frame(&self, ui: &mut egui::Ui, t: &Tokens, key: (u8, u64), top_h: f32, bottom_h: f32) -> (Rect, Rect, egui::Response) {
+        let card = t.active_card(f32::from(PAGE_Y));
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), top_h + bottom_h), Sense::hover());
         let resp = ui.interact(rect, ui.scope_id().with(("en-ligne", key)), Sense::click());
         let (top, bottom) = rect.split_top_bottom_at_y(rect.top() + top_h);
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             let hot = resp.hovered() || resp.has_focus();
+            let (radius, shadow) = (card.radius, t.active_card_shadow());
+            // Ombre de la carte (client, Onyx), sous les fonds.
+            if shadow != egui::Shadow::NONE {
+                p.add(shadow.as_shape(rect, CornerRadius::same(radius)));
+            }
             // Le bas a la couleur de la page ; le haut, celle des panneaux, un peu plus claire.
-            p.rect_filled(rect, CornerRadius::same(RADIUS), t.colors.bg2);
-            let lit = if hot { super::motion::mix(t.colors.bg1, t.colors.row_hover, 0.5) } else { t.colors.bg1 };
-            p.rect_filled(top, CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 }, lit);
-            p.rect_stroke(rect, CornerRadius::same(RADIUS), Stroke::new(1.0, t.colors.separator), egui::StrokeKind::Inside);
+            p.rect_filled(rect, CornerRadius::same(radius), t.colors.bg2);
+            let head = t.active_head_fill();
+            let lit = if hot { super::motion::mix(head, t.colors.row_hover, 0.5) } else { head };
+            p.rect_filled(top, CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, lit);
+            p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, t.colors.separator), egui::StrokeKind::Inside);
         }
-        (top.shrink(PAD), bottom.shrink(PAD), resp)
+        (top.shrink(card.pad), bottom.shrink(card.pad), resp)
     }
 
     /// Haut d'une carte : avatar et pastille de `user`, `title` en gras,
@@ -223,22 +233,25 @@ impl App {
             let image = social.person(user).map_or_else(|| Avatar::default_for(user), |p| p.avatar);
             paint_avatar(ui, &self.images, t, avatar, &image, social.display_name(user));
         }
-        paint_status(ui, t, avatar, presence(&self.store, user).status, t.colors.bg1);
+        paint_status(ui, t, avatar, presence(&self.store, user).status, t.active_head_fill());
         let mut right = area.right();
         if let Some(mark) = mark {
-            let at = pixel_square(ui, egui::pos2(right - side, area.center().y - side / 2.0), side);
-            if paint_image(ui, &self.images, at, Some(mark), CornerRadius::same(TILE_RADIUS)) {
+            // Icône de l'application : 24 de côté et rayon 4 dans le client.
+            let (mark_radius, mark_side) = t.active_activity(TILE_RADIUS, side);
+            let at = pixel_square(ui, egui::pos2(right - mark_side, area.center().y - mark_side / 2.0), mark_side);
+            if paint_image(ui, &self.images, at, Some(mark), CornerRadius::same(mark_radius)) {
                 right = at.left() - t.spacing.item_x;
             }
         }
         let left = avatar.right() + t.spacing.item_x * 1.5;
         let width = right - left;
         let name_font = FontId::new(t.dm_text(), crate::ui::fonts::demi());
-        let sum_font = FontId::proportional(t.typography.body - 1.0);
+        let (sum_size, sum_ink) = t.active_summary();
+        let sum_font = FontId::proportional(sum_size);
         let block = row(ui, &name_font) + row(ui, &sum_font);
         let y = area.center().y - block / 2.0;
-        let h = text(ui, egui::pos2(left, y), title, name_font, t.colors.text_strong, width);
-        text(ui, egui::pos2(left, y + h), summary, sum_font, t.colors.muted, width);
+        let h = text(ui, egui::pos2(left, y), title, name_font, t.active_name_ink(), width);
+        text(ui, egui::pos2(left, y + h), summary, sum_font, sum_ink, width);
     }
 
     /// Carte d'un salon vocal où sont des amis : « A et B », « Dans un salon
@@ -252,7 +265,7 @@ impl App {
         let g = self.store.guilds.iter().find(|g| g.id == guild)?;
         let guild_name = super::words::guild_name(lang, &g.name);
         let side = t.layout.small_avatar;
-        let (top, bottom, resp) = self.card_frame(ui, t, (0, channel), side + 2.0 * PAD, side + 2.0 * PAD);
+        let (top, bottom, resp) = self.card_frame(ui, t, (0, channel), side + 2.0 * pad(t), side + 2.0 * pad(t));
         if !ui.is_rect_visible(resp.rect) {
             return Some(resp);
         }
@@ -261,19 +274,22 @@ impl App {
 
         // Icône du serveur, et sa pastille haut-parleur au coin bas droit.
         let icon = pixel_square(ui, egui::pos2(bottom.left(), bottom.center().y - side / 2.0), side);
-        if !paint_image(ui, &self.images, icon, g.icon, CornerRadius::same(TILE_RADIUS + 2)) {
+        // Ronde dans le client, coins arrondis ailleurs.
+        let server_radius = CornerRadius::same(if t.active_server_round() { (side / 2.0) as u8 } else { TILE_RADIUS + 2 });
+        if !paint_image(ui, &self.images, icon, g.icon, server_radius) {
             let p = ui.painter();
-            p.rect_filled(icon, CornerRadius::same(TILE_RADIUS + 2), t.colors.pill);
+            p.rect_filled(icon, server_radius, t.colors.pill);
             p.text(icon.center(), egui::Align2::CENTER_CENTER, super::util::guild_acronym(guild_name), crate::ui::fonts::demi_font(t.typography.small), t.colors.text_strong);
         }
         let dot = (side * 0.5).round();
         let badge = Rect::from_min_size(icon.max - egui::Vec2::splat(dot * 0.75), egui::Vec2::splat(dot));
-        ui.painter().circle(badge.center(), dot / 2.0, t.colors.bg3, Stroke::new(2.0, t.colors.bg2));
+        ui.painter().circle(badge.center(), dot / 2.0, t.active_badge_fill(), Stroke::new(2.0, t.colors.bg2));
         icons::paint(Icon::Speaker, ui.painter(), badge.shrink(dot * 0.2), t.colors.text_strong);
 
         // Avatars des amis, à droite, qui se recouvrent un peu.
         let shown = friends.len().min(FACES);
-        let faces_w = if t.avatars_shown() { FACE + (shown.saturating_sub(1)) as f32 * (FACE - FACE_OVERLAP) } else { 0.0 };
+        let overlap = t.active_face_overlap(FACE_OVERLAP);
+        let faces_w = if t.avatars_shown() { FACE + (shown.saturating_sub(1)) as f32 * (FACE - overlap) } else { 0.0 };
         if t.avatars_shown() {
             let mut x = bottom.right() - faces_w;
             for id in friends.iter().take(shown) {
@@ -281,16 +297,17 @@ impl App {
                 ui.painter().circle_filled(at.center(), FACE / 2.0 + 2.0, t.colors.bg2);
                 let image = social.person(*id).map_or_else(|| Avatar::default_for(*id), |p| p.avatar);
                 paint_avatar(ui, &self.images, t, at, &image, social.display_name(*id));
-                x += FACE - FACE_OVERLAP;
+                x += FACE - overlap;
             }
         }
         let left = icon.right() + t.spacing.item_x * 1.5;
         let width = bottom.right() - faces_w - t.spacing.item_x - left;
-        let title = FontId::new(t.typography.body - 1.0, crate::ui::fonts::demi());
-        let small = FontId::proportional(t.typography.small + 1.0);
+        let (channel_size, server_size, server_ink) = t.active_voice();
+        let title = FontId::new(channel_size, crate::ui::fonts::demi());
+        let small = FontId::proportional(server_size);
         let y = bottom.center().y - (row(ui, &title) + row(ui, &small)) / 2.0;
         let h = text(ui, egui::pos2(left, y), &chan.name, title, t.colors.text_strong, width);
-        text(ui, egui::pos2(left, y + h), guild_name, small, t.colors.muted, width);
+        text(ui, egui::pos2(left, y + h), guild_name, small, server_ink, width);
         Some(resp)
     }
 
@@ -307,7 +324,7 @@ impl App {
         let title = a.details.clone().unwrap_or_else(|| a.name.clone());
         let lines = row(ui, &title_font) + if a.state.is_some() { row(ui, &small) } else { 0.0 } + if elapsed.is_some() { row(ui, &small) } else { 0.0 };
         let side = t.layout.small_avatar;
-        let (top, bottom, resp) = self.card_frame(ui, t, (1, user), side + 2.0 * PAD, lines.max(side) + 2.0 * PAD);
+        let (top, bottom, resp) = self.card_frame(ui, t, (1, user), side + 2.0 * pad(t), lines.max(side) + 2.0 * pad(t));
         if !ui.is_rect_visible(resp.rect) {
             return Some(resp);
         }
@@ -324,9 +341,10 @@ impl App {
 
         let image = pixel_square(ui, egui::pos2(bottom.left(), bottom.top()), side);
         let large = rich.and_then(|r| r.large.as_ref()).filter(|i| i.url.is_some());
-        let drawn = large.is_some_and(|l| super::activity::paint_asset(ui, &self.images, t, image, l)) || paint_image(ui, &self.images, image, app_icon, CornerRadius::same(TILE_RADIUS));
+        let (image_radius, _) = t.active_activity(TILE_RADIUS, side);
+        let drawn = large.is_some_and(|l| super::activity::paint_asset(ui, &self.images, t, image, l)) || paint_image(ui, &self.images, image, app_icon, CornerRadius::same(image_radius));
         if !drawn {
-            ui.painter().rect_filled(image, CornerRadius::same(TILE_RADIUS), t.colors.bg3);
+            ui.painter().rect_filled(image, CornerRadius::same(image_radius), t.colors.bg3);
             super::user_panel::paint_gamepad(ui.painter(), image.shrink(side * 0.25), t.colors.muted, t.colors.bg3);
         }
         if let Some(small_img) = rich.and_then(|r| r.small.as_ref()).filter(|i| i.url.is_some()) {

@@ -19,3 +19,5 @@ token
 # Clés de signature Android (débogage comprise) : jamais dans le dépôt
 *.keystore
 *.jks
+# Dossiers de travail des agents (worktrees) : jamais dans le dépôt
+/.claude/worktrees/

@@ -407,16 +407,26 @@ impl App {
     pub(super) fn dm_list_head(&self, ui: &mut egui::Ui) -> bool {
         let t = &self.theme;
         let lang = self.lang;
-        ui.add_space(t.spacing.category_gap);
+        let (title_ink, plus_side, plus_from_right, plus_ink) = t.dm_head_look();
+        match t.dm_head_rule() {
+            // Filet de 1 entre deux espaces de 12, en retrait de 8 (relevé sur le client).
+            Some((above, below, color)) => {
+                ui.add_space(above);
+                let y = ui.cursor().top().round() + 0.5;
+                ui.painter().hline(ui.max_rect().left() + 8.0..=ui.max_rect().right() - 8.0, y, egui::Stroke::new(1.0, color));
+                ui.add_space(1.0 + below);
+            }
+            None => ui.add_space(t.spacing.category_gap),
+        }
         let head = ui.horizontal(|ui| {
             ui.add_space(t.spacing.item_x);
-            let text = RichText::new(ut::DMS.get(lang)).size(t.typography.small + 2.0).family(crate::ui::fonts::medium()).color(t.colors.muted);
+            let text = RichText::new(ut::DMS.get(lang)).size(t.typography.small + 2.0).family(crate::ui::fonts::medium()).color(title_ink);
             ui.add(egui::Label::new(text).truncate().selectable(false));
         });
         let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
         let tip = ut::NEW_DM.get(lang);
-        let icon = crate::theme::Tokens::icon_side(t.typography.button);
-        let center = egui::pos2(row.right() - t.spacing.mention_inset, row.center().y);
+        let icon = plus_side;
+        let center = egui::pos2(row.right() - plus_from_right, row.center().y);
         let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(row.height() + t.spacing.item_y));
         let resp = ui.interact(hit, ui.scope_id().with("plus-mp"), Sense::click());
         let hot = resp.hovered() || resp.has_focus();
@@ -424,7 +434,7 @@ impl App {
             ui.painter().rect_filled(hit, t.r_row(), t.colors.row_hover);
         }
         let at = pixel_square(ui, center - egui::Vec2::splat(icon / 2.0), icon);
-        crate::theme::icons::paint(Icon::Plus, ui.painter(), at, if hot { t.colors.text_strong } else { t.colors.muted });
+        crate::theme::icons::paint(Icon::Plus, ui.painter(), at, if hot { t.colors.text_strong } else { plus_ink });
         super::keys::focus_ring(ui, t, &resp);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
         ui.add_space(t.spacing.item_y);
@@ -446,6 +456,10 @@ impl App {
         // Fond de la ligne sous la croix : la fin d'un nom long ne passe pas dessous.
         let under = if self.store.channel == Some(channel) { t.colors.selected } else { t.colors.row_hover };
         ui.painter().rect_filled(hit.expand2(egui::vec2(t.spacing.item_y, 0.0)), 0.0, under);
+        // Rond de 18 derrière la croix survolée (client).
+        if let Some(disc) = t.dm_cross_disc().filter(|_| resp.hovered()) {
+            ui.painter().circle_filled(center, disc / 2.0, t.colors.hover);
+        }
         let at = pixel_square(ui, center - egui::Vec2::splat(icon / 2.0), icon);
         let ink = if resp.hovered() { t.colors.text_strong.gamma_multiply(hot) } else { t.colors.muted.gamma_multiply(rest) };
         crate::theme::icons::paint(Icon::Close, ui.painter(), at, ink);

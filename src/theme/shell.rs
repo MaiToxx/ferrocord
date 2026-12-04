@@ -5,7 +5,7 @@
 //! par ici, en petite fonction pure essayée ; les autres préréglages gardent
 //! leur rendu d'avant (branche `else` de chaque fonction).
 
-use super::{contrast_ratio, Tokens};
+use super::{contrast_ratio, Preset, Tokens};
 use eframe::egui::{pos2, vec2, Color32, CornerRadius, Pos2, Rect, Stroke};
 
 /// Graisse d'un texte : la normale, la moyenne (500) ou la demi-grasse (600).
@@ -274,7 +274,8 @@ impl Tokens {
             };
         }
         let faint = c.faint.gamma_multiply(0.5);
-        let text = if s.selected || s.unread || s.hovered { c.text_strong } else if s.emphasized { c.text } else if s.muted { faint } else { c.channel_idle };
+        let rest = if s.dm { self.dm_rest_ink() } else { c.channel_idle };
+        let text = if s.selected || s.unread || s.hovered { c.text_strong } else if s.emphasized { c.text } else if s.muted { faint } else { rest };
         let icon = if s.selected {
             c.text_strong
         } else if s.unread {
@@ -326,17 +327,25 @@ impl Tokens {
     /// Fond du bouton « Rechercher ou lancer une conversation » : noir à 12 % dans les thèmes
     /// sombres du client (16 % au survol), le fond d'avant en clair et ailleurs.
     pub fn find_fill(&self, hot: bool) -> Color32 {
+        if self.base == Preset::Onyx {
+            // Le gris du client à 12 % (16 % au survol) : le noir disparaissait sur le noir d'Onyx.
+            return Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, if hot { 41 } else { 31 });
+        }
         if self.shell() && !self.is_light() { Color32::from_black_alpha(if hot { 41 } else { 31 }) } else if hot { self.colors.bg3 } else { self.colors.bg0 }
     }
 
     /// Bord du bouton de recherche : `#97979f` à 20 % dans les thèmes sombres du client.
     pub fn find_stroke(&self) -> Stroke {
+        if self.base == Preset::Onyx {
+            return Stroke::new(self.shapes.border, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 41));
+        }
         if self.shell() && !self.is_light() { Stroke::new(self.shapes.border, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51)) } else { self.border() }
     }
 
     /// Texte du bouton de recherche : couleur, graisse, et alignement à gauche (client) ou centré.
     pub fn find_text(&self) -> (Color32, Weight, bool) {
-        if self.shell() { (self.colors.faint, Weight::Medium, true) } else { (self.colors.text, Weight::Demi, false) }
+        // Texte centré (décision) ; fort pour Onyx.
+        if self.shell() { (if self.base == Preset::Onyx { self.colors.text_strong } else { self.colors.faint }, Weight::Medium, false) } else { (self.colors.text, Weight::Demi, false) }
     }
 
     /// Côté de la croix de fermeture d'une ligne de MP, et son opacité (repos, survol).
@@ -672,18 +681,26 @@ mod tests {
         assert_eq!(Preset::Rouille.tokens().thread_indent(), 0.0);
     }
 
-    /// Messages privés : bouton de recherche à gauche en graisse moyenne, croix de 16 à 0,7.
+    /// Messages privés : bouton de recherche centré en graisse moyenne (texte fort pour Onyx), croix de 16 à 0,7,
+    /// nom d'une ligne de MP au repos en `faint` du client pour Onyx.
     #[test]
     fn dm_column_follows_the_client() {
         for p in CALQUES {
             let t = p.tokens();
-            assert_eq!(t.find_text(), (t.colors.faint, Weight::Medium, true), "{}", p.key());
+            let onyx = p == Preset::Onyx;
+            assert_eq!(t.find_text(), (if onyx { t.colors.text_strong } else { t.colors.faint }, Weight::Medium, false), "{}", p.key());
             assert_eq!(t.dm_cross(), (16.0, 0.7, 1.0), "{}", p.key());
             assert_eq!(t.find_fill(false) == t.colors.bg0, t.is_light(), "{}", p.key());
+            let rest = t.channel_row_ink(RowState { dm: true, ..Default::default() });
+            assert_eq!((rest.text, rest.icon), (t.dm_rest_ink(), t.colors.channel_idle), "{}", p.key());
         }
         let dark = Preset::Sombre.tokens();
         assert_eq!(dark.find_fill(false), Color32::from_black_alpha(31));
         assert_eq!(dark.find_stroke().color, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51));
+        // Onyx : fond et contour du client (le gris à 12 % et à 16 %), sans le noir qui disparaissait sur le noir.
+        let onyx = Preset::Onyx.tokens();
+        let grey = |a: u8| Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, a);
+        assert_eq!((onyx.find_fill(false), onyx.find_fill(true), onyx.find_stroke().color), (grey(31), grey(41), grey(41)));
         let r = Preset::Rouille.tokens();
         assert_eq!(r.find_text(), (r.colors.text, Weight::Demi, false));
         assert_eq!(r.dm_cross().1, 1.0);

@@ -106,6 +106,8 @@ mod reads;
 mod search;
 // Distance d'un cran de molette (réglage « Vitesse de défilement »).
 pub mod scroll;
+// Relevé de l'image (géométrie et styles de chaque élément peint), pour le banc de comparaison : l'aperçu seul l'enregistre.
+pub mod releve;
 #[cfg(test)]
 mod state_table;
 mod upload;

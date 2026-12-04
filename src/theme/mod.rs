@@ -17,6 +17,7 @@ pub mod icons;
 mod legacy;
 mod presets;
 mod chat;
+mod amis;
 mod shell;
 // Thèmes partageables : fichiers `.ferrotheme` (lot E5).
 pub mod share;
@@ -34,6 +35,7 @@ pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse
 pub use presets::Preset;
 pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
 pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
+pub use amis::ActiveCard;
 pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
@@ -898,7 +900,7 @@ impl Tokens {
 
     /// Cadre d'un menu ou d'une infobulle : fond des menus, contour, ombre de menu.
     pub fn menu_frame(&self) -> egui::Frame {
-        egui::Frame::new().fill(self.colors.menu_bg).stroke(self.border()).corner_radius(self.r_embed()).inner_margin(self.menu_margin()).shadow(self.shadow(Elevation::Menu))
+        egui::Frame::new().fill(self.colors.menu_bg).stroke(self.menu_stroke()).corner_radius(self.r_embed()).inner_margin(self.menu_margin()).shadow(self.shadow(Elevation::Menu))
     }
 
     /// Marge intérieure des menus : 8 dans les préréglages calqués (celle du
@@ -952,8 +954,12 @@ impl Tokens {
     }
 
     /// Hauteur d'une entrée en tête des messages privés (« Amis », « Ton
-    /// Nitro », « Boutique », « Quêtes ») : 40 pour un petit avatar de 32.
+    /// Nitro », « Boutique », « Quêtes ») : 38 dans les préréglages calqués (relevé sur
+    /// le client), 40 pour un petit avatar de 32 ailleurs.
     pub fn dm_entry_row(&self) -> f32 {
+        if self.calque() {
+            return 38.0;
+        }
         self.spacing.channel_row.max(self.layout.small_avatar + 2.0 * self.spacing.item_y)
     }
 
@@ -982,6 +988,9 @@ impl Tokens {
     /// Champ « Rechercher » de la page Amis : une fois et demie le petit
     /// avatar (48 pour 32), jamais moins qu'un champ de formulaire.
     pub fn search_height(&self) -> f32 {
+        if self.calque() {
+            return self.field_height();
+        }
         self.field_height().max((self.layout.small_avatar * 1.5).round())
     }
 
@@ -1653,7 +1662,9 @@ mod tests {
             assert_eq!(t.menu_margin(), Margin::same(8), "{}", p.key());
             let s = t.shadow(Elevation::Menu);
             assert_eq!((s.offset, s.blur, s.spread, s.color.a()), ([0, 12], blur, 0, alpha), "{}", p.key());
-            assert_eq!(t.menu_frame().stroke, t.border(), "{}", p.key());
+            // Onyx : contour à 20 % de gris du client ; les autres gardent le contour ordinaire.
+            let stroke = if p == Preset::Onyx { egui::Stroke::new(t.shapes.border, t.colors.panel_border) } else { t.border() };
+            assert_eq!(t.menu_frame().stroke, stroke, "{}", p.key());
         }
         // Les fenêtres gardent leur ombre de 12 sur 36, à la couleur du préréglage.
         let t = Preset::Sombre.tokens();
