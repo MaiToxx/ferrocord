@@ -671,10 +671,22 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
   texte à 36 ; cases, ronds et chevrons restent à droite), séparateur de 8 + 1 + 8 dont le filet va
   d'un bord de ligne à l'autre, rayon 2, contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
 - Migration : `theme.toml` passe en version 11 (`tokens_v10`), puis 12 (`tokens_v11` : largeur
-  d'embed et en-tête de groupe des membres).
+  d'embed et en-tête de groupe des membres), puis 13 (`tokens_v12` : marge du panneau utilisateur).
 - Salon (lot « salon-relevé ») : en-tête du serveur avec le chevron collé au nom (16, à 2), catégories
   de 24 de haut, boutons d'en-tête de 32 à 8, infobulle à flèche de 7 à 11 de son bouton, nom du
   serveur demi-gras ; ces valeurs ne touchent que les préréglages calqués.
+- Écarts du banc, passe 1 (salon, discussion, membres ; `theme/salon.rs`, calqués seulement, couleurs
+  d'Onyx seulement) : nom des salons en graisse moyenne ; icônes de la barre de titre de 18 ;
+  marge du panneau utilisateur de 12 (`user_bar_x/y`, migration en version 13), contour d'Onyx à
+  16 % ; pastille du rail de 4 visibles aux coins droits arrondis (forme deux fois plus large, coupée
+  au bord) ; zone du menu du serveur élargie de 8 de chaque côté, menu large de 220 au moins (un
+  libellé français plus long l'élargit) ; nom de catégorie après tout le retrait ; voile de survol
+  d'un message à 16 du bord de la colonne et 2 au-dessus du contenu d'un premier message, barre
+  d'actions à 14 du voile ; « + » de réaction toujours dessiné, icône de 18 dans 33,33 ; compte de
+  réaction en 16 ; heure du message (`#73747d`) et invite du champ (`#6c6d76`) d'Onyx, ramenées à
+  la valeur la plus proche qui tient 4,5:1 (le contraste du texte courant : `#7c7d86` et `#878890` ; ailleurs `faint`) sur chacun de leurs fonds (jamais de test assoupli) ; le
+  panneau des membres garde sa largeur quand son contenu est étroit (egui la ramenait à celle de la
+  note de chargement).
 
 ### Nouveaux jetons
 | Jeton | Rôle | Calque |

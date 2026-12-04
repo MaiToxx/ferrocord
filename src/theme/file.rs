@@ -57,7 +57,8 @@ impl ThemeError {
 /// calqués ; Onyx : fonds de survol et de ligne choisie, pastilles de statut.
 /// 12 : colonne des salons, discussion, saisie et liste des membres relevées sur le client
 /// (largeur des embeds, titres de groupe des membres).
-const VERSION: i64 = 12;
+/// 13 : écarts du banc de comparaison, passe 1 : marges du panneau utilisateur des préréglages calqués.
+const VERSION: i64 = 13;
 
 /// Texte qui fait paniquer l'analyseur dans les tests.
 #[cfg(test)]
@@ -115,6 +116,7 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         9 => base.tokens_v9(),
         10 => base.tokens_v10(),
         11 => base.tokens_v11(),
+        12 => base.tokens_v12(),
         _ => base.tokens(),
     };
     let mut fields = tokens.fields_mut();
@@ -208,6 +210,13 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
         // Salon relevé sur le client (largeur des embeds, titres de groupe des membres) : qui avait
         // gardé les valeurs de son préréglage suit les nouvelles.
         let old = tokens.base.tokens_v11();
+        let new = tokens.base.tokens_v12();
+        migrate(&mut tokens, old, new);
+    }
+    if version < 13 {
+        // Écarts du banc de comparaison, passe 1 (marges du panneau utilisateur) : qui avait gardé
+        // les valeurs de son préréglage suit les nouvelles.
+        let old = tokens.base.tokens_v12();
         let new = tokens.base.tokens();
         migrate(&mut tokens, old, new);
     }
@@ -228,6 +237,7 @@ fn parse_unguarded(text: &str, lang: Lang, skip: &[&str]) -> Result<Tokens, Them
 /// avant les textes et menus de Cendre relevés sur le client (lot « décisions »). Version 10 :
 /// avant la page Amis relevée sur le client (lot « amis-relevé »). Version 11 :
 /// avant la colonne des salons, la discussion, la saisie et les membres relevés sur le client (lot « salon-relevé »).
+/// Version 12 : avant les écarts du banc de comparaison, passe 1 (lot « banc »).
 fn migrate(tokens: &mut Tokens, mut old: Tokens, mut new: Tokens) {
     for ((cur, old), new) in tokens.fields_mut().into_iter().zip(old.fields_mut()).zip(new.fields_mut()) {
         match (cur.value, old.value, new.value) {
@@ -418,13 +428,13 @@ mod tests {
     /// avait réglé. Réécrit, il n'est plus touché.
     #[test]
     fn old_files_follow_the_new_presets() {
-        let v1_text = |t: &Tokens| export(t).replace("version = 12\n", "");
-        let v2_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 2\n");
-        let v3_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 3\n");
-        let v4_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 4\n");
-        let v5_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 5\n");
-        let v6_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 6\n");
-        let v7_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 7\n");
+        let v1_text = |t: &Tokens| export(t).replace("version = 13\n", "");
+        let v2_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 2\n");
+        let v3_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 3\n");
+        let v4_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 4\n");
+        let v5_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 5\n");
+        let v6_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 6\n");
+        let v7_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 7\n");
         for p in Preset::ALL {
             // Version 7 : une valeur restée celle du préréglage d'alors prend la nouvelle ;
             // une valeur réglée par l'utilisateur est gardée.
@@ -482,7 +492,7 @@ mod tests {
                 assert_eq!(parse(&export(&old)), Ok(old), "{}", p.key());
             }
         }
-        for bad in ["version = 0\n", "version = 13\n", "version = \"2\"\n"] {
+        for bad in ["version = 0\n", "version = 14\n", "version = \"2\"\n"] {
             let e = parse(bad).expect_err(bad);
             assert_eq!(e.line, Some(1));
             assert!(e.message.contains("version"), "{e}");
@@ -494,7 +504,7 @@ mod tests {
     /// valeur d'un autre préréglage ne bouge pas.
     #[test]
     fn version_6_files_take_the_exact_client_values() {
-        let v6_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 6\n");
+        let v6_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 6\n");
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v6();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -515,7 +525,7 @@ mod tests {
     /// préréglages non calqués ne changent pas.
     #[test]
     fn version_7_files_take_the_menu_and_window_values() {
-        let v7_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 7\n");
+        let v7_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 7\n");
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v7();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -528,7 +538,7 @@ mod tests {
         let back = parse(&v7_text(&Preset::Sombre.tokens_v7())).unwrap_or_default();
         assert_eq!((back.colors.button_bg, back.colors.shadow.a(), back.colors.window_bg), (new.button_bg, 61, new.window_bg));
         // Un fichier de version 6 passe par les deux étapes.
-        let back = parse(&export(&Preset::Onyx.tokens_v6()).replace("version = 12\n", "version = 6\n")).unwrap_or_default();
+        let back = parse(&export(&Preset::Onyx.tokens_v6()).replace("version = 13\n", "version = 6\n")).unwrap_or_default();
         assert_eq!(back, Preset::Onyx.tokens());
         // Cendre ne change que par la version 8 (bloc de code, listes, compact, saisie).
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
@@ -541,7 +551,7 @@ mod tests {
     /// réglé est gardé ; les autres préréglages ne changent pas.
     #[test]
     fn version_8_files_take_the_chat_values() {
-        let v8_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 8\n");
+        let v8_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 8\n");
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v8();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -556,7 +566,7 @@ mod tests {
         assert_eq!(Preset::Sombre.tokens_v8().markdown.code_radius, 6.0);
         assert_eq!(Preset::Cendre.tokens_v8().markdown.code_radius, 4.0);
         // Un fichier de version 7 passe par les deux étapes.
-        let back = parse(&export(&Preset::Clair.tokens_v7()).replace("version = 12\n", "version = 7\n")).unwrap_or_default();
+        let back = parse(&export(&Preset::Clair.tokens_v7()).replace("version = 13\n", "version = 7\n")).unwrap_or_default();
         assert_eq!(back, Preset::Clair.tokens());
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             assert_eq!(p.tokens_v8(), p.tokens(), "{}", p.key());
@@ -567,7 +577,7 @@ mod tests {
     /// l'utilisateur avait réglé est gardé ; les autres préréglages ne changent pas.
     #[test]
     fn version_9_files_take_the_ash_values() {
-        let v9_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 9\n");
+        let v9_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 9\n");
         let old = Preset::Cendre.tokens_v9();
         assert_ne!(old, Preset::Cendre.tokens());
         assert_eq!(parse(&v9_text(&old)), Ok(Preset::Cendre.tokens()));
@@ -582,7 +592,7 @@ mod tests {
         let back = parse(&v9_text(&old)).unwrap_or_default();
         assert_eq!((back.colors.bg0, back.colors.bg1, back.colors.bg2, back.colors.bg3), (old.colors.bg0, old.colors.bg1, old.colors.bg2, old.colors.bg3));
         // Un fichier de version 8 passe par les deux étapes.
-        let v8 = export(&Preset::Cendre.tokens_v8()).replace("version = 12\n", "version = 8\n");
+        let v8 = export(&Preset::Cendre.tokens_v8()).replace("version = 13\n", "version = 8\n");
         assert_eq!(parse(&v8), Ok(Preset::Cendre.tokens()));
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             assert_eq!(parse(&v9_text(&p.tokens())), Ok(p.tokens()), "{}", p.key());
@@ -594,7 +604,7 @@ mod tests {
     /// réglé est gardé ; les autres préréglages ne changent pas.
     #[test]
     fn version_10_files_take_the_amis_values() {
-        let v10_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 10\n");
+        let v10_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 10\n");
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v10();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -622,7 +632,7 @@ mod tests {
         }
         // Un fichier de version 9 passe par les deux étapes, Cendre comprise.
         for p in [Preset::Cendre, Preset::Onyx] {
-            let v9 = export(&p.tokens_v9()).replace("version = 12\n", "version = 9\n");
+            let v9 = export(&p.tokens_v9()).replace("version = 13\n", "version = 9\n");
             assert_eq!(parse(&v9), Ok(p.tokens()), "{}", p.key());
         }
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
@@ -636,7 +646,7 @@ mod tests {
     /// préréglages ne changent pas.
     #[test]
     fn version_11_files_take_the_salon_values() {
-        let v11_text = |t: &Tokens| export(t).replace("version = 12\n", "version = 11\n");
+        let v11_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 11\n");
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             let old = p.tokens_v11();
             assert_ne!(old, p.tokens(), "{}", p.key());
@@ -650,12 +660,40 @@ mod tests {
             want.layout.embed_width = 600.0;
             assert_eq!(parse(&v11_text(&own)), Ok(want), "{}", p.key());
             // Un fichier de version 10 passe par les deux étapes.
-            let v10 = export(&p.tokens_v10()).replace("version = 12\n", "version = 10\n");
+            let v10 = export(&p.tokens_v10()).replace("version = 13\n", "version = 10\n");
             assert_eq!(parse(&v10), Ok(p.tokens()), "{}", p.key());
         }
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             assert_eq!(p.tokens_v11(), p.tokens(), "{}", p.key());
             assert_eq!(parse(&v11_text(&p.tokens())), Ok(p.tokens()), "{}", p.key());
+        }
+    }
+
+    /// Fichier de version 12 : les préréglages calqués prennent les marges de 12 du panneau utilisateur
+    /// (10 avant les écarts du banc, passe 1). Ce que l'utilisateur avait réglé est gardé ; les autres
+    /// préréglages ne changent pas.
+    #[test]
+    fn version_12_files_take_the_banc_values() {
+        let v12_text = |t: &Tokens| export(t).replace("version = 13\n", "version = 12\n");
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let old = p.tokens_v12();
+            assert_ne!(old, p.tokens(), "{}", p.key());
+            assert_eq!((old.spacing.user_bar_x, old.spacing.user_bar_y), (10.0, 10.0), "{}", p.key());
+            assert_eq!((p.tokens().spacing.user_bar_x, p.tokens().spacing.user_bar_y), (12.0, 12.0), "{}", p.key());
+            assert_eq!(parse(&v12_text(&old)), Ok(p.tokens()), "{}", p.key());
+            // Une marge réglée à la main est gardée.
+            let mut own = old.clone();
+            own.spacing.user_bar_x = 14.0;
+            let mut want = p.tokens();
+            want.spacing.user_bar_x = 14.0;
+            assert_eq!(parse(&v12_text(&own)), Ok(want), "{}", p.key());
+            // Un fichier de version 11 passe par les deux étapes.
+            let v11 = export(&p.tokens_v11()).replace("version = 13\n", "version = 11\n");
+            assert_eq!(parse(&v11), Ok(p.tokens()), "{}", p.key());
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens_v12(), p.tokens(), "{}", p.key());
+            assert_eq!(parse(&v12_text(&p.tokens())), Ok(p.tokens()), "{}", p.key());
         }
     }
 
@@ -781,7 +819,7 @@ mod tests {
         assert!(text.starts_with("# Thème Ferrocord."));
         assert!(text.contains("base = \"rouille\""));
         assert!(text.contains("[couleurs]\n# Fond 0"));
-        assert!(text.contains("version = 12\nbase = \"rouille\"\n"));
+        assert!(text.contains("version = 13\nbase = \"rouille\"\n"));
         assert!(text.contains("bg2 = \"#2b2d31\""));
         assert!(text.contains("body = 15\n"));
         assert!(text.contains("density = \"normal\""));

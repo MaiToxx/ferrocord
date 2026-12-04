@@ -418,7 +418,14 @@ impl App {
     pub(super) fn guild_header_menu(&mut self, head: &egui::Response, id: u64) {
         let mut pick = None;
         let mut more = None;
+        let fixed = self.theme.menu_fixed_width();
         egui::Popup::menu(head).id(super::chat_head::guild_menu_id()).show(|ui| {
+            // Largeur du client : la boîte entière, marges et contour compris. Un minimum : une ligne
+            // dont le texte est plus long (certains libellés français) garde la sienne, que les autres suivent.
+            if let Some(w) = fixed {
+                let f = ui.stack().frame();
+                ui.set_min_width((w - f32::from(f.inner_margin.left) - f32::from(f.inner_margin.right) - 2.0 * f.stroke.width).max(0.0));
+            }
             pick = self.server_menu(ui, id);
             // Créer un salon, une catégorie, un événement, profil de serveur (lot FF2, F15).
             more = self.server_menu_more(ui, id);
@@ -872,7 +879,10 @@ impl App {
         // La marge du rail est hors de la zone de défilement : le découpage y est élargi.
         let clip = ui.clip_rect();
         let clip = Rect::from_min_max(egui::pos2(clip.left().min(edge), clip.top()), clip.max);
-        ui.painter().with_clip_rect(clip).rect_filled(mark, r, color);
+        // Client : un rectangle deux fois plus large, coupé au bord du rail, ne garde que les coins droits arrondis.
+        let shape = t.rail_mark_shape(mark, r);
+        let cut = if shape.0 == mark { clip } else { Rect::from_min_max(egui::pos2(edge, clip.top()), clip.max) };
+        ui.painter().with_clip_rect(cut).rect_filled(shape.0, shape.1, color);
     }
 
     /// Épaisseur de l'anneau d'une pastille de mention.

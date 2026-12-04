@@ -285,7 +285,8 @@ impl Tokens {
         } else {
             c.channel_idle
         };
-        RowInk { text, icon, weight: if strong || s.dm { Weight::Medium } else { Weight::Regular } }
+        // Graisse 500 pour toute ligne (relevé sur le client), au repos comme au survol.
+        RowInk { text, icon, weight: Weight::Medium }
     }
 
     /// Décalage de la marque « non lu » depuis le bord de la colonne : 1 vers la droite dans le client.
@@ -461,6 +462,36 @@ impl Tokens {
         if self.shell() { (24.0, 6.0) } else { (bar, 0.0) }
     }
 
+    /// Côté du dessin d'une icône de la barre haute de `bar` : 18 pour 32 dans le client, 20 ailleurs
+    /// (jamais plus que l'icône du thème).
+    pub fn bar_glyph_side(&self, bar: f32) -> f32 {
+        (bar * if self.shell() { 0.5625 } else { 0.625 }).round().min(self.typography.icon).max(1.0)
+    }
+
+    /// Forme peinte de la pastille du rail dont la part visible est `mark` (rayons `r`). Client : une
+    /// forme deux fois plus large, qui déborde de sa largeur à gauche et que le bord du rail découpe,
+    /// pour que les coins droits gardent leur rayon (egui le ramène à la moitié de la largeur) ; ailleurs, `mark`.
+    pub fn rail_mark_shape(&self, mark: Rect, r: CornerRadius) -> (Rect, CornerRadius) {
+        if !self.shell() {
+            return (mark, r);
+        }
+        (Rect::from_min_max(pos2(mark.left() - mark.width(), mark.top()), mark.max), r)
+    }
+
+    /// Contour de la carte du panneau utilisateur : en Onyx, le gris du client à 16 % (le filet des
+    /// colonnes est à 20 %) ; le filet des colonnes ailleurs.
+    pub fn panel_card_stroke(&self) -> Stroke {
+        if self.base == Preset::Onyx {
+            return Stroke::new(self.panel_stroke().width, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 41));
+        }
+        self.panel_stroke()
+    }
+
+    /// Largeur, contour compris, du menu du serveur : 220 dans le client (au moins : un libellé plus long l'élargit) ; `None` ailleurs (celle du texte le plus long).
+    pub fn menu_fixed_width(&self) -> Option<f32> {
+        self.shell().then_some(220.0)
+    }
+
     /// Écart entre la boîte de réception et l'aide (12), puis entre les flèches (8).
     pub fn bar_gaps(&self) -> (f32, f32) {
         if self.shell() { (12.0, 8.0) } else { (0.0, 0.0) }
@@ -558,12 +589,55 @@ mod tests {
                 let (mark, r) = t.rail_mark_rect(0.0, tile(), share);
                 assert_eq!((mark.left(), mark.width(), mark.height()), (0.0, 4.0, h), "{}", p.key());
                 assert_eq!((r.nw, r.sw, r.ne, r.se), (0, 0, 4, 4), "{}", p.key());
+                // Forme peinte : deux fois plus large, débordant à gauche (le bord du rail la découpe),
+                // pour que le rayon de 4 des coins droits ne soit pas ramené à 2 par egui.
+                let (shape, sr) = t.rail_mark_shape(mark, r);
+                assert_eq!((shape.left(), shape.right(), shape.top(), shape.bottom()), (mark.left() - 4.0, mark.right(), mark.top(), mark.bottom()), "{}", p.key());
+                assert_eq!((sr.nw, sr.sw, sr.ne, sr.se), (0, 0, 4, 4), "{}", p.key());
+                assert!(f32::from(sr.ne) <= shape.width().min(shape.height()) / 2.0, "rayon gardé : {}", p.key());
             }
         }
         // Les autres préréglages gardent leur marque : 1,5 fois plus large, décollée d'un point.
         let t = Preset::Rouille.tokens();
         let (mark, _) = t.rail_mark_rect(0.0, Rect::from_min_size(Pos2::ZERO, vec2(48.0, 48.0)), t.rail_mark_shares().0);
         assert_eq!((mark.left(), mark.width()), (1.0, 6.0));
+        let (mark, r) = t.rail_mark_rect(0.0, Rect::from_min_size(Pos2::ZERO, vec2(48.0, 48.0)), t.rail_mark_shares().0);
+        assert_eq!(t.rail_mark_shape(mark, r), (mark, r));
+    }
+
+    /// Icônes de la barre de titre : 18 dans une case de 24 (centrées, à 3) dans le client, 20 ailleurs.
+    #[test]
+    fn title_bar_glyphs_are_18_in_the_client_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!(t.bar_glyph_side(32.0), 18.0, "{}", p.key());
+            assert_eq!((t.bar_item(32.0).0 - t.bar_glyph_side(32.0)) / 2.0, 3.0, "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!(r.bar_glyph_side(32.0), 20.0);
+    }
+
+    /// Carte du panneau utilisateur : contour du gris du client à 16 % en Onyx (#18181a sur le noir),
+    /// le filet des colonnes ailleurs.
+    #[test]
+    fn user_card_stroke_follows_the_client() {
+        let onyx = Preset::Onyx.tokens();
+        let s = onyx.panel_card_stroke();
+        assert_eq!((s.width, s.color), (onyx.panel_stroke().width, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 41)));
+        assert_eq!(over(s.color, onyx.colors.bg1), Color32::from_rgb(0x18, 0x18, 0x1a));
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Clair, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(t.panel_card_stroke(), t.panel_stroke(), "{}", p.key());
+        }
+    }
+
+    /// Menu du serveur : 220 de large, contour compris, dans les préréglages calqués ; celle du texte ailleurs.
+    #[test]
+    fn server_menu_is_220_wide_in_the_client_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(p.tokens().menu_fixed_width(), Some(220.0), "{}", p.key());
+        }
+        assert_eq!(Preset::Rouille.tokens().menu_fixed_width(), None);
     }
 
     /// « Ajouter » et « Découvrir » : plus de vert ; fond du survol au repos, accent ensuite.
@@ -627,9 +701,10 @@ mod tests {
             let c = &t.colors;
             assert_eq!((t.spacing.channel_row + t.channel_gap(), t.channel_icon_side()), (34.0, 20.0), "{}", p.key());
             let rest = t.channel_row_ink(RowState::default());
-            assert_eq!(rest, RowInk { text: c.channel_idle, icon: c.channel_idle, weight: Weight::Regular }, "{}", p.key());
+            // Graisse 500 pour toute ligne, au repos comme au survol (relevé sur le client).
+            assert_eq!(rest, RowInk { text: c.channel_idle, icon: c.channel_idle, weight: Weight::Medium }, "{}", p.key());
             let hover = t.channel_row_ink(RowState { hovered: true, ..Default::default() });
-            assert_eq!(hover.text, c.text_strong, "{}", p.key());
+            assert_eq!((hover.text, hover.weight), (c.text_strong, Weight::Medium), "{}", p.key());
             let open = t.channel_row_ink(RowState { selected: true, ..Default::default() });
             assert_eq!(open, RowInk { text: c.text_strong, icon: c.text_strong, weight: Weight::Medium }, "{}", p.key());
             let unread = t.channel_row_ink(RowState { unread: true, ..Default::default() });
@@ -640,9 +715,10 @@ mod tests {
             assert_eq!(muted_hot.text, c.text_strong, "{}", p.key());
             assert_eq!(t.unread_mark_dx(), 1.0);
         }
-        // Les autres préréglages : pas de 36, demi-gras ouvert, muet à 70 %.
+        // Les autres préréglages : pas de 36, demi-gras ouvert, muet à 70 %, graisse normale au repos.
         let t = Preset::Rouille.tokens();
         assert_eq!(t.spacing.channel_row + t.channel_gap(), 36.0);
+        assert_eq!(t.channel_row_ink(RowState::default()).weight, Weight::Regular);
         assert_eq!(t.channel_row_ink(RowState { selected: true, ..Default::default() }).weight, Weight::Demi);
         assert_eq!(t.channel_row_ink(RowState { muted: true, ..Default::default() }).text, t.colors.channel_idle.gamma_multiply(0.7));
         assert_eq!(t.channel_row_ink(RowState { dm: true, ..Default::default() }).weight, Weight::Medium);

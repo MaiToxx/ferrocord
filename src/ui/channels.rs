@@ -79,6 +79,15 @@ fn dm_category_head(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, name
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Espace avant le nom d'une catégorie, dans sa rangée : le retrait en entier. egui n'ajoute pas l'écart
+/// d'éléments avant le premier élément d'une rangée : le retrait ne perd donc rien (le nom était à 12 du
+/// bord de la colonne au lieu de 16).
+fn category_lead(ui: &mut egui::Ui, t: &Tokens) {
+    if t.category_inset() > 0.0 {
+        ui.add_space(t.category_inset());
+    }
+}
+
 fn paint_chevron(p: &egui::Painter, rect: egui::Rect, color: egui::Color32, collapsed: bool) {
     icons::paint(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, p, rect, color);
 }
@@ -134,7 +143,7 @@ impl App {
                 // bord de la colonne. La découpe élargie est donc posée telle quelle.
                 let mut wide = ui.painter().clone();
                 wide.set_clip_rect(clip);
-                wide.rect(card, round, t.panel_bg(), t.panel_stroke(), egui::StrokeKind::Inside);
+                wide.rect(card, round, t.panel_bg(), t.panel_card_stroke(), egui::StrokeKind::Inside);
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card - pad).layout(Layout::right_to_left(Align::Center)));
                 inner.set_clip_rect(clip);
                 // Mes parures (lot profil) : ma plaque en fond du panneau (son fondu garde
@@ -332,13 +341,16 @@ impl App {
                 }
                 // L'en-tête d'un serveur ouvre son menu, comme le clic droit dans le rail.
                 if let Some(id) = self.store.guild {
-                    let head = ui.interact(head.response.rect, ui.scope_id().with("menu_serveur"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    // Zone cliquable : le nom et le chevron, élargis de 8 de chaque côté dans le client.
+                    let zone = head.response.rect.expand2(egui::vec2(t.guild_menu_reach(), 0.0));
+                    let head = ui.interact(zone, ui.scope_id().with("menu_serveur"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     crate::sonde!(ui, "salons.entete.menu", head.rect, survol = head.hovered());
                     let guild_name = self.store.guilds.iter().find(|g| g.id == id).map_or("", |g| g.name.as_str());
                     super::a11y::button(&head, &crate::i18n::table::a11y::f::guild_menu(self.lang, guild_name));
                     self.guild_header_menu(&head, id);
                 }
-                crate::sonde!(ui, "salons.entete", crate::ui::releve::sonde::cadre(ui));
+                // La boîte comprend le filet du bas, que le panneau peint juste sous son cadre.
+                crate::sonde!(ui, "salons.entete", super::zones::with_rule(ui, crate::ui::releve::sonde::cadre(ui)));
             });
 
         if find {
@@ -490,9 +502,7 @@ impl App {
                                         let head = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = t.spacing.item_y;
                                             // Nom à 16 du bord de la colonne dans le client.
-                                            if t.category_inset() > 0.0 {
-                                                ui.add_space(t.category_inset() - t.spacing.item_y);
-                                            }
+                                            category_lead(ui, &t);
                                             // Comme dans le client : le nom dans sa casse d'origine, puis le chevron.
                                             let chevron = t.category_chevron();
                                             let text = RichText::new(&c.name).size(t.typography.body - 2.0).family(crate::ui::fonts::medium()).color(ink);
@@ -1063,5 +1073,29 @@ mod tests {
             })
             .collect();
         assert_eq!(closed, [first.id], "ferme la conversation choisie, pas celle qui a pris sa place");
+    }
+
+    /// Le nom d'une catégorie part à 16 du bord de la colonne (8 de marge de la liste et 8 de retrait) :
+    /// le retrait entier, sans l'écart d'éléments que la rangée n'ajoute pas avant son premier élément.
+    #[test]
+    fn a_category_name_starts_after_the_whole_inset() {
+        for p in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let t = p.tokens();
+            let ctx = egui::Context::default();
+            let (mut start, mut name) = (0.0, 0.0);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    // Comme la rangée d'une catégorie : l'écart horizontal est celui de `item_y`.
+                    ui.spacing_mut().item_spacing.x = t.spacing.item_y;
+                    start = ui.cursor().left();
+                    super::category_lead(ui, &t);
+                    name = ui.label("Catégorie").rect.left();
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(name - start, t.category_inset(), "{}", p.key());
+            assert_eq!(t.category_inset() + t.spacing.channels_pad, 16.0, "{}", p.key());
+        }
     }
 }
