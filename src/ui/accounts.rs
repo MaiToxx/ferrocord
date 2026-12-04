@@ -1629,6 +1629,7 @@ impl App {
         let t = self.theme.clone();
         let mut action: Option<MenuAction> = None;
         let area = egui::Area::new(egui::Id::unique("account_menu")).order(egui::Order::Foreground).pivot(Align2::LEFT_BOTTOM).fixed_pos(anchor).show(ui.ctx(), |ui| {
+            crate::sonde!(ui, "compte.carte", crate::ui::releve::sonde::carte(ui));
             egui::Frame::new().fill(t.colors.bg2).stroke(t.border()).corner_radius(t.r_card()).inner_margin(t.toast_margin()).show(ui, |ui| {
                 // Jamais plus étroit que son bouton le plus long (« Se déconnecter de ce compte ») :
                 // il tient sur une ligne, centré comme les autres.

@@ -179,6 +179,7 @@ pub(super) fn begin_frame(ui: &egui::Ui, active: bool) {
 pub(super) fn mark(ui: &mut egui::Ui, zone: Zone, lang: Lang) {
     let rect = ui.max_rect();
     let id = zone.id();
+    crate::sonde!(ui, match zone { Zone::Guilds => "zone.rail", Zone::Channels => "zone.salons", Zone::Chat => "zone.discussion", Zone::Members => "zone.membres" }, rect);
     let wanted = with(ui.ctx(), |s| {
         s.drawing.push((zone, rect));
         s.target == Some(zone)

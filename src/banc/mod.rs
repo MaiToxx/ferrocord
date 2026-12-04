@@ -16,7 +16,7 @@ pub mod mesures;
 pub mod selecteur;
 
 pub use ancres::{Suggestion, Table, lire_modules, lire_modules_texte, suggerer, texte_suggestions};
-pub use ecarts::{Rapport, comparer};
+pub use ecarts::{Rapport, comparer, comparer_etats};
 pub use format::Releve;
 pub use mesures::{MesureVariante, mesurer};
 pub use selecteur::Modules;
@@ -29,15 +29,16 @@ fn nom_de(chemin: &Path) -> String {
 
 /// Compare deux relevés d'après une table d'ancres et écrit tout dans `sortie` :
 /// `ecarts.md`, `ecarts.json`, `resume.json`, `client.png`, `ferrocord.png`,
-/// `superposition.png`, et une ligne dans `suivi` s'il est donné.
-pub fn comparer_fichiers(client: &Path, ferrocord: &Path, ancres: &Path, modules: Option<&Path>, sortie: &Path, suivi: Option<&Path>) -> Result<Rapport, String> {
+/// `superposition.png`, et une ligne dans `suivi` s'il est donné. `etats` : les états du
+/// relevé (voir [`comparer_etats`]) ; vide, toutes les ancres de la table comptent.
+pub fn comparer_fichiers(client: &Path, ferrocord: &Path, ancres: &Path, modules: Option<&Path>, sortie: &Path, suivi: Option<&Path>, etats: &[String]) -> Result<Rapport, String> {
     let (c, f) = (Releve::lire(client)?, Releve::lire(ferrocord)?);
     let table = Table::lire(ancres)?;
     let modules = match modules {
         Some(m) => lire_modules(m)?,
         None => Modules::default(),
     };
-    let mut rapport = comparer(&c, &f, &table, &modules);
+    let mut rapport = comparer_etats(&c, &f, &table, &modules, etats);
     rapport.fichier_client = nom_de(client);
     rapport.fichier_ferrocord = nom_de(ferrocord);
     rapport.ecrire(sortie)?;

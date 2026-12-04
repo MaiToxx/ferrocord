@@ -368,6 +368,7 @@ impl App {
         }
         let mut action = None;
         let area = egui::Area::new(card_id()).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(&ctx, |ui| {
+            crate::sonde!(ui, "profil.carte", crate::ui::releve::sonde::carte(ui));
             action = self.card_ui(ui, &t, &card, &shown);
         });
         match action {

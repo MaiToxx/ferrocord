@@ -348,6 +348,7 @@ pub(super) fn reply_header(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Op
         p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([pos2(x, y + k), pos2(x, y), pos2(x + k, y)], false, egui::Color32::TRANSPARENT, s));
         p.line_segment([pos2(x + k, y), pos2(end, y)], s);
     }
+    crate::sonde!(ui, "msg.reponse", row, survol = ui.rect_contains_pointer(row));
     acts.hits.push((row, Hit::Reply(r.message_id)));
 }
 
@@ -679,6 +680,7 @@ fn bar_side(ui: &egui::Ui, t: &Tokens) -> f32 {
 /// pour les lecteurs d'écran.
 fn emoji_button(ui: &mut egui::Ui, t: &Tokens, acts: &mut Acts, e: &Emoji, side: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::click());
+    crate::sonde!(ui, "msg.actions.bouton", rect, survol = resp.hovered() || resp.has_focus());
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(rect, t.action_button(side).2, t.colors.row_hover);
     }
@@ -769,6 +771,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
                 }
                 if !quick.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(rule, side), Sense::hover());
+                    crate::sonde!(ui, "msg.actions.filet", r);
                     match sep {
                         Some((w, h, c)) => ui.painter().vline(r.center().x, egui::Rangef::new(r.center().y - h / 2.0, r.center().y + h / 2.0), Stroke::new(w, c)),
                         None => ui.painter().vline(r.center().x, r.shrink2(vec2(0.0, side / 4.0)).y_range(), Stroke::new(t.shapes.border, t.colors.border)),
@@ -789,6 +792,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
                     }
                 }
             });
+            crate::sonde!(ui, "msg.actions", crate::ui::releve::sonde::cadre(ui));
         });
     });
     inner.response.rect
@@ -798,6 +802,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
 fn bar_button(ui: &mut egui::Ui, t: &Tokens, g: Glyph, tip: &str, side: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "msg.actions.bouton", rect, survol = hot);
     if hot {
         ui.painter().rect_filled(rect, t.action_button(side).2, t.colors.row_hover);
     }

@@ -28,12 +28,12 @@ pub fn classe_de(poids: f64) -> char {
 /// Coefficient K du type de propriété.
 pub fn k_de(mesure: &str, coque: bool) -> f64 {
     match mesure {
-        "x" | "y" if coque => 1.0,
-        "w" | "h" if coque => 1.0,
-        "w" | "h" | "icone.w" | "icone.h" => 0.8,
+        "x" | "y" | "vu-x" | "vu-y" if coque => 1.0,
+        "w" | "h" | "vu-w" | "vu-h" if coque => 1.0,
+        "w" | "h" | "vu-w" | "vu-h" | "icone.w" | "icone.h" => 0.8,
         "fond" | "presence" | "texte.present" | "icone.present" => 1.0,
         "texte.taille" => 0.9,
-        "texte.couleur" | "icone.couleur" => 0.7,
+        "texte.couleur" | "icone.couleur" | "trait.couleur" => 0.7,
         "texte.graisse" | "texte.lignes" => 0.6,
         "texte.interligne" | "opacite" => 0.5,
         "rayons" | "bordure" | "bordure.couleur" => 0.4,
@@ -137,6 +137,17 @@ pub struct Etat {
     pub ferrocord_pct: f64,
 }
 
+/// Effet d'une règle `[[ignorer]]` sur le relevé du client.
+#[derive(Clone, Debug)]
+pub struct Ignore {
+    pub regle: String,
+    /// Éléments que la règle désigne.
+    pub trouves: usize,
+    /// Nœuds écartés (les éléments et leurs descendants, sans compter ceux déjà écartés par une règle précédente).
+    pub ecartes: usize,
+    pub remarque: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Appariement {
     pub nom: String,
@@ -172,6 +183,10 @@ pub struct Rapport {
     pub notes: Vec<(String, String, String)>,
     /// `(ancre, transition du client)`.
     pub transitions: Vec<(String, String)>,
+    /// Une entrée par règle `[[ignorer]]`, dans l'ordre de la table.
+    pub ignores: Vec<Ignore>,
+    /// `(ancre, états où elle vit)` : ancres laissées de côté parce que `--etat` ne les cite pas.
+    pub autres_etats: Vec<(String, Vec<String>)>,
     pub appariements: Vec<Appariement>,
     pub ancres_client: usize,
     pub ancres_ferrocord: usize,
@@ -189,6 +204,24 @@ struct Instance {
     pos: usize,
     variante: String,
     parent: Option<usize>,
+    /// Instance la plus proche de l'ancre `voisine`.
+    voisine: Option<usize>,
+}
+
+/// Le plus proche (centre à centre) des `candidats` par rapport à `pos`.
+fn plus_proche(rel: &Releve, pos: usize, candidats: &[usize]) -> Option<usize> {
+    let centre = |p: usize| {
+        let n = &rel.noeuds[p];
+        (n.x + n.w / 2.0, n.y + n.h / 2.0)
+    };
+    let (cx, cy) = centre(pos);
+    candidats.iter().copied().filter(|&c| c != pos).min_by(|&a, &b| {
+        let d = |p: usize| {
+            let (x, y) = centre(p);
+            (x - cx).powi(2) + (y - cy).powi(2)
+        };
+        d(a).total_cmp(&d(b))
+    })
 }
 
 fn trouver_parent(rel: &Releve, pos: usize, candidats: &[usize]) -> Option<usize> {
@@ -237,8 +270,24 @@ struct CoteMesure {
 fn mesurer_cote(vue: &Vue<'_>, a: &Ancre, instances: &[Instance], noms: &[String], contenu: bool, tol: &Tolerances) -> CoteMesure {
     let mut par_variante: BTreeMap<String, Vec<Vec<Mesure>>> = BTreeMap::new();
     let (mut dependants, mut notes) = (vec![], vec![]);
+    let veut = |nom: &str| noms.iter().any(|n| n == nom);
     for i in instances {
-        let s = vue.mesurer_noeud(i.pos, &Contexte { noms, parent: i.parent, contenu });
+        let mut s = vue.mesurer_noeud(i.pos, &Contexte { noms, parent: i.parent, contenu });
+        if veut("ecart-voisine-x") || veut("ecart-voisine-y") {
+            match i.voisine {
+                Some(v) => {
+                    let (b, vb) = (vue.boite(i.pos), vue.boite(v));
+                    let mut p = |nom: &str, val: f64| s.valeurs.push(Mesure { nom: nom.to_string(), genre: Genre::Geometrie, val: Val::Num(val), aire: b.aire() });
+                    if veut("ecart-voisine-x") {
+                        p("ecart-voisine-x", (b.x - vb.droite()).max(vb.x - b.droite()));
+                    }
+                    if veut("ecart-voisine-y") {
+                        p("ecart-voisine-y", (b.y - vb.bas()).max(vb.y - b.bas()));
+                    }
+                }
+                None => s.notes.push(format!("voisine « {} » introuvable de ce côté : écart non mesuré", a.voisine.as_deref().unwrap_or(""))),
+            }
+        }
         for d in s.dependants {
             if !dependants.contains(&d) {
                 dependants.push(d);
@@ -252,27 +301,51 @@ fn mesurer_cote(vue: &Vue<'_>, a: &Ancre, instances: &[Instance], noms: &[String
         par_variante.entry(i.variante.clone()).or_default().push(s.valeurs);
     }
     let mut groupes: BTreeMap<String, Vec<Agr>> = par_variante.iter().map(|(v, inst)| (v.clone(), agreger(inst, tol))).collect();
-    if a.liste && (noms.iter().any(|n| n == "pas") || noms.iter().any(|n| n == "ecart")) {
-        let mut tries: Vec<&Instance> = instances.iter().collect();
-        tries.sort_by(|p, q| {
-            let (bp, bq) = (vue.boite(p.pos), vue.boite(q.pos));
-            bp.y.total_cmp(&bq.y).then(bp.x.total_cmp(&bq.x))
-        });
+    if a.liste && (veut("pas") || veut("ecart") || veut("pas-x") || veut("ecart-x")) {
         let groupe = |i: &Instance| i.parent.or(vue.rel.parent(i.pos));
+        // Verticaux : les instances triées de haut en bas, deux à deux.
         let mut paires: Vec<Vec<Mesure>> = vec![];
-        for w in tries.windows(2) {
-            if groupe(w[0]) != groupe(w[1]) {
-                continue;
+        if veut("pas") || veut("ecart") {
+            let mut tries: Vec<&Instance> = instances.iter().collect();
+            tries.sort_by(|p, q| {
+                let (bp, bq) = (vue.boite(p.pos), vue.boite(q.pos));
+                bp.y.total_cmp(&bq.y).then(bp.x.total_cmp(&bq.x))
+            });
+            for w in tries.windows(2) {
+                if groupe(w[0]) != groupe(w[1]) {
+                    continue;
+                }
+                let (b1, b2) = (vue.boite(w[0].pos), vue.boite(w[1].pos));
+                let mut m = vec![];
+                if veut("pas") {
+                    m.push(Mesure { nom: "pas".into(), genre: Genre::Geometrie, val: Val::Num(b2.y - b1.y), aire: b1.aire() });
+                }
+                if veut("ecart") {
+                    m.push(Mesure { nom: "ecart".into(), genre: Genre::Geometrie, val: Val::Num(b2.y - b1.bas()), aire: b1.aire() });
+                }
+                paires.push(m);
             }
-            let (b1, b2) = (vue.boite(w[0].pos), vue.boite(w[1].pos));
-            let mut m = vec![];
-            if noms.iter().any(|n| n == "pas") {
-                m.push(Mesure { nom: "pas".into(), genre: Genre::Geometrie, val: Val::Num(b2.y - b1.y), aire: b1.aire() });
+        }
+        // Horizontaux : chaque instance et son voisin de droite, sur la même rangée (boîtes qui se
+        // recouvrent en hauteur) et dans le même groupe.
+        if veut("pas-x") || veut("ecart-x") {
+            let boites: Vec<Boite> = instances.iter().map(|i| vue.boite(i.pos)).collect();
+            for (k, i) in instances.iter().enumerate() {
+                let b1 = boites[k];
+                let suivant = (0..instances.len())
+                    .filter(|&j| j != k && groupe(&instances[j]) == groupe(i) && boites[j].x > b1.x + 1e-9 && boites[j].y < b1.bas() && b1.y < boites[j].bas())
+                    .min_by(|&p, &q| boites[p].x.total_cmp(&boites[q].x));
+                let Some(j) = suivant else { continue };
+                let b2 = boites[j];
+                let mut m = vec![];
+                if veut("pas-x") {
+                    m.push(Mesure { nom: "pas-x".into(), genre: Genre::Geometrie, val: Val::Num(b2.x - b1.x), aire: b1.aire() });
+                }
+                if veut("ecart-x") {
+                    m.push(Mesure { nom: "ecart-x".into(), genre: Genre::Geometrie, val: Val::Num(b2.x - b1.droite()), aire: b1.aire() });
+                }
+                paires.push(m);
             }
-            if noms.iter().any(|n| n == "ecart") {
-                m.push(Mesure { nom: "ecart".into(), genre: Genre::Geometrie, val: Val::Num(b2.y - b1.bas()), aire: b1.aire() });
-            }
-            paires.push(m);
         }
         if !paires.is_empty() {
             let mut agr = agreger(&paires, tol);
@@ -290,11 +363,26 @@ fn luminosite_fond(g: &[Agr]) -> Option<f64> {
 }
 
 fn est_geo(nom: &str) -> bool {
-    matches!(nom, "x" | "y" | "w" | "h" | "pas" | "ecart") || nom.starts_with("retrait") || nom.starts_with("marge") || nom.starts_with("icone.retrait") || nom.starts_with("texte.marge") || nom == "texte.dy"
+    matches!(nom, "x" | "y" | "w" | "h" | "pas" | "ecart" | "pas-x" | "ecart-x" | "trait.epaisseur" | "trait.longueur")
+        || nom.starts_with("retrait")
+        || nom.starts_with("marge")
+        || nom.starts_with("icone.retrait")
+        || nom.starts_with("texte.marge")
+        || nom.starts_with("vu-")
+        || nom.starts_with("ecart-voisine-")
+        || nom == "texte.dy"
 }
 
-/// Compare deux relevés d'après une table d'ancres.
+/// Compare deux relevés d'après une table d'ancres (toutes les ancres).
 pub fn comparer(client: &Releve, ferro: &Releve, table: &Table, modules: &Modules) -> Rapport {
+    comparer_etats(client, ferro, table, modules, &[])
+}
+
+/// Compare deux relevés d'après une table d'ancres, pour un ou des états : une ancre qui déclare
+/// `etat = ...` sans citer l'un de ces états est laissée de côté (ni mesurée, ni écart de
+/// présence ; elle est listée dans `autres_etats`). Sans état donné, toutes les ancres comptent.
+pub fn comparer_etats(client: &Releve, ferro: &Releve, table: &Table, modules: &Modules, etats: &[String]) -> Rapport {
+    let vit = |a: &Ancre| etats.is_empty() || a.vit_dans(etats);
     let hach = Hachages::retrouver(client, modules);
     let tol = Tolerances::pour(client.meta.dpr, ferro.meta.dpr);
     let aire_fenetre = client.aire_fenetre();
@@ -309,21 +397,44 @@ pub fn comparer(client: &Releve, ferro: &Releve, table: &Table, modules: &Module
         ..Rapport::default()
     };
 
+    // Règles `[[ignorer]]` : jamais de repli souple si le module est absent, et un compte par règle.
     let mut ignores: HashSet<usize> = HashSet::new();
     for sel in &table.ignorer {
-        for p in sel.resoudre(client, &hach).noeuds {
-            ignores.extend(client.sous_arbre(p));
+        let r = sel.resoudre_ignore(client, &hach);
+        let mut ecartes = 0;
+        for &p in &r.noeuds {
+            for q in client.sous_arbre(p) {
+                if ignores.insert(q) {
+                    ecartes += 1;
+                }
+            }
         }
+        let mut remarque = messages(&r.diagnostics);
+        if r.diagnostics.iter().any(|d| matches!(d, Diagnostic::ModuleInconnu { .. } | Diagnostic::ModuleSansSignature { .. })) {
+            remarque.push_str(" ; la règle n'ignore rien");
+        } else if r.noeuds.is_empty() && remarque.is_empty() {
+            remarque = "aucun nœud trouvé".to_string();
+        }
+        rap.ignores.push(Ignore { regle: sel.source().to_string(), trouves: r.noeuds.len(), ecartes, remarque });
     }
 
     // 1. Résolution de toutes les ancres.
     let mut trouves: Vec<(Vec<usize>, Vec<usize>)> = vec![];
     for a in &table.ancres {
         let (mut rc, mut rf) = (vec![], vec![]);
+        if !vit(a) {
+            rap.autres_etats.push((a.nom.clone(), a.etats.clone()));
+            trouves.push((rc, rf));
+            continue;
+        }
         if let Some(s) = &a.client {
             let r = s.resoudre(client, &hach);
             for d in &r.diagnostics {
                 rap.diagnostics.push((a.nom.clone(), "client".into(), d.message()));
+            }
+            let (avant, perdus) = (r.noeuds.len(), r.noeuds.iter().filter(|p| ignores.contains(p)).count());
+            if perdus > 0 {
+                rap.diagnostics.push((a.nom.clone(), "client".into(), format!("{perdus} nœud(s) sur {avant} écarté(s) par une règle [[ignorer]]")));
             }
             rc = r.noeuds.into_iter().filter(|p| !ignores.contains(p) && visible(client, *p)).collect();
         }
@@ -363,6 +474,9 @@ pub fn comparer(client: &Releve, ferro: &Releve, table: &Table, modules: &Module
 
     // 3. Mesure et comparaison, ancre par ancre.
     for (idx, a) in table.ancres.iter().enumerate() {
+        if !vit(a) {
+            continue;
+        }
         let (rc, rf) = &trouves[idx];
         let coque = a.region == "coque";
         if !rc.is_empty() {
@@ -403,18 +517,20 @@ pub fn comparer(client: &Releve, ferro: &Releve, table: &Table, modules: &Module
         }
         rap.ancres_appariees += 1;
 
-        let specs = variantes_effectives(&a.variantes);
+        // Clés de variante de chaque côté (une classe côté client, un état côté Ferrocord).
+        let (specs_c, specs_f) = (variantes_effectives(&a.variantes_pour(Cote::Client)), variantes_effectives(&a.variantes_pour(Cote::Ferrocord)));
         let parents = |p: &Option<String>, cote_client: bool| -> Vec<usize> {
             p.as_ref().and_then(|n| table.ancres.iter().position(|x| x.nom == *n)).map(|i| if cote_client { trouves[i].0.clone() } else { trouves[i].1.clone() }).unwrap_or_default()
         };
         let (pc, pf) = (parents(&a.parent, true), parents(&a.parent, false));
-        let faire = |vue: &Vue<'_>, ids: &[usize], pars: &[usize]| -> Vec<Instance> {
+        let (vc, vf) = (parents(&a.voisine, true), parents(&a.voisine, false));
+        let faire = |vue: &Vue<'_>, ids: &[usize], pars: &[usize], vois: &[usize], specs: &[(String, String)]| -> Vec<Instance> {
             let ids: &[usize] = if a.liste { ids } else { &ids[..1] };
             ids.iter()
-                .map(|&pos| Instance { pos, variante: variante_de(vue.rel, pos, &specs), parent: trouver_parent(vue.rel, pos, pars) })
+                .map(|&pos| Instance { pos, variante: variante_de(vue.rel, pos, specs), parent: trouver_parent(vue.rel, pos, pars), voisine: plus_proche(vue.rel, pos, vois) })
                 .collect()
         };
-        let (ic, i_f) = (faire(&vue_c, rc, &pc), faire(&vue_f, rf, &pf));
+        let (ic, i_f) = (faire(&vue_c, rc, &pc, &vc, &specs_c), faire(&vue_f, rf, &pf, &vf, &specs_f));
         let contenu = match a.largeur {
             Largeur::Contenu => true,
             Largeur::Imposee => false,
@@ -608,6 +724,8 @@ impl Rapport {
             "diagnostics": self.diagnostics.iter().map(|(a, c, m)| json!({ "ancre": a, "cote": c, "message": m })).collect::<Vec<_>>(),
             "notes": self.notes.iter().map(|(a, c, m)| json!({ "ancre": a, "cote": c, "note": m })).collect::<Vec<_>>(),
             "transitions_client": self.transitions.iter().map(|(a, t)| json!({ "ancre": a, "transition": t })).collect::<Vec<_>>(),
+            "ignorer": self.ignores.iter().map(|i| json!({ "regle": i.regle, "trouves": i.trouves, "ecartes": i.ecartes, "remarque": i.remarque })).collect::<Vec<_>>(),
+            "ancres_autre_etat": self.autres_etats.iter().map(|(a, e)| json!({ "ancre": a, "etats": e })).collect::<Vec<_>>(),
         })
     }
 
@@ -657,6 +775,18 @@ impl Rapport {
         section("Diagnostics d'ancres", self.diagnostics.iter().map(|(a, c, x)| format!("`{a}` ({c}) : {x}")).collect());
         section("Fonds et couleurs non comparés", self.notes.iter().map(|(a, c, x)| format!("`{a}` ({c}) : {x}")).collect());
         section("Transitions du client (non comparées)", self.transitions.iter().map(|(a, t)| format!("`{a}` : {t}")).collect());
+        section(
+            "Règles [[ignorer]]",
+            self.ignores
+                .iter()
+                .map(|i| {
+                    let effet = if i.ecartes == 0 { "aucun effet".to_string() } else { format!("{} nœud(s) écarté(s)", i.ecartes) };
+                    let reste = if i.remarque.is_empty() { String::new() } else { format!(" ({})", i.remarque) };
+                    format!("`{}` : {} élément(s) trouvé(s), {effet}{reste}", cel(&i.regle), i.trouves)
+                })
+                .collect(),
+        );
+        section("Ancres d'un autre état (laissées de côté)", self.autres_etats.iter().map(|(a, e)| format!("`{a}` : vit dans {}", e.join(", "))).collect());
         m.push_str("Les formes d'une lettre peuvent sembler décalées d'un pixel d'une police à l'autre : seules les boîtes de ligne sont comparées.\n");
         m
     }
@@ -846,6 +976,166 @@ ferrocord = "sonde:fantome"
         assert!(md.contains("| # | Classe | Poids |") && md.contains("Lignes hétérogènes") && md.contains("nom disparu"));
         assert!(rap.json()["ecarts"].as_array().is_some_and(|l| !l.is_empty()));
         assert_eq!(rap.ligne_suivi().split('\t').count(), ENTETE_SUIVI.split('\t').count());
+    }
+
+    fn sans_modules() -> Modules {
+        Modules { signatures: BTreeMap::from([("nav".to_string(), "foonav".to_string()), ("cadre".to_string(), "foocadre".to_string())]) }
+    }
+
+    #[test]
+    fn ignores_diagnostiques_et_sans_repli_souple_si_le_module_est_absent() {
+        // Le relevé n'a pas la classe signature du module `cadre` : sa règle n'ignore rien.
+        let c = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(0, -1, "body", 0.0, 0.0, 1000.0, 800.0),
+                Noeud::nouveau(1, 0, "div", 0.0, 0.0, 500.0, 800.0).classes(&["foonav_nav111"]),
+                Noeud::nouveau(2, 1, "div", 0.0, 0.0, 500.0, 100.0).classes(&["cadre_zz9999"]),
+                Noeud::nouveau(3, 2, "div", 0.0, 0.0, 20.0, 20.0).classes(&["pilule_nav111"]),
+                Noeud::nouveau(4, 2, "div", 0.0, 30.0, 20.0, 20.0).classes(&["pilule_nav111"]),
+                Noeud::nouveau(5, 2, "div", 0.0, 60.0, 20.0, 20.0).classes(&["pilule_nav111"]),
+                Noeud::nouveau(6, 1, "div", 0.0, 200.0, 50.0, 50.0).classes(&["parasite_nav111"]),
+                Noeud::nouveau(7, 6, "div", 0.0, 200.0, 10.0, 10.0).classes(&["autre_nav111"]),
+            ],
+        );
+        let f = Releve::nouveau(meta(1.0), vec![]);
+        let table = Table::lire_texte(
+            "[[ancre]]\nnom = \"pilule\"\nliste = true\nclient = \".pilule@nav\"\nferrocord = \"sonde:pilule\"\n\
+             [[ancre]]\nnom = \"autre\"\nclient = \".autre@nav\"\nferrocord = \"sonde:autre\"\n\
+             [[ignorer]]\nclient = \".cadre@cadre\"\n[[ignorer]]\nclient = \".parasite@nav\"\n[[ignorer]]\nclient = \".rien@nav\"\n",
+        )
+        .unwrap();
+        let rap = comparer(&c, &f, &table, &sans_modules());
+        let presence = |a: &str| rap.ecarts.iter().find(|e| e.ancre == a && e.mesure == "presence").map(|e| e.client.clone());
+        assert_eq!(presence("pilule").as_deref(), Some("présent (3)"), "le sous-arbre du cadre n'est plus effacé");
+        assert_eq!(presence("autre"), None, "ce que la règle `.parasite@nav` écarte reste écarté");
+        let j = rap.json();
+        let ig = j["ignorer"].as_array().expect("une entrée par règle d'ignoré");
+        assert_eq!(ig.len(), 3);
+        assert_eq!((ig[0]["regle"].as_str(), ig[0]["trouves"].as_u64(), ig[0]["ecartes"].as_u64()), (Some(".cadre@cadre"), Some(0), Some(0)));
+        assert!(ig[0]["remarque"].as_str().is_some_and(|m| m.contains("signature") && m.contains("n'ignore rien")), "{ig:?}");
+        assert_eq!((ig[1]["trouves"].as_u64(), ig[1]["ecartes"].as_u64()), (Some(1), Some(2)), "le nœud et son enfant");
+        assert_eq!((ig[2]["trouves"].as_u64(), ig[2]["ecartes"].as_u64()), (Some(0), Some(0)), "zéro compris");
+        assert!(rap.markdown().contains("[[ignorer]]"));
+        // Une ancre qui perd des nœuds à cause d'un ignoré le dit.
+        assert!(rap.diagnostics.iter().any(|(a, c, m)| a == "autre" && c == "client" && m.contains("ignorer")), "{:?}", rap.diagnostics);
+    }
+
+    /// Une rangée de quatre boutons (écart de 8 côté client, de 12 côté Ferrocord), une seconde de deux.
+    fn rangees(pas: f64) -> (Releve, Releve) {
+        let (mut cn, mut fr) = (vec![Noeud::nouveau(0, -1, "body", 0.0, 0.0, 1000.0, 800.0)], vec![]);
+        let positions = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (0.0, 100.0), (1.0, 104.0)];
+        for (k, (col, y)) in positions.iter().enumerate() {
+            cn.push(Noeud::nouveau(k as i64 + 1, 0, "div", col * 40.0, *y, 32.0, 32.0).classes(&["bouton_nav111"]));
+            fr.push(Noeud::nouveau(k as i64 + 1, -1, "sonde", col * pas, *y, 32.0, 32.0).classes(&["bouton"]).rang(k as i64));
+        }
+        (Releve::nouveau(meta(1.0), cn), Releve::nouveau(meta(1.0), fr))
+    }
+
+    #[test]
+    fn pas_et_ecart_horizontaux_d_une_liste() {
+        let (c, f) = rangees(44.0);
+        let table = Table::lire_texte("[[ancre]]\nnom = \"bouton\"\nliste = true\nclient = \".bouton@nav\"\nferrocord = \"sonde:bouton\"\nmesures = [\"pas-x\", \"ecart-x\"]\n").unwrap();
+        let rap = comparer(&c, &f, &table, &sans_modules());
+        let ecart = |m: &str| rap.ecarts.iter().find(|e| e.ancre == "bouton" && e.mesure == m).map(|e| (e.client.clone(), e.ferrocord.clone()));
+        assert_eq!(ecart("pas-x"), Some(("40".into(), "44".into())), "pas horizontal, sans mêler les rangées : {:#?}", rap.ecarts);
+        assert_eq!(ecart("ecart-x"), Some(("8".into(), "12".into())));
+        let (c, f) = rangees(40.0);
+        let rap = comparer(&c, &f, &table, &sans_modules());
+        assert!(rap.ecarts.iter().all(|e| e.mesure != "pas-x" && e.mesure != "ecart-x"), "{:#?}", rap.ecarts);
+        assert!(rap.mesures_comparees >= 2);
+    }
+
+    #[test]
+    fn ecart_entre_deux_ancres_soeurs() {
+        let c = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(0, -1, "body", 0.0, 0.0, 1000.0, 800.0),
+                Noeud::nouveau(1, 0, "div", 0.0, 0.0, 100.0, 24.0).classes(&["titre_nav111"]),
+                Noeud::nouveau(2, 0, "div", 108.0, 0.0, 80.0, 24.0).classes(&["recherche_nav111"]),
+                Noeud::nouveau(3, 0, "div", 0.0, 40.0, 100.0, 24.0).classes(&["pied_nav111"]),
+            ],
+        );
+        let f = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(1, -1, "sonde", 0.0, 0.0, 100.0, 24.0).classes(&["titre"]),
+                Noeud::nouveau(2, -1, "sonde", 112.0, 0.0, 80.0, 24.0).classes(&["recherche"]),
+                Noeud::nouveau(3, -1, "sonde", 0.0, 46.0, 100.0, 24.0).classes(&["pied"]),
+            ],
+        );
+        let table = Table::lire_texte(
+            "[[ancre]]\nnom = \"titre\"\nclient = \".titre@nav\"\nferrocord = \"sonde:titre\"\nmesures = [\"w\"]\n\
+             [[ancre]]\nnom = \"recherche\"\nvoisine = \"titre\"\nclient = \".recherche@nav\"\nferrocord = \"sonde:recherche\"\nmesures = [\"ecart-voisine-x\", \"ecart-voisine-y\"]\n\
+             [[ancre]]\nnom = \"pied\"\nvoisine = \"titre\"\nclient = \".pied@nav\"\nferrocord = \"sonde:pied\"\nmesures = [\"ecart-voisine-y\", \"ecart-voisine-x\"]\n",
+        )
+        .unwrap();
+        let rap = comparer(&c, &f, &table, &sans_modules());
+        let ecart = |a: &str, m: &str| rap.ecarts.iter().find(|e| e.ancre == a && e.mesure == m).map(|e| (e.client.clone(), e.ferrocord.clone()));
+        assert_eq!(ecart("recherche", "ecart-voisine-x"), Some(("8".into(), "12".into())), "{:#?}", rap.ecarts);
+        assert!(ecart("recherche", "ecart-voisine-y").is_none(), "même rangée : -24 des deux côtés, dans la tolérance");
+        assert_eq!(ecart("pied", "ecart-voisine-y"), Some(("16".into(), "22".into())));
+    }
+
+    #[test]
+    fn variante_choisie_par_une_classe_cote_client_et_un_etat_cote_ferrocord() {
+        let (mut cn, mut fr) = (vec![Noeud::nouveau(0, -1, "body", 0.0, 0.0, 1000.0, 800.0)], vec![]);
+        for k in 0..4i64 {
+            let choisie = k == 2;
+            let h = if choisie { 36.0 } else { 32.0 };
+            let mut c = Noeud::nouveau(k + 1, 0, "div", 0.0, 40.0 * k as f64, 200.0, h).classes(&["entree_nav111"]);
+            let mut s = Noeud::nouveau(k + 1, -1, "sonde", 0.0, 40.0 * k as f64, 200.0, h).classes(&["mp.entree"]).rang(k);
+            if choisie {
+                c = c.classes(&["entree_nav111", "choisie_ab12cd"]);
+                s = s.attr("choisi", "true");
+            }
+            cn.push(c);
+            fr.push(s);
+        }
+        let (c, f) = (Releve::nouveau(meta(1.0), cn), Releve::nouveau(meta(1.0), fr));
+        let base = "[[ancre]]\nnom = \"entree\"\nliste = true\nclient = \".entree@nav\"\nferrocord = \"sonde:mp.entree\"\nmesures = [\"h\"]\n";
+        // Sans déclaration : la ligne choisie par classe se mêle aux autres côté client.
+        let rap = comparer(&c, &f, &Table::lire_texte(base).unwrap(), &sans_modules());
+        assert!(rap.heterogenes.iter().any(|h| h.ancre == "entree" && h.cote == "client"), "{:?}", rap.heterogenes);
+        assert!(rap.variantes_sans_equivalent.iter().any(|(_, v, c)| v == "choisi" && c == "ferrocord"));
+        // Déclarée par côté : une variante `choisi` des deux côtés.
+        let decl = format!("{base}variantes = {{ choisi = {{ client = \"classe:choisie*\", ferrocord = \"choisi\" }} }}\n");
+        let rap = comparer(&c, &f, &Table::lire_texte(&decl).unwrap(), &sans_modules());
+        assert!(rap.heterogenes.is_empty(), "{:?}", rap.heterogenes);
+        assert!(rap.variantes_sans_equivalent.is_empty(), "{:?}", rap.variantes_sans_equivalent);
+        assert!(rap.ecarts.is_empty(), "{:#?}", rap.ecarts);
+    }
+
+    #[test]
+    fn une_table_pour_plusieurs_etats() {
+        // Le relevé du client est celui du menu : la bulle n'y est pas, et Ferrocord a les deux.
+        let c = Releve::nouveau(meta(1.0), vec![Noeud::nouveau(0, -1, "body", 0.0, 0.0, 500.0, 500.0), Noeud::nouveau(1, 0, "div", 10.0, 10.0, 100.0, 100.0).classes(&["menu_nav111"])]);
+        let f = Releve::nouveau(
+            meta(1.0),
+            vec![Noeud::nouveau(1, -1, "sonde", 10.0, 10.0, 100.0, 100.0).classes(&["menu"]), Noeud::nouveau(2, -1, "sonde", 300.0, 10.0, 50.0, 30.0).classes(&["bulle"])],
+        );
+        let table = Table::lire_texte(
+            "[[ancre]]\nnom = \"menu\"\netat = \"menu\"\nclient = \".menu@nav\"\nferrocord = \"sonde:menu\"\nmesures = [\"w\"]\n\
+             [[ancre]]\nnom = \"bulle\"\netat = [\"bulle\", \"bulle-rail\"]\nclient = \".bulle@nav\"\nferrocord = \"sonde:bulle\"\nmesures = [\"w\"]\n\
+             [[ancre]]\nnom = \"toujours\"\nclient = \".menu@nav\"\nferrocord = \"sonde:menu\"\nmesures = [\"w\"]\n",
+        )
+        .unwrap();
+        // Sans état donné : comme avant, la bulle absente du client est un écart de présence.
+        let rap = comparer(&c, &f, &table, &sans_modules());
+        assert!(rap.ecarts.iter().any(|e| e.ancre == "bulle" && e.mesure == "presence"));
+        // Avec l'état « menu » : la bulle vit dans un autre état, son absence n'est pas un écart.
+        let rap = comparer_etats(&c, &f, &table, &sans_modules(), &["menu".to_string()]);
+        assert!(rap.ecarts.iter().all(|e| e.ancre != "bulle"), "{:#?}", rap.ecarts);
+        assert!(rap.absents.iter().all(|a| a.ancre != "bulle"));
+        assert_eq!((rap.ancres_client, rap.ancres_appariees), (2, 2), "menu et toujours");
+        let j = rap.json();
+        assert_eq!(j["ancres_autre_etat"][0]["ancre"], "bulle");
+        assert!(rap.markdown().contains("autre état"));
+        // Avec l'état « bulle-rail » : c'est le menu qui est hors état.
+        let rap = comparer_etats(&c, &f, &table, &sans_modules(), &["bulle-rail".to_string()]);
+        assert!(rap.ecarts.iter().any(|e| e.ancre == "bulle" && e.mesure == "presence"));
+        assert_eq!(rap.json()["ancres_autre_etat"][0]["ancre"], "menu");
     }
 
     #[test]

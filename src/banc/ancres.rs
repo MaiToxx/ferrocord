@@ -24,9 +24,26 @@
 //! La clé `discord` est acceptée comme synonyme de `client` (anciennes tables).
 //! `origine_client` et `origine_ferrocord` (`[x, y]`) donnent une origine fixe
 //! quand aucune ancre d'origine n'est nommée.
+//!
+//! ## Clés d'ancre
+//!
+//! - `variantes` : comment reconnaître chaque variante. Une chaîne vaut pour les deux côtés
+//!   (un attribut du relevé : `choisi = "aria-current"`). Une table dit chaque côté :
+//!   `choisi = { client = "classe:choisie*", ferrocord = "choisi" }`. Un côté non dit prend
+//!   le nom de la variante pour clé. Une clé `classe:nom` vise la classe de ce nom (avant le
+//!   hachage) ; `classe:debut*` toute classe qui commence par `debut`. Sans déclaration, les états
+//!   de l'export de Ferrocord sont reconnus : `survol`, `choisi` (aussi `aria-selected` côté client),
+//!   `clavier` (`focus`), `non-lu`, `actif` (`active`), `ouvert`, `muet`, `danger`.
+//! - `etat = "menu"` ou `etat = ["menu", "bulle"]` : le ou les états où l'ancre vit. Avec
+//!   `banc --comparer --etat menu`, une ancre d'un autre état est laissée de côté (ni mesurée, ni
+//!   écart de présence) ; sans `--etat`, toutes les ancres sont comparées.
+//! - `voisine = "titre"` : l'ancre sœur dont les mesures `ecart-voisine-x` et `ecart-voisine-y`
+//!   donnent l'écart (positif : l'espace entre les deux boîtes ; négatif : elles se recouvrent
+//!   sur cet axe). Pour une liste, la voisine est l'instance la plus proche.
+//! - `mesures` : voir `mesures` (`pas-x`, `ecart-x`, `vu-w`, `trait`, `texte-sans-couleur`…).
 
 use super::format::{Noeud, Releve};
-use super::mesures::MESURES;
+use super::mesures::{Cote, MESURES};
 use super::selecteur::{Hachages, Modules, Repere, SelecteurClient, decouper_classe};
 use std::path::Path;
 use toml::de::{DeTable, DeValue};
@@ -49,9 +66,33 @@ pub struct Ancre {
     pub ferrocord: Option<Repere>,
     /// Vide : mesures par défaut selon la région.
     pub mesures: Vec<String>,
-    /// `(nom de variante, clé d'état)`.
-    pub variantes: Vec<(String, String)>,
+    /// Variantes déclarées, avec la clé de chaque côté.
+    pub variantes: Vec<Variante>,
     pub largeur: Largeur,
+    /// États où l'ancre vit (vide : tous).
+    pub etats: Vec<String>,
+    /// Ancre sœur dont on mesure l'écart.
+    pub voisine: Option<String>,
+}
+
+/// Une variante déclarée : son nom, et la clé qui la reconnaît de chaque côté.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variante {
+    pub nom: String,
+    pub client: String,
+    pub ferrocord: String,
+}
+
+impl Ancre {
+    /// `(nom de variante, clé d'état)` pour un côté.
+    pub fn variantes_pour(&self, cote: Cote) -> Vec<(String, String)> {
+        self.variantes.iter().map(|v| (v.nom.clone(), if cote == Cote::Client { v.client.clone() } else { v.ferrocord.clone() })).collect()
+    }
+
+    /// L'ancre vit-elle dans l'un de ces états ? Une ancre sans état vit partout.
+    pub fn vit_dans(&self, etats: &[String]) -> bool {
+        self.etats.is_empty() || self.etats.iter().any(|e| etats.contains(e))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,15 +144,50 @@ fn analyser_ancre(t: &DeTable<'_>, rang: usize) -> Result<Ancre, String> {
     if let Some(m) = mesures.iter().find(|m| !MESURES.contains(&m.as_str())) {
         return Err(ctx(format!("mesure inconnue « {m} » (connues : {})", MESURES.join(", "))));
     }
-    let variantes = match champ(t, "variantes") {
+    let mut variantes = vec![];
+    if let Some(v) = champ(t, "variantes") {
+        for (k, v) in v.as_table().ok_or_else(|| ctx("« variantes » : table attendue".into()))?.iter() {
+            let nom_v = k.get_ref().as_ref().to_string();
+            let (client, ferrocord) = if let Some(s) = v.get_ref().as_str() {
+                (s.to_string(), s.to_string())
+            } else if let Some(cotes) = v.get_ref().as_table() {
+                if let Some((autre, _)) = cotes.iter().find(|(c, _)| !matches!(c.get_ref().as_ref(), "client" | "ferrocord")) {
+                    return Err(ctx(format!("« variantes » : « {nom_v} » : côté « {} » inconnu (client, ferrocord)", autre.get_ref())));
+                }
+                let cote = |nom: &str| -> Result<Option<String>, String> {
+                    match champ(cotes, nom) {
+                        None => Ok(None),
+                        Some(x) => x.as_str().map(|s| Some(s.to_string())).ok_or_else(|| ctx(format!("« variantes » : « {nom_v} » : « {nom} » doit être un texte"))),
+                    }
+                };
+                let (c, f) = (cote("client")?, cote("ferrocord")?);
+                if c.is_none() && f.is_none() {
+                    return Err(ctx(format!("« variantes » : « {nom_v} » : dire au moins un côté (client, ferrocord)")));
+                }
+                (c.unwrap_or_else(|| nom_v.clone()), f.unwrap_or_else(|| nom_v.clone()))
+            } else {
+                return Err(ctx(format!("« variantes » : « {nom_v} » : un texte ou une table {{ client, ferrocord }} est attendu")));
+            };
+            variantes.push(Variante { nom: nom_v, client, ferrocord });
+        }
+    }
+    let etats: Vec<String> = match champ(t, "etat") {
         None => vec![],
-        Some(v) => v
-            .as_table()
-            .ok_or_else(|| ctx("« variantes » : table attendue".into()))?
-            .iter()
-            .filter_map(|(k, v)| v.get_ref().as_str().map(|s| (k.get_ref().as_ref().to_string(), s.to_string())))
-            .collect(),
+        Some(v) => {
+            if let Some(s) = v.as_str() {
+                vec![s.to_string()]
+            } else {
+                let liste = v.as_array().ok_or_else(|| ctx("« etat » : un texte ou une liste de textes attendu".into()))?;
+                liste.iter().map(|x| x.get_ref().as_str().map(str::to_string).ok_or_else(|| ctx("« etat » : une liste de textes est attendue".into()))).collect::<Result<_, _>>()?
+            }
+        }
     };
+    let voisine = texte(t, &["voisine"]);
+    if voisine.is_none()
+        && let Some(m) = mesures.iter().find(|m| m.starts_with("ecart-voisine-"))
+    {
+        return Err(ctx(format!("la mesure « {m} » demande « voisine = \"nom de l'ancre sœur\" »")));
+    }
     let largeur = match texte(t, &["largeur"]).as_deref() {
         None | Some("auto") => Largeur::Auto,
         Some("imposee") | Some("imposée") => Largeur::Imposee,
@@ -127,6 +203,8 @@ fn analyser_ancre(t: &DeTable<'_>, rang: usize) -> Result<Ancre, String> {
         mesures,
         variantes,
         largeur,
+        etats,
+        voisine,
         nom,
     })
 }
@@ -165,6 +243,13 @@ impl Table {
                 && !table.ancres.iter().any(|x| x.nom == *p)
             {
                 return Err(format!("ancre « {} » : parent « {p} » inconnu", a.nom));
+            }
+        }
+        for a in &table.ancres {
+            if let Some(v) = &a.voisine
+                && !table.ancres.iter().any(|x| x.nom == *v)
+            {
+                return Err(format!("ancre « {} » : voisine « {v} » inconnue", a.nom));
             }
         }
         if let Some(o) = &table.origine
@@ -415,6 +500,40 @@ client = ".emoji"
         assert!(e("[[ancre]]\nnom = \"a\"\nclient = \"div[\"").contains("crochet"));
         assert!(e("zone = ").contains("illisible"));
         assert!(e("origine = \"x\"").contains("origine"));
+    }
+
+    #[test]
+    fn nouvelles_cles_d_ancre() {
+        let t = Table::lire_texte(
+            r#"
+[[ancre]]
+nom = "a"
+etat = "menu"
+[[ancre]]
+nom = "b"
+etat = ["menu", "bulle"]
+voisine = "a"
+mesures = ["ecart-voisine-x", "pas-x", "ecart-x", "vu-w", "trait", "texte-sans-couleur"]
+variantes = { ouverte = "aria-expanded", choisi = { client = "classe:choisie*", ferrocord = "choisi" }, survol = { client = "hover" } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(t.ancres[0].etats, vec!["menu"]);
+        assert_eq!(t.ancres[1].etats, vec!["menu", "bulle"]);
+        assert_eq!(t.ancres[1].voisine.as_deref(), Some("a"));
+        use crate::banc::mesures::Cote;
+        assert_eq!(t.ancres[1].variantes_pour(Cote::Client), vec![("choisi".into(), "classe:choisie*".into()), ("ouverte".into(), "aria-expanded".into()), ("survol".into(), "hover".into())]);
+        assert_eq!(
+            t.ancres[1].variantes_pour(Cote::Ferrocord),
+            vec![("choisi".into(), "choisi".into()), ("ouverte".into(), "aria-expanded".into()), ("survol".into(), "survol".into())],
+            "un côté non dit prend le nom de la variante pour clé"
+        );
+        let e = |s: &str| Table::lire_texte(s).unwrap_err();
+        assert!(e("[[ancre]]\nnom = \"a\"\nvoisine = \"z\"").contains("voisine « z » inconnue"));
+        assert!(e("[[ancre]]\nnom = \"a\"\nmesures = [\"ecart-voisine-x\"]").contains("voisine"));
+        assert!(e("[[ancre]]\nnom = \"a\"\nvariantes = { choisi = 3 }").contains("variantes"));
+        assert!(e("[[ancre]]\nnom = \"a\"\nvariantes = { choisi = { cote = \"x\" } }").contains("variantes"));
+        assert!(e("[[ancre]]\nnom = \"a\"\netat = 3").contains("etat"));
     }
 
     #[test]

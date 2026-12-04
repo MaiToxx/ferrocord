@@ -304,6 +304,7 @@ fn row_rect(ui: &egui::Ui, g: &Geometry, origin: f32, i: u32) -> Rect {
 }
 
 fn header(ui: &egui::Ui, t: &Tokens, rect: Rect, label: &str) {
+    crate::sonde!(ui, "membres.titre", rect);
     let (font, color) = header_look(t);
     let galley = WidgetText::from(RichText::new(header_text(t, label)).font(font).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), (rect.width() - 2.0 * t.spacing.item_x).max(1.0), TextStyle::Small);
     // Calé en bas de sa ligne : l'espace au-dessus sépare les groupes.
@@ -368,6 +369,7 @@ fn member(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Rect
     let c = &t.colors;
     let rect = rect.shrink2(egui::vec2(0.0, ROW_GAP / 2.0));
     let resp = ui.interact(rect, ui.scope_id().with(("member", m.user_id)), Sense::click());
+    crate::sonde!(ui, "membres.ligne", rect, survol = resp.hovered());
     super::keys::focus_ring(ui, t, &resp);
     if resp.hovered() {
         ui.painter().rect_filled(rect, t.r_row(), c.row_hover);

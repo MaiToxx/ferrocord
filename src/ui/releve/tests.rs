@@ -426,6 +426,205 @@ fn the_file_is_written_and_counted() {
     assert!(ctx.with_plugin::<Releve, _>(Releve::resultat).flatten().is_none());
 }
 
+// --- Sondes nommées -----------------------------------------------------------------------------
+
+/// La porte est globale : les essais qui l'ouvrent passent un par un, et la referment.
+#[allow(dead_code)]
+struct Porte(std::sync::MutexGuard<'static, ()>);
+
+impl Porte {
+    fn prendre(ouverte: bool) -> Self {
+        static VERROU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let garde = Porte(VERROU.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if ouverte {
+            sonde::ouvrir();
+        }
+        garde
+    }
+}
+
+impl Drop for Porte {
+    fn drop(&mut self) {
+        sonde::fermer();
+    }
+}
+
+fn sondes(v: &Value, nom: &str) -> Vec<Value> {
+    v["noeuds"].as_array().map(|n| n.iter().filter(|n| n["t"] == "sonde" && n["c"] == json!([nom])).cloned().collect()).unwrap_or_default()
+}
+
+#[test]
+fn the_gate_is_closed_by_default_and_no_argument_is_evaluated() {
+    let _porte = Porte::prendre(false);
+    assert!(!sonde::actif(), "la porte est fermée par défaut");
+    let ctx = contexte();
+    let appels = std::cell::Cell::new(0);
+    let _ = image(&ctx, |ui| {
+        let r = rect(0.0, 0.0, 10.0, 10.0);
+        crate::sonde!(ui, "essai.ferme", { appels.set(appels.get() + 1); r }, rang = { appels.set(appels.get() + 1); 3 }, survol = { appels.set(appels.get() + 1); true });
+    });
+    assert_eq!(appels.get(), 0, "porte fermée : aucun argument n'est évalué");
+    let _ = image(&ctx, |ui| {
+        let r = rect(0.0, 0.0, 10.0, 10.0);
+        sonde::ouvrir();
+        crate::sonde!(ui, "essai.ouvert", { appels.set(appels.get() + 1); r }, rang = { appels.set(appels.get() + 1); 3 }, survol = { appels.set(appels.get() + 1); true });
+    });
+    assert_eq!(appels.get(), 3, "porte ouverte : les arguments sont évalués");
+}
+
+#[test]
+fn a_probe_is_written_with_its_name_rank_states_and_role() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        crate::sonde!(ui, "salons.ligne", rect(20.0, 30.0, 200.0, 32.0), rang = 2, survol = true, non_lu = true, muet = false, actif = true, role = "listitem");
+        crate::sonde!(ui, "salons.ligne", rect(20.0, 62.0, 200.0, 32.0), rang = 3);
+    });
+    let s = sondes(&v, "salons.ligne");
+    assert_eq!(s.len(), 2, "{v}");
+    let a = &s[0];
+    assert_eq!((&a["x"], &a["y"], &a["w"], &a["h"], &a["k"], &a["r"]), (&json!(20), &json!(30), &json!(200), &json!(32), &json!(2), &json!("listitem")));
+    assert_eq!(a["a"], json!({ "survol": "true", "non-lu": "true", "active": "true" }), "seuls les états vrais, écrits comme le banc les lit");
+    assert!(s[1].get("a").is_none() && s[1].get("r").is_none() && s[1]["k"] == 3, "{}", s[1]);
+}
+
+#[test]
+fn probes_are_kept_for_the_pass_only() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    ctx.enable_accesskit();
+    ctx.add_plugin(Releve::new(None, Meta::default()));
+    // Le greffon n'a pas besoin d'être armé : l'aperçu l'arme pendant la passe qu'il relève.
+    let _ = image(&ctx, |ui| crate::sonde!(ui, "essai.passe", rect(0.0, 0.0, 10.0, 10.0)));
+    assert_eq!(ctx.with_plugin::<Releve, _>(|r| r.reperes_gardes()), Some(1), "la passe a posé son repère");
+    let _ = image(&ctx, |_| {});
+    assert_eq!(ctx.with_plugin::<Releve, _>(|r| r.reperes_gardes()), Some(0), "la passe suivante repart de zéro");
+}
+
+#[test]
+fn a_probe_without_rank_gets_its_place_among_its_namesakes() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        crate::sonde!(ui, "liste.ligne", rect(0.0, 0.0, 100.0, 20.0));
+        crate::sonde!(ui, "autre", rect(0.0, 20.0, 100.0, 20.0));
+        crate::sonde!(ui, "liste.ligne", rect(0.0, 40.0, 100.0, 20.0));
+        crate::sonde!(ui, "liste.ligne", rect(0.0, 60.0, 100.0, 20.0), rang = 9);
+    });
+    let rangs: Vec<_> = sondes(&v, "liste.ligne").iter().map(|s| s["k"].clone()).collect();
+    assert_eq!(rangs, vec![json!(0), json!(1), json!(9)], "ordre de pose, sauf rang donné : {v}");
+    assert_eq!(sondes(&v, "autre")[0]["k"], json!(0));
+}
+
+#[test]
+fn probes_nest_by_containment_in_their_layer() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        // Posés dans le désordre : le petit d'abord.
+        crate::sonde!(ui, "interieur", rect(30.0, 30.0, 40.0, 20.0));
+        crate::sonde!(ui, "colonne", rect(0.0, 0.0, 100.0, 200.0));
+        crate::sonde!(ui, "carte", rect(10.0, 10.0, 80.0, 100.0));
+        crate::sonde!(ui, "ailleurs", rect(200.0, 0.0, 50.0, 50.0));
+    });
+    let un = |nom: &str| sondes(&v, nom).into_iter().next().unwrap_or_else(|| panic!("sonde {nom} : {v}"));
+    let (col, carte, dedans, ailleurs) = (un("colonne"), un("carte"), un("interieur"), un("ailleurs"));
+    assert_eq!((col["p"].clone(), col["d"].clone()), (json!(0), json!(1)));
+    assert_eq!((carte["p"].clone(), carte["d"].clone()), (col["i"].clone(), json!(2)));
+    assert_eq!((dedans["p"].clone(), dedans["d"].clone()), (carte["i"].clone(), json!(3)), "le plus profond qui le contient");
+    assert_eq!(ailleurs["p"], json!(0));
+}
+
+#[test]
+fn a_probe_wins_over_an_accessibility_node_of_the_same_box_and_hosts_the_shapes() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        ui.add_space(30.0);
+        let reponse = ui.button("Valider");
+        crate::sonde!(ui, "bouton", reponse.rect, role = "button");
+    });
+    let n = v["noeuds"].as_array().expect("noeuds");
+    let b = &sondes(&v, "bouton")[0];
+    let ak = n.iter().find(|n| n["t"] == "a11y" && n["nom"] == "Valider").unwrap_or_else(|| panic!("{n:?}"));
+    assert_eq!(ak["p"], b["i"], "le nœud d'accessibilité est sous le repère qui le contient");
+    let fond = n.iter().find(|f| f["t"] == "rect").unwrap_or_else(|| panic!("{n:?}"));
+    assert_eq!(fond["p"], b["i"], "les formes pendent au repère, pas au nœud de même boîte");
+    assert!(n.iter().any(|f| f["t"] == "texte" && f["p"] == b["i"]));
+}
+
+#[test]
+fn the_same_probe_posed_twice_is_written_once_and_a_frame_gives_its_outline() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin::same(6)).stroke(Stroke::new(2.0, Color32::RED)).show(ui, |ui| {
+            ui.add_space(20.0);
+            crate::sonde!(ui, "cadre", sonde::cadre(ui));
+            crate::sonde!(ui, "cadre", sonde::cadre(ui));
+        });
+    });
+    let c = sondes(&v, "cadre");
+    assert_eq!(c.len(), 1, "{v}");
+    // Marge de 6 et contour de 2 : 8 de chaque côté du contenu ; l'interface commence à 8, 8.
+    assert_eq!((&c[0]["x"], &c[0]["y"], &c[0]["h"]), (&json!(0), &json!(0), &json!(36)), "{}", c[0]);
+}
+
+#[test]
+fn only_the_last_pass_of_an_image_counts() {
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let (v, _) = releve(&ctx, |ui| {
+        let premiere = ui.ctx().current_pass_index() == 0;
+        if premiere {
+            ui.ctx().request_discard("essai");
+            crate::sonde!(ui, "passe.premiere", rect(0.0, 0.0, 10.0, 10.0));
+        } else {
+            crate::sonde!(ui, "passe.seconde", rect(0.0, 0.0, 10.0, 10.0));
+        }
+    });
+    assert!(sondes(&v, "passe.premiere").is_empty(), "la passe refaite ne compte pas : {v}");
+    assert_eq!(sondes(&v, "passe.seconde").len(), 1, "{v}");
+}
+
+#[test]
+fn a_probe_outside_the_clip_is_dropped_and_one_in_a_moved_layer_is_in_window_coordinates() {
+    use egui::{Area, Id, LayerId, Order};
+    let _porte = Porte::prendre(true);
+    let ctx = contexte();
+    let id = Id::unique("sonde-deplacee");
+    let (v, _) = releve(&ctx, |ui| {
+        let ctx = ui.ctx().clone();
+        ui.set_clip_rect(rect(0.0, 0.0, 100.0, 100.0));
+        crate::sonde!(ui, "rognee", rect(150.0, 150.0, 20.0, 20.0));
+        crate::sonde!(ui, "visible", rect(10.0, 10.0, 20.0, 20.0));
+        ctx.set_transform_layer(LayerId::new(Order::Foreground, id), TSTransform::new(vec2(30.0, 20.0), 2.0));
+        Area::new(id).order(Order::Foreground).fixed_pos(pos2(100.0, 50.0)).show(&ctx, |ui| {
+            crate::sonde!(ui, "flottante", rect(100.0, 50.0, 40.0, 10.0));
+        });
+    });
+    assert!(sondes(&v, "rognee").is_empty());
+    let f = &sondes(&v, "flottante")[0];
+    assert_eq!((&f["x"], &f["y"], &f["w"], &f["h"]), (&json!(230), &json!(120), &json!(80), &json!(20)), "{f}");
+    assert!(f["calque"].as_u64() > sondes(&v, "visible")[0]["calque"].as_u64(), "la fenêtre flottante est au-dessus");
+}
+
+#[test]
+fn the_image_is_the_same_with_probes_on() {
+    let peindre = |ui: &mut egui::Ui| {
+        let r = ui.button("Valider").rect;
+        crate::sonde!(ui, "bouton", r, survol = true);
+        ui.painter().rect_filled(rect(10.0, 100.0, 50.0, 20.0), 3.0, Color32::BLUE);
+    };
+    let ferme = {
+        let _porte = Porte::prendre(false);
+        image(&contexte(), peindre)
+    };
+    let _porte = Porte::prendre(true);
+    let (_, ouvert) = releve(&contexte(), peindre);
+    assert_eq!(ferme.shapes, ouvert.shapes, "une sonde ne peint rien");
+}
+
 #[test]
 fn a_transformed_layer_is_written_in_window_coordinates() {
     use egui::{Area, Id, LayerId, Order};

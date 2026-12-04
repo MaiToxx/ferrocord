@@ -1385,6 +1385,7 @@ impl Tokens {
     /// croissant, barre, anneau) pour que le statut se lise sans les couleurs.
     pub fn paint_status(&self, p: &egui::Painter, avatar: egui::Rect, s: Status, ring: Color32) {
         let (c, r, w) = self.status_dot(avatar);
+        crate::sonde!(p, "statut", egui::Rect::from_center_size(c, egui::Vec2::splat(2.0 * r)));
         p.circle_filled(c, r + w, ring);
         p.circle_filled(c, r, self.status_color(s));
         match s {

@@ -266,6 +266,7 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
         resp.mark_changed();
     }
     let checked = *on;
+    crate::sonde!(ui, "interrupteur", rect, choisi = checked, survol = resp.hovered());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, ""));
     if ui.is_rect_visible(rect) {
         let v = ui.visuals();

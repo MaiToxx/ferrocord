@@ -126,6 +126,7 @@ pub(super) fn paint_gamepad(p: &egui::Painter, rect: Rect, color: Color32, hole:
 fn plain_button(ui: &mut egui::Ui, t: &Tokens, side: f32, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "panneau.bouton", rect, survol = hot);
     let k = super::motion::toward(ui.ctx(), resp.id, hot, t.panel_secs());
     if k > 0.0 {
         ui.painter().rect_filled(rect, t.r_row(), t.panel_hover_fill().gamma_multiply(k));
@@ -162,6 +163,8 @@ fn group(ui: &mut egui::Ui, t: &Tokens, side: f32, bg: Color32, g: Group<'_>) ->
     let hot_icon = icon.hovered() || icon.has_focus();
     let hot_chev = open || chevron.as_ref().is_some_and(|c| c.hovered() || c.has_focus());
     let r = t.r_row();
+    crate::sonde!(ui, "panneau.bouton", icon_rect, survol = hot_icon, muet = g.off);
+    crate::sonde!(ui, "panneau.bouton", chev_rect, survol = hot_chev, ouvert = open);
     let p = ui.painter();
     if t.calque() {
         let (r_icon, r_chev) = if g.chevron { (egui::CornerRadius { ne: 0, se: 0, ..r }, egui::CornerRadius { nw: 0, sw: 0, ..r }) } else { (r, r) };

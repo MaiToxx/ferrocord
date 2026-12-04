@@ -110,6 +110,8 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
         return resp;
     }
     let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus() || l.open);
+    crate::sonde!(ui, "menu.carte", crate::ui::releve::sonde::carte(ui));
+    crate::sonde!(ui, "menu.ligne", rect, survol = hot, ouvert = l.open);
     let (fill, ink, soft) = line_colors(t, hot, l.on_card);
     let (ink, soft) = (ink.gamma_multiply(fade), soft.gamma_multiply(fade));
     let p = ui.painter();
@@ -209,6 +211,7 @@ pub(crate) fn title(ui: &mut Ui, t: &Tokens, text: &str) {
     let galley = ui.painter().layout_job(job);
     let (rect, resp) = allocate_tight(ui, t, vec2(width, title_height(t, galley.size().y)), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    crate::sonde!(ui, "menu.titre", rect);
     if ui.is_rect_visible(rect) {
         ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, title_color(t));
     }
@@ -234,6 +237,7 @@ fn title_height(t: &Tokens, text: f32) -> f32 {
 pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
     let (rect, _) = allocate_tight(ui, t, vec2(offered(ui), 2.0 * separator_inset(t) + 1.0), Sense::hover());
     let y = rect.center().y.round();
+    crate::sonde!(ui, "menu.filet", Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 2.0 * separator_inset(t), 1.0)));
     ui.painter().line_segment([pos2(rect.left() + separator_inset(t), y), pos2(rect.right() - separator_inset(t), y)], Stroke::new(1.0, t.colors.separator));
 }
 
@@ -296,6 +300,8 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
         return resp;
     }
     let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus());
+    crate::sonde!(ui, "menu.carte", crate::ui::releve::sonde::carte(ui));
+    crate::sonde!(ui, "menu.ligne", rect, survol = hot, danger = danger);
     let (fill, ink) = row_colors(t, hot, danger);
     let ink = ink.gamma_multiply(fade);
     let icon_ink = row_icon(t, hot, danger).gamma_multiply(fade);

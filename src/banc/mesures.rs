@@ -4,21 +4,32 @@
 //! Les deux côtés sont mesurés par le même code (`Vue`), seule la lecture des
 //! nœuds change : un nœud du client est un élément HTML (styles calculés,
 //! `txt`), un nœud de Ferrocord est une sonde ou une forme peinte.
+//!
+//! Mesures d'une ancre (`mesures = [...]`) : `x`, `y`, `w`, `h` (boîte entière) ; `vu-x`, `vu-y`,
+//! `vu-w`, `vu-h` (partie visible : `vu` côté client, forme rognée côté Ferrocord) ; `retrait-g`,
+//! `retrait-d`, `retrait-h`, `retrait-b` (au parent) ; `marge-g`, `marge-d`, `marges-h` (au contenu) ;
+//! `pas`, `ecart` (verticaux) et `pas-x`, `ecart-x` (horizontaux) entre les éléments d'une liste ;
+//! `ecart-voisine-x`, `ecart-voisine-y` (à l'ancre `voisine`) ; `fond`, `rayons`, `bordure`,
+//! `ombre`, `opacite` ; `trait` (épaisseur, longueur, couleur d'un filet, bordure ou rectangle) ;
+//! `texte` et `texte-sans-couleur` ; `icone` (la case de l'icône, pas son encre).
 
 use super::couleur::{NOIR, Rgba};
 use super::format::{Releve, nombre_px};
 #[cfg(test)]
 use super::format::Noeud;
-use super::selecteur::Repere;
+use super::selecteur::{Repere, decouper_classe};
 use std::collections::BTreeMap;
 
 /// Noms de mesures acceptés dans une table d'ancres.
 pub const MESURES: &[&str] = &[
-    "x", "y", "w", "h", "retrait-g", "retrait-d", "retrait-h", "retrait-b", "marge-g", "marge-d", "marges-h", "pas", "ecart", "fond", "rayons", "bordure", "ombre", "opacite", "texte", "icone",
+    "x", "y", "w", "h", "vu-x", "vu-y", "vu-w", "vu-h", "retrait-g", "retrait-d", "retrait-h", "retrait-b", "marge-g", "marge-d", "marges-h", "pas", "ecart", "pas-x", "ecart-x", "ecart-voisine-x",
+    "ecart-voisine-y", "fond", "rayons", "bordure", "ombre", "opacite", "trait", "texte", "texte-sans-couleur", "icone",
 ];
 
-/// États reconnus quand l'ancre n'en déclare pas : `(variante, clé d'état)`.
-pub const VARIANTES_PAR_DEFAUT: &[(&str, &str)] = &[("survol", "survol"), ("choisi", "choisi"), ("clavier", "clavier"), ("non-lu", "non-lu"), ("muet", "muet")];
+/// États reconnus quand l'ancre n'en déclare pas : `(variante, clé d'état)`. Ce sont les états
+/// que l'export de Ferrocord écrit (`survol`, `choisi`, `non-lu`, `active`, `focus`, `ouvert`,
+/// `muet`, `danger`) ; côté client, `choisi` se lit aussi dans `aria-selected`.
+pub const VARIANTES_PAR_DEFAUT: &[(&str, &str)] = &[("survol", "survol"), ("choisi", "choisi"), ("clavier", "clavier"), ("non-lu", "non-lu"), ("muet", "muet"), ("actif", "actif"), ("ouvert", "ouvert"), ("danger", "danger")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cote {
@@ -174,6 +185,19 @@ impl<'a> Vue<'a> {
         Boite { x: arrondir(x, d) - self.origine.0, y: arrondir(y, d) - self.origine.1, w: arrondir(w, d), h: arrondir(h, d) }
     }
 
+    /// Partie visible du nœud, arrondie comme `boite`. Côté client : `vu` (la boîte découpée par
+    /// ses parents). Côté Ferrocord : la boîte de la forme rognée (la boîte entière est `brut`).
+    /// Sans rognage, la boîte entière.
+    pub fn boite_visible(&self, pos: usize) -> Boite {
+        let n = &self.rel.noeuds[pos];
+        let d = self.dpr();
+        let (x, y, w, h) = match (self.cote, n.vu) {
+            (Cote::Client, Some([vx, vy, vw, vh])) => (vx, vy, vw, vh),
+            _ => (n.x, n.y, n.w, n.h),
+        };
+        Boite { x: arrondir(x, d) - self.origine.0, y: arrondir(y, d) - self.origine.1, w: arrondir(w, d), h: arrondir(h, d) }
+    }
+
     fn couleur_de(&self, pos: usize, prop: &str) -> Option<Option<Rgba>> {
         let s = self.rel.style(pos, prop)?;
         Some(Rgba::analyser(&s))
@@ -300,15 +324,28 @@ impl<'a> Vue<'a> {
         })
     }
 
+    /// Nœud dont la boîte est la case de l'icône. Côté client, le dessin vectoriel (`svg`, `img`).
+    /// Côté Ferrocord, le repère `icone` contenu dans l'ancre (la case donnée à l'icône) ; à défaut,
+    /// la forme `icone` peinte, dont la boîte est celle de l'encre.
     pub fn noeud_icone(&self, pos: usize) -> Option<usize> {
         let rel = self.rel;
-        rel.sous_arbre(pos).into_iter().find(|&q| {
-            let t = rel.noeuds[q].t.as_str();
-            match self.cote {
-                Cote::Client => matches!(t, "svg" | "img") && !rel.noeuds[q].virtuel,
-                Cote::Ferrocord => t == "icone",
-            }
-        })
+        let sous = rel.sous_arbre(pos);
+        match self.cote {
+            Cote::Client => sous.into_iter().find(|&q| matches!(rel.noeuds[q].t.as_str(), "svg" | "img") && !rel.noeuds[q].virtuel),
+            Cote::Ferrocord => sous
+                .iter()
+                .copied()
+                .find(|&q| rel.noeuds[q].t == "sonde" && rel.noeuds[q].c.iter().any(|c| c == "icone"))
+                .or_else(|| sous.iter().copied().find(|&q| rel.noeuds[q].t == "icone")),
+        }
+    }
+
+    /// Nœud qui porte la couleur de l'icône : côté Ferrocord, la forme `icone` dans la case.
+    fn encre_icone(&self, case: usize) -> usize {
+        match self.cote {
+            Cote::Client => case,
+            Cote::Ferrocord => self.rel.sous_arbre(case).into_iter().find(|&q| self.rel.noeuds[q].t == "icone").unwrap_or(case),
+        }
     }
 
     /// Boîte du texte d'un nœud texte. Côté client, la boîte est estimée :
@@ -418,6 +455,11 @@ impl<'a> Vue<'a> {
                 "w" if ctx.contenu => s.dependants.push("w".into()),
                 "w" => push!("w", Genre::Geometrie, Val::Num(b.w), aire),
                 "h" => push!("h", Genre::Geometrie, Val::Num(b.h), aire),
+                "vu-x" => push!("vu-x", Genre::Geometrie, Val::Num(self.boite_visible(pos).x), aire),
+                "vu-y" => push!("vu-y", Genre::Geometrie, Val::Num(self.boite_visible(pos).y), aire),
+                "vu-w" if ctx.contenu => s.dependants.push("vu-w".into()),
+                "vu-w" => push!("vu-w", Genre::Geometrie, Val::Num(self.boite_visible(pos).w), aire),
+                "vu-h" => push!("vu-h", Genre::Geometrie, Val::Num(self.boite_visible(pos).h), aire),
                 "retrait-g" => {
                     if let Some(p) = pb {
                         push!("retrait-g", Genre::Geometrie, Val::Num(b.x - p.x), aire);
@@ -470,17 +512,23 @@ impl<'a> Vue<'a> {
                 }
                 "ombre" => {
                     let brut = self.rel.style(pos, "box-shadow").unwrap_or_default();
-                    match analyser_ombre(&brut) {
+                    let o = lire_ombres(&brut);
+                    match o.premiere {
                         Some((g, c)) => {
                             push!("ombre", Genre::Rayon, Val::Nums(g.to_vec()), aire);
                             push!("ombre.couleur", Genre::Couleur, Val::Coul(c), aire);
                         }
-                        None if brut.trim() == "none" || brut.trim().is_empty() => push!("ombre", Genre::Rayon, Val::Nums(vec![]), aire),
+                        None if o.lisible => push!("ombre", Genre::Rayon, Val::Nums(vec![]), aire),
                         None => s.notes.push(format!("ombre non lue ({})", brut.chars().take(40).collect::<String>())),
+                    }
+                    if o.interieure_visible {
+                        s.notes.push("ombre intérieure visible écartée (non comparée)".to_string());
                     }
                 }
                 "opacite" => push!("opacite", Genre::Opacite, Val::Num(self.rel.style(pos, "opacity").and_then(|v| v.parse().ok()).unwrap_or(1.0)), aire),
-                "texte" => self.mesures_texte(pos, &b, &mut s, ctx),
+                "trait" => self.mesures_trait(pos, &b, &mut s),
+                "texte" => self.mesures_texte(pos, &b, &mut s, ctx, true),
+                "texte-sans-couleur" => self.mesures_texte(pos, &b, &mut s, ctx, false),
                 "icone" => self.mesures_icone(pos, &b, &mut s),
                 _ => {}
             }
@@ -488,7 +536,51 @@ impl<'a> Vue<'a> {
         s
     }
 
-    fn mesures_texte(&self, pos: usize, b: &Boite, s: &mut Sortie, ctx: &Contexte<'_>) {
+    /// Un filet : épaisseur, longueur et couleur, qu'il soit dessiné en bordure, en rectangle
+    /// plein ou en tracé.
+    /// - Client : la bordure du nœud (basse, sinon haute, gauche, droite) ; sans bordure, le nœud
+    ///   est un rectangle plein.
+    /// - Ferrocord : le tracé `trait` contenu dans le repère ; sans tracé, le repère est un
+    ///   rectangle plein (sa boîte et son fond).
+    ///
+    /// L'épaisseur est le petit côté de la boîte, la longueur le grand ; la couleur est celle du
+    /// trait posée sur le fond du nœud.
+    fn mesures_trait(&self, pos: usize, b: &Boite, s: &mut Sortie) {
+        let aire = b.aire();
+        let rel = self.rel;
+        let fond = self.fond(pos);
+        let mut note = |m: String| s.notes.push(m);
+        // (épaisseur, longueur, couleur propre du trait ou `None` : le fond du nœud)
+        let (epaisseur, longueur, couleur): (f64, f64, Option<Option<Rgba>>) = match self.cote {
+            Cote::Client => {
+                let (largeurs, _) = self.bordures(pos);
+                let cotes = ["top", "right", "bottom", "left"];
+                match [2usize, 0, 3, 1].into_iter().find(|&i| largeurs[i] > 0.0) {
+                    Some(i) => (largeurs[i], if i % 2 == 0 { b.w } else { b.h }, Some(self.couleur_de(pos, &format!("border-{}-color", cotes[i])).flatten())),
+                    None => (b.w.min(b.h), b.w.max(b.h), None),
+                }
+            }
+            Cote::Ferrocord => match rel.sous_arbre(pos).into_iter().find(|&q| rel.noeuds[q].t == "trait") {
+                Some(q) => {
+                    let tb = self.boite(q);
+                    (tb.w.min(tb.h), tb.w.max(tb.h), Some(self.couleur_de(q, "stroke").flatten()))
+                }
+                None => (b.w.min(b.h), b.w.max(b.h), None),
+            },
+        };
+        let mut p = |nom: &str, genre, val| s.valeurs.push(Mesure { nom: nom.to_string(), genre, val, aire });
+        p("trait.epaisseur", Genre::Geometrie, Val::Num(epaisseur));
+        p("trait.longueur", Genre::Geometrie, Val::Num(longueur));
+        match (couleur, fond) {
+            (Some(Some(c)), Fond::Uni(f)) => p("trait.couleur", Genre::Couleur, Val::Coul(c.sur(f))),
+            (Some(None), _) => note("trait : couleur non lue".to_string()),
+            (None, Fond::Uni(f)) => p("trait.couleur", Genre::Couleur, Val::Coul(f)),
+            (_, Fond::NonUni(m)) => note(format!("trait : fond non uni ({m})")),
+            (_, Fond::NonLu(m)) => note(format!("trait : couleur non lue ({m})")),
+        }
+    }
+
+    fn mesures_texte(&self, pos: usize, b: &Boite, s: &mut Sortie, ctx: &Contexte<'_>, avec_couleur: bool) {
         let rel = self.rel;
         let Some(t) = self.noeud_texte(pos) else {
             s.valeurs.push(Mesure { nom: "texte.present".into(), genre: Genre::Discret, val: Val::Txt("non".into()), aire: b.aire() });
@@ -514,7 +606,7 @@ impl<'a> Vue<'a> {
                 p("texte.graisse", Genre::Exact, Val::Num((n / 100.0).round() * 100.0));
             }
         }
-        if let (Some(Some(c)), Fond::Uni(f)) = (self.couleur_de(t, "color"), self.fond(t)) {
+        if avec_couleur && let (Some(Some(c)), Fond::Uni(f)) = (self.couleur_de(t, "color"), self.fond(t)) {
             p("texte.couleur", Genre::Couleur, Val::Coul(c.sur(f)));
         }
         p("texte.marge-g", Genre::Geometrie, Val::Num(tb.x - b.x));
@@ -539,81 +631,123 @@ impl<'a> Vue<'a> {
         p("icone.h", Genre::Geometrie, Val::Num(ib.h));
         p("icone.retrait-g", Genre::Geometrie, Val::Num(ib.x - b.x));
         p("icone.retrait-h", Genre::Geometrie, Val::Num(ib.y - b.y));
+        // La couleur se lit sur l'encre (côté Ferrocord, la forme dans la case), pas sur la case.
+        let e = self.encre_icone(i);
         let prop = match self.cote {
-            Cote::Client if self.rel.style(i, "fill").is_some_and(|f| f != "none") => "fill",
+            Cote::Client if self.rel.style(e, "fill").is_some_and(|f| f != "none") => "fill",
             _ => "color",
         };
-        if let (Some(Some(c)), Fond::Uni(f)) = (self.couleur_de(i, prop), self.fond(i)) {
+        if let (Some(Some(c)), Fond::Uni(f)) = (self.couleur_de(e, prop), self.fond(e)) {
             p("icone.couleur", Genre::Couleur, Val::Coul(c.sur(f)));
         }
     }
 }
 
-/// Première ombre : `([dx, dy, flou, étalement], couleur)`, la couleur pouvant
-/// venir avant ou après les longueurs. `None` : « none », « inset » ou illisible.
-pub fn analyser_ombre(brut: &str) -> Option<([f64; 4], Rgba)> {
-    // Première ombre : coupe à la première virgule hors parenthèses.
-    let (mut prof, mut fin) = (0i32, brut.len());
-    for (i, ch) in brut.char_indices() {
-        match ch {
-            '(' => prof += 1,
-            ')' => prof -= 1,
-            ',' if prof == 0 => {
-                fin = i;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let premiere = &brut[..fin];
-    let (mut jetons, mut cur, mut prof) = (vec![], String::new(), 0i32);
-    for ch in premiere.chars() {
+/// Ce que dit une liste d'ombres (`box-shadow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ombres {
+    /// Première ombre portée visible : `([dx, dy, flou, étalement], couleur)`.
+    pub premiere: Option<([f64; 4], Rgba)>,
+    /// La liste a été lue (sinon `premiere` est vide parce qu'une ombre est illisible).
+    pub lisible: bool,
+    /// Une ombre intérieure (`inset`) visible a été écartée.
+    pub interieure_visible: bool,
+}
+
+/// Coupe sur `sep` hors parenthèses.
+fn couper_hors_parentheses(src: &str, virgule: bool) -> Vec<String> {
+    let (mut out, mut cur, mut prof) = (vec![], String::new(), 0i32);
+    for ch in src.chars() {
         match ch {
             '(' => prof += 1,
             ')' => prof -= 1,
             _ => {}
         }
-        if ch.is_whitespace() && prof == 0 {
-            if !cur.is_empty() {
-                jetons.push(std::mem::take(&mut cur));
+        let coupe = prof == 0 && if virgule { ch == ',' } else { ch.is_whitespace() };
+        if coupe {
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
             }
         } else {
             cur.push(ch);
         }
     }
-    if !cur.is_empty() {
-        jetons.push(cur);
+    if !cur.trim().is_empty() {
+        out.push(cur);
     }
-    let (mut couleur, mut longueurs) = (None, vec![]);
-    for j in &jetons {
-        if j == "inset" {
-            return None;
-        } else if let Some(v) = nombre_px(j) {
-            longueurs.push(v);
-        } else if let Some(c) = Rgba::analyser(j) {
-            couleur = Some(c);
-        } else if j != "none" {
-            return None;
+    out
+}
+
+/// Lit une liste d'ombres : les ombres transparentes et les ombres intérieures sont écartées,
+/// la première ombre portée visible est gardée. La couleur peut venir avant ou après les
+/// longueurs ; `rgb`, `rgba`, `hsl`, `oklab` et l'hexadécimal sont lus.
+pub fn lire_ombres(brut: &str) -> Ombres {
+    let mut interieure_visible = false;
+    for part in couper_hors_parentheses(brut, true) {
+        let (mut couleur, mut longueurs, mut interieure) = (None, vec![], false);
+        for j in couper_hors_parentheses(&part, false) {
+            if j == "inset" {
+                interieure = true;
+            } else if let Some(v) = nombre_px(&j) {
+                longueurs.push(v);
+            } else if let Some(c) = Rgba::analyser(&j) {
+                couleur = Some(c);
+            } else if j != "none" {
+                return Ombres { premiere: None, lisible: false, interieure_visible };
+            }
         }
+        if longueurs.len() < 2 {
+            if part.trim() == "none" {
+                continue;
+            }
+            return Ombres { premiere: None, lisible: false, interieure_visible };
+        }
+        let couleur = couleur.unwrap_or(Rgba::new(0.0, 0.0, 0.0, 1.0));
+        if couleur.a <= 0.0 {
+            continue;
+        }
+        if interieure {
+            interieure_visible = true;
+            continue;
+        }
+        let l = |i: usize| longueurs.get(i).copied().unwrap_or(0.0);
+        return Ombres { premiere: Some(([l(0), l(1), l(2), l(3)], couleur)), lisible: true, interieure_visible };
     }
-    if longueurs.len() < 2 {
-        return None;
-    }
-    let l = |i: usize| longueurs.get(i).copied().unwrap_or(0.0);
-    Some(([l(0), l(1), l(2), l(3)], couleur.unwrap_or(Rgba::new(0.0, 0.0, 0.0, 1.0))))
+    Ombres { premiere: None, lisible: true, interieure_visible }
+}
+
+/// Première ombre portée visible : `([dx, dy, flou, étalement], couleur)`. `None` : « none »,
+/// ombres toutes transparentes ou intérieures, ou liste illisible (voir [`lire_ombres`]).
+pub fn analyser_ombre(brut: &str) -> Option<([f64; 4], Rgba)> {
+    lire_ombres(brut).premiere
 }
 
 // -------------------------------------------------------------- variantes
 
 /// L'état `cle` est-il actif sur ce nœud ?
+///
+/// `cle` est un attribut du relevé (`aria-current`, `survol`…) ou une classe :
+/// `classe:choisie` (la classe dont le nom avant le hachage est `choisie`) ou
+/// `classe:choisie*` (une classe qui commence par `choisie`, pour celles dont seul le début
+/// est stable).
 pub fn cle_active(rel: &Releve, pos: usize, cle: &str) -> bool {
+    if let Some(c) = cle.strip_prefix("classe:") {
+        let classes = &rel.noeuds[pos].c;
+        return match c.strip_suffix('*') {
+            Some(debut) => classes.iter().any(|x| x.starts_with(debut)),
+            None => classes.iter().any(|x| x == c || decouper_classe(x).0 == c),
+        };
+    }
     let a = &rel.noeuds[pos].a;
     let vrai = |k: &str| a.get(k).is_some_and(|v| v != "false" && !v.is_empty());
     match cle {
         "survol" | "hover" => vrai("hover") || vrai("survol") || (!rel.survol_explicite() && rel.pointeur_dans(pos)),
         "clavier" | "focus-visible" | "focus" => vrai("focus-visible") || vrai("focus"),
-        "actif" | "active" => vrai("active"),
+        "actif" | "active" => vrai("active") || vrai("actif"),
         "choisi" => vrai("choisi") || vrai("aria-selected"),
+        "non-lu" | "non_lu" => vrai("non-lu") || vrai("non_lu"),
         k => vrai(k),
     }
 }
@@ -948,7 +1082,7 @@ mod tests {
                     .style("border-top-width", "0.666667px")
                     .style("border-top-style", "solid")
                     .style("border-top-color", "oklab(1 0 0)")
-                    .style("box-shadow", "hsl(none 0% 0% / 0.24) 0px 12px 24px 0px")
+                    .style("box-shadow", "hsl(none 0% 0% / 0.3) 0px 6px 10px 0px")
                     .style("opacity", "0.5")
                     .style("color", "rgb(255, 255, 255)")
                     .style("font-size", "16px")
@@ -967,7 +1101,7 @@ mod tests {
             Val::Nums(l) => assert!((l[0] - 2.0 / 3.0).abs() < 1e-9 && l[1] == 0.0),
             v => panic!("{v:?}"),
         }
-        assert_eq!(get("ombre"), Val::Nums(vec![0.0, 12.0, 24.0, 0.0]));
+        assert_eq!(get("ombre"), Val::Nums(vec![0.0, 6.0, 10.0, 0.0]));
         assert_eq!(get("opacite"), Val::Num(0.5));
         assert_eq!(get("texte.taille"), Val::Num(16.0));
         assert_eq!(get("texte.graisse"), Val::Num(600.0));
@@ -975,6 +1109,184 @@ mod tests {
         assert!(analyser_ombre("0px 2px 8px 0px rgba(0, 0, 0, 0.3)").is_some(), "couleur après les longueurs");
         assert!(analyser_ombre("none").is_none());
         assert!(analyser_ombre("inset 0 0 1px red").is_none());
+    }
+
+    fn mesure_de(s: &Sortie, nom: &str) -> Option<Val> {
+        s.valeurs.iter().find(|m| m.nom == nom).map(|m| m.val.clone())
+    }
+
+    #[test]
+    fn ombres_oklab_lues_transparentes_et_internes_ecartees() {
+        // La première ombre est transparente : on compare la première visible.
+        let (g, c) = analyser_ombre("oklab(0.5 0 0 / 0) 0px 0px 0px 1px, hsl(none 0% 0% / 0.3) 0px 6px 10px 0px").expect("ombre lue");
+        assert_eq!(g, [0.0, 6.0, 10.0, 0.0]);
+        assert!((c.a - 0.3).abs() < 1e-9);
+        // Un anneau intérieur visible, puis l'ombre portée : l'ombre portée est comparée.
+        let (g, _) = analyser_ombre("oklab(0.4 0.02 -0.03 / 0.2) 0px 0px 0px 1px inset, hsl(none 0% 0% / 0.3) 0px 6px 10px 0px").expect("ombre lue");
+        assert_eq!(g[1], 6.0);
+        // oklab après les longueurs.
+        let (_, c) = analyser_ombre("0px 2px 4px 0px oklab(0.5 0 0 / 0.5)").expect("ombre lue");
+        assert!((c.a - 0.5).abs() < 1e-9);
+        assert!(analyser_ombre("oklab(0 0 0 / 0) 0px 0px 0px 0px").is_none(), "tout est transparent : aucune ombre");
+        assert!(analyser_ombre("0px 0px garbage").is_none());
+        // Dans la mesure : aucune note « ombre non lue ».
+        let r = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(0, -1, "div", 0.0, 0.0, 40.0, 40.0).style("box-shadow", "oklab(0.5 0 0 / 0) 0px 0px 0px 1px, hsl(none 0% 0% / 0.3) 0px 6px 10px 0px"),
+                Noeud::nouveau(1, -1, "div", 0.0, 0.0, 40.0, 40.0).style("box-shadow", "oklab(0.5 0 0 / 0) 0px 0px 0px 1px"),
+            ],
+        );
+        let v = Vue { rel: &r, cote: Cote::Client, origine: (0.0, 0.0) };
+        let n = noms(&["ombre"]);
+        let s = v.mesurer_noeud(0, &Contexte { noms: &n, parent: None, contenu: false });
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert_eq!(mesure_de(&s, "ombre"), Some(Val::Nums(vec![0.0, 6.0, 10.0, 0.0])));
+        let s = v.mesurer_noeud(1, &Contexte { noms: &n, parent: None, contenu: false });
+        assert_eq!(mesure_de(&s, "ombre"), Some(Val::Nums(vec![])), "toutes transparentes : comme « none »");
+    }
+
+    #[test]
+    fn cles_de_variante_lues_dans_une_classe_et_etats_de_l_export() {
+        let r = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(0, -1, "div", 0.0, 0.0, 10.0, 10.0).classes(&["choisie_ab12cd", "item_ab12cd"]),
+                Noeud::nouveau(1, -1, "div", 0.0, 0.0, 10.0, 10.0).classes(&["modeChoisi_ab12cd"]),
+                Noeud::nouveau(2, -1, "div", 0.0, 0.0, 10.0, 10.0).classes(&["choisieBis_ab12cd"]),
+            ],
+        );
+        assert!(cle_active(&r, 0, "classe:choisie"), "nom de la classe avant le hachage");
+        assert!(!cle_active(&r, 2, "classe:choisie"), "pas un simple préfixe du nom");
+        assert!(cle_active(&r, 2, "classe:choisie*"), "préfixe de la classe entière");
+        assert!(cle_active(&r, 1, "classe:modeC*"));
+        assert!(!cle_active(&r, 1, "classe:choisie*"));
+        // États que l'export de Ferrocord écrit, reconnus sans rien déclarer.
+        let e = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(0, -1, "sonde", 0.0, 0.0, 10.0, 10.0).attr("non-lu", "true"),
+                Noeud::nouveau(1, -1, "sonde", 0.0, 0.0, 10.0, 10.0).attr("active", "true"),
+                Noeud::nouveau(2, -1, "sonde", 0.0, 0.0, 10.0, 10.0).attr("ouvert", "true").attr("danger", "true"),
+                Noeud::nouveau(3, -1, "sonde", 0.0, 0.0, 10.0, 10.0).attr("focus", "true").attr("muet", "true"),
+                Noeud::nouveau(4, -1, "sonde", 0.0, 0.0, 10.0, 10.0).attr("non_lu", "true"),
+            ],
+        );
+        let specs = variantes_effectives(&[]);
+        let v = |p: usize| variante_de(&e, p, &specs);
+        assert_eq!((v(0).as_str(), v(1).as_str(), v(2).as_str(), v(3).as_str(), v(4).as_str()), ("non-lu", "actif", "danger+ouvert", "clavier+muet", "non-lu"));
+        // Déclarée, la variante prend la clé donnée.
+        let decl = variantes_effectives(&[("choisi".into(), "classe:choisie*".into())]);
+        assert_eq!(variante_de(&r, 0, &decl), "choisi");
+        assert_eq!(variante_de(&r, 1, &decl), "repos");
+    }
+
+    #[test]
+    fn icone_de_ferrocord_lue_sur_la_case_et_non_sur_l_encre() {
+        // Un bouton de 32 ; sa case d'icône de 24 ; l'encre de 16 dedans.
+        let r = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(1, -1, "sonde", 100.0, 100.0, 32.0, 32.0).classes(&["saisie.bouton"]).rang(0),
+                Noeud::nouveau(2, 1, "sonde", 104.0, 104.0, 24.0, 24.0).classes(&["icone"]).rang(0),
+                Noeud::nouveau(3, 2, "icone", 108.0, 108.0, 16.0, 16.0).style("color", "rgb(200, 210, 220)"),
+                Noeud::nouveau(4, -1, "sonde", 100.0, 200.0, 32.0, 32.0).classes(&["saisie.bouton"]).rang(1),
+                Noeud::nouveau(5, 4, "icone", 108.0, 208.0, 16.0, 16.0).style("color", "rgb(200, 210, 220)"),
+            ],
+        );
+        let mes = |rep: &str| {
+            let v = mesurer(&r, rep, &["icone"]).unwrap();
+            let g = &v[0].valeurs;
+            let get = |nom: &str| g.iter().find(|a| a.nom == nom).map(|a| a.val.clone());
+            (get("icone.w"), get("icone.retrait-g"), get("icone.couleur"))
+        };
+        let (w, retrait, couleur) = mes("sonde:saisie.bouton#0");
+        assert_eq!((w, retrait), (Some(Val::Num(24.0)), Some(Val::Num(4.0))), "la case de 24, pas l'encre de 16");
+        assert_eq!(couleur, Some(Val::Coul(Rgba::new(200.0, 210.0, 220.0, 1.0))), "la couleur se lit sur l'encre");
+        let (w, retrait, _) = mes("sonde:saisie.bouton#1");
+        assert_eq!((w, retrait), (Some(Val::Num(16.0)), Some(Val::Num(8.0))), "sans case donnée : l'encre, comme avant");
+    }
+
+    #[test]
+    fn trait_en_bordure_ou_en_rectangle_ou_en_trace() {
+        let fond = "rgb(20, 20, 20)";
+        let r = Releve::nouveau(
+            meta(1.0),
+            vec![
+                // Client : filet en bordure basse de 1, sur 200.
+                Noeud::nouveau(0, -1, "div", 0.0, 0.0, 200.0, 40.0).style("background-color", fond),
+                Noeud::nouveau(1, 0, "div", 0.0, 10.0, 200.0, 1.0).style("border-bottom-width", "1px").style("border-bottom-style", "solid").style("border-bottom-color", "rgb(60, 60, 70)"),
+                // Client : filet en rectangle plein.
+                Noeud::nouveau(2, 0, "div", 0.0, 20.0, 200.0, 1.0).style("background-color", "rgb(60, 60, 70)"),
+            ],
+        );
+        let c = Vue { rel: &r, cote: Cote::Client, origine: (0.0, 0.0) };
+        let n = noms(&["trait"]);
+        let ctx = || Contexte { noms: &n, parent: None, contenu: false };
+        for pos in [1, 2] {
+            let s = c.mesurer_noeud(pos, &ctx());
+            assert_eq!(mesure_de(&s, "trait.epaisseur"), Some(Val::Num(1.0)), "nœud {pos}");
+            assert_eq!(mesure_de(&s, "trait.longueur"), Some(Val::Num(200.0)), "nœud {pos}");
+            assert_eq!(mesure_de(&s, "trait.couleur"), Some(Val::Coul(Rgba::new(60.0, 60.0, 70.0, 1.0))), "nœud {pos}");
+        }
+        // Ferrocord : un repère peint en rectangle plein, et un repère qui porte un tracé.
+        let f = Releve::nouveau(
+            meta(1.0),
+            vec![
+                Noeud::nouveau(1, -1, "sonde", 0.0, 0.0, 200.0, 1.0).style("background-color", "rgb(60, 60, 70)"),
+                Noeud::nouveau(2, -1, "sonde", 0.0, 20.0, 200.0, 1.0),
+                Noeud::nouveau(3, 2, "trait", 0.0, 20.0, 200.0, 1.0).style("stroke", "rgb(60, 60, 70)").style("stroke-width", "1px"),
+            ],
+        );
+        let vf = Vue { rel: &f, cote: Cote::Ferrocord, origine: (0.0, 0.0) };
+        for pos in [0, 1] {
+            let s = vf.mesurer_noeud(pos, &ctx());
+            assert_eq!(mesure_de(&s, "trait.epaisseur"), Some(Val::Num(1.0)), "repère {pos}");
+            assert_eq!(mesure_de(&s, "trait.longueur"), Some(Val::Num(200.0)), "repère {pos}");
+            assert_eq!(mesure_de(&s, "trait.couleur"), Some(Val::Coul(Rgba::new(60.0, 60.0, 70.0, 1.0))), "repère {pos}");
+        }
+        // Un trait vertical : longueur = hauteur.
+        let v = Releve::nouveau(meta(1.0), vec![Noeud::nouveau(0, -1, "div", 0.0, 0.0, 2.0, 50.0).style("background-color", "rgb(1, 2, 3)")]);
+        let s = Vue { rel: &v, cote: Cote::Client, origine: (0.0, 0.0) }.mesurer_noeud(0, &ctx());
+        assert_eq!((mesure_de(&s, "trait.epaisseur"), mesure_de(&s, "trait.longueur")), (Some(Val::Num(2.0)), Some(Val::Num(50.0))));
+    }
+
+    #[test]
+    fn texte_sans_couleur() {
+        let r = Releve::nouveau(
+            meta(1.0),
+            vec![Noeud::nouveau(0, -1, "div", 0.0, 0.0, 100.0, 20.0).style("color", "rgb(255, 0, 0)").style("font-size", "14px").style("font-weight", "500").style("line-height", "18px").texte(1, 60.0, 18.0)],
+        );
+        let v = Vue { rel: &r, cote: Cote::Client, origine: (0.0, 0.0) };
+        let n = noms(&["texte-sans-couleur"]);
+        let s = v.mesurer_noeud(0, &Contexte { noms: &n, parent: None, contenu: false });
+        assert_eq!(mesure_de(&s, "texte.taille"), Some(Val::Num(14.0)));
+        assert_eq!(mesure_de(&s, "texte.graisse"), Some(Val::Num(500.0)));
+        assert_eq!(mesure_de(&s, "texte.interligne"), Some(Val::Num(18.0)));
+        assert!(mesure_de(&s, "texte.couleur").is_none(), "la couleur n'est pas mesurée");
+        let n = noms(&["texte"]);
+        let s = v.mesurer_noeud(0, &Contexte { noms: &n, parent: None, contenu: false });
+        assert!(mesure_de(&s, "texte.couleur").is_some());
+    }
+
+    #[test]
+    fn partie_visible_du_client_et_de_ferrocord() {
+        // Pilule de 8 de large dont 4 visibles : le client donne `vu`, Ferrocord une forme rognée.
+        let mut c = Noeud::nouveau(0, -1, "span", -4.0, 105.0, 8.0, 8.0);
+        c.vu = Some([0.0, 105.0, 4.0, 8.0]);
+        let cr = Releve::nouveau(meta(1.0), vec![c]);
+        let mut f = Noeud::nouveau(1, -1, "sonde", 0.0, 105.0, 4.0, 8.0);
+        f.brut = Some([-4.0, 105.0, 8.0, 8.0]);
+        let fr = Releve::nouveau(meta(1.0), vec![f]);
+        let n = noms(&["w", "vu-w", "vu-x", "vu-h"]);
+        let sc = Vue { rel: &cr, cote: Cote::Client, origine: (0.0, 0.0) }.mesurer_noeud(0, &Contexte { noms: &n, parent: None, contenu: false });
+        let sf = Vue { rel: &fr, cote: Cote::Ferrocord, origine: (0.0, 0.0) }.mesurer_noeud(0, &Contexte { noms: &n, parent: None, contenu: false });
+        for (s, nom) in [(&sc, "client"), (&sf, "ferrocord")] {
+            assert_eq!(mesure_de(s, "w"), Some(Val::Num(8.0)), "{nom} : la boîte entière");
+            assert_eq!(mesure_de(s, "vu-w"), Some(Val::Num(4.0)), "{nom} : la partie visible");
+            assert_eq!(mesure_de(s, "vu-x"), Some(Val::Num(0.0)), "{nom}");
+            assert_eq!(mesure_de(s, "vu-h"), Some(Val::Num(8.0)), "{nom}");
+        }
     }
 
     #[test]

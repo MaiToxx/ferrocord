@@ -72,6 +72,7 @@ fn dm_category_head(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, name
     });
     let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
     let resp = ui.interact(row, ui.scope_id().with(("categorie-mp", &key)), Sense::click());
+    crate::sonde!(ui, "mp.section", row, survol = resp.hovered(), ouvert = !collapsed);
     let word = if collapsed { st::CAT_UNFOLD } else { st::CAT_FOLD }.get(lang);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {word}")));
     super::keys::focus_ring(ui, t, &resp);
@@ -124,6 +125,7 @@ impl App {
                 let row_h = t.user_bar_row(ui.spacing().button_padding.y).max(text_h);
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h + pad.sum().y), Sense::hover());
                 let card = egui::Rect::from_min_max(egui::pos2(slot.left() - reach, slot.top()), slot.max);
+                crate::sonde!(ui, "panneau.carte", card);
                 // Le panneau des salons découpe à son bord : élargi jusque sous le rail.
                 let clip = ui.clip_rect();
                 let clip = egui::Rect::from_min_max(egui::pos2(clip.left() - reach, clip.top()), clip.max);
@@ -331,10 +333,12 @@ impl App {
                 // L'en-tête d'un serveur ouvre son menu, comme le clic droit dans le rail.
                 if let Some(id) = self.store.guild {
                     let head = ui.interact(head.response.rect, ui.scope_id().with("menu_serveur"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    crate::sonde!(ui, "salons.entete.menu", head.rect, survol = head.hovered());
                     let guild_name = self.store.guilds.iter().find(|g| g.id == id).map_or("", |g| g.name.as_str());
                     super::a11y::button(&head, &crate::i18n::table::a11y::f::guild_menu(self.lang, guild_name));
                     self.guild_header_menu(&head, id);
                 }
+                crate::sonde!(ui, "salons.entete", crate::ui::releve::sonde::cadre(ui));
             });
 
         if find {
@@ -343,6 +347,7 @@ impl App {
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.mica_inner(t.colors.bg1)).inner_margin(t.channels_margin())).show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Side);
+            crate::sonde!(ui, "salons.colonne", ui.available_rect_before_wrap());
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut clicked = None;
                 // Clic molette sur un salon : ouvert dans un onglet (lot E2).
@@ -502,6 +507,7 @@ impl App {
                                         let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
                                         let head = ui.interact(row, head_id, Sense::click());
                                         let head = if manage { head.interact(Sense::drag()) } else { head };
+                                        crate::sonde!(ui, "salons.categorie", row, survol = head.hovered(), ouvert = !collapsed);
                                         let label = if collapsed { cx::EXPAND_CATEGORY } else { cx::COLLAPSE_CATEGORY }.get(lang);
                                         head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} : {}", c.name, label)));
                                         super::keys::focus_ring(ui, &t, &head);
@@ -734,6 +740,7 @@ impl App {
         }
         // Avec des icônes de fin de ligne, la ligne reste survolée quand le pointeur est sur l'une d'elles.
         let hovered = resp.hovered() || (tools > 0 && resp.contains_pointer());
+        crate::sonde!(ui, if self.store.guild.is_none() { "mp.ligne" } else { "salons.ligne" }, rect, survol = hovered, choisi = selected, non_lu = unread, muet = muted);
         let p = ui.painter();
         let hover_k = super::motion::hover(ui.ctx(), resp.id, hovered && !selected);
         if selected {

@@ -71,6 +71,7 @@ pub(super) fn head_icon(ui: &mut egui::Ui, t: &Tokens, tip: &str, active: bool, 
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { side.max(crate::ui::mobile::TOUCH) } else { side };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "entete.bouton", rect, survol = hot, actif = active);
     // Calqués : `faint` au repos, `muted` au survol, texte fort quand l'état est actif. Ailleurs :
     // gris clair au repos, entre le texte estompé et le texte ; blanc au survol.
     let color = t.head_icon_ink(hot, active);
@@ -263,6 +264,7 @@ impl App {
                 if is_thread {
                     self.thread_head(ui, cid);
                 }
+                crate::sonde!(ui, "entete.barre", crate::ui::releve::sonde::cadre(ui));
             });
     }
 

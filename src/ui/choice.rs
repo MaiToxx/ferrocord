@@ -71,6 +71,7 @@ fn drawn<'a>(ui: &mut Ui, t: &Tokens, look: &ChoiceLook, shape: Form, on: bool, 
     let out = prepared.paint(ui);
     if let Some(rect) = out.rect(slot) {
         let ground = page_ground(t);
+        crate::sonde!(ui, if matches!(shape, Form::Check) { "case" } else { "radio" }, rect, choisi = on, survol = hot);
         match shape {
             Form::Check => paint_check(ui.painter(), t, rect, on, hot, ground),
             Form::Radio => paint_radio(ui.painter(), t, rect, on, hot, ground),

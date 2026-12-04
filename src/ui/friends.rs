@@ -142,6 +142,7 @@ pub(super) fn tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> e
     let pad = egui::vec2(t.spacing.item_x, t.spacing.item_y / 2.0);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "amis.onglet", rect, survol = hot, choisi = active);
     if active || hot {
         ui.painter().rect_filled(rect, t.r_row().at_most(4), if active { t.colors.selected } else { t.colors.row_hover });
     }
@@ -157,6 +158,7 @@ fn friend_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui:
     let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::ui::fonts::medium_font(t.typography.body), Color32::PLACEHOLDER);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 2.0 * t.friend_tab_pad_x(), height), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "amis.onglet", rect, survol = hot, choisi = active);
     if active || hot {
         ui.painter().rect_filled(rect, t.friend_tab_radius(), if active { t.colors.selected } else { t.colors.row_hover });
     }
@@ -197,6 +199,7 @@ fn row_hot_id() -> egui::Id {
 pub(super) fn disc(ui: &mut egui::Ui, t: &Tokens, icon: Icon, tip: &str, hot_ink: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(DISC), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "amis.action", rect, survol = hot);
     let row_hot = ui.data(|d| d.get_temp::<bool>(row_hot_id())).unwrap_or(false);
     if hot || row_hot {
         ui.painter().circle_filled(rect.center(), DISC / 2.0, if hot { t.colors.bg0 } else { t.colors.bg1 });
@@ -212,7 +215,8 @@ pub(super) fn disc(ui: &mut egui::Ui, t: &Tokens, icon: Icon, tip: &str, hot_ink
 pub(super) fn count_label(ui: &mut egui::Ui, t: &Tokens, lang: Lang, label: &str, n: usize) {
     let (weight, ink) = t.friend_count_look();
     let text = RichText::new(uf::count(lang, label, n)).size(t.typography.small + 2.0).family(crate::ui::fonts::weighted(weight)).color(ink);
-    ui.label(if weight == crate::theme::Weight::Demi { text.strong() } else { text });
+    let shown = ui.label(if weight == crate::theme::Weight::Demi { text.strong() } else { text });
+    crate::sonde!(ui, "amis.titre", shown.rect);
 }
 
 /// Présence d'un utilisateur : celle du magasin des présences (`state::people`,
@@ -398,6 +402,7 @@ fn add_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Re
     }
     let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "amis.ajout", rect, survol = hot, choisi = active);
     let (fill, ink) = if active { (t.accent_tint(), t.colors.link) } else { (if hot { t.colors.accent.gamma_multiply(0.86) } else { t.colors.accent }, t.colors.on_accent) };
     ui.painter().rect_filled(rect, t.r_control(), fill);
     ui.painter().galley(rect.min + pad, galley, ink);
@@ -480,6 +485,7 @@ impl App {
         let label: &str = if count > 0 { &with_count } else { name };
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.dm_entry_row()), Sense::click());
         let hot = resp.hovered() || resp.has_focus();
+        crate::sonde!(ui, "mp.entree", rect, survol = hot, choisi = selected);
         if selected {
             ui.painter().rect_filled(rect, t.r_row(), t.colors.selected);
         } else if hot {
@@ -581,11 +587,13 @@ impl App {
                     // Un point entre le titre et les onglets, comme dans le client.
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(dot, side), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.0, dot_ink);
+                    crate::sonde!(ui, "amis.entete.point", egui::Rect::from_center_size(dot.center(), egui::vec2(4.0, 4.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // « Nouveau groupe » en icône, à droite comme dans le client.
                         if super::chat_head::head_icon_drawn(ui, &t, Icon::Chat, st::NEW_GROUP.get(lang), page.picking.is_some()).clicked() {
                             page.picking = if page.picking.is_some() { None } else { Some(Vec::new()) };
                         }
+                        crate::sonde!(ui, "amis.entete.bouton", ui.min_rect());
                         let room = egui::vec2(ui.available_width(), ui.available_height());
                         ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Center), |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
@@ -599,6 +607,7 @@ impl App {
                         if super::chat_head::head_icon_drawn(ui, &t, Icon::Chat, st::NEW_GROUP.get(lang), page.picking.is_some()).clicked() {
                             page.picking = if page.picking.is_some() { None } else { Some(Vec::new()) };
                         }
+                        crate::sonde!(ui, "amis.entete.bouton", ui.min_rect());
                     });
                 }
             });
@@ -616,6 +625,7 @@ impl App {
                     }
                 });
             }
+            crate::sonde!(ui, "amis.entete", crate::ui::releve::sonde::cadre(ui));
         });
 
         // « Actifs en ce moment » : à droite, seulement dans une fenêtre large.
@@ -975,6 +985,7 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), Sense::hover());
         let resp = ui.interact(rect, ui.scope_id().with(("personne", who.id)), Sense::click());
         let hovered = resp.contains_pointer() || resp.has_focus();
+        crate::sonde!(ui, "amis.ligne", rect, survol = hovered);
         let bg = if hovered { t.colors.row_hover } else { t.colors.bg2 };
         if hovered {
             // Le fond de survol déborde dans la marge : au repos, avatars et boutons
@@ -1285,6 +1296,7 @@ pub(super) fn search_field(ui: &mut egui::Ui, t: &Tokens, text: &mut String, hin
         ui.add_sized(egui::vec2(ui.available_width(), t.search_height()), edit)
     });
     let rect = resp.inner.rect;
+    crate::sonde!(ui, "amis.recherche", rect);
     let at = pixel_square(ui, egui::pos2(rect.left() + pad, rect.center().y - side / 2.0), side);
     icons::paint(Icon::Search, ui.painter(), at, t.colors.faint);
 }

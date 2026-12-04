@@ -97,6 +97,7 @@ pub(crate) fn button_wide(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, min_w
     let size = vec2((galley.size().x + 2.0 * pad).max(min_width), if medium { footer_height(t) } else { button_height(t) });
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    crate::sonde!(ui, "bouton", rect, survol = resp.hovered() || resp.has_focus());
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
         let p = ui.painter();
@@ -126,6 +127,7 @@ pub(crate) fn button_in(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, icon: O
     }
     let resp = ui.allocate_rect(rect, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    crate::sonde!(ui, "bouton", rect, survol = resp.hovered() || resp.has_focus());
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
         let p = ui.painter();
@@ -176,7 +178,9 @@ pub(crate) fn field(ui: &mut Ui, t: &Tokens, text: &mut String, hint: &str) -> R
         .font(egui::FontId::proportional(t.typography.body))
         .margin(Margin::symmetric(px(t.spacing.item_x + t.spacing.item_y), 0))
         .align(egui::Align2::LEFT_CENTER);
-    ui.add_sized(size, edit)
+    let resp = ui.add_sized(size, edit);
+    crate::sonde!(ui, "champ", resp.rect, actif = resp.has_focus());
+    resp
 }
 
 /// Rangée « champ et bouton » : haute comme le champ, le bouton centré sur lui
@@ -242,6 +246,7 @@ pub(crate) fn tip_at(resp: Response, t: &Tokens, text: &str, side: Side) -> Resp
         }
     };
     let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("ferrocord-infobulle"));
+    crate::sonde!(&ctx.layer_painter(layer), "infobulle", rect);
     // Une clé par élément visé : passer d'un bouton au voisin rejoue l'apparition.
     motion::pop(ctx, layer, Id::unique(("infobulle", resp.id)), tip, 0, motion::dur::POP);
     let p = ctx.layer_painter(layer);
@@ -362,6 +367,7 @@ fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, wi
             });
             });
         }
+        crate::sonde!(ui, "modale", crate::ui::releve::sonde::cadre(ui));
         inner
     });
     ModalOut { closed: cross || shown.should_close(), veil_clicked: shown.backdrop_response.clicked(), inner: shown.inner, rect: shown.response.rect }
@@ -456,6 +462,7 @@ pub(crate) fn tab(ui: &mut Ui, t: &Tokens, text: &str, active: bool) -> Response
     let size = vec2(galley.size().x, button_height(t) + line);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, text));
+    crate::sonde!(ui, "onglet", rect, survol = resp.hovered(), choisi = active);
     if ui.is_rect_visible(rect) {
         let k = if active { 1.0 } else { motion::hover(ui.ctx(), resp.id, resp.hovered() || resp.has_focus()) * 0.5 };
         let p = ui.painter();

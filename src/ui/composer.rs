@@ -454,6 +454,7 @@ impl App {
                 });
             }
             });
+            crate::sonde!(ui, "saisie.carte", crate::ui::releve::sonde::cadre(ui));
         });
         if enter {
             self.submit();
