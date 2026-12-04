@@ -11,12 +11,23 @@
 //! - `[cle=val]`, `[cle^=debut]`, `[cle*=milieu]`, `[cle]` : attribut ; `r` est le
 //!   rôle, `t` la balise ;
 //! - `:rang` : rang (à partir de 0) parmi les frères qui vérifient l'étape ;
+//! - `:dernier` : le dernier parmi les frères qui vérifient l'étape (`li.entree:dernier` : la
+//!   dernière entrée de chaque liste, quel que soit leur nombre) ;
 //! - `:forme(type, n)` (dernière étape) : la `n`-ième forme interne `type` (à partir
 //!   de 0, formes à boîte nulle exclues) du `svg` désigné.
 //!
 //! **Côté Ferrocord** : `sonde:nom`, `sonde:nom#rang`, `a11y:role[nom^=Amis]`,
 //! `forme:rect@sonde:panneau.carte`, `texte@sonde:salons.ligne:1` (le `:N` final est
 //! le rang, à partir de 0, de la forme parmi celles du même type dans la sonde).
+//! - `sonde:nom[etat]` : seulement les repères dont l'état est vrai (`[choisi]`, `[survol]`,
+//!   `[non-lu]`, `[active]`, `[focus]`, `[ouvert]`, `[muet]`, `[danger]`) ; plusieurs crochets
+//!   se cumulent ; `[cle=valeur]`, `[cle^=debut]`, `[cle*=milieu]` lisent un attribut du repère ;
+//! - `#rang` : le rang donné par le site (`k`) ; `#-1` : la dernière instance, `#-2` l'avant-dernière
+//!   (parmi celles qui passent les filtres, dans l'ordre de l'export). Exemple :
+//!   `sonde:mp.ligne[choisi]#-1` ;
+//! - `repere@portee` : un repère dans un autre, de chaque côté avec son filtre et son rang :
+//!   `sonde:avatar@sonde:mp.ligne[choisi]`, `sonde:icone#0@sonde:saisie.bouton#2`. Avec `#-1`
+//!   sur le repère intérieur, la dernière instance de chaque portée.
 
 use super::format::{Noeud, Releve};
 use std::collections::BTreeMap;
@@ -195,6 +206,8 @@ struct Etape {
     module: Option<String>,
     attrs: Vec<Attr>,
     rang: Option<usize>,
+    /// `:dernier` : le dernier parmi les frères qui vérifient l'étape.
+    dernier: bool,
     forme: Option<(String, usize)>,
 }
 
@@ -206,7 +219,7 @@ pub struct SelecteurClient {
 }
 
 fn analyser_etape(jeton: &str, enfant_direct: bool) -> Result<Etape, String> {
-    let mut e = Etape { enfant_direct, balise: None, classes: vec![], module: None, attrs: vec![], rang: None, forme: None };
+    let mut e = Etape { enfant_direct, balise: None, classes: vec![], module: None, attrs: vec![], rang: None, dernier: false, forme: None };
     let cs: Vec<char> = jeton.chars().collect();
     let mut i = 0;
     let lire = |i: &mut usize| {
@@ -265,7 +278,11 @@ fn analyser_etape(jeton: &str, enfant_direct: bool) -> Result<Etape, String> {
                     i = cs.len();
                 } else {
                     let t = lire(&mut i);
-                    e.rang = Some(t.trim().parse::<usize>().map_err(|_| format!("« {jeton} » : rang illisible après « : »"))?);
+                    if t.trim() == "dernier" {
+                        e.dernier = true;
+                    } else {
+                        e.rang = Some(t.trim().parse::<usize>().map_err(|_| format!("« {jeton} » : rang illisible après « : » (attendu : un nombre ou « dernier »)"))?);
+                    }
                 }
             }
             _ => unreachable!(),
@@ -292,6 +309,9 @@ impl SelecteurClient {
         if etapes.is_empty() || enfant {
             return Err(format!("« {src} » : sélecteur vide ou incomplet"));
         }
+        if etapes.iter().any(|e| e.rang.is_some() && e.dernier) {
+            return Err(format!("« {src} » : un rang et « :dernier » dans la même étape"));
+        }
         if etapes[..etapes.len() - 1].iter().any(|e| e.forme.is_some()) {
             return Err(format!("« {src} » : :forme(...) n'est permis qu'à la dernière étape"));
         }
@@ -305,6 +325,20 @@ impl SelecteurClient {
     /// Le sélecteur dépend-il d'un hachage (module ou classe complète) ?
     fn utilise_hachage(&self) -> bool {
         self.etapes.iter().any(|e| e.module.is_some() || e.classes.iter().any(|c| matches!(c, ClasseSel::Complete(_))))
+    }
+
+    /// Nœuds d'une règle `[[ignorer]]`. Comme `resoudre`, sauf qu'une règle dont un module est
+    /// absent du relevé (inconnu de `modules.toml`, ou sans sa classe signature ici) n'ignore rien :
+    /// pas de correspondance souple, qui effacerait un sous-arbre sans le dire.
+    pub fn resoudre_ignore(&self, rel: &Releve, hach: &Hachages) -> Resolution {
+        for m in self.etapes.iter().filter_map(|e| e.module.as_deref()) {
+            match hach.de(m) {
+                None => return Resolution { noeuds: vec![], diagnostics: vec![Diagnostic::ModuleInconnu { module: m.to_string() }] },
+                Some([]) => return Resolution { noeuds: vec![], diagnostics: vec![Diagnostic::ModuleSansSignature { module: m.to_string() }] },
+                Some(_) => {}
+            }
+        }
+        self.resoudre(rel, hach)
     }
 
     /// Trouve les nœuds, avec les diagnostics de hachage (voir `Diagnostic`).
@@ -376,13 +410,19 @@ impl SelecteurClient {
         if !self.etape_ok(rel, hach, idx, pos, ig) {
             return false;
         }
-        if let Some(r) = self.etapes[idx].rang {
+        if self.etapes[idx].rang.is_some() || self.etapes[idx].dernier {
             let freres: Vec<usize> = match rel.parent(pos) {
                 Some(p) => rel.enfants(p).to_vec(),
                 None => (0..rel.noeuds.len()).filter(|&q| rel.parent(q).is_none()).collect(),
             };
-            let rang = freres.iter().filter(|&&f| !rel.noeuds[f].virtuel && self.etape_ok(rel, hach, idx, f, ig)).position(|&f| f == pos);
-            if rang != Some(r) {
+            let valides: Vec<usize> = freres.into_iter().filter(|&f| !rel.noeuds[f].virtuel && self.etape_ok(rel, hach, idx, f, ig)).collect();
+            let rang = valides.iter().position(|&f| f == pos);
+            if let Some(r) = self.etapes[idx].rang
+                && rang != Some(r)
+            {
+                return false;
+            }
+            if self.etapes[idx].dernier && rang != valides.len().checked_sub(1) {
                 return false;
             }
         }
@@ -448,53 +488,134 @@ impl SelecteurClient {
 
 const FORMES: &[&str] = &["rect", "texte", "icone", "image", "cercle", "trait", "chemin", "maillage"];
 
+/// Un test sur un attribut d'un repère : `(clé, opérateur, valeur)`, l'opérateur valant
+/// `""` (présent), `"="`, `"^="` ou `"*="`.
+pub type Test = (String, String, String);
+
 /// Repère côté Ferrocord.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Repere {
-    Sonde { nom: String, rang: Option<i64> },
-    A11y { attrs: Vec<(String, String)>, tests: Vec<(String, String, String)>, rang: Option<i64>, role: String },
+    /// `etats` : filtres entre crochets (`[choisi]`) ; `dans` : le repère qui le contient (`@portee`).
+    Sonde { nom: String, rang: Option<i64>, etats: Vec<Test>, dans: Option<Box<Repere>> },
+    A11y { attrs: Vec<(String, String)>, tests: Vec<Test>, rang: Option<i64>, role: String },
     Forme { type_forme: String, portee: Box<Repere>, n: usize },
+}
+
+/// Lit une suite de `[test]` collés ; `src` sert aux messages d'erreur.
+fn lire_tests(mut reste: &str, src: &str) -> Result<Vec<Test>, String> {
+    let mut tests = vec![];
+    while let Some(r2) = reste.strip_prefix('[') {
+        let (a, suite) = r2.split_once(']').ok_or_else(|| format!("« {src} » : crochet non fermé"))?;
+        let at = analyser_attr(a).map_err(|m| format!("« {src} » : {m}"))?;
+        tests.push((at.cle, texte_op(&at.op).to_string(), at.val));
+        reste = suite;
+    }
+    if !reste.is_empty() {
+        return Err(format!("« {src} » : reste illisible « {reste} »"));
+    }
+    Ok(tests)
+}
+
+fn texte_op(op: &Op) -> &'static str {
+    match op {
+        Op::Present => "",
+        Op::Egal => "=",
+        Op::Debut => "^=",
+        Op::Contient => "*=",
+    }
+}
+
+fn op_de_texte(o: &str) -> Op {
+    match o {
+        "" => Op::Present,
+        "=" => Op::Egal,
+        "^=" => Op::Debut,
+        _ => Op::Contient,
+    }
+}
+
+/// Sépare un rang final `#k` (négatif : depuis la fin) d'un début de repère.
+fn rang_final<'a>(r: &'a str, src: &str) -> Result<(&'a str, Option<i64>), String> {
+    match r.rsplit_once('#') {
+        Some((t, k)) if !k.contains(']') => Ok((t, Some(k.trim().parse::<i64>().map_err(|_| format!("« {src} » : rang illisible"))?))),
+        _ => Ok((r, None)),
+    }
+}
+
+/// Un test d'état ou d'attribut sur un repère de Ferrocord. Un état seul (`[choisi]`) est vrai
+/// quand le repère le porte avec une valeur autre que « false ».
+fn test_repere_ok(n: &Noeud, (cle, op, val): &Test) -> bool {
+    if op.is_empty() {
+        return n.a.get(cle).is_some_and(|v| v != "false" && !v.is_empty());
+    }
+    attr_ok(n, &Attr { cle: cle.clone(), op: op_de_texte(op), val: val.clone() })
+}
+
+/// Choisit parmi des repères de même nom, dans l'ordre de l'export : `#k` lit le rang donné par
+/// le site, `#-1` la dernière instance.
+fn choisir_rang(rel: &Releve, mut m: Vec<usize>, rang: Option<i64>) -> Vec<usize> {
+    match rang {
+        None => m,
+        Some(k) if k >= 0 => {
+            m.retain(|&p| rel.noeuds[p].k == Some(k));
+            m
+        }
+        Some(k) => {
+            let i = m.len() as i64 + k;
+            if i >= 0 { vec![m[i as usize]] } else { vec![] }
+        }
+    }
 }
 
 impl Repere {
     pub fn analyser(src: &str) -> Result<Repere, String> {
         let s = src.trim();
         if let Some(r) = s.strip_prefix("sonde:") {
-            let (nom, rang) = match r.split_once('#') {
-                Some((n, k)) => (n, Some(k.trim().parse::<i64>().map_err(|_| format!("« {src} » : rang illisible"))?)),
+            // `@portee` : le premier « @ » hors crochets sépare le repère de celui qui le contient.
+            let mut prof = 0i32;
+            let arobase = r.char_indices().find(|(_, c)| {
+                match c {
+                    '[' => prof += 1,
+                    ']' => prof -= 1,
+                    _ => {}
+                }
+                *c == '@' && prof <= 0
+            });
+            let (tete, portee) = match arobase {
+                Some((i, _)) => (&r[..i], Some(&r[i + 1..])),
                 None => (r, None),
+            };
+            let (tete, rang) = rang_final(tete, src)?;
+            let (nom, reste) = match tete.find('[') {
+                Some(i) => (&tete[..i], &tete[i..]),
+                None => (tete, ""),
             };
             if nom.trim().is_empty() {
                 return Err(format!("« {src} » : nom de sonde vide"));
             }
-            return Ok(Repere::Sonde { nom: nom.trim().to_string(), rang });
+            let etats = lire_tests(reste, src)?;
+            let dans = match portee {
+                None => None,
+                Some(p) => {
+                    if p.trim().is_empty() {
+                        return Err(format!("« {src} » : portée vide après « @ »"));
+                    }
+                    let p = Repere::analyser(p)?;
+                    if matches!(p, Repere::Forme { .. }) {
+                        return Err(format!("« {src} » : la portée d'un repère est une sonde ou un nœud a11y, pas une forme"));
+                    }
+                    Some(Box::new(p))
+                }
+            };
+            return Ok(Repere::Sonde { nom: nom.trim().to_string(), rang, etats, dans });
         }
         if let Some(r) = s.strip_prefix("a11y:") {
-            let (tete, rang) = match r.rsplit_once('#') {
-                Some((t, k)) if !k.contains(']') => (t, Some(k.trim().parse::<i64>().map_err(|_| format!("« {src} » : rang illisible"))?)),
-                _ => (r, None),
-            };
+            let (tete, rang) = rang_final(r, src)?;
             let (role, reste) = match tete.find('[') {
                 Some(i) => (&tete[..i], &tete[i..]),
                 None => (tete, ""),
             };
-            let mut tests = vec![];
-            let mut reste = reste;
-            while let Some(r2) = reste.strip_prefix('[') {
-                let (a, suite) = r2.split_once(']').ok_or_else(|| format!("« {src} » : crochet non fermé"))?;
-                let at = analyser_attr(a).map_err(|m| format!("« {src} » : {m}"))?;
-                let op = match at.op {
-                    Op::Present => "",
-                    Op::Egal => "=",
-                    Op::Debut => "^=",
-                    Op::Contient => "*=",
-                };
-                tests.push((at.cle, op.to_string(), at.val));
-                reste = suite;
-            }
-            if !reste.is_empty() {
-                return Err(format!("« {src} » : reste illisible « {reste} »"));
-            }
+            let tests = lire_tests(reste, src)?;
             return Ok(Repere::A11y { attrs: vec![], tests, rang, role: role.trim().to_string() });
         }
         let s2 = s.strip_prefix("forme:").unwrap_or(s);
@@ -523,34 +644,44 @@ impl Repere {
     }
 
     pub fn texte(&self) -> String {
+        let crochets = |tests: &[Test]| tests.iter().map(|(k, o, v)| format!("[{k}{o}{v}]")).collect::<String>();
+        let rang_txt = |rang: &Option<i64>| rang.map(|k| format!("#{k}")).unwrap_or_default();
         match self {
-            Repere::Sonde { nom, rang } => format!("sonde:{nom}{}", rang.map(|k| format!("#{k}")).unwrap_or_default()),
-            Repere::A11y { role, tests, rang, .. } => format!("a11y:{role}{}{}", tests.iter().map(|(k, o, v)| format!("[{k}{o}{v}]")).collect::<String>(), rang.map(|k| format!("#{k}")).unwrap_or_default()),
+            Repere::Sonde { nom, rang, etats, dans } => format!("sonde:{nom}{}{}{}", crochets(etats), rang_txt(rang), dans.as_ref().map(|p| format!("@{}", p.texte())).unwrap_or_default()),
+            Repere::A11y { role, tests, rang, .. } => format!("a11y:{role}{}{}", crochets(tests), rang_txt(rang)),
             Repere::Forme { type_forme, portee, n } => format!("{type_forme}@{}:{n}", portee.texte()),
         }
     }
 
     fn trouver(&self, rel: &Releve) -> Vec<usize> {
         match self {
-            Repere::Sonde { nom, rang } => (0..rel.noeuds.len()).filter(|&p| {
-                let n = &rel.noeuds[p];
-                n.t == "sonde" && n.c.iter().any(|c| c == nom) && rang.is_none_or(|k| n.k == Some(k))
-            }).collect(),
-            Repere::A11y { role, tests, rang, .. } => (0..rel.noeuds.len()).filter(|&p| {
-                let n = &rel.noeuds[p];
-                n.t == "a11y"
-                    && (role.is_empty() || n.r.as_deref() == Some(role.as_str()))
-                    && rang.is_none_or(|k| n.k == Some(k))
-                    && tests.iter().all(|(k, o, v)| {
-                        let op = match o.as_str() {
-                            "" => Op::Present,
-                            "=" => Op::Egal,
-                            "^=" => Op::Debut,
-                            _ => Op::Contient,
-                        };
-                        attr_ok(n, &Attr { cle: k.clone(), op, val: v.clone() })
+            Repere::Sonde { nom, rang, etats, dans } => {
+                let ok = |p: usize| {
+                    let n = &rel.noeuds[p];
+                    n.t == "sonde" && n.c.iter().any(|c| c == nom) && etats.iter().all(|t| test_repere_ok(n, t))
+                };
+                match dans {
+                    None => choisir_rang(rel, (0..rel.noeuds.len()).filter(|&p| ok(p)).collect(), *rang),
+                    Some(portee) => {
+                        // Le rang se lit dans chaque portée : `#-1` est la dernière instance de chacune.
+                        let mut out: Vec<usize> = portee.trouver(rel).into_iter().flat_map(|scope| choisir_rang(rel, rel.descendants(scope).into_iter().filter(|&p| ok(p)).collect(), *rang)).collect();
+                        out.sort_unstable();
+                        out.dedup();
+                        out
+                    }
+                }
+            }
+            Repere::A11y { role, tests, rang, .. } => {
+                let m = (0..rel.noeuds.len())
+                    .filter(|&p| {
+                        let n = &rel.noeuds[p];
+                        n.t == "a11y"
+                            && (role.is_empty() || n.r.as_deref() == Some(role.as_str()))
+                            && tests.iter().all(|(k, o, v)| attr_ok(n, &Attr { cle: k.clone(), op: op_de_texte(o), val: v.clone() }))
                     })
-            }).collect(),
+                    .collect();
+                choisir_rang(rel, m, *rang)
+            }
             Repere::Forme { type_forme, portee, n } => {
                 let mut out = vec![];
                 for scope in portee.trouver(rel) {
@@ -698,5 +829,96 @@ mod tests {
         assert!(absent.noeuds.is_empty() && matches!(absent.diagnostics[0], Diagnostic::Introuvable { .. }));
         assert!(Repere::analyser("machin:x").is_err());
         assert!(Repere::analyser("rond@sonde:x").is_err());
+    }
+
+    /// Une liste de trois lignes (la seconde choisie, la troisième en danger), chacune avec
+    /// un avatar ; la première a aussi deux icônes ; un avatar traîne hors de toute ligne.
+    fn releve_etats() -> Releve {
+        let s = |i: i64, p: i64, nom: &str, k: i64| Noeud::nouveau(i, p, "sonde", 0.0, 0.0, 10.0, 10.0).classes(&[nom]).rang(k);
+        Releve::nouveau(
+            Meta::default(),
+            vec![
+                s(1, -1, "mp.liste", 0),
+                s(2, 1, "mp.ligne", 0),
+                s(3, 2, "avatar", 0),
+                s(4, 2, "icone", 0),
+                s(5, 1, "mp.ligne", 1).attr("choisi", "true"),
+                s(6, 5, "avatar", 1),
+                s(7, 1, "mp.ligne", 2).attr("danger", "true"),
+                s(8, 7, "avatar", 2),
+                s(9, 1, "avatar", 3),
+                s(10, 2, "icone", 1),
+                Noeud::nouveau(11, 3, "rect", 0.0, 0.0, 4.0, 4.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn reperes_ferrocord_filtre_d_etat_et_dernier() {
+        let r = releve_etats();
+        let res = |s: &str| Repere::analyser(s).unwrap_or_else(|e| panic!("{s} : {e}")).resoudre(&r).noeuds;
+        // Positions : i - 1 (les nœuds sont dans l'ordre des identifiants).
+        assert_eq!(res("sonde:mp.ligne"), vec![1, 4, 6]);
+        assert_eq!(res("sonde:mp.ligne[choisi]"), vec![4]);
+        assert_eq!(res("sonde:mp.ligne[choisi]#1"), vec![4], "filtre et rang se composent");
+        assert!(res("sonde:mp.ligne[choisi]#0").is_empty());
+        assert_eq!(res("sonde:mp.ligne[danger]"), vec![6]);
+        assert!(res("sonde:mp.ligne[choisi][danger]").is_empty(), "tous les filtres doivent être vrais");
+        assert_eq!(res("sonde:mp.ligne#-1"), vec![6], "dernière instance");
+        assert_eq!(res("sonde:mp.ligne#-2"), vec![4]);
+        assert_eq!(res("sonde:mp.ligne[choisi]#-1"), vec![4], "la dernière parmi les choisies");
+        assert!(res("sonde:mp.ligne#-9").is_empty());
+        let texte = Repere::analyser("sonde:avatar#1@sonde:mp.ligne[choisi]#2").unwrap().texte();
+        assert_eq!(texte, "sonde:avatar#1@sonde:mp.ligne[choisi]#2");
+        assert!(Repere::analyser("sonde:x[choisi").is_err());
+        assert!(Repere::analyser("sonde:x[]").is_err());
+    }
+
+    #[test]
+    fn reperes_ferrocord_dans_un_repere() {
+        let r = releve_etats();
+        let res = |s: &str| Repere::analyser(s).unwrap_or_else(|e| panic!("{s} : {e}")).resoudre(&r).noeuds;
+        assert_eq!(res("sonde:avatar"), vec![2, 5, 7, 8]);
+        assert_eq!(res("sonde:avatar@sonde:mp.ligne"), vec![2, 5, 7], "l'avatar hors de toute ligne n'en est pas");
+        assert_eq!(res("sonde:avatar@sonde:mp.ligne[choisi]"), vec![5]);
+        assert_eq!(res("sonde:avatar#2@sonde:mp.ligne"), vec![7], "rang du repère intérieur");
+        assert_eq!(res("sonde:avatar#1@sonde:mp.ligne#1"), vec![5], "rang des deux côtés");
+        assert!(res("sonde:avatar#0@sonde:mp.ligne#1").is_empty());
+        assert_eq!(res("sonde:icone@sonde:mp.ligne#0"), vec![3, 9]);
+        assert_eq!(res("sonde:icone#-1@sonde:mp.ligne#0"), vec![9], "la dernière icône de la ligne");
+        assert_eq!(res("sonde:avatar#-1@sonde:mp.ligne"), vec![2, 5, 7], "la dernière de chaque ligne");
+        assert_eq!(res("rect@sonde:avatar@sonde:mp.ligne"), vec![10], "une forme dans un repère dans un repère");
+        assert!(Repere::analyser("sonde:x@").is_err());
+        assert!(Repere::analyser("sonde:@sonde:y").is_err());
+        assert!(Repere::analyser("sonde:x@rect@sonde:y").is_err(), "une forme n'est pas une portée");
+    }
+
+    #[test]
+    fn dernier_frere_cote_client() {
+        let r = releve();
+        let h = Hachages::retrouver(&r, &modules());
+        let res = |s: &str| SelecteurClient::analyser(s).unwrap_or_else(|e| panic!("{s} : {e}")).resoudre(&r, &h).noeuds;
+        assert_eq!(res("div.item@nav:dernier"), vec![3]);
+        assert_eq!(res("body > div.foonav@nav > .item:dernier"), vec![3]);
+        assert_eq!(res(".item:dernier"), vec![3, 5], "le dernier de chaque parent");
+        assert_eq!(res("div.item@nav:dernier"), res("div.item@nav:1"));
+        assert!(SelecteurClient::analyser(".item:dernier:forme(rect, 0)").is_ok());
+        assert!(SelecteurClient::analyser(".item:dernierr").is_err());
+    }
+
+    #[test]
+    fn ignore_dont_le_module_est_absent_n_ignore_rien() {
+        let r = releve();
+        let h = Hachages::retrouver(&r, &Modules { signatures: BTreeMap::from([("nav".to_string(), "foonav".to_string()), ("fantome".to_string(), "foofantome".to_string())]) });
+        // Même nom que la classe `item` du relevé, mais le module `fantome` n'a pas sa signature ici.
+        let sel = SelecteurClient::analyser(".item@fantome").unwrap();
+        let souple = sel.resoudre(&r, &h);
+        assert_eq!(souple.noeuds, vec![5], "pour une ancre, le repli souple reste (hors classes d'un autre module connu)");
+        let ignore = sel.resoudre_ignore(&r, &h);
+        assert!(ignore.noeuds.is_empty(), "pour un ignoré, aucun repli souple : {:?}", ignore.noeuds);
+        assert!(ignore.diagnostics.iter().any(|d| matches!(d, Diagnostic::ModuleSansSignature { .. })), "{:?}", ignore.diagnostics);
+        // Un module présent se résout comme avant.
+        let bon = SelecteurClient::analyser(".item@nav").unwrap().resoudre_ignore(&r, &h);
+        assert_eq!(bon.noeuds, vec![2, 3]);
     }
 }
