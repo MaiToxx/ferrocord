@@ -208,7 +208,7 @@ compact × 0,6).
 | marge d'une carte, d'un embed | 12 | `embed_pad` |
 | marge d'une fenêtre | 28 | `card_pad` |
 
-Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus (432 dans les préréglages calqués), page de
+Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus (432 contour compris dans les préréglages calqués), page de
 paramètres 660 au plus, colonne des paramètres 218.
 
 ## 5. Formes, élévation

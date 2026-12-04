@@ -532,6 +532,47 @@ mod tests {
         assert_eq!(flat.geometry.total(), 4.0 * 44.0 + 2.0 * 40.0);
     }
 
+    /// Le serveur peut numéroter une ligne au-delà de la longueur tirée des groupes : elle ne fait pas
+    /// paniquer, et les hauteurs des lignes valides restent justes (construction puis mise à jour).
+    #[test]
+    fn a_row_index_past_the_list_is_ignored() {
+        use crate::state::members::{Activity, ActivityKind, GroupId, ListItem, ListOp, ListUpdate, Members, Subscription};
+        let who = |id: u64, line: bool| {
+            ListItem::Member(ListMember {
+                user_id: id,
+                name: format!("m{id}"),
+                avatar: Avatar::default_for(id),
+                roles: Vec::new(),
+                status: MemberStatus::Online,
+                activity: line.then(|| Activity { kind: ActivityKind::Playing, name: "Jeu".into(), state: None }),
+                bot: false,
+                color: 0,
+                line: None,
+            })
+        };
+        let up = |ops| ListUpdate { guild_id: 1, id: "everyone".into(), member_count: 2, online_count: 2, groups: vec![(GroupId::Online, 2)], ops };
+        let mut m = Members::default();
+        m.want(Subscription { guild_id: 1, channel: Some((9, vec![(0, 99)])) });
+        // Longueur 3 (un titre, deux membres) ; les index 3 et 4 sont hors liste.
+        let items = vec![ListItem::Group(GroupId::Online), who(1, true), who(2, false), who(3, true), who(4, false)];
+        m.apply(up(vec![ListOp::Sync { range: (0, 99), items }]), &[], Lang::Fr);
+        let key = |list: &MemberList| Key { list: (1, list.id.clone()), shape: list.shape, len: list.len(), heights: (42.0, 44.0, 42.0) };
+        let mut view = MembersView::default();
+        {
+            let list = m.list_for(1, 9).unwrap_or_else(|| panic!("liste"));
+            assert_eq!(list.len(), 3);
+            view.sync(key(list), list.rev, |i| list.is_header(i), || list.lined_rows());
+            let tops: Vec<f32> = (0..3).map(|i| view.geometry.top(i)).collect();
+            assert_eq!(tops, [0.0, 42.0, 86.0]);
+        }
+        // Même forme, autre version : la ligne 2 gagne un sous-texte, la ligne 1 le perd, et l'index 4, hors liste, en gagne un.
+        m.apply(up(vec![ListOp::Update { index: 1, item: who(1, false) }, ListOp::Update { index: 2, item: who(2, true) }, ListOp::Update { index: 4, item: who(4, true) }]), &[], Lang::Fr);
+        let list = m.list_for(1, 9).unwrap_or_else(|| panic!("liste"));
+        view.sync(key(list), list.rev, |i| list.is_header(i), || list.lined_rows());
+        let heights: Vec<f32> = (0..3).map(|i| view.geometry.height(i)).collect();
+        assert_eq!(heights, [42.0, 42.0, 44.0]);
+    }
+
     /// Titre de groupe : casse d'origine, 14 en graisse moyenne, couleur des salons au repos
     /// dans les préréglages calqués ; capitales, petit texte atténué ailleurs.
     #[test]

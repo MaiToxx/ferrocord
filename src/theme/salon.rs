@@ -116,6 +116,15 @@ impl Tokens {
         if self.calque() && !lined { self.spacing.member_row } else { self.spacing.member_row + gap }
     }
 
+    // --- Embed ---
+
+    /// Largeur du contenu d'un embed de boîte `width` : le contour est pris sur l'intérieur dans les
+    /// préréglages calqués (le client mesure 432 contour compris) ; ajouté par-dessus la marge sinon.
+    pub fn embed_inner_width(&self, width: f32, margin: Margin) -> f32 {
+        let stroke = if self.calque() { 2.0 * self.border().width } else { 0.0 };
+        (width - margin.sum().x - stroke).max(1.0)
+    }
+
     // --- Infobulle ---
 
     /// Hauteur de la flèche d'une infobulle au-dessus ou au-dessous de son élément : 7 dans le client, 5 ailleurs.
@@ -247,11 +256,17 @@ mod tests {
             let t = p.tokens();
             assert_eq!(t.layout.embed_width, 432.0, "{}", p.key());
             assert_eq!(t.embed_card_margin().top, 10, "{}", p.key());
+            // Boîte de 432 contour compris : le contour est pris sur l'intérieur.
+            let m = t.embed_card_margin();
+            let inner = t.embed_inner_width(432.0, m);
+            assert_eq!(inner + m.sum().x + 2.0 * t.border().width, 432.0, "{}", p.key());
         }
         for p in AUTRES {
             let t = p.tokens();
             assert_eq!(t.layout.embed_width, 520.0, "{}", p.key());
             assert_eq!(t.embed_card_margin(), t.embed_margin(), "{}", p.key());
+            let m = t.embed_card_margin();
+            assert_eq!(t.embed_inner_width(520.0, m), 520.0 - m.sum().x, "{}", p.key());
         }
     }
 
