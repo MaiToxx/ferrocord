@@ -659,7 +659,10 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
   la ligne choisie) ; la valeur du client n'est appliquée qu'aux endroits relevés
   (`Tokens::client_faint` : entrées et lignes de MP, seconde ligne des amis, titre et « + » des MP,
   colonne « En ligne »), et pas si l'utilisateur a réglé `faint`.
-- Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20), rayon 2,
+- Page : 12 entre le haut de la page et le champ de recherche (`friend_page_top`) ; l'avatar des
+  amis est remonté de 2,75 (`friend_avatar_lift`, texte de 37,5 centré, avatar aligné en haut).
+- Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20) qui se
+  touchent (pas d'écart entre deux lignes, `menu_row_gap`), séparateur de 8 + 1 + 8, rayon 2,
   contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
 - Migration : `theme.toml` passe en version 11 (`tokens_v10`).
 

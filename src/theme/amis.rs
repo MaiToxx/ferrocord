@@ -112,6 +112,17 @@ impl Tokens {
         if self.calque() { (6.0, 20.0) } else { (self.spacing.item_x, self.spacing.item_x) }
     }
 
+    /// Marge entre l'en-tête de la page et le champ de recherche : 12 dans le client, `before` ailleurs.
+    pub fn friend_page_top(&self, before: i8) -> i8 {
+        if self.calque() { 12 } else { before }
+    }
+
+    /// Dont l'avatar d'une ligne d'ami est remonté au-dessus de l'axe du texte (2,75 dans le client : l'avatar de 32
+    /// est aligné en haut du bloc nom et seconde ligne, qui fait 37,5) ; 0 ailleurs.
+    pub fn friend_avatar_lift(&self) -> f32 {
+        if self.calque() { 2.75 } else { 0.0 }
+    }
+
     /// Au survol d'une ligne, le filet de la ligne suivante (son bord bas) disparaît aussi : client seulement.
     pub fn friend_rule_pairs(&self) -> bool {
         self.calque()
@@ -291,6 +302,11 @@ impl Tokens {
         if self.onyx() { Stroke::new(self.shapes.border, self.colors.panel_border) } else { self.border() }
     }
 
+    /// Écart vertical entre deux lignes d'un menu : aucun dans le client (les lignes se touchent), `before` ailleurs.
+    pub fn menu_row_gap(&self, before: f32) -> f32 {
+        if self.calque() { 0.0 } else { before }
+    }
+
     /// Largeur maximale du nom dans l'infobulle du rail : 176 dans le client (200 avec les marges), 220 ailleurs.
     pub fn rail_tip_width(&self) -> f32 {
         if self.calque() { 176.0 } else { 220.0 }
@@ -369,6 +385,7 @@ mod tests {
             assert_eq!(t.friend_page_margin(30), (24, 16), "{}", p.key());
             assert_eq!((t.friend_row_bleed(), t.friend_row_rule(), t.friend_row_trail()), ((10.0, -10.0), (6.0, 20.0), 20.0), "{}", p.key());
             assert!(t.friend_rule_pairs(), "{}", p.key());
+            assert_eq!((t.friend_page_top(16), t.friend_avatar_lift()), (12, 2.75), "{}", p.key());
             assert_eq!(t.friend_name_size(), 16.0, "{}", p.key());
             assert_eq!(t.friend_id(), (5.0, if onyx { t.colors.text } else { t.colors.muted }), "{}", p.key());
             assert_eq!(t.friend_second_ink(), if onyx { rgb(0x81828a) } else { t.colors.muted }, "{}", p.key());
@@ -382,6 +399,7 @@ mod tests {
             assert_eq!(t.friend_page_margin(30), (30, 30), "{}", p.key());
             assert_eq!((t.friend_row_bleed(), t.friend_row_rule(), t.friend_row_trail()), ((x, x), (x, x), 0.0), "{}", p.key());
             assert!(!t.friend_rule_pairs(), "{}", p.key());
+            assert_eq!((t.friend_page_top(16), t.friend_avatar_lift()), (16, 0.0), "{}", p.key());
             assert_eq!(t.friend_name_size(), t.dm_text() - 1.0, "{}", p.key());
             assert_eq!((t.friend_id(), t.friend_second_ink()), ((x, t.colors.muted), t.colors.muted), "{}", p.key());
             assert_eq!((t.tag_chip_gap(), t.tag_chip_fill()), (x, t.colors.bg3), "{}", p.key());
@@ -465,12 +483,13 @@ mod tests {
             assert_eq!([0.0, 18.0, 20.0].map(|m| t.menu_row_height(m, 32.0)), [34.0, 34.0, 36.0], "{}", p.key());
             let want = if p == Preset::Onyx { Stroke::new(t.shapes.border, t.colors.panel_border) } else { t.border() };
             assert_eq!(t.menu_stroke(), want, "{}", p.key());
+            assert_eq!(t.menu_row_gap(4.0), 0.0, "{}", p.key());
         }
         for p in AUTRES {
             let t = p.tokens();
             assert_eq!((t.panel_button_gap(2.0), t.menu_icon_side(18.0), t.menu_row_radius(), t.rail_tip_width()), (2.0, 18.0, t.r_row().at_most(4), 220.0), "{}", p.key());
             assert_eq!([0.0, 18.0, 20.0].map(|m| t.menu_row_height(m, 32.0)), [32.0; 3], "{}", p.key());
-            assert_eq!(t.menu_stroke(), t.border(), "{}", p.key());
+            assert_eq!((t.menu_stroke(), t.menu_row_gap(4.0)), (t.border(), 4.0), "{}", p.key());
         }
     }
 }

@@ -627,7 +627,7 @@ impl App {
         }
 
         let (page_left, page_right) = t.friend_page_margin(PAGE_X);
-        let margin = if mobile { t.chat_head_margin() } else { egui::Margin { left: page_left, right: page_right, top: PAGE_Y, bottom: 0 } };
+        let margin = if mobile { t.chat_head_margin() } else { egui::Margin { left: page_left, right: page_right, top: t.friend_page_top(PAGE_Y), bottom: 0 } };
         let (after_field, before_title, after_title) = t.friend_list_gaps(f32::from(PAGE_Y), t.spacing.item_y);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(margin)).show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Chat);
@@ -991,7 +991,8 @@ impl App {
         // Parures de la personne : sans plaque (le client n'en montre pas ici).
         let worn = who.look.map(|id| super::cosmetics::worn(ui.ctx(), None, id)).unwrap_or_default();
         let side = t.layout.small_avatar;
-        let avatar_rect = pixel_square(ui, egui::pos2(rect.left(), rect.center().y - side / 2.0), side);
+        // Avatar aligné en haut du bloc de texte, donc un peu au-dessus de l'axe de la ligne (client).
+        let avatar_rect = pixel_square(ui, egui::pos2(rect.left(), rect.center().y - side / 2.0 - t.friend_avatar_lift()), side);
         if t.avatars_shown()
             && let Some(avatar) = &who.avatar
         {

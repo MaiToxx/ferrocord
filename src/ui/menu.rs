@@ -74,6 +74,20 @@ pub(crate) fn line_colors(t: &Tokens, hot: bool, on_card: bool) -> (Color32, Col
     }
 }
 
+/// Alloue `size` en laissant, dans les préréglages calqués, aucun écart vertical après : les lignes d'un menu se
+/// touchent (le pas est la hauteur de la ligne). Ailleurs, l'écart d'egui reste. L'écart du `ui` est remis ensuite.
+fn allocate_tight(ui: &mut Ui, t: &Tokens, size: Vec2, sense: Sense) -> (Rect, Response) {
+    let before = ui.spacing().item_spacing.y;
+    let gap = t.menu_row_gap(before);
+    if gap == before {
+        return ui.allocate_exact_size(size, sense);
+    }
+    ui.spacing_mut().item_spacing.y = gap;
+    let out = ui.allocate_exact_size(size, sense);
+    ui.spacing_mut().item_spacing.y = before;
+    out
+}
+
 /// Ligne à icône de tête (voir [`Line`]) ; large de toute la place offerte.
 /// Le texte trop long est coupé, la description passe à la ligne.
 pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
@@ -89,7 +103,7 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let hint = l.hint.map(|h| ui.painter().layout(h.to_owned(), egui::FontId::proportional(t.typography.small), Color32::PLACEHOLDER, room));
     let hint_h = hint.as_ref().map_or(0.0, |g| g.size().y);
     let height = row_height(t).max(text.size().y + hint_h + 2.0 * t.spacing.item_y).ceil();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (rect, resp) = allocate_tight(ui, t, vec2(width, height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), l.text));
     super::zones::enter_menu(ui, &resp);
     if !ui.is_rect_visible(rect) {
@@ -193,7 +207,7 @@ pub(crate) fn title(ui: &mut Ui, t: &Tokens, text: &str) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), title_font(t), Color32::PLACEHOLDER);
     job.wrap = egui::text::TextWrapping::truncate_at_width((width - 2.0 * pad).max(1.0));
     let galley = ui.painter().layout_job(job);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, title_height(t, galley.size().y)), Sense::hover());
+    let (rect, resp) = allocate_tight(ui, t, vec2(width, title_height(t, galley.size().y)), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     if ui.is_rect_visible(rect) {
         ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, title_color(t));
@@ -218,7 +232,7 @@ fn title_height(t: &Tokens, text: f32) -> f32 {
 
 /// Filet entre deux groupes de lignes.
 pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
-    let (rect, _) = ui.allocate_exact_size(vec2(offered(ui), 2.0 * separator_inset(t) + 1.0), Sense::hover());
+    let (rect, _) = allocate_tight(ui, t, vec2(offered(ui), 2.0 * separator_inset(t) + 1.0), Sense::hover());
     let y = rect.center().y.round();
     ui.painter().line_segment([pos2(rect.left() + separator_inset(t), y), pos2(rect.right() - separator_inset(t), y)], Stroke::new(1.0, t.colors.separator));
 }
@@ -266,7 +280,7 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let mark_side = if matches!(mark, Mark::Icon(_)) { icon_side } else { MARK };
     let mark_w = if mark == Mark::None { 0.0 } else { mark_side + pad };
     let width = offered(ui).max(MIN_WIDTH).max(galley.size().x + 2.0 * pad + mark_w);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, t.menu_row_height(if matches!(mark, Mark::Icon(_)) { icon_side } else { 0.0 }, row_height(t))), Sense::click());
+    let (rect, resp) = allocate_tight(ui, t, vec2(width, t.menu_row_height(if matches!(mark, Mark::Icon(_)) { icon_side } else { 0.0 }, row_height(t))), Sense::click());
     let (role, selected) = match mark {
         Mark::Check(on) => (egui::Role::CheckBox, Some(on)),
         Mark::Radio(on) => (egui::Role::RadioButton, Some(on)),
@@ -443,6 +457,55 @@ mod tests {
         // Préréglages calqués : 34 sans icône, 36 avec une icône de 20 (relevé sur le client) ; ailleurs, la hauteur d'avant.
         assert_eq!((size.y, plain.y, old.y), (36.0, 34.0, row_height(&r)));
         assert!(size.x >= MIN_WIDTH);
+    }
+
+    /// Dans les préréglages calqués, les lignes d'un menu se touchent (le pas est la hauteur de la ligne : 34, 36
+    /// avec une icône de 20) et un filet laisse 8 + 1 + 8 d'une ligne à l'autre ; titre, cases, radios et lignes
+    /// à icône ne se chevauchent pas. Ailleurs, l'écart vertical d'avant reste entre les lignes.
+    #[test]
+    fn menu_rows_touch_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Aere] {
+            let ctx = egui::Context::default();
+            fonts::install_quiet(&ctx);
+            let t = p.tokens().scaled();
+            t.apply(&ctx);
+            let mut rects = Vec::new();
+            let (mut sep, mut gap, mut before_sep) = (0.0, 0.0, 0.0);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                gap = ui.spacing().item_spacing.y;
+                ui.allocate_ui(vec2(220.0, 800.0), |ui| {
+                    let top = ui.cursor().top();
+                    title(ui, &t, "Alice");
+                    let trailing = if t.calque() { 0.0 } else { gap };
+                    rects.push(Rect::from_min_size(pos2(0.0, top), vec2(1.0, ui.cursor().top() - top - trailing)));
+                    rects.push(row(ui, &t, "Icône", Mark::Icon(Icon::Link), false).rect);
+                    rects.push(row(ui, &t, "Simple", Mark::None, false).rect);
+                    rects.push(row(ui, &t, "Case", Mark::Check(true), false).rect);
+                    rects.push(row(ui, &t, "Radio", Mark::Radio(false), false).rect);
+                    before_sep = ui.cursor().top();
+                    separator(ui, &t);
+                    sep = ui.cursor().top() - before_sep;
+                    rects.push(row(ui, &t, "Après le filet", Mark::Submenu, false).rect);
+                });
+            });
+            out.textures_delta.clear();
+            let calque = t.calque();
+            let want_gap = if calque { 0.0 } else { gap };
+            // Titre puis ligne à icône, puis lignes de suite : le pas est la hauteur plus l'écart voulu.
+            for (i, pair) in rects.windows(2).enumerate().filter(|(i, _)| *i != 4) {
+                assert!((pair[1].top() - pair[0].bottom() - want_gap).abs() < 0.01, "{} paire {i} : {:?} {:?}", p.key(), pair[0], pair[1]);
+            }
+            // Hauteurs : 36 avec une icône de 20, 34 sans, ailleurs celle d'avant.
+            if calque {
+                assert_eq!([rects[1].height(), rects[2].height(), rects[3].height(), rects[4].height()], [36.0, 34.0, 34.0, 34.0], "{}", p.key());
+                // Filet : 8 + 1 + 8 d'une ligne à l'autre.
+                assert!((rects[5].top() - rects[4].bottom() - 17.0).abs() < 0.01, "{} filet", p.key());
+                assert!((sep - 17.0).abs() < 0.01, "{} filet seul : {sep}", p.key());
+            } else {
+                let inset = t.spacing.item_y;
+                assert!((rects[5].top() - rects[4].bottom() - (gap + 2.0 * inset + 1.0 + gap)).abs() < 0.01, "{} filet : {:?} {:?}", p.key(), rects[4], rects[5]);
+            }
+        }
     }
 
     /// Dans les préréglages calqués, la case et le bouton radio d'un menu prennent le dessin des
