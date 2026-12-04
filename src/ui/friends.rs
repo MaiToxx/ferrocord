@@ -402,7 +402,7 @@ fn add_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Re
     }
     let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    crate::sonde!(ui, "amis.onglet", rect, survol = hot, choisi = active);
+    crate::sonde!(ui, "amis.ajout", rect, survol = hot, choisi = active);
     let (fill, ink) = if active { (t.accent_tint(), t.colors.link) } else { (if hot { t.colors.accent.gamma_multiply(0.86) } else { t.colors.accent }, t.colors.on_accent) };
     ui.painter().rect_filled(rect, t.r_control(), fill);
     ui.painter().galley(rect.min + pad, galley, ink);
@@ -587,11 +587,13 @@ impl App {
                     // Un point entre le titre et les onglets, comme dans le client.
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(dot, side), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.0, dot_ink);
+                    crate::sonde!(ui, "amis.entete.point", egui::Rect::from_center_size(dot.center(), egui::vec2(4.0, 4.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // « Nouveau groupe » en icône, à droite comme dans le client.
                         if super::chat_head::head_icon_drawn(ui, &t, Icon::Chat, st::NEW_GROUP.get(lang), page.picking.is_some()).clicked() {
                             page.picking = if page.picking.is_some() { None } else { Some(Vec::new()) };
                         }
+                        crate::sonde!(ui, "amis.entete.bouton", ui.min_rect());
                         let room = egui::vec2(ui.available_width(), ui.available_height());
                         ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Center), |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
@@ -605,6 +607,7 @@ impl App {
                         if super::chat_head::head_icon_drawn(ui, &t, Icon::Chat, st::NEW_GROUP.get(lang), page.picking.is_some()).clicked() {
                             page.picking = if page.picking.is_some() { None } else { Some(Vec::new()) };
                         }
+                        crate::sonde!(ui, "amis.entete.bouton", ui.min_rect());
                     });
                 }
             });

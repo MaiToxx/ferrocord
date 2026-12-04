@@ -444,6 +444,7 @@ impl App {
         let need = hint + side + 3.0 * pad + chip;
         let width = (row / 3.0).min(FIELD_WIDTH).max(need.min(row / 2.0)).min(ui.available_width());
         let (frame, _) = ui.allocate_exact_size(egui::vec2(width, FIELD_HEIGHT), egui::Sense::hover());
+        crate::sonde!(ui, "entete.recherche", frame, actif = focused);
         let stroke = if focused { egui::Stroke::new(tk.border().width.max(1.0), tk.colors.accent) } else { tk.border() };
         ui.painter().rect(frame, tk.r_row(), tk.colors.bg1, stroke, egui::StrokeKind::Inside);
         let glass = egui::Rect::from_center_size(egui::pos2(frame.right() - pad - side / 2.0, frame.center().y), egui::Vec2::splat(side));

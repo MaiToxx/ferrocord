@@ -627,6 +627,7 @@ impl TagChip {
     /// Peint l'étiquette dans `rect` (de taille `self.size`) sur le fond `fill`.
     pub(super) fn paint(self, ui: &egui::Ui, images: &Images, t: &Tokens, rect: Rect, fill: Color32) {
         let p = ui.painter();
+        crate::sonde!(ui, "clan", rect);
         p.rect_filled(rect, t.r_row(), fill);
         let mut x = rect.left() + self.pad;
         if let Some(badge) = self.badge {

@@ -250,6 +250,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
     // Barre de couleur à gauche, dans les coins arrondis du cadre.
     let r = t.embed_card_radius();
     let rect = resp.response.rect;
+    crate::sonde!(ui, "msg.embed", rect);
     let bar_rect = Rect::from_min_size(rect.min, Vec2::new(bar.min(rect.width()), rect.height()));
     // La carte entière, découpée à la largeur de la barre : la barre épouse l'arrondi.
     ui.painter().with_clip_rect(bar_rect.intersect(ui.clip_rect())).rect_filled(rect, r, bar_color(t, e));

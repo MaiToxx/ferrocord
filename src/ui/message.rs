@@ -182,6 +182,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                         // les couleurs du style ne se montrent que sur le message survolé.
                         let worn = worn_of(ui.ctx());
                         name_at.set(Some(super::cosmetics::author_name(ui, t, images, &m.author, m.author_id, &worn, was_lit)));
+                        crate::sonde!(ui, "msg.nom", name_at.get().unwrap_or(egui::Rect::NOTHING));
                         // Compte système de Discord : « ✓ OFFICIEL » après le nom.
                         if super::official::is_peer(ui.ctx(), m.author_id) {
                             super::official::tag(ui, t, lang, t.typography.body);
@@ -193,6 +194,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                         // Heure en graisse 500 dans le client.
                         let stamp_text = if t.stamp_weight() == crate::theme::Weight::Regular { stamp_text.small() } else { stamp_text.size(t.typography.small).family(super::fonts::weighted(t.stamp_weight())) };
                         let stamp = ui.label(stamp_text);
+                        crate::sonde!(ui, "msg.heure", stamp.rect);
                         if live {
                             stamp.on_hover_ui(|ui| {
                                 ui.label(time::stamp(lang, ts, 0, 'F', h24));

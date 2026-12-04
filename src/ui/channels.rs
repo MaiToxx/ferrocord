@@ -333,6 +333,7 @@ impl App {
                 // L'en-tête d'un serveur ouvre son menu, comme le clic droit dans le rail.
                 if let Some(id) = self.store.guild {
                     let head = ui.interact(head.response.rect, ui.scope_id().with("menu_serveur"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    crate::sonde!(ui, "salons.entete.menu", head.rect, survol = head.hovered());
                     let guild_name = self.store.guilds.iter().find(|g| g.id == id).map_or("", |g| g.name.as_str());
                     super::a11y::button(&head, &crate::i18n::table::a11y::f::guild_menu(self.lang, guild_name));
                     self.guild_header_menu(&head, id);

@@ -415,6 +415,7 @@ impl App {
                 ui.add_space(above);
                 let y = ui.cursor().top().round() + 0.5;
                 ui.painter().hline(ui.max_rect().left() + 8.0..=ui.max_rect().right() - 8.0, y, egui::Stroke::new(1.0, color));
+                crate::sonde!(ui, "mp.filet", egui::Rect::from_min_max(egui::pos2(ui.max_rect().left() + 8.0, y - 0.5), egui::pos2(ui.max_rect().right() - 8.0, y + 0.5)));
                 ui.add_space(1.0 + below);
             }
             None => ui.add_space(t.spacing.category_gap),
@@ -431,6 +432,7 @@ impl App {
         let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(row.height() + t.spacing.item_y));
         let resp = ui.interact(hit, ui.scope_id().with("plus-mp"), Sense::click());
         crate::sonde!(ui, "mp.section", row);
+        crate::sonde!(ui, "mp.section.bouton", hit, survol = resp.hovered() || resp.has_focus());
         let hot = resp.hovered() || resp.has_focus();
         if hot {
             ui.painter().rect_filled(hit, t.r_row(), t.colors.row_hover);

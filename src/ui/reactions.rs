@@ -124,6 +124,7 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
             let plus = Pill { img: None, icon: Some(Icon::Smile), text: String::new(), slide: None };
             let (rect, _) = ui.allocate_exact_size(pill_size(ui, t, &plus), Sense::hover());
             if ghost {
+                crate::sonde!(ui, "msg.reaction.ajout", rect);
                 paint_pill(ui, t, rect, &plus, false, false);
             }
             acts.hits.push((rect, Hit::AddReaction));
@@ -154,6 +155,7 @@ pub(super) fn pill_interact(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Messa
 #[allow(clippy::too_many_arguments)]
 fn reactors_list(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut Acts, emoji: &Emoji, burst: bool, total: u32) {
     let ctx = acts.ctx.clone();
+    crate::sonde!(ui, "msg.reaction.bulle", crate::ui::releve::sonde::carte(ui));
     // L'emoji en image et son nom court.
     let title = match emoji {
         Emoji::Unicode(s) => shortcode(s).map_or_else(|| acts.st.emoji_text(&ctx, emoji), |n| format!(":{n}:")),
@@ -218,6 +220,7 @@ impl App {
         // Emojis seuls ici : l'onglet du sélecteur de la saisie est gardé de côté.
         let tab = std::mem::replace(&mut emojis.tab, super::emoji_picker::Tab::Emojis);
         let shown = area.show(ui.ctx(), |ui| {
+            crate::sonde!(ui, "emojis.carte", crate::ui::releve::sonde::carte(ui));
             t.window_frame().inner_margin(t.embed_margin()).show(ui, |ui| {
                 ui.set_width(super::emoji_picker::width(ui.ctx(), &t));
                 let src = super::emoji_picker::Sources::of(store, picker.channel_id, false);

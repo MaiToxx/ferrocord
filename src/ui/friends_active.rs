@@ -206,6 +206,8 @@ impl App {
         let resp = ui.interact(rect, ui.scope_id().with(("en-ligne", key)), Sense::click());
         crate::sonde!(ui, "amis.carte", rect, survol = resp.hovered());
         let (top, bottom) = rect.split_top_bottom_at_y(rect.top() + top_h);
+        crate::sonde!(ui, "amis.carte.tete", top);
+        crate::sonde!(ui, "amis.carte.corps", bottom);
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             let hot = resp.hovered() || resp.has_focus();

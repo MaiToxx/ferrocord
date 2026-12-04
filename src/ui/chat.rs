@@ -1177,6 +1177,7 @@ pub(super) fn separator(ui: &mut egui::Ui, t: &Tokens, day: Option<&str>, badge:
     }
     match day {
         Some(g) => {
+            crate::sonde!(ui, "msg.date", rect);
             let size = g.size();
             let x = rect.center().x - size.x / 2.0;
             p.line_segment([egui::pos2(rect.left() + pad, y), egui::pos2(x - gap, y)], stroke);

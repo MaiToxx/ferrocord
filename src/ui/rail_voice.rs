@@ -134,6 +134,7 @@ impl App {
         motion::pop(ctx, layer, Id::unique(("infobulle-rail", resp.id)), tip, 0, motion::dur::POP);
         egui::Area::new(id).order(egui::Order::Tooltip).fixed_pos(rect.min).interactable(false).show(ctx, |ui| {
             ui.allocate_rect(rect, egui::Sense::hover());
+            crate::sonde!(ui, "infobulle.rail", rect);
             let p = ui.painter().clone();
             let r = t.r_embed();
             p.add(t.shadow(Elevation::Menu).as_shape(rect, r));

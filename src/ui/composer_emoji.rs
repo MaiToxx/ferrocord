@@ -368,6 +368,7 @@ impl App {
         let mut query = std::mem::take(&mut st.query);
         let mut chosen = None;
         let shown = area.show(ui.ctx(), |ui| {
+            crate::sonde!(ui, "emojis.carte", crate::ui::releve::sonde::carte(ui));
             t.window_frame().inner_margin(t.embed_margin()).show(ui, |ui| {
                 ui.set_width(emoji_picker::width(ui.ctx(), &t));
                 let src = Sources::of(store, cid, true);

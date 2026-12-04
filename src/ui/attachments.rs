@@ -273,6 +273,7 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
         let max = Vec2::new(ui.available_width().min(t.layout.media_width), t.layout.media_height);
         let size = fit_box(one.width, one.height, max, min_side(t));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        crate::sonde!(ui, "msg.image", rect);
         tile_ui(ui, t, lang, images, rect, false, attachment_tile(one), hot);
     } else if !pics.is_empty() {
         // Mosaïque du client : gabarit fixe selon le nombre d'images, sur la
@@ -282,6 +283,7 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
         let (area, _) = ui.allocate_exact_size(size, Sense::hover());
         for (a, cell) in pics.iter().zip(&cells) {
             let rect = Rect::from_min_size(area.min + cell.rect.min.to_vec2(), cell.rect.size());
+            crate::sonde!(ui, "msg.image", rect);
             tile_ui_round(ui, t, lang, images, rect, true, cell.radius, attachment_tile(a), hot);
         }
     }
@@ -486,7 +488,7 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
     if card.is_some() {
         frame = frame.inner_margin(margin);
     }
-    frame.show(ui, |ui| {
+    let shown = frame.show(ui, |ui| {
         ui.set_width((width - margin.sum().x).max(1.0));
         ui.horizontal(|ui| {
             let side = Tokens::icon_side(t.typography.body) * 2.0;
@@ -524,6 +526,7 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             }
         });
     });
+    crate::sonde!(ui, "msg.fichier", shown.response.rect, survol = ui.rect_contains_pointer(shown.response.rect));
 }
 
 #[cfg(test)]
