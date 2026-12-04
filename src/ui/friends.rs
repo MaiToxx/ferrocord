@@ -150,6 +150,22 @@ pub(super) fn tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> e
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Onglet de l'en-tête de la page Amis : comme [`tab`], mais de la hauteur d'un contrôle (32),
+/// aux marges et au rayon du client dans les préréglages calqués ; ailleurs, [`tab`].
+fn friend_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Response {
+    let Some(height) = t.friend_tab_height() else { return tab(ui, t, label, active) };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::ui::fonts::medium_font(t.typography.body), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 2.0 * t.friend_tab_pad_x(), height), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    if active || hot {
+        ui.painter().rect_filled(rect, t.friend_tab_radius(), if active { t.colors.selected } else { t.colors.row_hover });
+    }
+    let at = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect).min;
+    ui.painter().galley(at, galley, if active || hot { t.colors.text_strong } else { t.colors.muted });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Nom d'une personne sur une ligne coupée à `width`, comme dans le client :
 /// dans la police et le style de son nom (`cosmetics::styled_job`), dessiné en
 /// texte (emojis de la police ; symboles « texte » à la couleur du nom, voir
@@ -194,7 +210,9 @@ pub(super) fn disc(ui: &mut egui::Ui, t: &Tokens, icon: Icon, tip: &str, hot_ink
 /// Compteur au-dessus d'une liste : « En ligne — 2 », petit et demi-gras, en
 /// casse normale comme dans le client.
 pub(super) fn count_label(ui: &mut egui::Ui, t: &Tokens, lang: Lang, label: &str, n: usize) {
-    ui.label(RichText::new(uf::count(lang, label, n)).size(t.typography.small + 2.0).family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
+    let (weight, ink) = t.friend_count_look();
+    let text = RichText::new(uf::count(lang, label, n)).size(t.typography.small + 2.0).family(crate::ui::fonts::weighted(weight)).color(ink);
+    ui.label(if weight == crate::theme::Weight::Demi { text.strong() } else { text });
 }
 
 /// Présence d'un utilisateur : celle du magasin des présences (`state::people`,
@@ -374,7 +392,10 @@ impl TabFacts {
 /// fond d'accent sombre une fois choisi, comme dans le client.
 fn add_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::ui::fonts::medium_font(t.typography.body), Color32::PLACEHOLDER);
-    let pad = egui::vec2(add_pad(t), t.spacing.item_y / 2.0);
+    let mut pad = egui::vec2(add_pad(t), t.spacing.item_y / 2.0);
+    if let Some(height) = t.friend_tab_height() {
+        pad.y = ((height - galley.size().y) / 2.0).max(0.0);
+    }
     let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     let (fill, ink) = if active { (t.accent_tint(), t.colors.link) } else { (if hot { t.colors.accent.gamma_multiply(0.86) } else { t.colors.accent }, t.colors.on_accent) };
@@ -398,11 +419,11 @@ fn tab_label(lang: Lang, which: FriendTab, facts: TabFacts) -> String {
 
 /// Largeur des onglets de l'en-tête, « Ajouter » compris ; `blocked` : avec « Bloqués ».
 fn tabs_width(ui: &egui::Ui, t: &Tokens, lang: Lang, facts: TabFacts, blocked: bool) -> f32 {
-    let gap = ui.spacing().item_spacing.x;
+    let gap = t.friend_tab_gap(ui.spacing().item_spacing.x);
     let plain: f32 = [FriendTab::Online, FriendTab::All, FriendTab::Pending, FriendTab::Blocked]
         .into_iter()
         .filter(|w| facts.shows(*w) && (blocked || *w != FriendTab::Blocked))
-        .map(|w| tab_width(ui, t, &tab_label(lang, w, facts), t.spacing.item_x) + gap)
+        .map(|w| tab_width(ui, t, &tab_label(lang, w, facts), t.friend_tab_pad_x()) + gap)
         .sum();
     plain + tab_width(ui, t, ft::ADD_TAB.get(lang), add_pad(t))
 }
@@ -412,8 +433,9 @@ fn tabs_width(ui: &egui::Ui, t: &Tokens, lang: Lang, facts: TabFacts, blocked: b
 /// fin et seulement s'il y a quelqu'un, « Bloqués » (le client le range
 /// ailleurs). `blocked` : la place suffit pour lui ; choisi, il reste montré.
 fn friend_tabs(ui: &mut egui::Ui, t: &Tokens, lang: Lang, page: &mut FriendsPage, facts: TabFacts, blocked: bool) {
+    ui.spacing_mut().item_spacing.x = t.friend_tab_gap(ui.spacing().item_spacing.x);
     let plain = |ui: &mut egui::Ui, page: &mut FriendsPage, which: FriendTab| {
-        if tab(ui, t, &tab_label(lang, which, facts), page.tab == which && page.picking.is_none() && !page.adding).clicked() {
+        if friend_tab(ui, t, &tab_label(lang, which, facts), page.tab == which && page.picking.is_none() && !page.adding).clicked() {
             page.tab = which;
             page.picking = None;
             page.adding = false;
@@ -463,14 +485,19 @@ impl App {
         } else if hot {
             ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
         }
-        let color = if selected || strong { t.colors.text_strong } else if hot { t.colors.text } else { t.colors.channel_idle };
+        let color = if selected || strong { t.colors.text_strong } else if hot { t.colors.text } else { t.dm_rest_ink() };
         // L'icône occupe la place d'un avatar de conversation : les textes s'alignent.
         let (slot, left) = t.dm_row_parts(rect);
-        // Dessin de 20 pour une icône de 24, comme dans le client.
+        // Dessin de 20 pour une icône de 24, comme dans le client ; dans les préréglages calqués,
+        // l'icône est à 8 du bord et le texte à 40 (relevé sur le client).
         let side = (t.typography.icon * 5.0 / 6.0).round().min(slot.width());
-        icons::paint(icon, ui.painter(), pixel_square(ui, slot.center() - egui::Vec2::splat(side / 2.0), side), color);
+        let (side, left, icon_at) = match t.dm_entry_parts() {
+            Some((icon_side, icon_left, text_left)) => (icon_side, rect.left() + text_left, egui::pos2(rect.left() + icon_left, rect.center().y - icon_side / 2.0)),
+            None => (side, left, slot.center() - egui::Vec2::splat(side / 2.0)),
+        };
+        icons::paint(icon, ui.painter(), pixel_square(ui, icon_at, side), color);
         let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2((rect.right() - t.spacing.item_x).max(left), rect.bottom()));
-        let lay = |ui: &egui::Ui, text: &str, width: f32| WidgetText::from(RichText::new(text).size(t.dm_text()).family(if selected { crate::ui::fonts::demi() } else { crate::ui::fonts::medium() }).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), width, TextStyle::Body);
+        let lay = |ui: &egui::Ui, text: &str, width: f32| WidgetText::from(RichText::new(text).size(t.dm_text()).family(crate::ui::fonts::weighted(t.dm_entry_weight(selected))).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), width, TextStyle::Body);
         let mut galley = lay(ui, label, text_rect.width());
         if count > 0 && galley.elided {
             let n = ui.painter().layout_no_wrap(if count > 99 { "99+".to_owned() } else { count.to_string() }, crate::ui::fonts::demi_font(t.typography.small), t.colors.on_accent);
@@ -531,9 +558,13 @@ impl App {
                 // Disposition mobile : retour à la liste (phase 7).
                 self.mobile_back(ui);
                 let side = super::chat_head::icon_side(&t);
-                let (slot, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
-                icons::paint(Icon::Wave, ui.painter(), pixel_square(ui, slot.min, side), t.colors.muted);
-                ui.label(RichText::new(st::FRIENDS.get(lang)).family(crate::ui::fonts::demi()).strong().size(t.typography.title).color(t.colors.text_strong));
+                // Icône de 20 dans une case de 32 (le titre suit après l'écart ordinaire), couleur des salons pour Onyx.
+                let (glyph, slot_w, ink) = t.friend_head_icon(side);
+                let slot_w = if slot_w > side { slot_w - ui.spacing().item_spacing.x } else { side };
+                let (slot, _) = ui.allocate_exact_size(egui::vec2(slot_w, side), Sense::hover());
+                icons::paint(Icon::Wave, ui.painter(), pixel_square(ui, slot.center() - egui::Vec2::splat(glyph / 2.0), glyph), ink);
+                let title = RichText::new(st::FRIENDS.get(lang)).family(crate::ui::fonts::weighted(t.head_title_weight())).size(t.typography.title).color(t.colors.text_strong);
+                ui.label(if t.head_title_weight() == crate::theme::Weight::Demi { title.strong() } else { title });
                 let facts = TabFacts::of(&self.store);
                 let page = &mut self.friends;
                 // Onglet choisi qui n'existe plus (dernière demande traitée) : « Tous ».
@@ -542,14 +573,14 @@ impl App {
                 }
                 // Place des onglets : ce qui reste après le point et l'icône « nouveau groupe ».
                 let gap = ui.spacing().item_spacing.x;
-                let dot = t.spacing.item_x * 2.0;
+                let (dot, dot_ink) = t.friend_head_dot(t.spacing.item_x * 2.0);
                 let room = ui.available_width() - dot - side - 3.0 * gap;
                 stacked = stacked || tabs_width(ui, &t, lang, facts, false) > room;
                 let blocked = tabs_width(ui, &t, lang, facts, true) <= room;
                 if !stacked {
                     // Un point entre le titre et les onglets, comme dans le client.
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(dot, side), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 2.0, t.colors.faint);
+                    ui.painter().circle_filled(dot.center(), 2.0, dot_ink);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // « Nouveau groupe » en icône, à droite comme dans le client.
                         if super::chat_head::head_icon_drawn(ui, &t, Icon::Chat, st::NEW_GROUP.get(lang), page.picking.is_some()).clicked() {
@@ -595,7 +626,9 @@ impl App {
             ui.painter().vline(r.left(), r.y_range(), egui::Stroke::new(1.0, t.colors.separator));
         }
 
-        let margin = if mobile { t.chat_head_margin() } else { egui::Margin { left: PAGE_X, right: PAGE_X, top: PAGE_Y, bottom: 0 } };
+        let (page_left, page_right) = t.friend_page_margin(PAGE_X);
+        let margin = if mobile { t.chat_head_margin() } else { egui::Margin { left: page_left, right: page_right, top: PAGE_Y, bottom: 0 } };
+        let (after_field, before_title, after_title) = t.friend_list_gaps(f32::from(PAGE_Y), t.spacing.item_y);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(margin)).show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Chat);
             // Onglet « Ajouter » : sa page remplace la liste.
@@ -611,7 +644,7 @@ impl App {
                 self.suggestions_ui(ui, &t);
             }
             search_field(ui, &t, &mut self.friends.query, st::SEARCH_HINT.get(lang));
-            ui.add_space(f32::from(PAGE_Y));
+            ui.add_space(after_field);
 
             let mut ids = self.friends.ids(&self.store);
             let picking = self.friends.picking.is_some();
@@ -628,8 +661,9 @@ impl App {
                 FriendTab::Pending => st::TAB_PENDING,
                 FriendTab::Blocked => st::TAB_BLOCKED,
             };
+            ui.add_space(before_title);
             count_label(ui, &t, lang, tab_label.get(lang), ids.len());
-            ui.add_space(t.spacing.item_y);
+            ui.add_space(after_title);
             if ids.is_empty() {
                 let empty = if !self.friends.query.trim().is_empty() {
                     st::NO_MATCH
@@ -945,11 +979,14 @@ impl App {
         if hovered {
             // Le fond de survol déborde dans la marge : au repos, avatars et boutons
             // restent au droit du champ de recherche et du compteur.
-            let bleed = egui::vec2(t.spacing.item_x, 0.0);
-            ui.painter().with_clip_rect(ui.clip_rect().expand2(bleed)).rect_filled(rect.expand2(bleed), t.r_row(), t.colors.row_hover);
-        } else {
-            // Filet en retrait des deux bords de la ligne, comme dans le client.
-            ui.painter().hline(rect.shrink2(egui::vec2(t.spacing.item_x, 0.0)).x_range(), rect.top(), egui::Stroke::new(1.0, t.colors.separator));
+            let (left, right) = t.friend_row_bleed();
+            let bg = egui::Rect::from_min_max(egui::pos2(rect.left() - left, rect.top()), egui::pos2(rect.right() + right, rect.bottom()));
+            ui.painter().with_clip_rect(ui.clip_rect().expand2(egui::vec2(left.max(right.abs()), 0.0))).rect_filled(bg, t.r_row(), t.colors.row_hover);
+        } else if !t.friend_rule_pairs() || !ui.rect_contains_pointer(rect.translate(egui::vec2(0.0, -ROW))) {
+            // Filet en retrait des deux bords de la ligne, comme dans le client ; il disparaît aussi
+            // sous la ligne survolée (le filet du bas de celle-ci).
+            let (left, right) = t.friend_row_rule();
+            ui.painter().hline(rect.left() + left..=rect.right() - right, rect.top(), egui::Stroke::new(1.0, t.colors.separator));
         }
         // Parures de la personne : sans plaque (le client n'en montre pas ici).
         let worn = who.look.map(|id| super::cosmetics::worn(ui.ctx(), None, id)).unwrap_or_default();
@@ -967,7 +1004,7 @@ impl App {
         let left = avatar_rect.right() + t.spacing.item_x * 1.5;
 
         // Boutons à droite, puis le texte dans la place qui reste.
-        let room = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
+        let room = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2((rect.right() - t.friend_row_trail()).max(left), rect.bottom()));
         ui.data_mut(|d| d.insert_temp(row_hot_id(), hovered));
         let used = ui
             .scope_builder(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -984,10 +1021,10 @@ impl App {
         // d'egui prendrait la hauteur d'un contrôle et ferait descendre le bloc).
         let width = text_rect.width();
         let chip = worn.look.tag().map(|tag| super::cosmetics::TagChip::new(ui, t, &tag, t.colors.text));
-        let chip_w = chip.as_ref().map_or(0.0, |c| c.size.x + t.spacing.item_x);
+        let chip_w = chip.as_ref().map_or(0.0, |c| c.size.x + t.tag_chip_gap());
         // Nom dans la police du style de la personne ; ses couleurs et son effet ne se montrent
         // qu'au survol de la ligne (au repos : blanc, comme dans le client).
-        let body = t.dm_text() - 1.0;
+        let body = t.friend_name_size();
         let style = worn.look.name_style();
         let style = if hovered { style } else { style.map(crate::state::cosmetics::NameStyle::plain) };
         let (name, backdrop) = name_line(ui, who.name, body, style, None, bg, t.colors.text_strong, (width - chip_w).max(1.0));
@@ -995,15 +1032,19 @@ impl App {
         let lead = if who.lead == Lead::None { 0.0 } else { Tokens::icon_side(second_size) };
         let lead_w = if lead > 0.0 { lead + t.spacing.item_y } else { 0.0 };
         let second_font = egui::FontId::proportional(second_size);
-        let (second, second_spots) = super::emoji::truncated(ui, who.second, &second_font, t.colors.muted, (width - lead_w).max(1.0));
+        let second_ink = t.friend_second_ink();
+        let (second, second_spots) = super::emoji::truncated(ui, who.second, &second_font, second_ink, (width - lead_w).max(1.0));
         let top = rect.center().y - (name.size().y + second.size().y) / 2.0;
-        let mut after_name = left + name.size().x + t.spacing.item_x;
+        let (id_gap, id_ink) = t.friend_id();
+        let mut after_name = left + name.size().x;
         if let Some(chip) = chip {
             let size = chip.size;
+            after_name += t.tag_chip_gap();
             let at = egui::pos2(after_name, (top + (name.size().y - size.y) / 2.0).round());
-            chip.paint(ui, &self.images, t, egui::Rect::from_min_size(at, size), t.colors.bg3);
-            after_name += size.x + t.spacing.item_x;
+            chip.paint(ui, &self.images, t, egui::Rect::from_min_size(at, size), t.tag_chip_fill());
+            after_name += size.x;
         }
+        after_name += id_gap;
         // Plateformes d'où l'ami est connecté, après son nom.
         if who.status.is_some() {
             let on = self.store.people.lock().presence(who.id).map(super::profile_parts::platforms).unwrap_or_default();
@@ -1011,13 +1052,13 @@ impl App {
             let w = super::profile_parts::platforms_width(t, on, side);
             if w > 0.0 && after_name + w <= text_right {
                 super::profile_parts::paint_platforms(ui, t, self.lang, on, after_name, top + name.size().y / 2.0, side, t.colors.muted, ui.scope_id().with(("plateformes", who.id)));
-                after_name += w + t.spacing.item_x;
+                after_name += w + id_gap;
             }
         }
         if hovered && !who.username.is_empty() && who.username != who.name && text_right - after_name > t.spacing.item_x * 4.0 {
-            let user = WidgetText::from(RichText::new(who.username).size(second_size).color(t.colors.muted)).into_galley(ui, Some(TextWrapMode::Truncate), text_right - after_name, TextStyle::Body);
+            let user = WidgetText::from(RichText::new(who.username).size(second_size).color(id_ink)).into_galley(ui, Some(TextWrapMode::Truncate), text_right - after_name, TextStyle::Body);
             let y = top + name.size().y - user.size().y - (name.size().y - user.size().y) / 4.0;
-            ui.painter().galley(egui::pos2(after_name, y), user, t.colors.muted);
+            ui.painter().galley(egui::pos2(after_name, y), user, id_ink);
         }
         let second_at = egui::pos2(left + lead_w, top + name.size().y);
         if lead > 0.0 {
@@ -1026,7 +1067,7 @@ impl App {
             paint_lead(ui, t, who.lead, at, if who.lead == Lead::Game { t.colors.online } else { t.colors.muted }, bg);
         }
         super::emoji::paint_spots(ui, second_at, &second, &second_spots);
-        ui.painter().galley(second_at, second, t.colors.muted);
+        ui.painter().galley(second_at, second, second_ink);
         let name_at = egui::pos2(left, top);
         super::cosmetics::paint_styled(ui.painter(), name_at, name, backdrop, t.colors.text_strong);
         super::keys::focus_ring(ui, t, &resp);
@@ -1225,15 +1266,20 @@ impl App {
 /// Champ de recherche de la page, comme dans le client : pleine largeur, haut
 /// (`Tokens::search_height`), coins arrondis, loupe à gauche du texte.
 pub(super) fn search_field(ui: &mut egui::Ui, t: &Tokens, text: &mut String, hint: &str) {
-    let side = Tokens::icon_side(t.typography.body);
-    let pad = t.spacing.item_x * 1.5;
-    let margin = egui::Margin { left: (pad + side + t.spacing.item_x).round() as i8, right: pad.round() as i8, top: 0, bottom: 0 };
+    let (side, pad, text_left) = t.friend_search_icon();
+    let margin = egui::Margin { left: text_left as i8, right: pad.round() as i8, top: 0, bottom: 0 };
     let edit = egui::TextEdit::singleline(text).hint_text(RichText::new(hint).color(t.colors.faint)).font(egui::FontId::proportional(t.typography.body)).margin(margin).align(Align2::LEFT_CENTER);
     let resp = ui.scope(|ui| {
         // Coins plus ronds que ceux d'un champ de formulaire, quel que soit son état.
         let w = &mut ui.visuals_mut().widgets;
         for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open, &mut w.noninteractive] {
-            v.corner_radius = t.r_card();
+            v.corner_radius = t.friend_search_radius();
+        }
+        // Contour au repos du client (Onyx) : le gris à 24 %.
+        if let Some(edge) = t.friend_search_edge() {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_stroke.color = edge;
+            w.noninteractive.bg_stroke.color = edge;
         }
         ui.add_sized(egui::vec2(ui.available_width(), t.search_height()), edit)
     });

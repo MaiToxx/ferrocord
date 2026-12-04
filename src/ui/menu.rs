@@ -101,7 +101,7 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let p = ui.painter();
     if hot {
         let k = super::motion::hover(ui.ctx(), resp.id, true);
-        p.rect_filled(rect, t.r_row().at_most(4), fill.gamma_multiply(k.max(0.35)));
+        p.rect_filled(rect, t.menu_row_radius(), fill.gamma_multiply(k.max(0.35)));
     } else {
         super::motion::hover(ui.ctx(), resp.id, false);
     }
@@ -261,9 +261,12 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let pad = t.spacing.item_x;
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), fonts::medium_font(t.typography.button), Color32::PLACEHOLDER);
-    let mark_w = if mark == Mark::None { 0.0 } else { MARK + pad };
+    // Icône de fin de ligne : 20 dans le client (18 ailleurs) ; cases et ronds gardent 18.
+    let icon_side = t.menu_icon_side(MARK);
+    let mark_side = if matches!(mark, Mark::Icon(_)) { icon_side } else { MARK };
+    let mark_w = if mark == Mark::None { 0.0 } else { mark_side + pad };
     let width = offered(ui).max(MIN_WIDTH).max(galley.size().x + 2.0 * pad + mark_w);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_height(t)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, t.menu_row_height(if matches!(mark, Mark::Icon(_)) { icon_side } else { 0.0 }, row_height(t))), Sense::click());
     let (role, selected) = match mark {
         Mark::Check(on) => (egui::Role::CheckBox, Some(on)),
         Mark::Radio(on) => (egui::Role::RadioButton, Some(on)),
@@ -286,12 +289,12 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     if hot {
         // Le texte change tout de suite (il doit rester lisible), l'aplat arrive en fondu.
         let k = super::motion::hover(ui.ctx(), resp.id, true);
-        p.rect_filled(rect, t.r_row().at_most(4), fill.gamma_multiply(k.max(0.35)));
+        p.rect_filled(rect, t.menu_row_radius(), fill.gamma_multiply(k.max(0.35)));
     } else {
         super::motion::hover(ui.ctx(), resp.id, false);
     }
     p.galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, ink);
-    let slot = Rect::from_center_size(pos2(rect.right() - pad - MARK / 2.0, rect.center().y), Vec2::splat(MARK));
+    let slot = Rect::from_center_size(pos2(rect.right() - pad - mark_side / 2.0, rect.center().y), Vec2::splat(mark_side));
     match mark {
         Mark::None | Mark::Slot => {}
         Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
@@ -429,12 +432,16 @@ mod tests {
         fonts::install_quiet(&ctx);
         let t = Preset::Sombre.tokens().scaled();
         t.apply(&ctx);
-        let mut size = Vec2::ZERO;
+        let (mut size, mut plain, mut old) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+        let r = Preset::Rouille.tokens().scaled();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.allocate_ui(vec2(40.0, 200.0), |ui| size = row(ui, &t, "Copier le lien", Mark::Icon(Icon::Link), false).rect.size());
+            ui.allocate_ui(vec2(40.0, 200.0), |ui| plain = row(ui, &t, "Copier le lien", Mark::None, false).rect.size());
+            ui.allocate_ui(vec2(40.0, 200.0), |ui| old = row(ui, &r, "Copier le lien", Mark::Icon(Icon::Link), false).rect.size());
         });
         out.textures_delta.clear();
-        assert_eq!(size.y, 32.0);
+        // Préréglages calqués : 34 sans icône, 36 avec une icône de 20 (relevé sur le client) ; ailleurs, la hauteur d'avant.
+        assert_eq!((size.y, plain.y, old.y), (36.0, 34.0, row_height(&r)));
         assert!(size.x >= MIN_WIDTH);
     }
 

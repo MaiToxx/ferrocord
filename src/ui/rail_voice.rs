@@ -26,8 +26,6 @@ use std::collections::HashMap;
 /// Écart entre l'icône et la pointe de la flèche, et hauteur de la flèche.
 const GAP: f32 = 6.0;
 const ARROW: f32 = 6.0;
-/// Largeur du nom du serveur, au plus.
-const NAME_WIDTH: f32 = 220.0;
 /// Avatars d'une ligne : côté, écart, nombre au plus (puis « +N »).
 const FACE: f32 = 24.0;
 const FACE_GAP: f32 = 4.0;
@@ -111,7 +109,7 @@ impl App {
         let t = &self.theme;
         let ctx = &resp.ctx;
         let font = egui::FontId::new(t.typography.body, crate::ui::fonts::demi());
-        let galley = ctx.fonts_mut(|f| f.layout(name.to_owned(), font, t.colors.text_strong, NAME_WIDTH));
+        let galley = ctx.fonts_mut(|f| f.layout(name.to_owned(), font, t.colors.text_strong, t.rail_tip_width()));
         let rows: Vec<(Icon, &[u64])> = live
             .map(|l| [(Icon::Speaker, l.voice.as_slice()), (Icon::Screen, l.sharing.as_slice())])
             .into_iter()

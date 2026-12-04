@@ -245,7 +245,7 @@ impl App {
         let pad = ui.spacing().button_padding.y;
         let side = t.panel_button(pad);
         let side = if super::mobile::is_active(ui.ctx()) { side.max(super::mobile::TOUCH) } else { side };
-        let gap = t.spacing.item_y / 2.0;
+        let gap = t.panel_button_gap(t.spacing.item_y / 2.0);
         ui.spacing_mut().item_spacing.x = gap;
         let fit = fit(ui.available_width(), keep, side, gap, t.panel_split_gap(), false);
         if plain_button(ui, &t, side, crate::i18n::table::s::t::GEAR_TIP.get(lang), |p, rect, color| icons::paint(Icon::Gear, p, rect, color)).clicked() {
