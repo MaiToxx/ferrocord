@@ -40,7 +40,8 @@ struct Key {
     list: (u64, String),
     shape: u64,
     len: u32,
-    heights: (f32, f32),
+    /// Pas d'une ligne sans sous-texte, d'une ligne avec, et hauteur d'un titre de groupe.
+    heights: (f32, f32, f32),
 }
 
 /// Géométrie de la liste affichée, gardée d'une image à l'autre.
@@ -48,19 +49,42 @@ struct Key {
 pub(super) struct MembersView {
     geometry: Geometry,
     key: Option<Key>,
+    /// Version de la liste pour laquelle les lignes à sous-texte ont été relevées.
+    rev: u64,
+    /// Lignes à sous-texte au pas haut, en ordre croissant.
+    tall: Vec<u32>,
 }
 
 impl MembersView {
-    /// Positions refaites seulement si la liste, sa forme ou les hauteurs changent.
-    fn sync(&mut self, key: Key, is_header: impl Fn(u32) -> bool) {
-        if self.key.as_ref() == Some(&key) {
+    /// Positions refaites seulement si la liste, sa forme ou les hauteurs changent. Quand le pas d'une
+    /// ligne à sous-texte diffère de l'autre, la version `rev` de la liste en décide aussi : `lined` (appelée
+    /// alors seulement) donne les lignes à sous-texte, et seules celles qui changent de pas sont refaites.
+    fn sync(&mut self, key: Key, rev: u64, is_header: impl Fn(u32) -> bool, lined: impl FnOnce() -> Vec<u32>) {
+        let (row, tall, header) = key.heights;
+        let same_key = self.key.as_ref() == Some(&key);
+        if same_key && (row == tall || self.rev == rev) {
             return;
         }
-        let (row, header) = key.heights;
-        let ids: Vec<u64> = (0..u64::from(key.len)).collect();
-        let heights = (0..key.len).map(|i| if is_header(i) { header } else { row }).collect();
-        self.geometry.set(ids, heights);
-        self.key = Some(key);
+        let now = if row == tall { Vec::new() } else { lined() };
+        if same_key {
+            // Même forme, autre version : les lignes qui gagnent ou perdent leur sous-texte.
+            let gained = now.iter().filter(|i| self.tall.binary_search(i).is_err()).map(|&i| (i as usize, tall));
+            let lost = self.tall.iter().filter(|i| now.binary_search(i).is_err()).map(|&i| (i as usize, row));
+            let changes: Vec<(usize, f32)> = gained.chain(lost).collect();
+            self.geometry.set_heights(&changes);
+        } else {
+            let ids: Vec<u64> = (0..u64::from(key.len)).collect();
+            let mut heights: Vec<f32> = (0..key.len).map(|i| if is_header(i) { header } else { row }).collect();
+            for &i in &now {
+                if let Some(h) = heights.get_mut(i as usize).filter(|_| !is_header(i)) {
+                    *h = tall;
+                }
+            }
+            self.geometry.set(ids, heights);
+            self.key = Some(key);
+        }
+        self.tall = now;
+        self.rev = rev;
     }
 
     /// Lignes qui coupent `[from, to)`.
@@ -172,8 +196,8 @@ impl App {
             super::look::backdrop(ui, super::look::Zone::Side);
             super::zones::mark(ui, super::zones::Zone::Members, *lang);
             let t = &*theme;
-            // Pas de 44 : la ligne de 42 et 2 d'écart.
-            let heights = (t.spacing.member_row + ROW_GAP, t.spacing.member_header);
+            // Pas de 44 : la ligne de 42 et 2 d'écart ; dans les préréglages calqués, 42 sans sous-texte.
+            let heights = (t.member_pitch(false, ROW_GAP), t.member_pitch(true, ROW_GAP), t.spacing.member_header);
             match target {
                 Target::Guild { guild, channel } => {
                     if store.members.unavailable {
@@ -184,7 +208,7 @@ impl App {
                         return note(ui, t, tx::MEMBERS_LOADING.get(*lang));
                     };
                     let key = Key { list: (guild, list.id.clone()), shape: list.shape, len: list.len(), heights };
-                    member_view.sync(key, |i| list.is_header(i));
+                    member_view.sync(key, list.rev, |i| list.is_header(i), || list.lined_rows());
                     let (range, click) = guild_rows(ui, t, *lang, images, member_view, list);
                     seen = Some(range);
                     clicked = click.map(|u| (u, Some(guild)));
@@ -194,7 +218,7 @@ impl App {
                     let mut people: Vec<&User> = me.into_iter().chain(store.members.recipients(channel).unwrap_or_default()).collect();
                     people.sort_by_cached_key(|u| crate::state::nav::sort_key(&u.name));
                     let len = u32::try_from(people.len() + 1).unwrap_or(u32::MAX);
-                    member_view.sync(Key { list: (0, channel.to_string()), shape: 0, len, heights }, |i| i == 0);
+                    member_view.sync(Key { list: (0, channel.to_string()), shape: 0, len, heights }, 0, |i| i == 0, Vec::new);
                     let label = f::member_group(*lang, tx::MEMBERS.get(*lang).to_string(), people.len());
                     clicked = group_rows(ui, t, *lang, images, member_view, &label, &people).map(|u| (u, None));
                 }
@@ -479,6 +503,33 @@ mod tests {
         assert_eq!((row_bg(&s, false), row_bg(&s, true)), (s.colors.bg2, s.colors.row_hover));
         let r = Preset::Rouille.tokens();
         assert_eq!((row_bg(&r, false), row_bg(&r, true)), (r.colors.bg1, r.colors.row_hover));
+    }
+
+    /// Pas de la liste dans les préréglages calqués : 42 sans sous-texte, 44 avec, 42 pour un titre ;
+    /// un changement de sous-texte (même longueur, autre version) ne touche que les lignes concernées,
+    /// et une liste sans écart de hauteur ignore la version.
+    #[test]
+    fn rows_with_a_line_are_two_taller() {
+        let key = |heights| Key { list: (1, "tous".into()), shape: 0, len: 6, heights };
+        let header = |i: u32| i == 0 || i == 4;
+        let mut view = MembersView::default();
+        view.sync(key((42.0, 44.0, 42.0)), 1, header, || vec![2, 5]);
+        let tops: Vec<f32> = (0..=5).map(|i| view.geometry.top(i)).collect();
+        // titre 42, ligne 42, ligne avec sous-texte 44, ligne 42, titre 42, ligne avec sous-texte 44.
+        assert_eq!(tops, [0.0, 42.0, 84.0, 128.0, 170.0, 212.0]);
+        assert_eq!(view.geometry.total(), 256.0);
+        // Même version : rien n'est relu.
+        view.sync(key((42.0, 44.0, 42.0)), 1, header, || panic!("la liste n'a pas changé"));
+        // Autre version : le sous-texte passe de la ligne 2 à la ligne 3, et la ligne 5 le perd.
+        view.sync(key((42.0, 44.0, 42.0)), 2, header, || vec![3]);
+        let heights: Vec<f32> = (0..6).map(|i| view.geometry.height(i)).collect();
+        assert_eq!(heights, [42.0, 42.0, 42.0, 44.0, 42.0, 42.0]);
+        assert_eq!(view.geometry.total(), 254.0);
+        // Pas de 44 partout : la version est ignorée.
+        let mut flat = MembersView::default();
+        flat.sync(key((44.0, 44.0, 40.0)), 1, header, || vec![2]);
+        flat.sync(key((44.0, 44.0, 40.0)), 2, header, || panic!("les hauteurs sont égales"));
+        assert_eq!(flat.geometry.total(), 4.0 * 44.0 + 2.0 * 40.0);
     }
 
     /// Titre de groupe : casse d'origine, 14 en graisse moyenne, couleur des salons au repos

@@ -27,12 +27,17 @@ pub(super) enum Plus {
 /// la même cible que les boutons-icônes voisins.
 fn plus_icon(ui: &mut egui::Ui, t: &crate::theme::Tokens, tip: &str) -> egui::Response {
     let side = super::emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
-    let hit = crate::theme::Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side);
+    // Client : cible de 32 et croix de 20 ; le fond survolé est celui des boutons voisins.
+    let (hit, side) = match t.composer_plus() {
+        Some(plus) => (plus.side, plus.icon),
+        None => (crate::theme::Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side), side),
+    };
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { hit.max(crate::ui::mobile::TOUCH) } else { hit };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), egui::Sense::click());
     let k = crate::ui::motion::hover(ui.ctx(), resp.id, resp.hovered() || resp.has_focus());
     if k > 0.0 {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover.gamma_multiply(k));
+        let (fill, radius) = t.composer_button_fill();
+        ui.painter().rect_filled(rect, radius, fill.gamma_multiply(k));
     }
     let at = super::util::pixel_square(ui, rect.center() - egui::Vec2::splat(side / 2.0), side);
     crate::theme::icons::paint(Icon::Plus, ui.painter(), at, crate::ui::motion::mix(t.colors.muted, t.colors.text_strong, k));

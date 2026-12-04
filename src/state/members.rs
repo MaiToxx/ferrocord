@@ -285,6 +285,11 @@ impl MemberList {
         }
     }
 
+    /// Index des lignes de membre reçues qui montrent un sous-texte (activité), en ordre croissant.
+    pub fn lined_rows(&self) -> Vec<u32> {
+        self.rows.iter().filter(|(_, r)| matches!(r, ListItem::Member(m) if m.line.is_some())).map(|(k, _)| *k).collect()
+    }
+
     /// Index est-il un titre (reçu, ou calculé à partir des groupes) ?
     pub fn is_header(&self, index: u32) -> bool {
         matches!(self.row(index), Row::Header(_))

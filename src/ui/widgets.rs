@@ -223,7 +223,9 @@ pub(crate) fn tip_at(resp: Response, t: &Tokens, text: &str, side: Side) -> Resp
     let pad = vec2(t.spacing.control_x.min(12.0), t.spacing.item_y * 2.0);
     let size = galley.size() + 2.0 * pad;
     let target = resp.rect;
-    let reach = TIP_GAP + TIP_ARROW;
+    // Au-dessus ou au-dessous : flèche de 7 dans le client (bulle à 11 de l'élément), 5 ailleurs.
+    let arrow = if side == Side::Above { t.tip_arrow() } else { TIP_ARROW };
+    let reach = TIP_GAP + arrow;
     // Rectangle de la bulle et pointe de la flèche ; `dir` : de la bulle vers l'élément.
     let (rect, tip, dir) = match side {
         Side::Right => {
@@ -248,8 +250,8 @@ pub(crate) fn tip_at(resp: Response, t: &Tokens, text: &str, side: Side) -> Resp
     p.rect_filled(rect, r, t.tip_fill());
     p.rect_stroke(rect, r, t.border(), egui::StrokeKind::Inside);
     // Flèche : triangle dont la base est sur le bord de la bulle.
-    let across = vec2(dir.y, dir.x) * TIP_ARROW;
-    let base = tip - dir * TIP_ARROW;
+    let across = vec2(dir.y, dir.x) * arrow;
+    let base = tip - dir * arrow;
     p.add(Shape::convex_polygon(vec![base - across, base + across, tip], t.tip_fill(), Stroke::NONE));
     p.galley(rect.min + pad, galley, t.colors.text);
     resp

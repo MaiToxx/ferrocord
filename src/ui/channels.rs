@@ -281,8 +281,13 @@ impl App {
                 // Même hauteur que l'en-tête de la discussion (48) : les deux filets s'alignent.
                 let head = ui.horizontal(|ui| {
                     ui.set_min_height(head_row);
-                    let chevron = Tokens::icon_side(t.typography.small);
-                    let room = if self.store.guild.is_some() { chevron + t.spacing.item_x } else { 0.0 };
+                    // Chevron de 16 collé au nom dans le client ; icône au bord droit de l'en-tête ailleurs.
+                    let (chevron, beside) = t.guild_chevron();
+                    let room = if self.store.guild.is_some() { chevron + beside.unwrap_or(t.spacing.item_x) } else { 0.0 };
+                    // Collé au nom, à 2 : l'écart de la ligne est celui du nom au chevron.
+                    if let (Some(gap), Some(_)) = (beside, self.store.guild) {
+                        ui.spacing_mut().item_spacing.x = gap;
+                    }
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - room, head_row), Layout::left_to_right(Align::Center), |ui| {
                         // Messages privés : « Rechercher ou lancer une conversation » à la place du titre (lot U).
                         if self.store.guild.is_none() {
@@ -295,10 +300,16 @@ impl App {
                         super::emoji::label_job(ui, egui::text::LayoutJob::simple_singleline(title, font, color), true);
                     });
                     if self.store.guild.is_some() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let paint = |ui: &mut egui::Ui| {
                             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(chevron), Sense::hover());
                             icons::paint(Icon::ChevronDown, ui.painter(), r, on_art.unwrap_or(t.guild_chevron_color()));
-                        });
+                        };
+                        match beside {
+                            Some(_) => paint(ui),
+                            None => {
+                                ui.with_layout(Layout::right_to_left(Align::Center), paint);
+                            }
+                        }
                     }
                 });
                 if let Some((band, tex, slot, m)) = art {
@@ -459,11 +470,18 @@ impl App {
                                         }
                                         voice_parent = Some(c.id);
                                         in_category = true;
-                                        ui.add_space(t.spacing.category_gap);
+                                        // Rangée de 24 dans le client : l'espace du dessus perd les 2 que la liste ajoute.
+                                        let (row_h, gap) = t.category_row().unwrap_or((0.0, t.spacing.category_gap));
+                                        ui.add_space(gap);
                                         let collapsed = rules.collapsed(c.id);
                                         // Nom et chevron passent au texte fort sous le pointeur (lu à l'image d'avant).
                                         let head_id = ui.scope_id().with(("categorie", c.id));
                                         let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()));
+                                        // La rangée fait 24, pas la hauteur des contrôles (32) ni celle du texte.
+                                        let controls = ui.spacing().interact_size.y;
+                                        if row_h > 0.0 {
+                                            ui.spacing_mut().interact_size.y = row_h;
+                                        }
                                         let head = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = t.spacing.item_y;
                                             // Nom à 16 du bord de la colonne dans le client.
@@ -479,6 +497,7 @@ impl App {
                                             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(chevron), Sense::hover());
                                             paint_chevron(ui.painter(), r, ink, collapsed);
                                         });
+                                        ui.spacing_mut().interact_size.y = controls;
                                         // Toute la largeur de la liste : le « + » se place à droite.
                                         let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
                                         let head = ui.interact(row, head_id, Sense::click());

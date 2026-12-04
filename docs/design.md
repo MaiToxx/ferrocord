@@ -208,7 +208,7 @@ compact × 0,6).
 | marge d'une carte, d'un embed | 12 | `embed_pad` |
 | marge d'une fenêtre | 28 | `card_pad` |
 
-Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus, page de
+Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus (432 dans les préréglages calqués), page de
 paramètres 660 au plus, colonne des paramètres 218.
 
 ## 5. Formes, élévation
@@ -443,10 +443,11 @@ Dans les préréglages calqués, le fil suit en plus les mesures du client :
 - filets : étiquette « NOUVEAU » de 10 en gras, haute de 13, rayon 4 ; filet à
   14 du bord droit, 4 avant et après un filet sans date ; bandeau du haut haut
   de 32, graisse moyenne, « Marquer comme lu » en pastille de rayon 8 ;
-- saisie : boutons de droite de 32, à 8 les uns des autres et à 6 du bord,
+- saisie : boutons de droite de 32, à 8 les uns des autres et à 12 du bord, « + » de 32 à 12 du bord gauche (texte à 64), icône de 20 (18 pour l'émoji), fond à 24 % en Onyx,
   fond `#97979f` à 20 % (rayon 8, 0,2 s) ; ligne « écrit… » de 24 ; barre
   « Réponse à » sur `bg2` ; barre d'actions : boutons de 28, icône de 20
-  (agrandie de 1,1 au survol), rayon 6, séparateur de 1 × 24 en `panel_border`.
+  (agrandie de 1,1 au survol), rayon 6, séparateur de 1 × 24 en `panel_border` ; la barre
+  flotte à 16 au-dessus du message et à 14 du bord droit, ombre de 1 / 4.
 
 Dans les messages :
 - citation : barre `quote_bar` de 3 à gauche ;
@@ -508,7 +509,7 @@ reste dans la liste), ni en disposition tactile (le clavier à l'écran
 couvrirait la conversation).
 
 ### Liste des membres
-Fond `bg1`. Sections « EN LIGNE — N » en en-tête de groupe. Lignes de 42 :
+Fond `bg1`. Sections « EN LIGNE — N » en en-tête de groupe. Lignes de 42 (44 avec une activité ; 40 pour l'en-tête de groupe, 42 dans les calqués) :
 avatar de 32 avec pastille de présence, nom à la couleur du rôle, activité en
 `small` `muted`. Hors ligne : nom estompé (`muted`).
 
@@ -664,7 +665,11 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
 - Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20) qui se
   touchent (pas d'écart entre deux lignes, `menu_row_gap`), séparateur de 8 + 1 + 8, rayon 2,
   contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
-- Migration : `theme.toml` passe en version 11 (`tokens_v10`).
+- Migration : `theme.toml` passe en version 11 (`tokens_v10`), puis 12 (`tokens_v11` : largeur
+  d'embed et en-tête de groupe des membres).
+- Salon (lot « salon-relevé ») : en-tête du serveur avec le chevron collé au nom (16, à 2), catégories
+  de 24 de haut, boutons d'en-tête de 32 à 8, infobulle à flèche de 7 à 11 de son bouton, nom du
+  serveur demi-gras ; ces valeurs ne touchent que les préréglages calqués.
 
 ### Nouveaux jetons
 | Jeton | Rôle | Calque |

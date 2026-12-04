@@ -389,15 +389,16 @@ impl App {
                 ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, t.colors.panel_border));
                 ui.add_space(1.0);
             }
-            egui::Frame::new().inner_margin(t.composer_inner()).show(ui, |ui| match block {
+            // Calqués : « + » à 12 du bord de la carte, dernier bouton à 12 du bord intérieur.
+            egui::Frame::new().inner_margin(t.composer_pad()).show(ui, |ui| match block {
             // Bouton du sélecteur d'emojis à droite du champ (lot T4).
             None => {
                 let anchor = ui
                     .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        // Client calqué : boutons de 32, à 8 les uns des autres et à 6 du bord droit de la carte.
-                        if let Some(inset) = t.composer_buttons_inset() {
+                        // Client calqué : boutons de 32, à 8 les uns des autres ; le dernier est à 12 du
+                        // bord intérieur de la carte (la marge de la carte, `composer_pad`).
+                        if t.composer_buttons_inset().is_some() {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.add_space(inset - f32::from(t.composer_inner().right));
                         }
                         // « + » (joindre) à gauche du champ, le reste à droite.
                         // De gauche à droite, comme le client : GIF, autocollants, emojis, applications.
@@ -407,8 +408,14 @@ impl App {
                         self.sticker_button(ui, &t, cid);
                         self.gif_button(ui, &t);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            // Client : le texte est à 64 du bord de la carte, 20 après la cible du « + ».
+                            let gap = ui.spacing().item_spacing.x;
+                            if let Some(plus) = t.composer_plus() {
+                                ui.spacing_mut().item_spacing.x = plus.gap;
+                            }
                             // « + » : fichier, fil, sondage, applications, message vocal (V1).
                             self.plus_button(ui, cid);
+                            ui.spacing_mut().item_spacing.x = gap;
                             // La première ligne du texte sur l'axe des boutons-icônes, plus hauts qu'elle.
                             let row = super::emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
                             let side = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y));

@@ -72,6 +72,21 @@ impl Geometry {
         true
     }
 
+    /// Change plusieurs hauteurs d'un coup : les positions ne sont refaites qu'une fois, à partir du premier changement.
+    pub fn set_heights(&mut self, changes: &[(usize, f32)]) -> bool {
+        let mut first = None;
+        for &(i, h) in changes {
+            if self.heights[i] != h {
+                self.heights[i] = h;
+                first = Some(first.map_or(i, |f: usize| f.min(i)));
+            }
+        }
+        if let Some(i) = first {
+            self.retop(i);
+        }
+        first.is_some()
+    }
+
     pub fn set_head(&mut self, h: f32) {
         if self.head != h {
             self.head = h;

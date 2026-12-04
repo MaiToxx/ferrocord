@@ -18,6 +18,7 @@ mod legacy;
 mod presets;
 mod chat;
 mod amis;
+mod salon;
 mod shell;
 // Thèmes partageables : fichiers `.ferrotheme` (lot E5).
 pub mod share;
@@ -36,6 +37,7 @@ pub use presets::Preset;
 pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
 pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
 pub use amis::ActiveCard;
+pub use salon::ComposerPlus;
 pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
@@ -796,11 +798,12 @@ impl Tokens {
         if self.base.calque() { self.colors.bg2 } else { self.colors.bg1 }
     }
 
-    /// Marge d'un embed : 8 en haut, 16 à droite et en bas, 12 à gauche (avant
-    /// la barre de couleur) dans les thèmes calqués ; la marge des cartes sinon.
+    /// Marge d'un embed : 10 en haut (2 de la grille et 8 du titre, relevé sur le client), 16 à
+    /// droite et en bas, 12 à gauche (avant la barre de couleur) dans les thèmes calqués ; la
+    /// marge des cartes sinon.
     pub fn embed_card_margin(&self) -> Margin {
         let (p, a) = (self.spacing.embed_pad, self.spacing.item_y);
-        if self.base.calque() { Margin { left: px(p), top: px(p - a), right: px(p + a), bottom: px(p + a) } } else { self.embed_margin() }
+        if self.base.calque() { Margin { left: px(p), top: px(p - a + 2.0), right: px(p + a), bottom: px(p + a) } } else { self.embed_margin() }
     }
 
     /// Fond de la vue d'appel (tuiles et barre de contrôle) : noir dans les

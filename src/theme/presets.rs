@@ -111,12 +111,25 @@ impl Preset {
         t
     }
 
-    /// Ce que valait ce préréglage dans un fichier de version 10 : celui d'aujourd'hui,
+    /// Ce que valait ce préréglage dans un fichier de version 11 : celui d'aujourd'hui,
+    /// avec les valeurs d'avant le relevé de la colonne des salons, de la discussion, de la
+    /// saisie et des membres sur le client : embeds de 520 au plus et titres de groupe des
+    /// membres de 40 dans les préréglages calqués.
+    pub(super) fn tokens_v11(self) -> Tokens {
+        let mut t = self.tokens();
+        if self.calque() {
+            t.layout.embed_width = 520.0;
+            t.spacing.member_header = 40.0;
+        }
+        t
+    }
+
+    /// Ce que valait ce préréglage dans un fichier de version 10 : celui de la version 11,
     /// avec les valeurs d'avant le relevé de la page Amis sur le client : marge haute du
     /// rail de 12 dans les préréglages calqués ; pour Onyx, les fonds de survol et de ligne
     /// choisie, et les couleurs de statut de Rouille.
     pub(super) fn tokens_v10(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v11();
         if !self.calque() {
             return t;
         }
@@ -869,6 +882,9 @@ fn discord() -> Tokens {
     l.members_width = 264.0;
     l.button_height = 44.0;
     l.profile_width = 300.0;
+    // Embeds de 432 au plus (relevé sur le client) ; titres de groupe des membres de 42.
+    l.embed_width = 432.0;
+    s.member_header = 42.0;
     let m = &mut t.markdown;
     m.h3 = 16.0;
     m.quote_width = 4.0;
