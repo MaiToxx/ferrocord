@@ -166,7 +166,12 @@ impl<'a> Vue<'a> {
     pub fn boite(&self, pos: usize) -> Boite {
         let n = &self.rel.noeuds[pos];
         let d = self.dpr();
-        Boite { x: arrondir(n.x, d) - self.origine.0, y: arrondir(n.y, d) - self.origine.1, w: arrondir(n.w, d), h: arrondir(n.h, d) }
+        // Forme rognée de Ferrocord : la boîte entière, comme l'élément entier du client.
+        let (x, y, w, h) = match (self.cote, n.brut) {
+            (Cote::Ferrocord, Some([bx, by, bw, bh])) => (bx, by, bw, bh),
+            _ => (n.x, n.y, n.w, n.h),
+        };
+        Boite { x: arrondir(x, d) - self.origine.0, y: arrondir(y, d) - self.origine.1, w: arrondir(w, d), h: arrondir(h, d) }
     }
 
     fn couleur_de(&self, pos: usize, prop: &str) -> Option<Option<Rgba>> {
@@ -208,43 +213,82 @@ impl<'a> Vue<'a> {
         Fond::Uni(couches.iter().rev().fold(NOIR, |acc, c| c.sur(acc)))
     }
 
+    /// Fond d'un nœud de Ferrocord : les formes qui contiennent son centre et sont peintes avant lui.
+    ///
+    /// Dans l'export, tout est rattaché à la racine : le fond d'une colonne n'est pas un ancêtre.
+    /// « Avant » se lit par `z` (formes) ; un élément (sans `z`) est au-dessus des formes de son
+    /// calque et des calques inférieurs. Sans `z` ni calque, c'est l'ordre du fichier.
     fn fond_ferrocord(&self, pos: usize) -> Fond {
         let rel = self.rel;
         let n = &rel.noeuds[pos];
         let (cx, cy) = (n.x + n.w / 2.0, n.y + n.h / 2.0);
-        let mut couches = vec![];
-        for q in 0..=pos {
+        let mut couches: Vec<(f64, Rgba)> = vec![];
+        // Une forme qui recouvre sa sonde et porte la même couleur est la même couche.
+        let double_sonde = |q: usize| {
             let m = &rel.noeuds[q];
-            if !(cx >= m.x && cx < m.droite() && cy >= m.y && cy < m.bas()) {
+            m.t == "rect"
+                && rel.parent(q).is_some_and(|p| {
+                    let sp = &rel.noeuds[p];
+                    sp.t == "sonde" && sp.s.get("background-color") == m.s.get("background-color") && (sp.x - m.x).abs() <= 1.0 && (sp.y - m.y).abs() <= 1.0 && (sp.w - m.w).abs() <= 1.0 && (sp.h - m.h).abs() <= 1.0
+                })
+        };
+        for q in 0..rel.noeuds.len() {
+            let m = &rel.noeuds[q];
+            if q == pos {
                 continue;
             }
-            if matches!(m.t.as_str(), "image" | "maillage") && q < pos {
+            let dessous = match (m.z, n.z) {
+                (Some(mz), Some(nz)) => mz < nz,
+                // Un élément n'a pas de `z` : les calques inférieurs sont dessous ; dans son propre
+                // calque, seules les formes qui le contiennent en entier (son fond, celui de sa colonne).
+                (Some(_), None) => match (m.calque, n.calque) {
+                    (Some(mc), Some(nc)) if mc < nc => true,
+                    (Some(mc), Some(nc)) if mc == nc => m.x - 1.0 <= n.x && m.y - 1.0 <= n.y && m.droite() + 1.0 >= n.droite() && m.bas() + 1.0 >= n.bas(),
+                    (Some(_), Some(_)) => false,
+                    _ => q < pos,
+                },
+                (None, _) => q < pos,
+            };
+            if !dessous {
+                continue;
+            }
+            let contient = match m.t.as_str() {
+                "cercle" => {
+                    let (rx, ry) = (m.w / 2.0, m.h / 2.0);
+                    rx > 0.0 && ry > 0.0 && ((cx - (m.x + rx)) / rx).powi(2) + ((cy - (m.y + ry)) / ry).powi(2) <= 1.0
+                }
+                _ => cx >= m.x && cx < m.droite() && cy >= m.y && cy < m.bas(),
+            };
+            if !contient {
+                continue;
+            }
+            if matches!(m.t.as_str(), "image" | "maillage") {
                 return Fond::NonUni("image".into());
             }
-            if !matches!(m.t.as_str(), "sonde" | "rect" | "a11y") {
+            if !matches!(m.t.as_str(), "sonde" | "rect" | "a11y" | "cercle") {
                 continue;
             }
-            let Some(brut) = rel.noeuds[q].s.get("background-color") else { continue };
+            let Some(brut) = m.s.get("background-color") else { continue };
             let Some(c) = Rgba::analyser(brut) else { return Fond::NonLu(brut.clone()) };
             if c.a <= 0.0 {
                 continue;
             }
-            // Une forme qui recouvre sa sonde et porte la même couleur est la même couche.
-            if m.t == "rect"
-                && let Some(p) = rel.parent(q)
-                && let sp = &rel.noeuds[p]
-                && sp.t == "sonde"
-                && sp.s.get("background-color") == Some(brut)
-                && (sp.x - m.x).abs() <= 1.0
-                && (sp.y - m.y).abs() <= 1.0
-                && (sp.w - m.w).abs() <= 1.0
-                && (sp.h - m.h).abs() <= 1.0
-            {
+            if double_sonde(q) {
                 continue;
             }
-            couches.push(c);
+            couches.push((m.z.map_or(q as f64 - 1e9, |z| z as f64), c));
         }
-        Fond::Uni(couches.iter().fold(NOIR, |acc, c| c.sur(acc)))
+        couches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut acc = couches.iter().fold(NOIR, |acc, (_, c)| c.sur(acc));
+        // Le fond propre du nœud, par-dessus.
+        if let Some(brut) = n.s.get("background-color").filter(|_| !double_sonde(pos)) {
+            match Rgba::analyser(brut) {
+                Some(c) if c.a > 0.0 => acc = c.sur(acc),
+                Some(_) => {}
+                None => return Fond::NonLu(brut.clone()),
+            }
+        }
+        Fond::Uni(acc)
     }
 
     /// Nœud qui porte le texte : le nœud lui-même ou son premier descendant.
@@ -809,6 +853,65 @@ mod tests {
         assert_eq!(octets(2), [128, 0, 25], "rouge à moitié sur le bleu à moitié sur le noir");
         assert_eq!(octets(3), [128, 0, 25]);
         assert_eq!(octets(4), [0, 128, 25], "vert à moitié sur la sonde de fenêtre, hors de la forme rouge");
+    }
+
+    /// Nœuds écrits comme l'export réel : tout est rattaché à la racine (`p` : 0, absente),
+    /// les formes portent `z` et `calque`, le nom accessible est une clé du nœud.
+    const EXPORT_REEL: &str = r#"{"meta":{"source":"ferrocord","dpr":1.5,"fenetre":[400,300],"theme":"x","formes_non_lues":0,"ferrocord":"0"},
+      "noeuds":[
+       {"i":1,"p":0,"d":1,"t":"rect","x":0,"y":0,"w":400,"h":300,"z":0,"calque":0,"s":{"background-color":"rgb(0, 0, 100)"}},
+       {"i":2,"p":0,"d":1,"t":"rect","x":10,"y":10,"w":100,"h":100,"z":1,"calque":0,"s":{"background-color":"rgba(255, 0, 0, 0.5)"}},
+       {"i":4,"p":0,"d":1,"t":"texte","x":24,"y":24,"w":30,"h":16,"z":2,"calque":0,"txt":{"l":1,"w":30,"h":16},"mixte":true,"s":{"color":"rgb(255, 255, 255)","font-size":"16px"}},
+       {"i":5,"p":0,"d":1,"t":"rect","x":0,"y":0,"w":60,"h":60,"z":3,"calque":0,"s":{"background-color":"rgb(9, 9, 9)"}},
+       {"i":6,"p":0,"d":1,"t":"rect","x":15,"y":15,"w":200,"h":200,"z":4,"calque":1,"s":{"background-color":"rgb(0, 200, 0)"}},
+       {"i":7,"p":0,"d":1,"t":"texte","x":30,"y":30,"w":30,"h":16,"z":5,"calque":1,"txt":{"l":1,"w":30,"h":16},"s":{"color":"rgb(255, 255, 255)"}},
+       {"i":8,"p":0,"d":1,"t":"rect","x":300,"y":200,"w":50,"h":50,"z":6,"calque":0,"brut":[300,200,50,80],"s":{"box-shadow":"0px 12px 24px 0px rgba(0, 0, 0, 0.239), 0px 1px 2px 0px rgba(0, 0, 0, 0.1)","tint":"rgb(1, 2, 3)"},"pts":[[0,0]],"n":3,"ferme":true},
+       {"i":3,"p":0,"d":1,"t":"a11y","r":"button","nom":"Amis en ligne","x":20,"y":20,"w":50,"h":30,"calque":0,"a":{"aria-selected":"true"}}
+      ]}"#;
+
+    #[test]
+    fn nom_accessible_au_niveau_du_noeud() {
+        let r = Releve::depuis_json(EXPORT_REEL).unwrap();
+        let trouve = |s: &str| Repere::analyser(s).unwrap().resoudre(&r).noeuds;
+        assert_eq!(trouve("a11y:button[nom^=Amis]").len(), 1, "le nom est lu sur le nœud, pas dans `a`");
+        assert_eq!(trouve("a11y:button[nom=Amis en ligne]").len(), 1);
+        assert!(trouve("a11y:button[nom^=Zzz]").is_empty());
+    }
+
+    #[test]
+    fn fond_ferrocord_par_rang_de_peinture_et_calque() {
+        let r = Releve::depuis_json(EXPORT_REEL).unwrap();
+        let v = Vue { rel: &r, cote: Cote::Ferrocord, origine: (0.0, 0.0) };
+        let octets = |pos: usize| match v.fond(pos) {
+            Fond::Uni(c) => c.octets(),
+            autre => panic!("{autre:?}"),
+        };
+        // Les éléments viennent après les formes dans le fichier, comme dans l'export réel.
+        // Élément (sans `z`) du calque 0 : le fond bleu et le rouge dessous, pas le rect peint plus haut
+        // (z = 3, qui ne le contient pas en entier) ni celui du calque 1.
+        assert_eq!(octets(7), [128, 0, 50], "rouge à moitié sur bleu : les rect sont sous la racine, pas des ancêtres");
+        // Texte z = 2 : les rect de z plus petit seulement.
+        assert_eq!(octets(2), [128, 0, 50]);
+        // Texte z = 5 du calque 1 : le rect vert du calque 1 est dessous, et il est opaque.
+        assert_eq!(octets(5), [0, 200, 0]);
+        // Le rect z = 3 se lit sur lui-même : son propre fond par-dessus ce qui est dessous.
+        assert_eq!(octets(3), [9, 9, 9]);
+    }
+
+    #[test]
+    fn ombre_ferrocord_couleur_en_dernier_et_lignes_inconnues_ignorees() {
+        let r = Releve::depuis_json(EXPORT_REEL).unwrap();
+        let v = Vue { rel: &r, cote: Cote::Ferrocord, origine: (0.0, 0.0) };
+        let n = noms(&["ombre", "h"]);
+        let s = v.mesurer_noeud(6, &Contexte { noms: &n, parent: None, contenu: false });
+        let get = |nom: &str| s.valeurs.iter().find(|m| m.nom == nom).map(|m| m.val.clone()).unwrap();
+        assert_eq!(get("ombre"), Val::Nums(vec![0.0, 12.0, 24.0, 0.0]), "première des deux ombres");
+        match get("ombre.couleur") {
+            Val::Coul(c) => assert!((c.a - 0.239).abs() < 1e-9),
+            autre => panic!("{autre:?}"),
+        }
+        // Forme rognée : la boîte entière (`brut`) donne la géométrie.
+        assert_eq!(get("h"), Val::Num(80.0));
     }
 
     #[test]

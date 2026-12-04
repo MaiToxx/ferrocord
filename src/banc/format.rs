@@ -73,6 +73,12 @@ pub struct Noeud {
     pub w: f64,
     pub h: f64,
     pub vu: Option<[f64; 4]>,
+    /// Boîte entière d'une forme rognée (`x y w h` en est alors la partie visible).
+    pub brut: Option<[f64; 4]>,
+    /// Rang de peinture d'une forme de Ferrocord, du fond vers le dessus, tous calques confondus.
+    pub z: Option<i64>,
+    /// Nom accessible d'un élément de Ferrocord.
+    pub nom: Option<String>,
     pub s: BTreeMap<String, String>,
     pub txt: Option<Txt>,
     pub av: BTreeMap<String, String>,
@@ -107,6 +113,10 @@ impl Noeud {
     pub fn texte(mut self, l: u32, w: f64, h: f64) -> Noeud {
         self.txt = Some(Txt { l, w, h });
         self
+    }
+    /// Nom accessible : la clé `nom` du nœud, sinon `nom`, `name` ou `aria-label` dans `a`.
+    pub fn nom_accessible(&self) -> Option<&str> {
+        self.nom.as_deref().or_else(|| self.a.get("nom").or_else(|| self.a.get("name")).or_else(|| self.a.get("aria-label")).map(String::as_str))
     }
     pub fn droite(&self) -> f64 {
         self.x + self.w
@@ -212,6 +222,9 @@ impl Noeud {
             w: nombre(v, "w"),
             h: nombre(v, "h"),
             vu: rect4(v, "vu"),
+            brut: rect4(v, "brut"),
+            z: v.get("z").and_then(Value::as_i64),
+            nom: v.get("nom").and_then(Value::as_str).map(str::to_string),
             s: carte(v, "s"),
             txt,
             av: carte(v, "av"),

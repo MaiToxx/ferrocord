@@ -135,6 +135,11 @@ pub fn svg_releve(rel: &Releve, cote: Cote) -> String {
                 r = f(b.droite() - 0.5),
                 bas = f(b.bas() - 0.5)
             );
+        } else if cote == Cote::Ferrocord && n.t == "trait" {
+            if let Some(c) = rel.style(pos, "stroke").and_then(|c| super::couleur::Rgba::analyser(&c)) {
+                let [r, g, bl] = c.octets();
+                let _ = write!(s, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"rgb({r},{g},{bl})\" fill-opacity=\"{}\"/>", f(b.x), f(b.y), f(b.w), f(b.h), f(c.a));
+            }
         } else if cote == Cote::Ferrocord && matches!(n.t.as_str(), "cercle") {
             let fill = rel.style(pos, "background-color").and_then(|c| super::couleur::Rgba::analyser(&c)).map(|c| (c.octets(), c.a));
             if let Some(([r, g, bl], a)) = fill {

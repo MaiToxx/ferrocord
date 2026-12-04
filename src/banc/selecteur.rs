@@ -140,7 +140,7 @@ fn valeur_attr(n: &Noeud, cle: &str) -> Option<String> {
     match cle {
         "r" => n.r.clone(),
         "t" => Some(n.t.clone()),
-        "nom" => n.a.get("nom").or_else(|| n.a.get("name")).or_else(|| n.a.get("aria-label")).cloned(),
+        "nom" => n.nom_accessible().map(str::to_string),
         _ => n.a.get(cle).cloned(),
     }
 }

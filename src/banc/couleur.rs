@@ -183,9 +183,9 @@ mod tests {
     fn oklab_ramene_en_srgb_8_bits() {
         assert_eq!(Rgba::analyser("oklab(0 0 0)").unwrap().octets(), [0, 0, 0]);
         assert_eq!(Rgba::analyser("oklab(1 0 0)").unwrap().octets(), [255, 255, 255]);
-        let c = Rgba::analyser("oklab(0.678923 0.00325415 -0.0111644 / 0.2)").unwrap();
+        let c = Rgba::analyser("oklab(0.6 0.01 -0.02 / 0.2)").unwrap();
         assert!((c.a - 0.2).abs() < 1e-9);
-        assert!(c.r > 150.0 && c.r < 175.0, "gris clair : {c:?}");
+        assert_eq!(c.octets(), [129, 126, 140], "gris bleuté");
         let pct = Rgba::analyser("oklab(50% 0 0 / 25%)").unwrap();
         assert!((pct.a - 0.25).abs() < 1e-9);
         // Aller-retour : le rouge pur d'OKLab est celui de sRGB.

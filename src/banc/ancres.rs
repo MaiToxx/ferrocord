@@ -6,7 +6,7 @@
 //! [[ancre]]
 //! nom = "colonne-salons"
 //! region = "coque"               # « coque » : positions absolues comparées
-//! client = ".sidebar@salons"     # sélecteur client (voir `selecteur`)
+//! client = ".colonne@salons"     # sélecteur client (voir `selecteur`)
 //! ferrocord = "sonde:salons.colonne"
 //! mesures = ["x", "w", "h", "fond", "rayons"]
 //! [[ancre]]
@@ -305,8 +305,7 @@ pub fn suggerer(client: &Releve, ferro: &Releve, table: Option<&Table>, modules:
         let repere = match n.t.as_str() {
             "sonde" => n.c.first().map(|c| format!("sonde:{c}")),
             "a11y" => n.r.as_ref().map(|r| {
-                let nom = n.a.get("nom").or_else(|| n.a.get("name")).or_else(|| n.a.get("aria-label"));
-                match nom {
+                match n.nom_accessible() {
                     Some(nm) => format!("a11y:{r}[nom={nm}]"),
                     None => format!("a11y:{r}"),
                 }
@@ -384,7 +383,7 @@ origine = "col"
 [[ancre]]
 nom = "col"
 region = "coque"
-client = ".sidebar@nav"
+client = ".colonne@nav"
 ferrocord = "sonde:salons.colonne"
 mesures = ["x", "w", "fond"]
 [[ancre]]
