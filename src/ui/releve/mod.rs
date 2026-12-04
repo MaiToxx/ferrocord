@@ -12,8 +12,8 @@
 //!   l'écriture du fichier.
 //!
 //! Deux sortes de nœuds, tenues séparées :
-//! - les **éléments** ([`Element`]) : aujourd'hui les nœuds AccessKit (rôle, états, nom
-//!   accessible) ; plus tard des sondes nommées, qui auront un calque et un nom ;
+//! - les **éléments** ([`Element`]) : les sondes nommées posées dans le code ([`sonde`] : un
+//!   nom, un calque, une boîte, des états) et les nœuds AccessKit (rôle, états, nom accessible) ;
 //! - les **formes** ([`Forme`]) : ce qui est peint (rectangles, textes, icônes, images…),
 //!   avec son style, rattachées à l'élément le plus profond du même calque qui les contient.
 //!
@@ -37,6 +37,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+pub mod sonde;
 #[cfg(test)]
 mod tests;
 
@@ -59,7 +60,7 @@ pub struct Meta {
 /// D'où vient un élément.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Genre {
-    /// Repère nommé posé dans le code (à venir).
+    /// Repère nommé posé dans le code (voir [`sonde`]).
     Sonde,
     /// Nœud de l'arbre d'accessibilité.
     A11y,
@@ -595,6 +596,8 @@ pub fn assembler(meta: &Meta, dpr: f32, fenetre: [f32; 2], elements: &[Element],
             }
             let meilleur = match choix {
                 None => true,
+                // Même boîte, genres différents : le repère nommé l'emporte sur le nœud d'accessibilité.
+                Some(c) if e.genre != elements[c].genre && memes_boites(e.rect, elements[c].rect) => e.genre == Genre::Sonde,
                 Some(c) => (profondeur[k], std::cmp::Reverse(ordre_aire(e.rect))) >= (profondeur[c], std::cmp::Reverse(ordre_aire(elements[c].rect))),
             };
             if meilleur {
@@ -635,6 +638,11 @@ pub fn assembler(meta: &Meta, dpr: f32, fenetre: [f32; 2], elements: &[Element],
 enum Visite {
     Racine,
     Element(usize),
+}
+
+/// Deux boîtes qui ne diffèrent que de l'arrondi.
+fn memes_boites(a: Rect, b: Rect) -> bool {
+    (a.min - b.min).abs().max_elem() <= 0.01 && (a.max - b.max).abs().max_elem() <= 0.01
 }
 
 /// Aire en millièmes de point carré, pour un ordre total.
@@ -733,10 +741,12 @@ struct Instantane {
     widgets: HashMap<u64, LayerId>,
     dpr: f32,
     fenetre: [f32; 2],
+    /// Repères posés par les sondes pendant la passe.
+    reperes: Vec<sonde::Repere>,
 }
 
 impl Instantane {
-    fn prendre(ctx: &Context) -> Self {
+    fn prendre(ctx: &Context, reperes: Vec<sonde::Repere>) -> Self {
         let mut ids: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
         // Calques qu'egui peint sans les inscrire dans l'ordre des fenêtres.
         for extra in [LayerId::background(), LayerId::debug()] {
@@ -744,12 +754,21 @@ impl Instantane {
                 ids.push(extra);
             }
         }
+        for r in &reperes {
+            if !ids.contains(&r.calque) {
+                ids.push(r.calque);
+            }
+        }
         let transformations: HashMap<LayerId, TSTransform> = ids.iter().filter_map(|id| ctx.layer_transform_to_global(*id).map(|t| (*id, t))).collect();
         let calques = ctx.graphics(|g| {
             ids.iter()
                 .filter_map(|id| {
-                    let liste = g.get(*id)?;
-                    let mut formes: Vec<ClippedShape> = liste.all_entries().cloned().collect();
+                    // Un calque sans forme n'est gardé que s'il porte un repère (une sonde sur un fond vide).
+                    let liste = g.get(*id);
+                    if liste.is_none() && !reperes.iter().any(|r| r.calque == *id) {
+                        return None;
+                    }
+                    let mut formes: Vec<ClippedShape> = liste.map(|l| l.all_entries().cloned().collect()).unwrap_or_default();
                     if let Some(t) = transformations.get(id) {
                         formes.iter_mut().for_each(|c| c.transform(*t));
                     }
@@ -759,7 +778,7 @@ impl Instantane {
         });
         let widgets = ctx.viewport(|v| v.this_pass.widgets.layers().flat_map(|(layer, ws)| ws.iter().map(move |w| (w.id.accesskit_id().0, *layer))).collect());
         let ecran = ctx.viewport_rect();
-        Self { calques, transformations, widgets, dpr: ctx.pixels_per_point(), fenetre: [ecran.width(), ecran.height()] }
+        Self { calques, transformations, widgets, dpr: ctx.pixels_per_point(), fenetre: [ecran.width(), ecran.height()], reperes }
     }
 
     /// Met les calques dans l'ordre où egui les met bout à bout : par catégorie, puis dans
@@ -785,6 +804,8 @@ pub struct Releve {
     sortie: Option<PathBuf>,
     meta: Meta,
     armee: bool,
+    /// Repères de la passe en cours (vidés à chaque début de passe).
+    reperes: Vec<sonde::Repere>,
     instantane: Option<Instantane>,
     resultat: Option<Result<Resume, String>>,
     texte: Option<String>,
@@ -800,12 +821,23 @@ impl Releve {
             sortie,
             meta,
             armee: false,
+            reperes: Vec::new(),
             instantane: None,
             resultat: None,
             texte: None,
             #[cfg(test)]
             ordre_ok: None,
         }
+    }
+
+    #[cfg(test)]
+    fn reperes_gardes(&self) -> usize {
+        self.reperes.len()
+    }
+
+    /// Range un repère de la passe en cours (voir [`sonde`]).
+    pub(crate) fn poser(&mut self, repere: sonde::Repere) {
+        self.reperes.push(repere);
     }
 
     /// Le relevé sera fait sur la prochaine passe complète de la fenêtre principale.
@@ -826,7 +858,7 @@ impl Releve {
 
     fn faire(&mut self, mut instantane: Instantane, ordre: &[LayerId], accesskit: Option<&accesskit::TreeUpdate>, rendues: usize) {
         instantane.ordonner(ordre);
-        let Instantane { calques, transformations, widgets, dpr, fenetre } = instantane;
+        let Instantane { calques, transformations, widgets, dpr, fenetre, reperes } = instantane;
         let rang_de: HashMap<LayerId, usize> = calques.iter().enumerate().map(|(k, (id, _))| (*id, k)).collect();
         let mut z = 0;
         let mut formes = Vec::new();
@@ -837,7 +869,9 @@ impl Releve {
             let layer = widgets.get(&id)?;
             Some(Place { calque: *rang_de.get(layer)?, vers_global: transformations.get(layer).copied() })
         };
-        let elements = accesskit.map(|u| elements_a11y(u, &place)).unwrap_or_default();
+        let place_calque = |layer: LayerId| Some(Place { calque: *rang_de.get(&layer)?, vers_global: transformations.get(&layer).copied() });
+        let a11y = accesskit.map(|u| elements_a11y(u, &place)).unwrap_or_default();
+        let elements = sonde::fusionner(sonde::elements(&reperes, &place_calque), a11y);
         let lues: usize = calques.iter().flat_map(|(_, f)| f).filter(|c| c.shape != Shape::Noop).count();
         let manquantes = rendues.saturating_sub(lues);
         let mut doc = assembler(&self.meta, dpr, fenetre, &elements, formes);
@@ -864,10 +898,18 @@ impl egui::Plugin for Releve {
         "Releve"
     }
 
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        // Les repères sont ceux de la passe qui commence : une passe refaite repart de zéro.
+        if ui.ctx().viewport_id() == ViewportId::ROOT {
+            self.reperes.clear();
+        }
+    }
+
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         // Armé seulement ; fenêtre principale seulement (les autres fenêtres ont leurs calques).
         if self.armee && ui.ctx().viewport_id() == ViewportId::ROOT {
-            self.instantane = Some(Instantane::prendre(ui.ctx()));
+            let reperes = std::mem::take(&mut self.reperes);
+            self.instantane = Some(Instantane::prendre(ui.ctx(), reperes));
         }
     }
 

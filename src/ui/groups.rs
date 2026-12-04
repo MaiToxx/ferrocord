@@ -386,6 +386,7 @@ impl App {
         let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), t.find_button_height()));
         let resp = ui.interact(rect, ui.scope_id().with("chercher-mp"), Sense::click());
         let hot = resp.hovered() || resp.has_focus();
+        crate::sonde!(ui, "mp.recherche", rect, survol = hot);
         let mut p = ui.painter().clone();
         p.set_clip_rect(ui.clip_rect().expand2(egui::vec2(0.0, ((rect.height() - slot.height()) / 2.0).max(0.0))));
         p.rect(rect, t.r_control(), t.find_fill(hot), t.find_stroke(), egui::StrokeKind::Inside);
@@ -429,6 +430,7 @@ impl App {
         let center = egui::pos2(row.right() - plus_from_right, row.center().y);
         let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(row.height() + t.spacing.item_y));
         let resp = ui.interact(hit, ui.scope_id().with("plus-mp"), Sense::click());
+        crate::sonde!(ui, "mp.section", row);
         let hot = resp.hovered() || resp.has_focus();
         if hot {
             ui.painter().rect_filled(hit, t.r_row(), t.colors.row_hover);

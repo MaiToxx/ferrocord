@@ -49,6 +49,7 @@ fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool,
     }
     // Fond, contour et compte : au survol, fondu de 0,1 s dans le client calqué (ailleurs, d'un trait).
     let k = if t.calque() { super::motion::toward(ui.ctx(), egui::Id::unique(("réaction-survol", rect.min.x.to_bits(), rect.min.y.to_bits(), mine, burst)), ui.rect_contains_pointer(rect), crate::theme::REACTION_FADE) } else { 0.0 };
+    crate::sonde!(ui, "msg.reaction", rect, choisi = mine, survol = ui.rect_contains_pointer(rect));
     let (fill, stroke, color) = t.reaction_ink(mine, burst, k);
     // Sans contour visible : il reste dans la mesure, la pastille ne bouge pas quand elle devient la mienne.
     let stroke = if stroke == egui::Color32::TRANSPARENT { fill } else { stroke };

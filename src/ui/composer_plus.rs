@@ -34,6 +34,7 @@ fn plus_icon(ui: &mut egui::Ui, t: &crate::theme::Tokens, tip: &str) -> egui::Re
     };
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { hit.max(crate::ui::mobile::TOUCH) } else { hit };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), egui::Sense::click());
+    crate::sonde!(ui, "saisie.bouton", rect, survol = resp.hovered() || resp.has_focus());
     let k = crate::ui::motion::hover(ui.ctx(), resp.id, resp.hovered() || resp.has_focus());
     if k > 0.0 {
         let (fill, radius) = t.composer_button_fill();

@@ -48,7 +48,8 @@
 //! - `--releve <fichier.json>` : écrit le relevé de l'image stable, élément par élément
 //!   (géométrie et styles, au format du banc de comparaison : `src/ui/releve`), avec ou sans
 //!   `--screenshot` ; il décrit la même image que la capture (avec `--at`, à une image près).
-//!   Seule cette option enregistre le greffon et active AccessKit : sans elle rien n'est lu.
+//!   Seule cette option enregistre le greffon, active AccessKit et ouvre la porte des sondes
+//!   nommées (`sonde!`, `src/ui/releve/sonde.rs`) : sans elle rien n'est lu.
 //!   Le texte affiché n'y est jamais écrit. Coordonnées en points ; `meta.dpr` dit l'échelle ;
 //! - `--zone <nom>` : nom de l'écran-état écrit dans `meta.zone` (par défaut : la vue et la
 //!   scène, `amis` ou `guild~menu-serveur`) ;
@@ -4982,6 +4983,8 @@ fn main() -> eframe::Result {
             // Seul le relevé demandé enregistre le greffon et active AccessKit : sans `--releve`, rien de plus ne tourne.
             if let (Some(path), Some(meta)) = (args.releve.clone(), releve_meta) {
                 cc.egui_ctx.enable_accesskit();
+                // Les sondes nommées (`sonde!`) ne posent leurs repères que porte ouverte : ici seulement.
+                ferrocord::ui::releve::sonde::ouvrir();
                 cc.egui_ctx.add_plugin(ReleveGreffon::new(Some(path), meta));
             }
             let connected = !args.view.starts_offline();

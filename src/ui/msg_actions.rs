@@ -789,6 +789,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
                     }
                 }
             });
+            crate::sonde!(ui, "msg.actions", crate::ui::releve::sonde::cadre(ui));
         });
     });
     inner.response.rect

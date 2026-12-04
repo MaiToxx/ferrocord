@@ -152,6 +152,7 @@ impl App {
     /// Colonne « En ligne » : titre, puis les cartes (ou la phrase d'attente).
     pub(super) fn active_column(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
+        crate::sonde!(ui, "amis.actifs", ui.max_rect());
         ui.label(RichText::new(ut::ACTIVE_NOW.get(lang)).family(crate::ui::fonts::demi()).strong().size(t.active_title_size()).color(t.colors.text_strong));
         ui.add_space(f32::from(PAGE_Y));
         let list = self.friends.active.cards(&self.store);
@@ -203,6 +204,7 @@ impl App {
         let card = t.active_card(f32::from(PAGE_Y));
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), top_h + bottom_h), Sense::hover());
         let resp = ui.interact(rect, ui.scope_id().with(("en-ligne", key)), Sense::click());
+        crate::sonde!(ui, "amis.carte", rect, survol = resp.hovered());
         let (top, bottom) = rect.split_top_bottom_at_y(rect.top() + top_h);
         if ui.is_rect_visible(rect) {
             let p = ui.painter();

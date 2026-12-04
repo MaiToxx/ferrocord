@@ -397,6 +397,7 @@ impl App {
             t.colors.bg0
         };
         ui.painter().rect_filled(rect, t.r_rail(true), fill);
+        crate::sonde!(ui, "rail.mp", rect, survol = hot, choisi = open, non_lu = e.count > 0);
         let geo = t.rail_row();
         let badge = Rect::from_min_size(rect.left_top() + Vec2::splat(geo.pad), Vec2::splat(geo.badge));
         paint_avatar(ui, &self.images, t, badge, &e.avatar, &e.title);
@@ -575,6 +576,7 @@ impl App {
                 let side = t.folder_side(t.layout.rail_button);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click_and_drag());
                 let hot = resp.hovered() || resp.has_focus();
+                crate::sonde!(ui, "rail.dossier", rect, survol = hot, ouvert = open, non_lu = unread);
                 let r = t.folder_radius();
                 if open {
                     // Déplié : l'icône de dossier seule, en tête de la capsule (son fond est celui de la capsule).
@@ -808,6 +810,7 @@ impl App {
         // soit la taille du texte des initiales.
         let side = t.layout.rail_button;
         let hot = resp.hovered() || resp.has_focus();
+        crate::sonde!(ui, "rail.serveur", rect, survol = hot, choisi = selected, non_lu = unread);
         // Enfoncée, la pastille descend d'un point (client) ; la marque, elle, ne bouge pas.
         let mark_tile = rect;
         let rect = if t.calque() && resp.is_pointer_button_down_on() { rect.translate(egui::vec2(0.0, 1.0)) } else { rect };
@@ -865,6 +868,7 @@ impl App {
         // Collée au bord, 4 de large, coins droits arrondis (client) ; ailleurs arrondie de
         // tous les côtés, un peu plus large et décollée du bord.
         let (mark, r) = t.rail_mark_rect(edge, tile, share);
+        crate::sonde!(ui, "rail.pilule", mark, survol = hot, choisi = selected, non_lu = unread);
         // La marge du rail est hors de la zone de défilement : le découpage y est élargi.
         let clip = ui.clip_rect();
         let clip = Rect::from_min_max(egui::pos2(clip.left().min(edge), clip.top()), clip.max);
@@ -898,6 +902,7 @@ impl App {
         // 32 × 1 dans le client ; un tiers de la pastille de chaque côté ailleurs.
         let (half, width, color) = t.rail_divider(t.layout.rail_button);
         ui.painter().line_segment([egui::pos2(rect.center().x - half, y), egui::pos2(rect.center().x + half, y)], Stroke::new(width, color));
+        crate::sonde!(ui, "rail.filet", Rect::from_center_size(egui::pos2(rect.center().x, y), egui::vec2(2.0 * half, width)));
     }
 
 

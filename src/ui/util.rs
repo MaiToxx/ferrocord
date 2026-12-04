@@ -106,6 +106,7 @@ pub fn paint_image(ui: &egui::Ui, images: &Images, rect: Rect, image: Option<Ima
 /// cas d'échec ou sans image) la pastille aux initiales, de même taille.
 pub fn paint_avatar(ui: &egui::Ui, images: &Images, t: &Tokens, rect: Rect, avatar: &Avatar, name: &str) {
     let r = t.r_avatar(rect.width());
+    crate::sonde!(ui, "avatar", rect);
     if !ui.is_rect_visible(rect) || paint_image(ui, images, rect, avatar.image, r) {
         return;
     }

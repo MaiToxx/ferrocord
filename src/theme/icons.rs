@@ -242,6 +242,7 @@ pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
     if !side.is_finite() || side <= 0.0 || !painter.clip_rect().intersects(rect.expand(side * 0.12 + 1.0)) {
         return;
     }
+    crate::sonde!(painter, "icone", rect);
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point();
     let key = Key { icon, rect: [rect.min.x, rect.min.y, rect.max.x, rect.max.y].map(f32::to_bits), color, ppp: ppp.to_bits() };

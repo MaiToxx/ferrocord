@@ -190,6 +190,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
         let open = self.emojis.composer_open && self.emojis.tab == tab;
         let hot = resp.hovered() || resp.has_focus();
+        crate::sonde!(ui, "saisie.bouton", rect, survol = hot, ouvert = open);
         // Fond et couleur en fondu ; `k` : de 0 (au repos) à 1 (survolé ou ouvert).
         let k = crate::ui::motion::toward(ui.ctx(), resp.id, hot || open, t.composer_button_secs(crate::ui::motion::dur::HOVER));
         if k > 0.0 {
@@ -230,6 +231,7 @@ impl App {
         let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
         let side = t.composer_glyph(side, false);
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
+        crate::sonde!(ui, "saisie.bouton", rect, survol = resp.hovered() || resp.has_focus());
         let k = crate::ui::motion::toward(ui.ctx(), resp.id, resp.hovered() || resp.has_focus(), t.composer_button_secs(crate::ui::motion::dur::HOVER));
         if k > 0.0 {
             let (fill, radius) = t.composer_button_fill();

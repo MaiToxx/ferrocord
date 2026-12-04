@@ -181,6 +181,7 @@ fn icon_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, (glyph, icon): (f32, I
     let resp = ui.interact(rect, Id::unique(("barre_de_titre", name)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     let hot = resp.hovered() || resp.has_focus();
+    crate::sonde!(ui, "titre.bouton", rect, survol = hot, actif = on);
     let fill = t.bar_item_fill(hot, resp.is_pointer_button_down_on());
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, t.bar_item(rect.height()).1, fill);
@@ -259,6 +260,7 @@ impl App {
         let panel = egui::Panel::top("barre_de_titre").exact_size(reserved).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(t.colors.bg0));
         panel.show(root, |ui| {
             ui.allocate_rect(bar, Sense::hover());
+            crate::sonde!(ui, "titre.barre", bar);
             let p = ui.painter().clone();
             // Fenêtre modale ouverte : son voile s'arrête sous la barre (zone sûre d'egui).
             let veiled = !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()));

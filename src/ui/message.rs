@@ -250,6 +250,10 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
     // Message en attente : rien de ce qui suit (survol, barre, menu, zones cliquables) ne lui est offert.
     let Some(veil) = veil.filter(|_| !inert) else { return };
     let resp = ui.interact(resp.rect, Id::unique(("msg", m.id)), msg_actions::sense(acts, m));
+    crate::sonde!(ui, "msg.ligne", resp.rect, survol = resp.hovered());
+    if !grouped {
+        crate::sonde!(ui, "msg.groupe", resp.rect, survol = resp.hovered());
+    }
     // Nom lu par les lecteurs d'écran, sélection au clavier (lot C5).
     let selected = super::msg_select::row(ui, t, lang, m, doc, ts, &resp, !acts.browse);
     // Zones cliquables, barre d'actions et menu contextuel (lots T5/T6).
