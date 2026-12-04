@@ -111,12 +111,23 @@ impl Preset {
         t
     }
 
-    /// Ce que valait ce préréglage dans un fichier de version 11 : celui d'aujourd'hui,
+    /// Ce que valait ce préréglage dans un fichier de version 12 : celui d'aujourd'hui, avec les
+    /// valeurs d'avant les écarts du banc de comparaison (passe 1) : marges du panneau utilisateur
+    /// de 10 dans les préréglages calqués.
+    pub(super) fn tokens_v12(self) -> Tokens {
+        let mut t = self.tokens();
+        if self.calque() {
+            (t.spacing.user_bar_x, t.spacing.user_bar_y) = (10.0, 10.0);
+        }
+        t
+    }
+
+    /// Ce que valait ce préréglage dans un fichier de version 11 : celui de la version 12,
     /// avec les valeurs d'avant le relevé de la colonne des salons, de la discussion, de la
     /// saisie et des membres sur le client : embeds de 520 au plus et titres de groupe des
     /// membres de 40 dans les préréglages calqués.
     pub(super) fn tokens_v11(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v12();
         if self.calque() {
             t.layout.embed_width = 520.0;
             t.spacing.member_header = 40.0;
@@ -859,6 +870,9 @@ fn discord() -> Tokens {
     // Rail collé à la barre de titre : la première pastille est au ras du haut.
     s.rail_y = 0.0;
     s.header_height = 48.0;
+    // Panneau utilisateur : 12 de marge de chaque côté (carte de 57,33 de haut).
+    s.user_bar_x = 12.0;
+    s.user_bar_y = 12.0;
     // Zone de saisie de 56 de haut (une ligne de boutons de 32 et ses marges), comme le client.
     s.composer_inner_y = 12.0;
     // Zone de saisie à 8 des bords et du bas de la fenêtre, alignée sur le panneau utilisateur.

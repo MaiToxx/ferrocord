@@ -40,7 +40,6 @@ const DISC_ICON: f32 = 20.0;
 pub(super) const PAGE_X: i8 = 30;
 pub(super) const PAGE_Y: i8 = 16;
 /// Colonne « Actifs en ce moment » : sa largeur, et la largeur de fenêtre sous laquelle elle disparaît.
-const ACTIVE_WIDTH: f32 = 360.0;
 const ACTIVE_MIN_WINDOW: f32 = 1200.0;
 
 /// Révisions des relations et des présences dont dépend la liste affichée.
@@ -491,7 +490,9 @@ impl App {
         } else if hot {
             ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
         }
-        let color = if selected || strong { t.colors.text_strong } else if hot { t.colors.text } else { t.dm_rest_ink() };
+        let color = if selected { t.dm_selected_ink() } else if strong { t.colors.text_strong } else if hot { t.colors.text } else { t.dm_rest_ink() };
+        // L'icône de l'entrée choisie garde le texte fort ; seul le libellé prend `dm_selected_ink`.
+        let icon_color = if selected { t.colors.text_strong } else { color };
         // L'icône occupe la place d'un avatar de conversation : les textes s'alignent.
         let (slot, left) = t.dm_row_parts(rect);
         // Dessin de 20 pour une icône de 24, comme dans le client ; dans les préréglages calqués,
@@ -501,7 +502,7 @@ impl App {
             Some((icon_side, icon_left, text_left)) => (icon_side, rect.left() + text_left, egui::pos2(rect.left() + icon_left, rect.center().y - icon_side / 2.0)),
             None => (side, left, slot.center() - egui::Vec2::splat(side / 2.0)),
         };
-        icons::paint(icon, ui.painter(), pixel_square(ui, icon_at, side), color);
+        icons::paint(icon, ui.painter(), pixel_square(ui, icon_at, side), icon_color);
         let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2((rect.right() - t.spacing.item_x).max(left), rect.bottom()));
         let lay = |ui: &egui::Ui, text: &str, width: f32| WidgetText::from(RichText::new(text).size(t.dm_text()).family(crate::ui::fonts::weighted(t.dm_entry_weight(selected))).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), width, TextStyle::Body);
         let mut galley = lay(ui, label, text_rect.width());
@@ -568,7 +569,8 @@ impl App {
                 let (glyph, slot_w, ink) = t.friend_head_icon(side);
                 let slot_w = if slot_w > side { slot_w - ui.spacing().item_spacing.x } else { side };
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(slot_w, side), Sense::hover());
-                icons::paint(Icon::Wave, ui.painter(), pixel_square(ui, slot.center() - egui::Vec2::splat(glyph / 2.0), glyph), ink);
+                let glyph_left = slot.left() + t.friend_head_icon_offset((slot_w - glyph) / 2.0);
+                icons::paint(Icon::Wave, ui.painter(), pixel_square(ui, egui::pos2(glyph_left, slot.center().y - glyph / 2.0), glyph), ink);
                 let title = RichText::new(st::FRIENDS.get(lang)).family(crate::ui::fonts::weighted(t.head_title_weight())).size(t.typography.title).color(t.colors.text_strong);
                 ui.label(if t.head_title_weight() == crate::theme::Weight::Demi { title.strong() } else { title });
                 let facts = TabFacts::of(&self.store);
@@ -625,14 +627,20 @@ impl App {
                     }
                 });
             }
-            crate::sonde!(ui, "amis.entete", crate::ui::releve::sonde::cadre(ui));
+            // La boîte comprend le filet du bas de l'en-tête, posé juste sous le cadre par le panneau.
+            crate::sonde!(ui, "amis.entete", {
+                let r = crate::ui::releve::sonde::cadre(ui);
+                egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.max.y + ui.visuals().widgets.noninteractive.bg_stroke.width.round()))
+            });
         });
 
         // « Actifs en ce moment » : à droite, seulement dans une fenêtre large.
         if !mobile && ui.ctx().content_rect().width() >= ACTIVE_MIN_WINDOW {
-            let frame = egui::Frame::new().fill(t.colors.bg2).inner_margin(egui::Margin::same(PAGE_Y));
-            let panel = egui::Panel::right("friends_active").exact_size(ACTIVE_WIDTH).resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| self.active_now(ui, &t));
+            let frame = egui::Frame::new().fill(t.colors.bg2).inner_margin(t.active_margin(PAGE_Y));
+            let panel = egui::Panel::right("friends_active").exact_size(t.active_width(ui.available_width())).resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| self.active_now(ui, &t));
             let r = panel.response.rect;
+            // La colonne entière (marges comprises), pas son contenu.
+            crate::sonde!(ui, "amis.actifs", r);
             ui.painter().vline(r.left(), r.y_range(), egui::Stroke::new(1.0, t.colors.separator));
         }
 
@@ -983,16 +991,17 @@ impl App {
     pub(super) fn person_line(&self, ui: &mut egui::Ui, who: &Who<'_>, buttons: impl FnOnce(&mut egui::Ui)) -> egui::Response {
         let t = &self.theme;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), Sense::hover());
-        let resp = ui.interact(rect, ui.scope_id().with(("personne", who.id)), Sense::click());
+        // Fond de survol de la ligne : il déborde dans la marge (au repos, avatars et boutons restent au droit du
+        // champ de recherche et du compteur). Dans le client, c'est aussi la zone cliquable.
+        let (bleed_left, bleed_right) = t.friend_row_bleed();
+        let hover_rect = egui::Rect::from_min_max(egui::pos2(rect.left() - bleed_left, rect.top()), egui::pos2(rect.right() + bleed_right, rect.bottom()));
+        let resp = ui.interact(if t.calque() { hover_rect } else { rect }, ui.scope_id().with(("personne", who.id)), Sense::click());
         let hovered = resp.contains_pointer() || resp.has_focus();
-        crate::sonde!(ui, "amis.ligne", rect, survol = hovered);
+        // Le repère couvre le fond de survol de la ligne (sa pleine largeur), pas son contenu.
+        crate::sonde!(ui, "amis.ligne", hover_rect, survol = hovered);
         let bg = if hovered { t.colors.row_hover } else { t.colors.bg2 };
         if hovered {
-            // Le fond de survol déborde dans la marge : au repos, avatars et boutons
-            // restent au droit du champ de recherche et du compteur.
-            let (left, right) = t.friend_row_bleed();
-            let bg = egui::Rect::from_min_max(egui::pos2(rect.left() - left, rect.top()), egui::pos2(rect.right() + right, rect.bottom()));
-            ui.painter().with_clip_rect(ui.clip_rect().expand2(egui::vec2(left.max(right.abs()), 0.0))).rect_filled(bg, t.r_row(), t.colors.row_hover);
+            ui.painter().with_clip_rect(ui.clip_rect().expand2(egui::vec2(bleed_left.max(bleed_right.abs()), 0.0))).rect_filled(hover_rect, t.r_row(), t.colors.row_hover);
         } else if !t.friend_rule_pairs() || !ui.rect_contains_pointer(rect.translate(egui::vec2(0.0, -ROW))) {
             // Filet en retrait des deux bords de la ligne, comme dans le client ; il disparaît aussi
             // sous la ligne survolée (le filet du bas de celle-ci).
@@ -1043,7 +1052,7 @@ impl App {
         // Seconde ligne : son icône (manette, écran), puis le texte, emojis en image.
         let lead = if who.lead == Lead::None { 0.0 } else { Tokens::icon_side(second_size) };
         let lead_w = if lead > 0.0 { lead + t.spacing.item_y } else { 0.0 };
-        let second_font = egui::FontId::proportional(second_size);
+        let second_font = egui::FontId::new(second_size, crate::ui::fonts::weighted(t.friend_second_weight()));
         let second_ink = t.friend_second_ink();
         let (second, second_spots) = super::emoji::truncated(ui, who.second, &second_font, second_ink, (width - lead_w).max(1.0));
         let top = rect.center().y - (name.size().y + second.size().y) / 2.0;
@@ -1298,7 +1307,7 @@ pub(super) fn search_field(ui: &mut egui::Ui, t: &Tokens, text: &mut String, hin
     let rect = resp.inner.rect;
     crate::sonde!(ui, "amis.recherche", rect);
     let at = pixel_square(ui, egui::pos2(rect.left() + pad, rect.center().y - side / 2.0), side);
-    icons::paint(Icon::Search, ui.painter(), at, t.colors.faint);
+    icons::paint(Icon::Search, ui.painter(), at, t.friend_search_icon_ink());
 }
 
 /// Liste vide : un motif discret (l'icône dans un disque) et une phrase, centrés.

@@ -410,26 +410,39 @@ impl App {
         let lang = self.lang;
         let (title_ink, plus_side, plus_from_right, plus_ink) = t.dm_head_look();
         match t.dm_head_rule() {
-            // Filet de 1 entre deux espaces de 12, en retrait de 8 (relevé sur le client).
+            // Filet de 1 entre deux espaces de 12, sur toute la largeur de la colonne : sa marge de 8 est déjà celle du cadre.
             Some((above, below, color)) => {
                 ui.add_space(above);
                 let y = ui.cursor().top().round() + 0.5;
-                ui.painter().hline(ui.max_rect().left() + 8.0..=ui.max_rect().right() - 8.0, y, egui::Stroke::new(1.0, color));
-                crate::sonde!(ui, "mp.filet", egui::Rect::from_min_max(egui::pos2(ui.max_rect().left() + 8.0, y - 0.5), egui::pos2(ui.max_rect().right() - 8.0, y + 0.5)));
+                ui.painter().hline(ui.max_rect().left()..=ui.max_rect().right(), y, egui::Stroke::new(1.0, color));
+                crate::sonde!(ui, "mp.filet", egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), y - 0.5), egui::pos2(ui.max_rect().right(), y + 0.5)));
                 ui.add_space(1.0 + below);
             }
             None => ui.add_space(t.spacing.category_gap),
         }
-        let head = ui.horizontal(|ui| {
-            ui.add_space(t.spacing.item_x);
+        let row = if t.calque() {
+            // Rangée de 24, texte en haut (relevé sur le client) ; la première ligne la suit sans écart de plus :
+            // l'écart d'item qu'egui ajoute après la rangée est pris dans ses 24.
+            let (slot, title_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.dm_head_row_height(0.0) - ui.spacing().item_spacing.y), Sense::hover());
+            // Texte peint : le lecteur d'écran garde son titre.
+            title_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, ut::DMS.get(lang)));
+            let row = egui::Rect::from_min_size(slot.min, egui::vec2(slot.width(), t.dm_head_row_height(0.0)));
             let text = RichText::new(ut::DMS.get(lang)).size(t.typography.small + 2.0).family(crate::ui::fonts::medium()).color(title_ink);
-            ui.add(egui::Label::new(text).truncate().selectable(false));
-        });
-        let row = egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y));
+            let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), (row.width() - t.spacing.item_x).max(1.0), egui::TextStyle::Body);
+            ui.painter().galley(egui::pos2(row.left() + t.spacing.item_x, row.top()), galley, title_ink);
+            row
+        } else {
+            let head = ui.horizontal(|ui| {
+                ui.add_space(t.spacing.item_x);
+                let text = RichText::new(ut::DMS.get(lang)).size(t.typography.small + 2.0).family(crate::ui::fonts::medium()).color(title_ink);
+                ui.add(egui::Label::new(text).truncate().selectable(false));
+            });
+            egui::Rect::from_min_max(head.response.rect.min, egui::pos2(ui.max_rect().right(), head.response.rect.max.y))
+        };
         let tip = ut::NEW_DM.get(lang);
         let icon = plus_side;
         let center = egui::pos2(row.right() - plus_from_right, row.center().y);
-        let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(row.height() + t.spacing.item_y));
+        let hit = egui::Rect::from_center_size(center, egui::Vec2::splat(t.dm_plus_hit(row.height() + t.spacing.item_y)));
         let resp = ui.interact(hit, ui.scope_id().with("plus-mp"), Sense::click());
         crate::sonde!(ui, "mp.section", row);
         crate::sonde!(ui, "mp.section.bouton", hit, survol = resp.hovered() || resp.has_focus());
@@ -441,7 +454,9 @@ impl App {
         crate::theme::icons::paint(Icon::Plus, ui.painter(), at, if hot { t.colors.text_strong } else { plus_ink });
         super::keys::focus_ring(ui, t, &resp);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-        ui.add_space(t.spacing.item_y);
+        if !t.calque() {
+            ui.add_space(t.spacing.item_y);
+        }
         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
@@ -732,5 +747,29 @@ mod tests {
         frame(&mut app, Vec::new());
         let asked = sent.lock().map(|v| v.iter().any(|c| matches!(c, Cmd::Profile(crate::state::profiles::ProfileCmd::Fetch { user_id: 2, .. })))).unwrap_or(false);
         assert!(asked, "carte de profil d'Alice ouverte (profil demandé)");
+    }
+
+    /// Le titre « Messages privés » est dans l'arbre d'accessibilité, en préréglage calqué (titre peint) comme ailleurs.
+    #[test]
+    fn dm_list_title_is_in_the_accessibility_tree() {
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Rouille] {
+            let ctx = egui::Context::default();
+            let mut store = Store::new();
+            let dm = Dm { id: GROUP, name: "Groupe".into(), last_message: 0, avatar: Avatar::default_for(GROUP), recipients: vec![(2, "Alice".into())] };
+            store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+            store.select_dms();
+            let images = crate::images::Images::disabled(ctx.clone());
+            let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))), store, images));
+            app.theme = preset.tokens();
+            for _ in 0..3 {
+                frame(&mut app, Vec::new());
+            }
+            let out = frame(&mut app, Vec::new());
+            let title = crate::i18n::table::people::t::DMS.get(Lang::Fr);
+            let update = out.platform_output.accesskit_update.as_ref().expect("arbre d'accessibilité");
+            let found = update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && (n.label() == Some(title) || n.value() == Some(title)));
+            let all: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Label).map(|(_, n)| (n.label().map(str::to_string), n.value().map(str::to_string))).collect();
+            assert!(found, "{} : titre « {title} » absent de l'arbre : {all:?}", preset.key());
+        }
     }
 }

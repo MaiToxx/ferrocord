@@ -127,7 +127,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                     let worn = worn_of(ui.ctx());
                     let hang = markdown::Hang {
                         stamp: time::clock(lang, ts, false, h24),
-                        stamp_color: t.colors.faint,
+                        stamp_color: t.message_time_ink(),
                         stamp_size,
                         name: f::compact_author(lang, &m.author),
                         name_font: super::cosmetics::message_name_font(ui.ctx(), t, egui::TextStyle::Body.resolve(ui.style()).size, worn.look.name_style()),
@@ -148,7 +148,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                 // renvoyées repartent toutes du bord gauche, quelle que soit la
                 // largeur de l'heure ou du nom.
                 let mut lead = vec![
-                    (time::clock(lang, ts, false, h24), t.colors.faint, None),
+                    (time::clock(lang, ts, false, h24), t.message_time_ink(), None),
                     (" ".to_string(), t.colors.text, None),
                     (f::compact_author(lang, &m.author), super::cosmetics::author_color(ui.ctx(), t, m.author_id, &worn_of(ui.ctx())), author),
                 ];
@@ -190,7 +190,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                             super::cosmetics::app_tag(ui, t, lang);
                         }
                         // Comme dans le client : l'heure seule pour aujourd'hui ; la date complète en infobulle.
-                        let stamp_text = RichText::new(time::message(lang, ts, h24)).color(t.colors.faint);
+                        let stamp_text = RichText::new(time::message(lang, ts, h24)).color(t.message_time_ink());
                         // Heure en graisse 500 dans le client.
                         let stamp_text = if t.stamp_weight() == crate::theme::Weight::Regular { stamp_text.small() } else { stamp_text.size(t.typography.small).family(super::fonts::weighted(t.stamp_weight())) };
                         let stamp = ui.label(stamp_text);
@@ -252,10 +252,6 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
     // Message en attente : rien de ce qui suit (survol, barre, menu, zones cliquables) ne lui est offert.
     let Some(veil) = veil.filter(|_| !inert) else { return };
     let resp = ui.interact(resp.rect, Id::unique(("msg", m.id)), msg_actions::sense(acts, m));
-    crate::sonde!(ui, "msg.ligne", resp.rect, survol = resp.hovered());
-    if !grouped {
-        crate::sonde!(ui, "msg.groupe", resp.rect, survol = resp.hovered());
-    }
     // Nom lu par les lecteurs d'écran, sélection au clavier (lot C5).
     let selected = super::msg_select::row(ui, t, lang, m, doc, ts, &resp, !acts.browse);
     // Zones cliquables, barre d'actions et menu contextuel (lots T5/T6).
@@ -267,6 +263,12 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
         acts.grouped = grouped || compact;
         msg_actions::after(ui, t, lang, m, acts, &resp) || selected
     };
+    // Repères de la ligne : survolée aussi quand le pointeur est sur le nom de l'auteur ou sur la barre
+    // d'actions de ce message (`lit`), pas seulement sur la ligne elle-même.
+    crate::sonde!(ui, "msg.ligne", resp.rect, survol = lit);
+    if !grouped {
+        crate::sonde!(ui, "msg.groupe", resp.rect, survol = lit);
+    }
     // Survol commencé ou fini : retenu pour l'image suivante, qui est demandée (une seule ;
     // rien au repos).
     if lit != was_lit && !grouped && name_at.get().is_some() {
@@ -300,18 +302,19 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
             ]),
         );
     } else if k > 0.0 {
-        ui.painter().set(veil, egui::epaint::RectShape::filled(resp.rect, t.message_veil_radius(), t.colors.hover.gamma_multiply(k)));
+        // Voile : 2 au-dessus du contenu et à 16 du bord de la colonne dans le client (`message_veil`).
+        ui.painter().set(veil, egui::epaint::RectShape::filled(t.message_veil(resp.rect, grouped || compact), t.message_veil_radius(), t.colors.hover.gamma_multiply(k)));
     }
     // Message groupé : son heure dans la marge, à la place de l'avatar, tant qu'il est survolé (V9).
     if grouped && avatars && !compact && m.system.is_none() && resp.contains_pointer() {
         let margin = t.message_margin(true);
-        let g = ui.painter().layout_no_wrap(time::clock(lang, ts, false, h24), egui::FontId::proportional((t.typography.small - 1.0).max(8.0)), t.colors.faint);
+        let g = ui.painter().layout_no_wrap(time::clock(lang, ts, false, h24), egui::FontId::proportional((t.typography.small - 1.0).max(8.0)), t.message_time_ink());
         let left = resp.rect.left() + f32::from(margin.left);
         let line = ui.text_style_height(&egui::TextStyle::Body);
         // Alignée à droite, à 4 du texte dans le client ; centrée dans le retrait ailleurs.
         let x = t.grouped_stamp_x(left, g.size().x).max(resp.rect.left());
         let y = resp.rect.top() + f32::from(margin.top) + (line - g.size().y) / 2.0;
-        ui.painter().galley(egui::pos2(x.round(), y.round()), g, t.colors.faint);
+        ui.painter().galley(egui::pos2(x.round(), y.round()), g, t.message_time_ink());
     }
     // Les liens et spoilers viennent après le message : ce sont eux qui reçoivent le clic.
     // (Le menu contextuel, avec « Copier le texte » et « Copier l'identifiant », est dans `msg_actions::after`.)

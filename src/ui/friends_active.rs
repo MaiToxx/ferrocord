@@ -152,9 +152,9 @@ impl App {
     /// Colonne « En ligne » : titre, puis les cartes (ou la phrase d'attente).
     pub(super) fn active_column(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
-        crate::sonde!(ui, "amis.actifs", ui.max_rect());
         ui.label(RichText::new(ut::ACTIVE_NOW.get(lang)).family(crate::ui::fonts::demi()).strong().size(t.active_title_size()).color(t.colors.text_strong));
-        ui.add_space(f32::from(PAGE_Y));
+        // 12 du titre à la première carte dans le client (l'écart d'item s'y ajoute).
+        ui.add_space(t.active_title_gap(f32::from(PAGE_Y), ui.spacing().item_spacing.y));
         let list = self.friends.active.cards(&self.store);
         if list.is_empty() {
             ui.vertical_centered(|ui| {
@@ -232,7 +232,7 @@ impl App {
     fn card_head(&self, ui: &egui::Ui, t: &Tokens, area: Rect, user: u64, title: &str, summary: &str, mark: Option<crate::state::model::ImageRef>) {
         let social = &self.store.relations;
         let side = t.layout.small_avatar;
-        let avatar = pixel_square(ui, egui::pos2(area.left(), area.center().y - side / 2.0), side);
+        let avatar = pixel_square(ui, egui::pos2(area.left(), area.center().y - side / 2.0 + t.active_avatar_drop()), side);
         if t.avatars_shown() {
             let image = social.person(user).map_or_else(|| Avatar::default_for(user), |p| p.avatar);
             paint_avatar(ui, &self.images, t, avatar, &image, social.display_name(user));
@@ -269,7 +269,7 @@ impl App {
         let g = self.store.guilds.iter().find(|g| g.id == guild)?;
         let guild_name = super::words::guild_name(lang, &g.name);
         let side = t.layout.small_avatar;
-        let (top, bottom, resp) = self.card_frame(ui, t, (0, channel), side + 2.0 * pad(t), side + 2.0 * pad(t));
+        let (top, bottom, resp) = self.card_frame(ui, t, (0, channel), t.active_head_height(side, pad(t)), side + 2.0 * pad(t));
         if !ui.is_rect_visible(resp.rect) {
             return Some(resp);
         }
@@ -328,7 +328,7 @@ impl App {
         let title = a.details.clone().unwrap_or_else(|| a.name.clone());
         let lines = row(ui, &title_font) + if a.state.is_some() { row(ui, &small) } else { 0.0 } + if elapsed.is_some() { row(ui, &small) } else { 0.0 };
         let side = t.layout.small_avatar;
-        let (top, bottom, resp) = self.card_frame(ui, t, (1, user), side + 2.0 * pad(t), lines.max(side) + 2.0 * pad(t));
+        let (top, bottom, resp) = self.card_frame(ui, t, (1, user), t.active_head_height(side, pad(t)), lines.max(side) + 2.0 * pad(t));
         if !ui.is_rect_visible(resp.rect) {
             return Some(resp);
         }

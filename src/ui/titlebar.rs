@@ -172,7 +172,7 @@ fn window_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, glyph: Glyph, name: 
 
 /// Côté du dessin d'une icône de la barre haute de `bar` : 20 pour 32.
 fn glyph_side(t: &Tokens, bar: f32) -> f32 {
-    (bar * 0.625).round().min(t.typography.icon).max(1.0)
+    t.bar_glyph_side(bar)
 }
 
 /// Bouton à icône de la barre (boîte, aide, flèches) : case de `rect` (24 de côté, rayon 6 dans

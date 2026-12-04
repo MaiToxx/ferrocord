@@ -643,19 +643,23 @@ relevées ne valent que pour Onyx. Chaque valeur passe par une petite fonction d
 essayée, les autres préréglages gardent leur rendu (`before` ou branche `else`).
 - Rail : plus de marge haute (`rail_y` 0). Onglets : 32 de haut, marge 12, rayon des contrôles,
   16 entre deux. En-tête : icône de 20 dans une case de 32, titre en 500, point de 4 entre deux
-  marges de 4. Champ de recherche : 40 de haut, rayon 8, loupe de 16 à 12, texte à 39 ; contour
-  `#242426` (Onyx).
+  marges de 4 (le dessin de l'icône est posé à 6,67 de sa case, `friend_head_icon_offset`). Champ de
+  recherche : 40 de haut, rayon 8, loupe de 16 à 12, texte à 39 ; contour `#242426` et loupe en `text` (Onyx).
 - Liste : marges de page 24 et 16, avatar à 24 de la colonne ; fond de survol à +10 à gauche et
   −10 à droite ; filet de +6 à −20, qui disparaît aussi sous la ligne survolée ; boutons à 20 du bord ;
-  nom de 16, identifiant à 5 (couleur `text` pour Onyx), puce de tag à 4 sur `selected` (Onyx) ;
-  titre « En ligne — n » en 500 (`text` pour Onyx) à 24 du champ et 16 de la liste.
-- « Actifs en ce moment » : titre de 20, cartes de rayon 16, marge 16, écart 12 ; tête à 8 % de
-  gris et ombre `0 1 4` (Onyx) ; résumé de 14 ; salon de 14 et serveur de 12 ; image de serveur
-  ronde ; visages recouverts de 2 ; activité de rayon 4 et icône de 24 ; insigne sur `menu_bg` (Onyx).
+  nom de 16, seconde ligne en 500, identifiant à 5 (couleur `text` pour Onyx), puce de tag à 4 sur
+  `selected` (Onyx) ; titre « En ligne — n » en 500 (`text` pour Onyx) à 24 du champ et 14 de la
+  liste. Le repère `amis.ligne` couvre le fond de survol, qui est aussi la zone cliquable.
+- « Actifs en ce moment » : colonne à 30 % de la page, entre 360 et 420 (`active_width`), marge haute
+  14, 12 entre le titre de 20 et la première carte ; cartes de rayon 16, marge 16, écart 12, tête de
+  68 (contenu de 36) ; tête à 8 % de gris et ombre `0 1 4` (Onyx) ; résumé de 14 ; salon de 14 et
+  serveur de 12 ; image de serveur ronde ; visages recouverts de 2 ; activité de rayon 4 et icône de
+  24 ; insigne sur `menu_bg` (Onyx). Le repère `amis.actifs` couvre la colonne entière.
 - Messages privés : bande de recherche à 8 du bord, texte centré en 500 (`text_strong` pour Onyx) ;
-  entrées du haut de 38, icône de 20 à 8 et texte à 40, toujours en 500 ; en-tête « Messages
-  privés » entre deux espaces de 12 et un filet en retrait de 8, « + » de 16 à 16 du bord ;
-  croix dans un rond de 18 au survol.
+  entrées du haut de 38, icône de 20 à 8 et texte à 40, toujours en 500 (entrée choisie : texte en
+  `text` pour Onyx, icône en `text_strong`) ; en-tête « Messages privés » : filet sur toute la
+  largeur entre deux espaces de 12, rangée de 24 (texte en haut, sans écart de plus avant la
+  première ligne), « + » de 16 à 16 du bord dans une case de 24 ; croix dans un rond de 18 au survol.
 - Texte discret d'Onyx : `faint` reste `#8b8c94` (le `#81828a` du client ne tient pas 4,5:1 sur
   la ligne choisie) ; la valeur du client n'est appliquée qu'aux endroits relevés
   (`Tokens::client_faint` : entrées et lignes de MP, seconde ligne des amis, titre et « + » des MP,
@@ -663,13 +667,26 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
 - Page : 12 entre le haut de la page et le champ de recherche (`friend_page_top`) ; l'avatar des
   amis est remonté de 2,75 (`friend_avatar_lift`, texte de 37,5 centré, avatar aligné en haut).
 - Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20) qui se
-  touchent (pas d'écart entre deux lignes, `menu_row_gap`), séparateur de 8 + 1 + 8, rayon 2,
-  contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
+  touchent (pas d'écart entre deux lignes, `menu_row_gap`), icône de ligne à gauche (à 8 du bord,
+  texte à 36 ; cases, ronds et chevrons restent à droite), séparateur de 8 + 1 + 8 dont le filet va
+  d'un bord de ligne à l'autre, rayon 2, contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
 - Migration : `theme.toml` passe en version 11 (`tokens_v10`), puis 12 (`tokens_v11` : largeur
-  d'embed et en-tête de groupe des membres).
+  d'embed et en-tête de groupe des membres), puis 13 (`tokens_v12` : marge du panneau utilisateur).
 - Salon (lot « salon-relevé ») : en-tête du serveur avec le chevron collé au nom (16, à 2), catégories
   de 24 de haut, boutons d'en-tête de 32 à 8, infobulle à flèche de 7 à 11 de son bouton, nom du
   serveur demi-gras ; ces valeurs ne touchent que les préréglages calqués.
+- Écarts du banc, passe 1 (salon, discussion, membres ; `theme/salon.rs`, calqués seulement, couleurs
+  d'Onyx seulement) : nom des salons en graisse moyenne ; icônes de la barre de titre de 18 ;
+  marge du panneau utilisateur de 12 (`user_bar_x/y`, migration en version 13), contour d'Onyx à
+  16 % ; pastille du rail de 4 visibles aux coins droits arrondis (forme deux fois plus large, coupée
+  au bord) ; zone du menu du serveur élargie de 8 de chaque côté, menu large de 220 au moins (un
+  libellé français plus long l'élargit) ; nom de catégorie après tout le retrait ; voile de survol
+  d'un message à 16 du bord de la colonne et 2 au-dessus du contenu d'un premier message, barre
+  d'actions à 14 du voile ; « + » de réaction toujours dessiné, icône de 18 dans 33,33 ; compte de
+  réaction en 16 ; heure du message (`#73747d`) et invite du champ (`#6c6d76`) d'Onyx, ramenées à
+  la valeur la plus proche qui tient 4,5:1 (le contraste du texte courant : `#7c7d86` et `#878890` ; ailleurs `faint`) sur chacun de leurs fonds (jamais de test assoupli) ; le
+  panneau des membres garde sa largeur quand son contenu est étroit (egui la ramenait à celle de la
+  note de chargement).
 
 ### Nouveaux jetons
 | Jeton | Rôle | Calque |
@@ -743,8 +760,8 @@ agrandir prennent le survol (`hover`, 16 % enfoncé) posé sur le fond de la bar
   immédiate), `modal` (titre et croix, contenu, pied en bande `bg1` où les
   boutons sont à droite, le principal au bout), `close_button`.
 - `ui/menu.rs` : `item`, `check`, `radio`, `submenu`, `separator` ; texte à
-  gauche, icône ou marque à droite, ligne survolée en `menu_hover`, danger en
-  rouge. Le cadre des menus d'egui vient de `Tokens::menu_frame`.
+  gauche, icône à gauche du texte dans les préréglages calqués (à droite ailleurs, comme les
+  marques), ligne survolée en `menu_hover`, danger en rouge. Le cadre des menus d'egui vient de `Tokens::menu_frame`.
 - `settings/shell.rs` : l'interrupteur porte une coche ou une croix.
 - Liste des membres (préréglages calqués) : titre de groupe en casse d'origine,
   14 demi-gras, couleur `channel_idle` ; 12 entre l'avatar et le nom ; étiquette

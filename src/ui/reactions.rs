@@ -32,13 +32,16 @@ fn pill_pad(t: &Tokens) -> f32 {
 }
 
 fn pill_font(t: &Tokens) -> egui::FontId {
-    crate::ui::fonts::demi_font(t.typography.button)
+    crate::ui::fonts::demi_font(t.reaction_count_size())
 }
 
 /// Pastille aux mesures du client : haute de 24, emoji de 16, compte demi-gras.
 fn pill_size(ui: &egui::Ui, t: &Tokens, p: &Pill) -> egui::Vec2 {
     let pad = pill_pad(t);
     let text = if p.text.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(p.text.clone(), pill_font(t), egui::Color32::PLACEHOLDER).size().x };
+    if p.icon.is_some() && p.text.is_empty() {
+        return egui::vec2(t.reaction_add_box(pad).1, t.reaction_height());
+    }
     let img = if p.img.is_some() || p.icon.is_some() { t.reaction_emoji() + if p.text.is_empty() { 0.0 } else { pad } } else { 0.0 };
     egui::vec2((text + img + 2.0 * pad).round(), t.reaction_height())
 }
@@ -49,14 +52,22 @@ fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool,
     }
     // Fond, contour et compte : au survol, fondu de 0,1 s dans le client calqué (ailleurs, d'un trait).
     let k = if t.calque() { super::motion::toward(ui.ctx(), egui::Id::unique(("réaction-survol", rect.min.x.to_bits(), rect.min.y.to_bits(), mine, burst)), ui.rect_contains_pointer(rect), crate::theme::REACTION_FADE) } else { 0.0 };
-    crate::sonde!(ui, "msg.reaction", rect, choisi = mine, survol = ui.rect_contains_pointer(rect));
+    // Le bouton d'ajout (`Pill::icon`) a son propre repère : il ne se compte pas parmi les réactions.
+    if p.icon.is_some() {
+        crate::sonde!(ui, "msg.reaction.ajout", rect);
+    } else {
+        crate::sonde!(ui, "msg.reaction", rect, choisi = mine, survol = ui.rect_contains_pointer(rect));
+    }
     let (fill, stroke, color) = t.reaction_ink(mine, burst, k);
     // Sans contour visible : il reste dans la mesure, la pastille ne bouge pas quand elle devient la mienne.
     let stroke = if stroke == egui::Color32::TRANSPARENT { fill } else { stroke };
     let painter = ui.painter();
     painter.rect(rect, t.r_row(), fill, egui::Stroke::new(t.shapes.border.max(1.0), stroke), egui::StrokeKind::Inside);
-    let inner = rect.shrink2(egui::vec2(pill_pad(t), 0.0));
-    let side = t.reaction_emoji();
+    let (add_side, add_width) = t.reaction_add_box(pill_pad(t));
+    let adding = p.icon.is_some() && p.text.is_empty();
+    // Le « + » seul : icône centrée dans sa pastille, de ses propres mesures.
+    let inner = if adding { rect.shrink2(egui::vec2((rect.width() - add_width).max(0.0) / 2.0 + (add_width - add_side) / 2.0, 0.0)) } else { rect.shrink2(egui::vec2(pill_pad(t), 0.0)) };
+    let side = if adding { add_side } else { t.reaction_emoji() };
     let at = crate::ui::util::pixel_square(ui, egui::pos2(inner.left(), inner.center().y - side / 2.0), side);
     let mut x = inner.left();
     if let Some(img) = p.img {
@@ -91,9 +102,10 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
         return;
     }
     let ctx = acts.ctx.clone();
-    // « + » fantôme : au survol du message seulement (la barre d'actions le dit
-    // depuis l'image d'avant) ; au doigt, pas de survol, il reste affiché.
-    let ghost = acts.st.bar.is_some_and(|(id, _)| id == m.id) || super::mobile::is_active(ui.ctx());
+    // « + » fantôme : toujours dans les préréglages calqués (comme le client) ; ailleurs, au survol du
+    // message seulement (la barre d'actions le dit depuis l'image d'avant) ; au doigt, pas de survol,
+    // il reste affiché.
+    let ghost = t.reaction_add_visible(acts.st.bar.is_some_and(|(id, _)| id == m.id), super::mobile::is_active(ui.ctx()));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::splat(t.spacing.item_y);
         for r in &m.meta.reactions {
@@ -124,7 +136,6 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
             let plus = Pill { img: None, icon: Some(Icon::Smile), text: String::new(), slide: None };
             let (rect, _) = ui.allocate_exact_size(pill_size(ui, t, &plus), Sense::hover());
             if ghost {
-                crate::sonde!(ui, "msg.reaction.ajout", rect);
                 paint_pill(ui, t, rect, &plus, false, false);
             }
             acts.hits.push((rect, Hit::AddReaction));

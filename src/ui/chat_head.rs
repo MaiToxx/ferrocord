@@ -264,7 +264,8 @@ impl App {
                 if is_thread {
                     self.thread_head(ui, cid);
                 }
-                crate::sonde!(ui, "entete.barre", crate::ui::releve::sonde::cadre(ui));
+                // La boîte comprend le filet du bas, que le panneau peint juste sous son cadre.
+                crate::sonde!(ui, "entete.barre", super::zones::with_rule(ui, crate::ui::releve::sonde::cadre(ui)));
             });
     }
 

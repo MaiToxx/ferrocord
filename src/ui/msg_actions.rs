@@ -748,7 +748,7 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
     // ici) ; une suite de groupe n'a qu'une ligne de texte : la barre n'y mord que de
     // quelques points (dans le client : 25 au-dessus pour une barre de 32).
     let clip = ui.clip_rect();
-    let x = rect.right() - t.action_bar_inset(t.spacing.message_x) - size.x;
+    let x = t.action_bar_right(rect.right()) - size.x;
     let edge = if acts.grouped { rect.top() - (size.y * 0.28).round() } else { rect.top() + (t.spacing.message_gap - t.spacing.message_gap_grouped).max(0.0) };
     let y = (edge - t.action_bar_rise(size.y)).max(clip.top());
     // Un seul identifiant pour la barre, quel que soit le message, et pas de

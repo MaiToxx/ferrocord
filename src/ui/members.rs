@@ -195,6 +195,10 @@ impl App {
         let shown = panel.show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Side);
             super::zones::mark(ui, super::zones::Zone::Members, *lang);
+            // Préréglages calqués seulement : les autres gardent leur rendu d'avant.
+            if theme.calque() {
+                hold_width(ui);
+            }
             let t = &*theme;
             // Pas de 44 : la ligne de 42 et 2 d'écart ; dans les préréglages calqués, 42 sans sous-texte.
             let heights = (t.member_pitch(false, ROW_GAP), t.member_pitch(true, ROW_GAP), t.spacing.member_header);
@@ -243,6 +247,13 @@ impl App {
             self.open_member_profile(user, guild);
         }
     }
+}
+
+/// Le panneau garde la largeur offerte. Sans cela, tant que la liste n'est pas arrivée (une simple note
+/// de chargement), egui ramène le panneau à la largeur de son contenu et la retient : il s'ouvrait à 210
+/// au lieu de la largeur du réglage (264).
+fn hold_width(ui: &mut egui::Ui) {
+    ui.set_min_width(ui.available_width());
 }
 
 fn note(ui: &mut egui::Ui, t: &Tokens, text: &str) {
@@ -589,6 +600,36 @@ mod tests {
         let (font, color) = header_look(&rouille);
         assert_eq!((font.size, color), (rouille.typography.small, rouille.colors.muted));
         assert_eq!(font.family, crate::ui::fonts::demi());
+    }
+
+    /// Largeur du panneau des membres : un contenu étroit (la note de chargement) la ramène à sa propre
+    /// largeur, qu'egui retient ; `hold_width` la garde à celle du réglage.
+    #[test]
+    fn the_panel_keeps_its_width_while_its_content_is_narrow() {
+        let width_after_three_frames = |hold: bool| {
+            let ctx = egui::Context::default();
+            let mut width = 0.0;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let panel = egui::Panel::right("membres_essai").frame(egui::Frame::new().inner_margin(8)).show_separator_line(false).default_size(264.0).size_range(160.0..=420.0);
+                    width = panel
+                        .show(ui, |ui| {
+                            if hold {
+                                hold_width(ui);
+                            }
+                            ui.label("Chargement des membres");
+                        })
+                        .response
+                        .rect
+                        .width();
+                });
+                out.textures_delta.clear();
+            }
+            width
+        };
+        assert_eq!(width_after_three_frames(true), 264.0);
+        assert!(width_after_three_frames(false) < 264.0, "sans lui, le panneau se resserre sur sa note");
     }
 
     /// Étiquette « BOT » : 16 de haut, à 4 du nom, dans les préréglages calqués.

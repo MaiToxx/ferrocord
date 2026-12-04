@@ -431,8 +431,10 @@ impl App {
                             });
                         });
                         b
-                    })
-                    .inner;
+                    });
+                // La rangée : le « + », le champ et les boutons de droite.
+                crate::sonde!(ui, "saisie.rangee", anchor.response.rect);
+                let anchor = anchor.inner;
                 self.composer_picker(ui, cid, anchor);
             }
             Some(b) => {
@@ -483,7 +485,7 @@ impl App {
             *spots.borrow_mut() = s;
             ui.fonts_mut(|f| f.layout_job(job))
         };
-        let edit = egui::TextEdit::multiline(text).frame(egui::Frame::NONE).desired_rows(1).desired_width(f32::INFINITY).hint_text(RichText::new(shown_hint)).layouter(&mut layouter);
+        let edit = egui::TextEdit::multiline(text).frame(egui::Frame::NONE).desired_rows(1).desired_width(f32::INFINITY).hint_text(RichText::new(&shown_hint).color(t.composer_hint_ink())).layouter(&mut layouter);
         let filter = edit.get_event_filter();
         let edit = edit.event_filter(egui::EventFilter { escape: filter.escape || replying, ..filter });
         let out = egui::ScrollArea::vertical()
@@ -521,6 +523,10 @@ impl App {
                 out
             })
             .inner;
+        // Repère de l'invite, quand elle est affichée : le texte posé au départ du champ vide.
+        if !shown_hint.is_empty() {
+            crate::sonde!(ui, "saisie.invite", egui::Rect::from_min_size(out.text_edit.galley_pos, ui.painter().layout_no_wrap(shown_hint.clone(), egui::TextStyle::Body.resolve(ui.style()), egui::Color32::PLACEHOLDER).size()));
+        }
         // Nom lu par les lecteurs d'écran : l'invite du champ (lot C5).
         super::a11y::name(ui.ctx(), out.text_edit.response.id, &hint);
         // Clic droit : couper, copier, coller (F7).

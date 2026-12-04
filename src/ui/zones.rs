@@ -174,12 +174,34 @@ pub(super) fn begin_frame(ui: &egui::Ui, active: bool) {
     }
 }
 
+/// Boîte du panneau qui contient `ui`, appelée au début de son contenu : la place offerte au contenu
+/// élargie des marges et du contour du cadre du panneau, sur toute la hauteur offerte.
+pub(super) fn panel_box(ui: &egui::Ui) -> Rect {
+    let f = ui.stack().frame();
+    let grow = |m: i8| f32::from(m) + f.stroke.width;
+    let r = ui.max_rect();
+    Rect::from_min_max(
+        r.min - egui::vec2(grow(f.inner_margin.left), grow(f.inner_margin.top)),
+        r.max + egui::vec2(grow(f.inner_margin.right), grow(f.inner_margin.bottom)),
+    )
+}
+
+/// `boite` (le cadre d'un en-tête) avec le filet que le panneau peint juste dessous : égui le réserve
+/// sous le cadre, à la place de la marge extérieure.
+pub(super) fn with_rule(ui: &egui::Ui, boite: Rect) -> Rect {
+    let rule = ui.style().visuals.widgets.noninteractive.bg_stroke.width;
+    Rect::from_min_max(boite.min, egui::pos2(boite.max.x, boite.max.y + rule))
+}
+
 /// Début du dessin d'une zone : note sa place et, si F6 vient de la
 /// désigner, lui donne le clavier.
 pub(super) fn mark(ui: &mut egui::Ui, zone: Zone, lang: Lang) {
     let rect = ui.max_rect();
     let id = zone.id();
-    crate::sonde!(ui, match zone { Zone::Guilds => "zone.rail", Zone::Channels => "zone.salons", Zone::Chat => "zone.discussion", Zone::Members => "zone.membres" }, rect);
+    // Le repère du banc : le panneau entier pour le rail, la colonne des salons et les membres (marges
+    // du cadre comprises) ; la discussion garde son rectangle, qui est aussi celui du clavier (F6 y
+    // range les boutons de l'en-tête) et que la page Amis partage.
+    crate::sonde!(ui, match zone { Zone::Guilds => "zone.rail", Zone::Channels => "zone.salons", Zone::Chat => "zone.discussion", Zone::Members => "zone.membres" }, if zone == Zone::Chat { rect } else { panel_box(ui) });
     let wanted = with(ui.ctx(), |s| {
         s.drawing.push((zone, rect));
         s.target == Some(zone)
@@ -208,5 +230,42 @@ pub(super) fn enter_menu(ui: &egui::Ui, resp: &egui::Response) {
     if stack.contained_in(egui::UiKind::Menu) || stack.contained_in(egui::UiKind::Popup) {
         with(ui.ctx(), |s| s.enter = false);
         resp.request_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Color32, Frame, Margin, Panel, Stroke};
+
+    fn frames(mut f: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))), ..Default::default() };
+        for _ in 0..2 {
+            ctx.run_ui(raw(), |ui| f(ui)).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn the_probe_box_is_the_whole_panel() {
+        let seen = std::cell::Cell::new(Rect::NOTHING);
+        frames(|ui| {
+            Panel::right("p").exact_size(210.0).show_separator_line(false).frame(Frame::new().inner_margin(Margin::same(8)).stroke(Stroke::new(1.0, Color32::WHITE))).show(ui, |ui| {
+                seen.set(panel_box(ui));
+            });
+        });
+        assert_eq!(seen.get().width(), 210.0, "box {:?}", seen.get());
+    }
+
+    #[test]
+    fn the_header_box_includes_its_rule() {
+        let base = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 48.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rule = ui.style().visuals.widgets.noninteractive.bg_stroke.width;
+            assert_eq!(with_rule(ui, base).bottom(), 48.0 + rule);
+            assert_eq!(with_rule(ui, base).top(), 0.0);
+        });
+        out.textures_delta.clear();
     }
 }

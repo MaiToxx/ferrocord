@@ -6,7 +6,7 @@
 //! préréglages calqués ; les couleurs relevées, pour Onyx seulement.
 
 use super::{over, Preset, Tokens, Weight};
-use eframe::egui::{Color32, CornerRadius, Shadow, Stroke};
+use eframe::egui::{Color32, CornerRadius, Margin, Shadow, Stroke};
 
 /// Mesures de la carte de la colonne « En ligne » : rayon, marge intérieure, écart entre cartes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,9 +169,9 @@ impl Tokens {
         (Weight::Medium, if self.onyx() { self.colors.text } else { self.colors.muted })
     }
 
-    /// Espaces de la liste : sous le champ, au-dessus du titre, sous le titre (8, 16 et 16 dans le client).
+    /// Espaces de la liste : sous le champ, au-dessus du titre, sous le titre (8, 16 et 14 dans le client).
     pub fn friend_list_gaps(&self, field_gap: f32, title_gap: f32) -> (f32, f32, f32) {
-        if self.calque() { (8.0, 16.0, 16.0) } else { (field_gap, 0.0, title_gap) }
+        if self.calque() { (8.0, 16.0, 14.0) } else { (field_gap, 0.0, title_gap) }
     }
 
     // --- Colonne « En ligne » ---
@@ -287,7 +287,7 @@ impl Tokens {
         if self.calque() { mark.max(18.0) + 16.0 } else { before }
     }
 
-    /// Côté d'une icône de fin de ligne de menu : 20 dans le client, `before` ailleurs.
+    /// Côté de l'icône d'une ligne de menu : 20 dans le client, `before` ailleurs.
     pub fn menu_icon_side(&self, before: f32) -> f32 {
         if self.calque() { 20.0 } else { before }
     }
@@ -305,6 +305,78 @@ impl Tokens {
     /// Écart vertical entre deux lignes d'un menu : aucun dans le client (les lignes se touchent), `before` ailleurs.
     pub fn menu_row_gap(&self, before: f32) -> f32 {
         if self.calque() { 0.0 } else { before }
+    }
+
+    // --- Reprises du banc de comparaison : page Amis, colonne « En ligne », colonne des MP, menus ---
+
+    /// Décalage du dessin de l'icône de l'en-tête de la page depuis le bord gauche de sa case : 6,67 dans le
+    /// client (le dessin de 20 déborde la case de 24 et le titre suit à 6) ; `before` (centré) ailleurs.
+    pub fn friend_head_icon_offset(&self, before: f32) -> f32 {
+        if self.calque() { 6.67 } else { before }
+    }
+
+    /// Graisse de la seconde ligne d'un ami : 500 dans le client, ordinaire ailleurs.
+    pub fn friend_second_weight(&self) -> Weight {
+        if self.calque() { Weight::Medium } else { Weight::Regular }
+    }
+
+    /// Couleur de la loupe du champ de recherche : le texte pour Onyx (valeur relevée), `faint` ailleurs.
+    pub fn friend_search_icon_ink(&self) -> Color32 {
+        if self.onyx() { self.colors.text } else { self.colors.faint }
+    }
+
+    /// Texte de l'entrée choisie de la colonne des MP : le texte (et non le texte fort) pour Onyx, valeur relevée.
+    pub fn dm_selected_ink(&self) -> Color32 {
+        if self.onyx() { self.colors.text } else { self.colors.text_strong }
+    }
+
+    /// Hauteur de la rangée de l'en-tête « Messages privés » : 24 dans le client, `before` ailleurs.
+    pub fn dm_head_row_height(&self, before: f32) -> f32 {
+        if self.calque() { 24.0 } else { before }
+    }
+
+    /// Côté de la case du « + » de l'en-tête des MP : 24 dans le client (le dessin de 16 y est centré), `before` ailleurs.
+    pub fn dm_plus_hit(&self, before: f32) -> f32 {
+        if self.calque() { 24.0 } else { before }
+    }
+
+    /// Hauteur de la tête d'une carte de la colonne « En ligne » : 68 dans le client (contenu de 36 entre deux
+    /// marges), `side` et deux marges ailleurs.
+    pub fn active_head_height(&self, side: f32, pad: f32) -> f32 {
+        if self.calque() { 36.0 + 2.0 * pad } else { side + 2.0 * pad }
+    }
+
+    /// Descente de l'avatar dans la tête d'une carte, depuis le centre du contenu : 1,67 dans le client (l'avatar
+    /// est à 19,67 du haut de la carte, texte centré), aucune ailleurs.
+    pub fn active_avatar_drop(&self) -> f32 {
+        if self.calque() { 1.67 } else { 0.0 }
+    }
+
+    /// Espace posé sous le titre de la colonne « En ligne » (l'écart d'item `item_y` s'y ajoute) : 12 au total
+    /// dans le client, `before` ailleurs.
+    pub fn active_title_gap(&self, before: f32, item_y: f32) -> f32 {
+        if self.calque() { (12.0 - item_y).max(0.0) } else { before }
+    }
+
+    /// Marge intérieure de la colonne « En ligne » : le haut est à 14 dans le client, `before` partout ailleurs.
+    pub fn active_margin(&self, before: i8) -> Margin {
+        if self.calque() { Margin { left: before, right: before, top: 14, bottom: before } } else { Margin::same(before) }
+    }
+
+    /// Largeur de la colonne « En ligne » pour une page large de `page` : 30 % de la page entre 360 et 420 dans le
+    /// client, 360 ailleurs.
+    pub fn active_width(&self, page: f32) -> f32 {
+        if self.calque() { (page * 0.3).clamp(360.0, 420.0) } else { 360.0 }
+    }
+
+    /// Retrait des côtés d'un filet de menu : aucun dans le client (les lignes sont déjà à 8 du cadre), `before` ailleurs.
+    pub fn menu_separator_side(&self, before: f32) -> f32 {
+        if self.calque() { 0.0 } else { before }
+    }
+
+    /// L'icône d'une ligne de menu est à gauche du texte dans le client (8 du bord, texte à 36), à droite ailleurs.
+    pub fn menu_icon_leads(&self) -> bool {
+        self.calque()
     }
 
     /// Largeur maximale du nom dans l'infobulle du rail : 176 dans le client (200 avec les marges), 220 ailleurs.
@@ -391,7 +463,7 @@ mod tests {
             assert_eq!(t.friend_second_ink(), if onyx { rgb(0x81828a) } else { t.colors.muted }, "{}", p.key());
             assert_eq!((t.tag_chip_gap(), t.tag_chip_fill()), (4.0, if onyx { t.colors.selected } else { t.colors.bg3 }), "{}", p.key());
             assert_eq!(t.friend_count_look(), (Weight::Medium, if onyx { t.colors.text } else { t.colors.muted }), "{}", p.key());
-            assert_eq!(t.friend_list_gaps(16.0, 4.0), (8.0, 16.0, 16.0), "{}", p.key());
+            assert_eq!(t.friend_list_gaps(16.0, 4.0), (8.0, 16.0, 14.0), "{}", p.key());
         }
         for p in AUTRES {
             let t = p.tokens();
@@ -490,6 +562,86 @@ mod tests {
             assert_eq!((t.panel_button_gap(2.0), t.menu_icon_side(18.0), t.menu_row_radius(), t.rail_tip_width()), (2.0, 18.0, t.r_row().at_most(4), 220.0), "{}", p.key());
             assert_eq!([0.0, 18.0, 20.0].map(|m| t.menu_row_height(m, 32.0)), [32.0; 3], "{}", p.key());
             assert_eq!((t.menu_stroke(), t.menu_row_gap(4.0)), (t.border(), 4.0), "{}", p.key());
+        }
+    }
+
+    /// Lot « écarts du banc 1 » : en-tête de la page Amis, seconde ligne, loupe, entrée choisie.
+    #[test]
+    fn friends_page_details_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let onyx = p == Preset::Onyx;
+            // Icône de l'en-tête : dessin posé à 6,67 de sa case (au lieu d'être centré).
+            assert_eq!(t.friend_head_icon_offset(2.0), 6.67, "{}", p.key());
+            assert_eq!(t.friend_second_weight(), Weight::Medium, "{}", p.key());
+            assert_eq!(t.friend_search_icon_ink(), if onyx { t.colors.text } else { t.colors.faint }, "{}", p.key());
+            assert_eq!(t.dm_selected_ink(), if onyx { t.colors.text } else { t.colors.text_strong }, "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!(t.friend_head_icon_offset(2.0), 2.0, "{}", p.key());
+            assert_eq!(t.friend_second_weight(), Weight::Regular, "{}", p.key());
+            assert_eq!((t.friend_search_icon_ink(), t.dm_selected_ink()), (t.colors.faint, t.colors.text_strong), "{}", p.key());
+        }
+    }
+
+    /// Le texte choisi des MP d'Onyx, plus doux, reste lisible sur le fond de l'entrée choisie ; le « + »
+    /// et la loupe d'Onyx restent lisibles sur leur fond.
+    #[test]
+    fn onyx_client_inks_stay_readable() {
+        use crate::theme::{contrast_ratio, MIN_TEXT};
+        let t = Preset::Onyx.tokens();
+        assert!(contrast_ratio(t.dm_selected_ink(), t.colors.selected) >= MIN_TEXT);
+        assert!(contrast_ratio(t.friend_search_icon_ink(), t.colors.bg2) >= MIN_TEXT);
+    }
+
+    /// Colonne des MP : rangée de 24 sous le filet, « + » dans une case de 24 ; ailleurs, les hauteurs d'avant.
+    #[test]
+    fn dm_head_row_and_plus_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.dm_head_row_height(32.0), t.dm_plus_hit(36.0)), (24.0, 24.0), "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!((t.dm_head_row_height(32.0), t.dm_plus_hit(36.0)), (32.0, 36.0), "{}", p.key());
+        }
+    }
+
+    /// Colonne « En ligne » : tête de carte de 68 (contenu de 36 et marges de 16), 12 sous le titre, marge haute de
+    /// 14, largeur à 30 % de la page entre 360 et 420 ; les autres préréglages gardent leurs mesures.
+    #[test]
+    fn active_column_geometry_follows_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!(t.active_head_height(32.0, 16.0), 68.0, "{}", p.key());
+            assert_eq!(t.active_avatar_drop(), 1.67, "{}", p.key());
+            assert_eq!(t.active_title_gap(16.0, 4.0), 8.0, "{}", p.key());
+            assert_eq!(t.active_margin(16), Margin { left: 16, right: 16, top: 14, bottom: 16 }, "{}", p.key());
+            assert_eq!([800.0, 1200.0, 1300.0, 1400.0, 1800.0].map(|w| t.active_width(w).round()), [360.0, 360.0, 390.0, 420.0, 420.0], "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!(t.active_head_height(32.0, 14.0), 60.0, "{}", p.key());
+            assert_eq!(t.active_avatar_drop(), 0.0, "{}", p.key());
+            assert_eq!(t.active_title_gap(16.0, 4.0), 16.0, "{}", p.key());
+            assert_eq!(t.active_margin(16), Margin::same(16), "{}", p.key());
+            assert_eq!([800.0, 1400.0, 1800.0].map(|w| t.active_width(w)), [360.0; 3], "{}", p.key());
+        }
+    }
+
+    /// Menus : icône de ligne à gauche du texte et filets au bord des lignes dans les calqués ; ailleurs, comme avant.
+    #[test]
+    fn menu_icons_lead_and_rules_reach_the_rows_in_calque_presets() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert!(t.menu_icon_leads(), "{}", p.key());
+            assert_eq!(t.menu_separator_side(8.0), 0.0, "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            assert!(!t.menu_icon_leads(), "{}", p.key());
+            assert_eq!(t.menu_separator_side(8.0), 8.0, "{}", p.key());
         }
     }
 }
