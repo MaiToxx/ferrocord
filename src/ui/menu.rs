@@ -237,12 +237,14 @@ fn title_height(t: &Tokens, text: f32) -> f32 {
 pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
     let (rect, _) = allocate_tight(ui, t, vec2(offered(ui), 2.0 * separator_inset(t) + 1.0), Sense::hover());
     let y = rect.center().y.round();
-    crate::sonde!(ui, "menu.filet", Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 2.0 * separator_inset(t), 1.0)));
-    ui.painter().line_segment([pos2(rect.left() + separator_inset(t), y), pos2(rect.right() - separator_inset(t), y)], Stroke::new(1.0, t.colors.separator));
+    let side = t.menu_separator_side(separator_inset(t));
+    crate::sonde!(ui, "menu.filet", Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 2.0 * side, 1.0)));
+    ui.painter().line_segment([pos2(rect.left() + side, y), pos2(rect.right() - side, y)], Stroke::new(1.0, t.colors.separator));
 }
 
-/// Marge d'un séparateur, au-dessus, au-dessous et sur les côtés : 8 dans les
-/// préréglages calqués, le pas vertical ailleurs.
+/// Marge d'un séparateur, au-dessus et au-dessous : 8 dans les préréglages calqués, le pas
+/// vertical ailleurs. Sur les côtés : `Tokens::menu_separator_side` (aucune dans les calqués :
+/// les lignes sont déjà à 8 du cadre).
 fn separator_inset(t: &Tokens) -> f32 {
     if t.calque() { t.spacing.item_x } else { t.spacing.item_y }
 }
@@ -279,11 +281,13 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let pad = t.spacing.item_x;
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), fonts::medium_font(t.typography.button), Color32::PLACEHOLDER);
-    // Icône de fin de ligne : 20 dans le client (18 ailleurs) ; cases et ronds gardent 18.
+    // Icône : 20 dans le client (18 ailleurs) ; cases et ronds gardent 18. Dans le client, l'icône passe devant le
+    // texte (8 du bord, texte à 36) ; ailleurs elle reste à droite, comme les cases, les ronds et les chevrons.
     let icon_side = t.menu_icon_side(MARK);
     let mark_side = if matches!(mark, Mark::Icon(_)) { icon_side } else { MARK };
-    let mark_w = if mark == Mark::None { 0.0 } else { mark_side + pad };
-    let width = offered(ui).max(MIN_WIDTH).max(galley.size().x + 2.0 * pad + mark_w);
+    let leads = t.menu_icon_leads() && matches!(mark, Mark::Icon(_));
+    let (lead_w, mark_w) = if leads { (mark_side + pad, 0.0) } else { (0.0, if mark == Mark::None { 0.0 } else { mark_side + pad }) };
+    let width = offered(ui).max(MIN_WIDTH).max(galley.size().x + 2.0 * pad + lead_w + mark_w);
     let (rect, resp) = allocate_tight(ui, t, vec2(width, t.menu_row_height(if matches!(mark, Mark::Icon(_)) { icon_side } else { 0.0 }, row_height(t))), Sense::click());
     let (role, selected) = match mark {
         Mark::Check(on) => (egui::Role::CheckBox, Some(on)),
@@ -313,8 +317,9 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     } else {
         super::motion::hover(ui.ctx(), resp.id, false);
     }
-    p.galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, ink);
-    let slot = Rect::from_center_size(pos2(rect.right() - pad - mark_side / 2.0, rect.center().y), Vec2::splat(mark_side));
+    p.galley(pos2(rect.left() + pad + lead_w, rect.center().y - galley.size().y / 2.0), galley, ink);
+    let slot_x = if leads { rect.left() + pad + mark_side / 2.0 } else { rect.right() - pad - mark_side / 2.0 };
+    let slot = Rect::from_center_size(pos2(slot_x, rect.center().y), Vec2::splat(mark_side));
     match mark {
         Mark::None | Mark::Slot => {}
         Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
@@ -405,8 +410,8 @@ mod tests {
         }
     }
 
-    /// Séparateur : 8 de marge au-dessus, au-dessous et sur les côtés dans les
-    /// calqués (le pas vertical de chaque côté ailleurs) ; titre de groupe en 14, moyen.
+    /// Séparateur : 8 de marge au-dessus et au-dessous dans les calqués (le pas vertical de chaque
+    /// côté ailleurs ; les côtés : voir `separator_reaches_the_rows_in_calque_presets`) ; titre de groupe en 14, moyen.
     #[test]
     fn separator_and_group_title_follow_the_client() {
         let ctx = egui::Context::default();
@@ -559,5 +564,87 @@ mod tests {
         assert!(short.y > 0.0 && short.y < row_height(&t), "{short:?}");
         assert_eq!(long, short, "le nom long est coupé");
         assert_eq!(empty.y, 0.0);
+    }
+
+    /// Texte et icône d'une ligne à icône : dans les préréglages calqués, l'icône de 20 est à 8 du bord et le texte à
+    /// 36 ; une ligne sans icône garde son texte à 8 ; un chevron reste à droite. Ailleurs, l'icône reste à droite et
+    /// le texte à 8.
+    #[test]
+    fn menu_icon_leads_the_row_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Aere] {
+            let ctx = egui::Context::default();
+            fonts::install_quiet(&ctx);
+            let t = p.tokens().scaled();
+            t.apply(&ctx);
+            let mut rects = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.allocate_ui(vec2(260.0, 800.0), |ui| {
+                    rects.push(row(ui, &t, "Avec icône", Mark::Icon(Icon::Link), false).rect);
+                    rects.push(row(ui, &t, "Sans icône", Mark::None, false).rect);
+                    rects.push(row(ui, &t, "Chevron", Mark::Submenu, false).rect);
+                });
+            });
+            out.textures_delta.clear();
+            let (mut texts, mut meshes) = (Vec::new(), Vec::new());
+            for s in &out.shapes {
+                match &s.shape {
+                    egui::Shape::Text(text) => texts.push(text.pos),
+                    egui::Shape::Mesh(m) => meshes.push(m.calc_bounds()),
+                    _ => {}
+                }
+            }
+            // Un texte par ligne, de haut en bas.
+            assert_eq!(texts.len(), 3, "{} : {texts:?}", p.key());
+            let text_x = |i: usize| texts[i].x - rects[i].left();
+            let icon = meshes.iter().find(|m| m.center().y > rects[0].top() && m.center().y < rects[0].bottom()).expect("l'icône de la première ligne");
+            if t.calque() {
+                assert_eq!([text_x(0), text_x(1), text_x(2)], [36.0, 8.0, 8.0], "{}", p.key());
+                assert!(icon.left() - rects[0].left() < 12.0 && icon.width() <= 21.0, "{} icône : {icon:?}", p.key());
+            } else {
+                assert_eq!([text_x(0), text_x(1), text_x(2)], [t.spacing.item_x; 3], "{}", p.key());
+                assert!(rects[0].right() - icon.right() < 12.0, "{} icône à droite : {icon:?}", p.key());
+            }
+        }
+    }
+
+    /// Une icône à gauche ne rend pas la ligne plus étroite que son texte : la largeur naturelle d'une ligne à icône
+    /// est celle d'avant (le texte, l'icône et leurs deux marges), sans coupure.
+    #[test]
+    fn a_leading_icon_keeps_the_natural_width() {
+        let ctx = egui::Context::default();
+        fonts::install_quiet(&ctx);
+        for p in [Preset::Onyx, Preset::Rouille] {
+            let t = p.tokens().scaled();
+            t.apply(&ctx);
+            let (mut icon, mut plain) = (Vec2::ZERO, Vec2::ZERO);
+            let text = "Un libellé de menu assez long pour dépasser la largeur minimale du menu";
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                icon = ui.allocate_ui(vec2(40.0, 200.0), |ui| row(ui, &t, text, Mark::Icon(Icon::Link), false)).inner.rect.size();
+                plain = ui.allocate_ui(vec2(40.0, 200.0), |ui| row(ui, &t, text, Mark::None, false)).inner.rect.size();
+            });
+            out.textures_delta.clear();
+            let side = t.menu_icon_side(MARK);
+            assert!((icon.x - (plain.x + side + t.spacing.item_x)).abs() < 0.01, "{} : {icon:?} {plain:?}", p.key());
+        }
+    }
+
+    /// Filet d'un menu : dans les préréglages calqués, il va d'un bord de ligne à l'autre (les lignes sont déjà à 8
+    /// du cadre) ; ailleurs, il garde le retrait d'avant.
+    #[test]
+    fn separator_reaches_the_rows_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Rouille] {
+            let ctx = egui::Context::default();
+            fonts::install_quiet(&ctx);
+            let t = p.tokens().scaled();
+            let mut rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                rect = ui.allocate_ui(vec2(200.0, 100.0), |ui| separator(ui, &t)).response.rect;
+            });
+            out.textures_delta.clear();
+            let lines: Vec<_> = out.shapes.iter().filter_map(|s| if let egui::Shape::LineSegment { points, .. } = &s.shape { Some(*points) } else { None }).collect();
+            assert_eq!(lines.len(), 1, "{}", p.key());
+            let side = if t.calque() { 0.0 } else { t.spacing.item_y };
+            assert_eq!((lines[0][0].x - rect.left(), rect.right() - lines[0][1].x), (side, side), "{}", p.key());
+        }
     }
 }
