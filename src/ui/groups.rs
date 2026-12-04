@@ -423,7 +423,9 @@ impl App {
         let row = if t.calque() {
             // Rangée de 24, texte en haut (relevé sur le client) ; la première ligne la suit sans écart de plus :
             // l'écart d'item qu'egui ajoute après la rangée est pris dans ses 24.
-            let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.dm_head_row_height(0.0) - ui.spacing().item_spacing.y), Sense::hover());
+            let (slot, title_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.dm_head_row_height(0.0) - ui.spacing().item_spacing.y), Sense::hover());
+            // Texte peint : le lecteur d'écran garde son titre.
+            title_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, ut::DMS.get(lang)));
             let row = egui::Rect::from_min_size(slot.min, egui::vec2(slot.width(), t.dm_head_row_height(0.0)));
             let text = RichText::new(ut::DMS.get(lang)).size(t.typography.small + 2.0).family(crate::ui::fonts::medium()).color(title_ink);
             let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), (row.width() - t.spacing.item_x).max(1.0), egui::TextStyle::Body);
@@ -745,5 +747,29 @@ mod tests {
         frame(&mut app, Vec::new());
         let asked = sent.lock().map(|v| v.iter().any(|c| matches!(c, Cmd::Profile(crate::state::profiles::ProfileCmd::Fetch { user_id: 2, .. })))).unwrap_or(false);
         assert!(asked, "carte de profil d'Alice ouverte (profil demandé)");
+    }
+
+    /// Le titre « Messages privés » est dans l'arbre d'accessibilité, en préréglage calqué (titre peint) comme ailleurs.
+    #[test]
+    fn dm_list_title_is_in_the_accessibility_tree() {
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Rouille] {
+            let ctx = egui::Context::default();
+            let mut store = Store::new();
+            let dm = Dm { id: GROUP, name: "Groupe".into(), last_message: 0, avatar: Avatar::default_for(GROUP), recipients: vec![(2, "Alice".into())] };
+            store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+            store.select_dms();
+            let images = crate::images::Images::disabled(ctx.clone());
+            let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))), store, images));
+            app.theme = preset.tokens();
+            for _ in 0..3 {
+                frame(&mut app, Vec::new());
+            }
+            let out = frame(&mut app, Vec::new());
+            let title = crate::i18n::table::people::t::DMS.get(Lang::Fr);
+            let update = out.platform_output.accesskit_update.as_ref().expect("arbre d'accessibilité");
+            let found = update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && (n.label() == Some(title) || n.value() == Some(title)));
+            let all: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Label).map(|(_, n)| (n.label().map(str::to_string), n.value().map(str::to_string))).collect();
+            assert!(found, "{} : titre « {title} » absent de l'arbre : {all:?}", preset.key());
+        }
     }
 }
