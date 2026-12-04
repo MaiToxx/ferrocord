@@ -7,7 +7,7 @@
 //! `else` de chaque fonction).
 
 use super::shell::lerp_color;
-use super::{contrast_ratio, over, Tokens, Weight, MIN_TEXT};
+use super::{contrast_ratio, over, Preset, Tokens, Weight, MIN_TEXT};
 use eframe::egui::{Color32, CornerRadius, Stroke};
 
 /// Fond arrondi peint sous un passage de texte, un rectangle par ligne du passage.
@@ -262,12 +262,18 @@ impl Tokens {
             };
         }
         let rest = self.colors.hover;
-        let hot = self.press_fill();
+        // Onyx, relevé sur le client : survolée, fond à 20 % et contour à 16 % du gris du client.
+        let onyx = self.base == Preset::Onyx;
+        let hot = if onyx { self.hover_at(20) } else { self.press_fill() };
         if mine {
             return (c.accent.linear_multiply(0.24), c.accent, self.reaction_count_mine());
         }
         let fill = lerp_color(rest, hot, k);
-        let (stroke, count) = if burst { (c.link, c.text) } else { (Color32::TRANSPARENT, lerp_color(c.muted, c.text_strong, k)) };
+        let (stroke, count) = if burst {
+            (c.link, c.text)
+        } else {
+            (if onyx { lerp_color(Color32::TRANSPARENT, self.hover_at(16), k) } else { Color32::TRANSPARENT }, lerp_color(c.muted, c.text_strong, k))
+        };
         (fill, stroke, count)
     }
 
@@ -396,15 +402,15 @@ impl Tokens {
         if self.chat() { 32.0 } else { fallback }
     }
 
-    /// Distance entre le dernier bouton et le bord droit de la carte de saisie : 6 dans le client ;
+    /// Distance entre le dernier bouton et le bord intérieur de la carte de saisie : 12 dans le client ;
     /// la marge intérieure de la carte (`None`) ailleurs.
     pub fn composer_buttons_inset(&self) -> Option<f32> {
-        self.chat().then_some(6.0)
+        self.chat().then_some(12.0)
     }
 
-    /// Fond d'un bouton de la saisie survolé : `#97979f` à 20 %, arrondi de 8 (client).
+    /// Fond d'un bouton de la saisie survolé : `#97979f` à 24 % pour Onyx (20 % ailleurs), arrondi de 8 (client).
     pub fn composer_button_fill(&self) -> (Color32, CornerRadius) {
-        if self.chat() { (self.hover_at(20), CornerRadius::same(8)) } else { (self.colors.row_hover, self.r_row()) }
+        if self.chat() { (self.hover_at(if self.base == Preset::Onyx { 24 } else { 20 }), CornerRadius::same(8)) } else { (self.colors.row_hover, self.r_row()) }
     }
 
     /// Durée du fondu de ce survol.
@@ -591,7 +597,8 @@ mod tests {
             let (rest, edge, count) = t.reaction_ink(false, false, 0.0);
             assert_eq!((rest, edge, count), (t.colors.hover, Color32::TRANSPARENT, t.colors.muted), "{}", p.key());
             let (hot, _, count) = t.reaction_ink(false, false, 1.0);
-            assert_eq!((hot, count), (t.press_fill(), t.colors.text_strong), "{}", p.key());
+            // Survolée : fond à 16 % (20 % pour Onyx, avec un contour à 16 %).
+            assert_eq!((hot, count), (if p == Preset::Onyx { t.hover_at(20) } else { t.press_fill() }, t.colors.text_strong), "{}", p.key());
             let (mine, edge, count) = t.reaction_ink(true, false, 0.0);
             assert_eq!((mine, edge), (t.colors.accent.linear_multiply(0.24), t.colors.accent), "{}", p.key());
             // Compte de ma réaction : lisible sur son fond (règle d'accessibilité).
@@ -653,13 +660,13 @@ mod tests {
         assert_eq!((t.new_tag(), t.divider_right(), t.bare_divider_gaps(), t.banner_look()), (None, t.spacing.message_x, None, None));
     }
 
-    /// Boutons de la saisie : cibles de 32, à 6 du bord, survol à 20 % arrondi de 8 en 0,2 s ; « écrit… » de 24.
+    /// Boutons de la saisie : cibles de 32, à 12 du bord intérieur, survol à 20 % (24 % pour Onyx) arrondi de 8 en 0,2 s ; « écrit… » de 24.
     #[test]
     fn composer_follows_the_client() {
         for p in CALQUES {
             let t = p.tokens();
             assert!(t.composer_button(27.0) >= 32.0, "cible cliquable trop petite : {}", p.key());
-            assert_eq!((t.composer_button(27.0), t.composer_buttons_inset(), t.composer_button_fill(), t.composer_button_secs(0.12)), (32.0, Some(6.0), (t.hover_at(20), CornerRadius::same(8)), 0.2), "{}", p.key());
+            assert_eq!((t.composer_button(27.0), t.composer_buttons_inset(), t.composer_button_fill(), t.composer_button_secs(0.12)), (32.0, Some(12.0), (t.hover_at(if p == Preset::Onyx { 24 } else { 20 }), CornerRadius::same(8)), 0.2), "{}", p.key());
             assert_eq!((t.typing_look(), t.counter_look(), t.reply_bar_look()), ((24.0, Weight::Medium, Weight::Demi), Some((12.0, 12.0, 14.0)), (t.colors.bg2, 16.0)), "{}", p.key());
             // Les 56 de la carte tiennent : deux fois le retrait vertical et un bouton de 32.
             assert_eq!(2.0 * t.spacing.composer_inner_y + t.composer_button(27.0), 56.0, "{}", p.key());

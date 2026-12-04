@@ -195,7 +195,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
     let bar = t.shapes.embed_bar;
     let mut margin = t.embed_card_margin();
     margin.left = margin.left.saturating_add(bar.round().clamp(0.0, f32::from(i8::MAX)) as i8);
-    let inner_w = (width - margin.sum().x).max(1.0);
+    let inner_w = t.embed_inner_width(width, margin);
     let gap = t.embed_thumb_gap();
     // Vignette à droite (articles, liens, embeds riches) ; une vidéo la montre en grand.
     let side_thumb = e.thumbnail.as_ref().filter(|_| e.kind != EmbedKind::Video);

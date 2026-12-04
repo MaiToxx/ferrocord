@@ -739,24 +739,28 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
     // Filet entre les réactions rapides et les actions.
     let sep = t.action_separator();
     let rule = if quick.is_empty() { 0.0 } else { sep.map_or(t.spacing.item_x, |s| s.0 + t.spacing.item_x) };
-    let margin = egui::Vec2::splat(2.0 * t.shapes.border);
-    let size = vec2(side * count as f32 + rule, side) + margin;
+    // Marge et contour de chaque côté : 2 et le contour dans le client, le contour ailleurs.
+    let size = vec2(side * count as f32 + rule, side) + egui::Vec2::splat(t.action_bar_extra());
     // À cheval sur le bord haut du message, comme dans Discord ; jamais hors de la liste.
     // Ce bord est sous la marge qui sépare deux groupes (elle fait partie de la ligne
     // ici) ; une suite de groupe n'a qu'une ligne de texte : la barre n'y mord que de
     // quelques points (dans le client : 25 au-dessus pour une barre de 32).
     let clip = ui.clip_rect();
-    let x = rect.right() - t.spacing.message_x - size.x;
+    let x = rect.right() - t.action_bar_inset(t.spacing.message_x) - size.x;
     let edge = if acts.grouped { rect.top() - (size.y * 0.28).round() } else { rect.top() + (t.spacing.message_gap - t.spacing.message_gap_grouped).max(0.0) };
-    let y = (edge - size.y / 2.0).max(clip.top());
+    let y = (edge - t.action_bar_rise(size.y)).max(clip.top());
     // Un seul identifiant pour la barre, quel que soit le message, et pas de
     // fondu : la barre réapparaît après chaque changement de salon sous la
     // souris, et le fondu d'egui coûtait une dizaine d'images à chaque fois.
     let area = egui::Area::new(bar_id()).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain(false).fade_in(false);
     let inner = area.show(ui.ctx(), |ui| {
         // Fond de la discussion : la barre s'en détache par son contour et son ombre.
-        t.float_frame().fill(t.action_bar_fill()).corner_radius(t.r_control()).inner_margin(margin / 2.0).show(ui, |ui| {
+        t.float_frame().fill(t.action_bar_fill()).shadow(t.action_bar_shadow()).corner_radius(t.r_control()).inner_margin(egui::Margin::same(t.action_bar_pad().round() as i8)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            // La rangée fait la hauteur des boutons (28), pas celle des contrôles (32).
+            if t.calque() {
+                ui.spacing_mut().interact_size.y = side;
+            }
             ui.horizontal(|ui| {
                 for e in &quick {
                     if emoji_button(ui, t, acts, e, side).clicked() {

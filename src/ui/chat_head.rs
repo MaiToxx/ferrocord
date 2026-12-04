@@ -56,15 +56,17 @@ pub(super) fn glyph_side(t: &Tokens) -> f32 {
 const COMPACT: f32 = 470.0;
 const COMPACT_DM: f32 = 500.0;
 
-/// Écart entre deux icônes de l'en-tête.
+/// Écart entre deux icônes de l'en-tête : 8 entre deux cases de 32 dans le client, 16 entre deux icônes de 24 ailleurs.
 fn icon_gap(t: &Tokens) -> f32 {
-    t.spacing.item_x * 2.0
+    t.head_button_gap(t.spacing.item_x * 2.0)
 }
 
 /// Bouton-icône de l'en-tête : pas de fond, l'icône s'éclaire au survol, au
 /// clavier, et quand ce qu'elle ouvre est affiché (`active`).
 pub(super) fn head_icon(ui: &mut egui::Ui, t: &Tokens, tip: &str, active: bool, paint: impl FnOnce(&Painter, Rect, Color32)) -> egui::Response {
     let side = icon_side(t);
+    // Cible de 32 dans le client (icône de 20 au centre), de la taille de l'icône ailleurs.
+    let side = t.head_button(side);
     // Disposition mobile : la cible a la taille du doigt, l'icône garde la sienne.
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { side.max(crate::ui::mobile::TOUCH) } else { side };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
@@ -77,7 +79,9 @@ pub(super) fn head_icon(ui: &mut egui::Ui, t: &Tokens, tip: &str, active: bool, 
     paint(ui.painter(), super::util::pixel_square(ui, rect.center() - Vec2::splat(glyph / 2.0), glyph), color);
     super::keys::focus_ring(ui, t, &resp);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    // Infobulle à flèche, à 11 sous le bouton, dans le client ; l'infobulle d'egui ailleurs.
+    let resp = if t.calque() { super::widgets::tip(resp, t, tip) } else { resp.on_hover_text(tip) };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// `head_icon` pour une icône du thème.
@@ -342,7 +346,10 @@ mod tests {
         assert_eq!(head_row(&t) + 2.0 * f32::from(head_margin(&t, t.spacing.chat_head_x).top), 48.0);
         assert_eq!(icon_side(&t), 24.0);
         assert_eq!(icon_side(&crate::theme::Preset::Rouille.tokens()), 24.0);
-        assert_eq!(icon_gap(&t), 16.0);
+        // Préréglage par défaut (calqué) : cases de 32 à 8 les unes des autres ; Rouille : icônes de 24 à 16.
+        assert_eq!((t.head_button(icon_side(&t)), icon_gap(&t)), (32.0, 8.0));
+        let r = crate::theme::Preset::Rouille.tokens();
+        assert_eq!((r.head_button(icon_side(&r)), icon_gap(&r)), (24.0, 16.0));
     }
 
     #[test]

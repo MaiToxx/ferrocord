@@ -72,6 +72,22 @@ impl Geometry {
         true
     }
 
+    /// Change plusieurs hauteurs d'un coup : les positions ne sont refaites qu'une fois, à partir du premier changement.
+    /// Un indice hors de la liste (numéro reçu du réseau) est ignoré.
+    pub fn set_heights(&mut self, changes: &[(usize, f32)]) -> bool {
+        let mut first = None;
+        for &(i, h) in changes {
+            if self.heights.get(i).is_some_and(|&old| old != h) {
+                self.heights[i] = h;
+                first = Some(first.map_or(i, |f: usize| f.min(i)));
+            }
+        }
+        if let Some(i) = first {
+            self.retop(i);
+        }
+        first.is_some()
+    }
+
     pub fn set_head(&mut self, h: f32) {
         if self.head != h {
             self.head = h;
@@ -366,6 +382,15 @@ mod tests {
         assert!(g.set_height(1, 25.0));
         assert!(!g.set_height(1, 25.0));
         assert_eq!((g.top(0), g.top(1), g.top(2), g.total()), (0.0, 10.0, 35.0, 45.0));
+    }
+
+    /// Un indice hors de la liste est ignoré, les autres changements s'appliquent.
+    #[test]
+    fn set_heights_ignores_an_index_past_the_list() {
+        let mut g = geo(&[10.0, 10.0, 10.0], 0.0, 0.0);
+        assert!(!g.set_heights(&[(3, 25.0), (usize::MAX, 25.0)]), "rien de valide à changer");
+        assert!(g.set_heights(&[(7, 99.0), (1, 25.0)]));
+        assert_eq!((g.top(2), g.total()), (35.0, 45.0));
     }
 
     #[test]

@@ -185,6 +185,8 @@ impl App {
     fn picker_button(&mut self, ui: &mut egui::Ui, t: &Tokens, tab: Tab, tip: &str, paint: impl FnOnce(&egui::Ui, egui::Rect, egui::Color32, f32)) -> egui::Rect {
         let side = emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
         let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
+        // Client : pictogramme de 20 (emoji : 18) au centre de la cible de 32.
+        let side = t.composer_glyph(side, tab == Tab::Emojis);
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
         let open = self.emojis.composer_open && self.emojis.tab == tab;
         let hot = resp.hovered() || resp.has_focus();
@@ -226,6 +228,7 @@ impl App {
         let tip = crate::i18n::table::ff::t::PLUS_APPS.get(self.lang);
         let side = emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
         let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
+        let side = t.composer_glyph(side, false);
         let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
         let k = crate::ui::motion::toward(ui.ctx(), resp.id, resp.hovered() || resp.has_focus(), t.composer_button_secs(crate::ui::motion::dur::HOVER));
         if k > 0.0 {

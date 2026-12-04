@@ -312,9 +312,9 @@ impl Tokens {
         if self.shell() { 12.0 } else { Self::icon_side(self.typography.small) * 0.75 }
     }
 
-    /// Nom du serveur dans l'en-tête de la colonne : graisse moyenne (client), demi-grasse ailleurs.
+    /// Nom du serveur dans l'en-tête de la colonne : demi-gras (600 relevé sur le client), comme ailleurs.
     pub fn guild_title_weight(&self) -> Weight {
-        if self.shell() { Weight::Medium } else { Weight::Demi }
+        Weight::Demi
     }
 
     /// Chevron de l'en-tête du serveur : texte fort dans le client, texte ailleurs.
@@ -655,7 +655,7 @@ mod tests {
             let t = p.tokens();
             assert_eq!((t.category_inset() + t.spacing.channels_pad, t.category_chevron()), (16.0, 12.0), "{}", p.key());
             assert_eq!((t.category_ink(false), t.category_ink(true)), (t.colors.channel_idle, t.colors.text_strong), "{}", p.key());
-            assert_eq!(t.guild_title_weight(), Weight::Medium);
+            assert_eq!(t.guild_title_weight(), Weight::Demi);
             assert_eq!(t.guild_chevron_color(), t.colors.text_strong);
         }
         let t = Preset::Rouille.tokens();
