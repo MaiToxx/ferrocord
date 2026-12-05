@@ -350,6 +350,14 @@ impl App {
         self.local_search.index.dirty = dirty;
     }
 
+    /// Le journal du compte est reparti de zéro (clé recréée, fichier effacé
+    /// de l'extérieur) : tout l'index est à lui redonner au prochain enregistrement.
+    pub(in crate::ui) fn local_search_fresh(&mut self, user: u64) {
+        if self.local_search.on && self.local_search.disk && self.local_search.user == Some(user) {
+            self.local_search.index.mark_all();
+        }
+    }
+
     /// À la fermeture : l'index est enregistré (le fil est attendu par le journal).
     pub(in crate::ui) fn local_search_exit(&mut self) {
         // Ce que le fil a déjà lu arrive d'abord : il est fusionné avant d'être réécrit.
@@ -516,7 +524,8 @@ mod tests {
         app.local_search_save();
         app.journal.vault.flush(Duration::from_secs(10));
         let file = root.join("recherche").join("1.bin");
-        let first = std::fs::metadata(&file).expect("index enregistré").len();
+        let head = std::fs::read(&file).expect("index enregistré");
+        let first = head.len() as u64;
         // Un seul message de plus, enregistré une minute plus tard.
         net.events.lock().unwrap().push(Event::MessageCreate(message(13, C, "réunion reportée")));
         app.logic_pass();
@@ -525,6 +534,7 @@ mod tests {
         app.journal.vault.flush(Duration::from_secs(10));
         let grown = std::fs::metadata(&file).unwrap().len() - first;
         assert!(grown > 0 && grown < first, "seule la différence est ajoutée : +{grown} octets sur {first}");
+        assert_eq!(&std::fs::read(&file).unwrap()[..head.len()], &head[..], "les octets déjà écrits ne sont pas touchés : ajout, pas réécriture");
         // Rien de changé : rien n'est écrit.
         app.local_search_save();
         app.journal.vault.flush(Duration::from_secs(10));

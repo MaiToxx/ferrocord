@@ -3,7 +3,8 @@
 //!
 //! Borné : au plus [`MAX_ENTRIES`] messages et [`MAX_BYTES`] octets en
 //! mémoire (les plus anciens partent d'abord), au plus [`MAX_FILE`] octets
-//! une fois enregistré. Chercher, c'est parcourir ces entrées : quelques
+//! par enregistrement (le journal entier peut monter plus haut, jusqu'à son
+//! compactage, voir `offline::vault`). Chercher, c'est parcourir ces entrées : quelques
 //! millisecondes au plus, pendant la frappe. Ni egui ni réseau ici.
 //!
 //! Sur le disque, l'index est un journal en ajout seul : chaque
@@ -25,10 +26,14 @@ pub const VERSION: u32 = 1;
 pub const MAX_ENTRIES: usize = 20_000;
 /// Octets gardés au plus en mémoire (textes, noms, adresses des fichiers).
 pub const MAX_BYTES: usize = 4 << 20;
-/// Taille du fichier au plus, avant chiffrement.
+/// Taille d'un enregistrement entier au plus, avant chiffrement (le journal, lui, monte jusqu'à son compactage).
 pub const MAX_FILE: usize = 6 << 20;
 /// Coût fixe compté par message (identifiants, structures).
 const BASE_COST: usize = 96;
+/// Identifiants suivis au plus avant d'être ramenés aux messages présents :
+/// quand rien n'est enregistré (compte inconnu, relecture jamais arrivée),
+/// le suivi ne grandit pas sans fin.
+const MAX_TOUCHED: usize = 2 * MAX_ENTRIES;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -114,6 +119,16 @@ impl Delta {
         self.put.is_empty() && self.del.is_empty()
     }
 
+    /// Cette différence, puis `later` : rejouer le résultat donne le même
+    /// index que rejouer les deux l'une après l'autre.
+    pub fn then(mut self, later: Delta) -> Delta {
+        let replaced: std::collections::HashSet<u64> = later.put.iter().map(|(_, m)| m.id).chain(later.del.iter().copied()).collect();
+        self.put.retain(|(_, m)| !replaced.contains(&m.id));
+        self.put.extend(later.put);
+        self.del.extend(later.del);
+        self
+    }
+
     /// Texte d'un enregistrement du journal, pour le compte `user`.
     pub fn encode(&self, user: u64) -> Vec<u8> {
         let entries: Vec<EntryOut> = self.put.iter().map(|(chan, msg)| EntryOut { chan: *chan, msg }).collect();
@@ -176,17 +191,29 @@ impl LocalIndex {
     /// `track` : l'entrée est à enregistrer (pas celle qui vient du disque).
     /// Les plus anciens partis pour tenir les bornes sont toujours suivis.
     fn put(&mut self, e: Entry, track: bool) {
-        if track {
-            self.touched.insert(e.msg.id);
-        }
+        let id = e.msg.id;
         self.bytes += e.cost();
-        if let Some(old) = self.entries.insert(e.msg.id, e) {
+        if let Some(old) = self.entries.insert(id, e) {
             self.bytes -= old.cost();
+        }
+        if track {
+            self.touch(id);
         }
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
             let Some((id, old)) = self.entries.pop_first() else { break };
             self.bytes -= old.cost();
-            self.touched.insert(id);
+            self.touch(id);
+        }
+    }
+
+    /// Suit `id` pour le prochain enregistrement. Au-delà de [`MAX_TOUCHED`]
+    /// (rien n'est enregistré depuis longtemps), les retraits suivis sont
+    /// abandonnés : seuls les messages présents restent à enregistrer.
+    fn touch(&mut self, id: u64) {
+        self.touched.insert(id);
+        if self.touched.len() > MAX_TOUCHED {
+            let entries = &self.entries;
+            self.touched.retain(|i| entries.contains_key(i));
         }
     }
 
@@ -240,6 +267,14 @@ impl LocalIndex {
         if self.entries.get(&m.id).is_some_and(|e| e.msg.content == *content && e.msg.edited == m.edited && e.msg.files.len() == m.attachments.len()) {
             return false;
         }
+        // Plus ancien que tout ce que l'index plein garde : il serait évincé
+        // aussitôt. Rien n'est construit ni suivi (borne basse du coût).
+        if let Some((oldest, _)) = self.entries.first_key_value()
+            && m.id < *oldest
+            && (self.entries.len() >= MAX_ENTRIES || self.bytes + BASE_COST + content.len() > MAX_BYTES)
+        {
+            return false;
+        }
         self.put(Entry::new(m.channel_id, Arc::new(SMsg::of(m, raw))), true);
         self.dirty = true;
         true
@@ -249,7 +284,7 @@ impl LocalIndex {
         if let Some(old) = self.entries.remove(&id) {
             self.bytes -= old.cost();
             self.dirty = true;
-            self.touched.insert(id);
+            self.touch(id);
         }
     }
 
@@ -439,6 +474,83 @@ mod tests {
         session.merge(back);
         assert_eq!(session.message(2000).unwrap().content, "version fraîche");
         assert_eq!(session.len(), big.len());
+    }
+
+    /// Un message plus ancien que tout ce que garde un index plein serait
+    /// évincé aussitôt : rien n'est construit, rien n'est marqué ni suivi.
+    #[test]
+    fn a_message_older_than_a_full_index_is_left_alone() {
+        let mut ix = LocalIndex::default();
+        for id in 1000..(1000 + MAX_ENTRIES as u64) {
+            let mut m = message(id, 100, "mot");
+            m.attachments.clear();
+            assert!(ix.upsert(&m, None));
+        }
+        assert_eq!(ix.len(), MAX_ENTRIES);
+        assert!(!ix.take_delta().is_empty() && !ix.dirty);
+        let mut old = message(5, 100, "plus ancien que tout");
+        old.attachments.clear();
+        assert!(!ix.upsert(&old, None), "évincé aussitôt : rien à ranger");
+        assert!(!ix.dirty && ix.take_delta().is_empty());
+        assert_eq!(ix.len(), MAX_ENTRIES);
+        // Plus récent que la plus ancienne entrée : rangé comme avant.
+        let mut newer = message(5000, 100, "récent");
+        newer.attachments.clear();
+        assert!(ix.upsert(&newer, None) && ix.dirty);
+        // Plein par la taille : un gros message plus ancien n'entre pas non plus.
+        let mut big = LocalIndex::default();
+        let text = "é".repeat(2000);
+        for id in 1000..3000 {
+            let mut m = message(id, 100, &text);
+            m.attachments.clear();
+            big.upsert(&m, None);
+        }
+        big.take_delta();
+        let mut huge = message(1, 100, &"x".repeat(20_000));
+        huge.attachments.clear();
+        assert!(!big.upsert(&huge, None) && !big.dirty && big.take_delta().is_empty());
+        // Index qui a de la place : un message plus ancien y entre.
+        let mut roomy = LocalIndex::default();
+        roomy.upsert(&message(1000, 100, "un"), None);
+        assert!(roomy.upsert(&message(5, 100, "deux"), None));
+    }
+
+    /// Rien n'est enregistré depuis longtemps : le suivi des changements ne
+    /// grandit pas sans fin.
+    #[test]
+    fn the_tracked_changes_stay_bounded_when_nothing_is_saved() {
+        let mut ix = LocalIndex::default();
+        for id in 1..=(MAX_TOUCHED as u64 + 100) {
+            let mut m = message(id, 100, "m");
+            m.attachments.clear();
+            ix.upsert(&m, None);
+        }
+        assert!(ix.touched.len() <= MAX_TOUCHED);
+        // Les messages présents restent tous à enregistrer.
+        assert_eq!(ix.take_delta().put.len(), ix.len());
+    }
+
+    /// Deux différences fusionnées rejouent comme les deux l'une après l'autre.
+    #[test]
+    fn merged_differences_replay_like_the_originals() {
+        let mut ix = LocalIndex::default();
+        for id in 1..=4 {
+            assert!(ix.upsert(&message(id, 100, &format!("message {id}")), None));
+        }
+        let first = ix.take_delta();
+        ix.remove(2);
+        let mut edited = message(3, 100, "modifié");
+        edited.edited = true;
+        assert!(ix.upsert(&edited, None));
+        assert!(ix.upsert(&message(5, 100, "cinq"), None));
+        let second = ix.take_delta();
+        let mut apart = LocalIndex::default();
+        apart.apply(first.clone());
+        apart.apply(second.clone());
+        let mut merged = LocalIndex::default();
+        merged.apply(first.then(second));
+        assert_eq!(merged.encode(7), apart.encode(7));
+        assert_eq!(merged.encode(7), ix.encode(7));
     }
 
     /// Chaque enregistrement n'emporte que ce qui a changé, sans copier un

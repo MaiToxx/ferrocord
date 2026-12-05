@@ -87,8 +87,9 @@ ou un autre fil.
 
 ## Écritures sur le disque des plugins locaux
 
-La recherche locale et l'historique hors ligne écrivent sans rien coûter à
-l'image :
+La recherche locale et l'historique hors ligne écrivent peu et rarement ;
+sur le fil d'interface restent l'empreinte des salons, la reprise de ceux qui
+ont changé (`Capture`) et `take_delta` :
 
 - **Index de la recherche locale** : journal en ajout seul
   (`src/offline/vault.rs`). Chaque enregistrement (au plus une fois par
@@ -98,11 +99,15 @@ l'image :
   toutes les 30 min s'il a grandi, quand il dépasse 8 Mio, et à la
   fermeture. Une fin de journal tronquée par une coupure est ignorée, puis
   coupée à l'écriture suivante ; l'ancien format (un seul bloc chiffré) est
-  relu une fois, puis remplacé.
+  relu une fois, puis remplacé. Un fichier tenu ou une écriture refusée met
+  la différence en attente (fusionnée, jamais jetée) ; un journal reparti de
+  zéro (clé recréée, fichier effacé de l'extérieur) fait tout redonner par
+  l'interface. Le journal monte jusqu'à 8 Mio avant son compactage.
 - **Historique hors ligne** : au plus un instantané toutes les 3 min, et un
   dernier à la fermeture. Les listes de serveurs et de MP, comme chaque salon
   dont les messages n'ont pas bougé, sont reprises de l'instantané précédent
-  (`state::offline::Capture`) au lieu d'être refaites.
+  (`state::offline::Capture`) au lieu d'être refaites. Le fichier entier est
+  encodé et réécrit à chaque instantané.
 - Le fil des fichiers garde la clé déchiffrée : la clé n'est relue du disque
   et déprotégée (DPAPI) qu'une fois, et oubliée avec son fichier.
 
@@ -180,7 +185,7 @@ aller-retour du fichier, page (liste, recherche, filtre, interrupteur,
 |---|---|---|
 | `MessageLog` | `journal_messages` | `ui/journal.rs` (modèle : `state/journal.rs`, fichiers : `offline/vault.rs`). **Coupé par défaut.** Activé, une suppression ou une modification reçue garde la version que le client avait en mémoire (jamais mes messages ni ceux que je supprime) ; coupé, `journal_before` et `journal_tick` rendent la main à la première ligne, le journal est effacé (mémoire et disque) et le fil des fichiers s'arrête. Réglages : jours de conservation, pièces jointes, bots. « Effacer le journal » : Données et confidentialité. Aperçu : `--scene journal`. |
 | `Keywords` | `mots_cles_surveilles` | `ui/keywords.rs` (modèle : `state/keywords.rs`, liste dans `local.toml`, section `[mots_cles]`). À la réception d'un message (`keywords_before`/`keywords_after` dans `poll_events`) : notification par `desk_alert` si le message n'en donne pas déjà une, ligne dans « Pour vous », surlignage dans le fil (`keywords::marked`). Jamais pour mes messages, une personne bloquée, le salon lu ; « Ne pas déranger » : la ligne sans notification. Coupé : rien n'est regardé ni gardé. Liste : Paramètres > Notifications ; exclusion : menu du salon. Aperçu : `--scene mots-cles`, `mots-cles-reglages`. |
-| `LocalSearch` | `recherche_locale` | `ui/local_search.rs` (index : `state/local_index.rs`, au plus 20 000 messages et 4 Mio en mémoire, 6 Mio sur le disque). `local_search_tick` range les salons du magasin dont la version a changé ; `local_search_before` retire un message supprimé. Bouton « Local » à côté du champ de recherche, onglets « Discord » / « Sur cet ordinateur » dans le panneau (`search::Active::local`) : en mode local, résultats pendant la frappe, pages et tri sur place, aucune commande. Enregistré (dossier `recherche`) seulement si `OfflineHistory` est activé ; « Effacer l'historique » efface aussi l'index. Coupé : rien n'est indexé ni écrit, le fichier est effacé. Aperçu : `--scene recherche-locale`. |
+| `LocalSearch` | `recherche_locale` | `ui/local_search.rs` (index : `state/local_index.rs`, au plus 20 000 messages et 4 Mio en mémoire, 6 Mio par enregistrement entier, jusqu'à 8 Mio de journal avant compactage). `local_search_tick` range les salons du magasin dont la version a changé ; `local_search_before` retire un message supprimé. Bouton « Local » à côté du champ de recherche, onglets « Discord » / « Sur cet ordinateur » dans le panneau (`search::Active::local`) : en mode local, résultats pendant la frappe, pages et tri sur place, aucune commande. Enregistré (dossier `recherche`) seulement si `OfflineHistory` est activé ; « Effacer l'historique » efface aussi l'index. Coupé : rien n'est indexé ni écrit, le fichier est effacé. Aperçu : `--scene recherche-locale`. |
 | `Export` | `export_conversation` | `ui/export.rs` (fichier : `state/export.rs`). Ligne « Exporter la conversation… » du menu d'un salon ou d'un MP (`local_plugins_menu`). Après le clic sur « Exporter… » : messages en mémoire, puis `Cmd::History` (la requête d'historique du client) une page à la fois par le limiteur du réseau, une pause tirée entre 0,6 et 1,5 s entre deux pages (lot « fiable »), au plus 1000 pages ; `export_before` range la page dans l'export sans la donner au magasin. Pièces jointes : seulement case cochée et après la confirmation qui annonce leur taille (`Images::fetch_raw`, un fichier à la fois, dossier `<nom>_fichiers`). Le fichier (HTML autonome ou texte) ne contient que titre, période, auteurs, heures, textes, fichiers. Coupé : pas de ligne, rien. Aperçu : `--scene export`, `export-lecture`. |
 
 Les fichiers des plugins locaux passent par `offline::vault::Vault` : un
