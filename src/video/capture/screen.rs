@@ -104,12 +104,32 @@ struct Flags {
     want: Quality,
     sink: Sink,
     ended: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+/// Durée d'échecs de lecture de suite tolérée avant d'abandonner la capture.
+const FAILURE_GRACE: Duration = Duration::from_millis(1500);
+
+/// Nombre d'images gardées de suite sans lecture réussie au-delà duquel la
+/// capture est abandonnée : `FAILURE_GRACE` à la cadence voulue, 3 au moins.
+fn failure_limit(fps: u32) -> u32 {
+    ((u64::from(fps.max(1)) * FAILURE_GRACE.as_millis() as u64 / 1000) as u32).max(3)
+}
+
+/// Un échec de lecture de plus : vrai s'il faut abandonner (`count` échecs
+/// de suite, `limit` atteint). Le compteur est remis à 0 par la première lecture réussie.
+fn give_up(count: &mut u32, limit: u32) -> bool {
+    *count += 1;
+    *count >= limit
 }
 
 struct Handler {
     want: Quality,
     sink: Sink,
     ended: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    /// Lectures ratées de suite.
+    failures: u32,
     period: Duration,
     start: Instant,
     /// Instant où la prochaine image est due.
@@ -181,9 +201,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Flags>) -> Result<Self, String> {
-        let Flags { want, sink, ended } = ctx.flags;
+        let Flags { want, sink, ended, failed } = ctx.flags;
         let period = Duration::from_micros(1_000_000 / u64::from(want.fps.max(1)));
-        Ok(Handler { want, sink, ended, period, start: Instant::now(), due: None, staging: None })
+        Ok(Handler { want, sink, ended, failed, failures: 0, period, start: Instant::now(), due: None, staging: None })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WgcFrame, control: InternalCaptureControl) -> Result<(), String> {
@@ -194,7 +214,27 @@ impl GraphicsCaptureApiHandler for Handler {
         let (w, h) = (frame.width(), frame.height());
         let (dw, dh) = fit(w, h, self.want);
         let mut out = super::spare(4 * dw as usize * dh as usize);
-        if !Staging::read(&mut self.staging, frame, |src, stride| scale_bgra(src, w, h, stride, dw, dh, &mut out))? {
+        let read = match Staging::read(&mut self.staging, frame, |src, stride| scale_bgra(src, w, h, stride, dw, dh, &mut out)) {
+            Ok(r) => r,
+            // Échec passager (périphérique perdu, redimensionnement) : la texture de
+            // lecture est refaite à l'image suivante ; propager l'erreur arrêterait la
+            // bibliothèque sans `on_closed`, et le direct resterait figé sans message.
+            Err(e) => {
+                self.staging = None;
+                if self.failures == 0 {
+                    crate::sharelog::line(format_args!("capture : lecture de l'image impossible ({e})"));
+                }
+                if give_up(&mut self.failures, failure_limit(self.want.fps)) {
+                    crate::sharelog::line(format_args!("capture : abandon après des échecs de lecture répétés"));
+                    self.failed.store(true, Ordering::Relaxed);
+                    self.ended.store(true, Ordering::Relaxed);
+                    control.stop();
+                }
+                return Ok(());
+            }
+        };
+        self.failures = 0;
+        if !read {
             return Ok(());
         }
         let image = Frame { width: dw, height: dh, pts_us: now.duration_since(self.start).as_micros() as u64, data: FrameData::Bgra(out) };
@@ -216,7 +256,7 @@ impl GraphicsCaptureApiHandler for Handler {
 
 type Control = windows_capture::capture::CaptureControl<Handler, String>;
 
-fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawBorderSettings, sink: Sink, ended: Arc<AtomicBool>) -> Result<Control, CaptureError> {
+fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawBorderSettings, sink: Sink, (ended, failed): (Arc<AtomicBool>, Arc<AtomicBool>)) -> Result<Control, CaptureError> {
     let item = target(kind, raw)?;
     let cursor = if cursor { CursorCaptureSettings::Default } else { CursorCaptureSettings::WithoutCursor };
     let settings = Settings::new(
@@ -227,13 +267,14 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags { want, sink, ended },
+        Flags { want, sink, ended, failed },
     );
     Handler::start_free_threaded(settings).map_err(backend)
 }
 
 pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on_frame: Box<dyn FnMut(Frame) + Send>) -> Result<CaptureHandle, CaptureError> {
     let ended = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
     // Sans le cadre jaune que Windows dessine autour de ce qui est capturé
     // (gênant pendant tout un partage, signalé par l'utilisateur, 0.1.15),
     // là où Windows le permet (Windows 11) ; refusé : avec, comme avant.
@@ -242,15 +283,17 @@ pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on
     let run = |border| {
         let s = shared.clone();
         let sink: Box<dyn FnMut(Frame) + Send> = Box::new(move |f| (s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(f));
-        start(kind, raw, want, opts.cursor, border, Sink::Stream(sink), ended.clone())
+        start(kind, raw, want, opts.cursor, border, Sink::Stream(sink), (ended.clone(), failed.clone()))
     };
     let control = if borderless() { run(DrawBorderSettings::WithoutBorder).or_else(|_| run(DrawBorderSettings::Default))? } else { run(DrawBorderSettings::Default)? };
+    let halt = control.halt_handle();
     Ok(CaptureHandle::new(
         Box::new(move || {
             let _ = control.stop();
         }),
         ended,
-    ))
+    )
+    .with_failure(failed, halt))
 }
 
 /// Windows sait capturer sans dessiner son cadre jaune.
@@ -262,7 +305,7 @@ pub(super) fn snapshot(kind: SourceKind, raw: &str, max_w: u32) -> Result<Frame,
     let want = Quality { width: max_w.max(2), height: u32::MAX / 2, fps: 30 };
     let run = |border| {
         let (tx, rx) = mpsc::channel();
-        start(kind, raw, want, true, border, Sink::Once(tx), Arc::default()).map(|c| (c, rx))
+        start(kind, raw, want, true, border, Sink::Once(tx), Default::default()).map(|c| (c, rx))
     };
     let (control, rx) = if borderless() {
         // Sans bordure refusé par Windows : avec, comme un partage.
@@ -292,6 +335,22 @@ mod tests {
                 next.is_some()
             })
             .count()
+    }
+
+    #[test]
+    fn la_capture_tolere_les_echecs_passagers_puis_abandonne() {
+        assert_eq!(failure_limit(60), 90);
+        assert_eq!(failure_limit(30), 45);
+        assert_eq!(failure_limit(1), 3);
+        let limit = failure_limit(30);
+        let mut n = 0;
+        // Une rafale plus courte que le seuil : on continue.
+        assert!((0..limit - 1).all(|_| !give_up(&mut n, limit)));
+        // Une lecture réussie remet le compteur à 0 (fait par l'appelant).
+        n = 0;
+        assert!((0..limit - 1).all(|_| !give_up(&mut n, limit)));
+        // Un échec de plus : abandon.
+        assert!(give_up(&mut n, limit));
     }
 
     #[test]

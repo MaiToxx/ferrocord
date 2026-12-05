@@ -29,11 +29,18 @@ use tokio::sync::mpsc as tmpsc;
 pub trait Capturing: Send {
     /// La source a disparu : plus aucune image ne viendra.
     fn ended(&self) -> bool;
+    /// La capture s'est arrêtée sur une erreur graphique : une réouverture peut la relancer.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 impl Capturing for CaptureHandle {
     fn ended(&self) -> bool {
         CaptureHandle::ended(self)
+    }
+    fn failed(&self) -> bool {
+        CaptureHandle::failed(self)
     }
 }
 
@@ -531,22 +538,26 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
     // Images de la capture remplacées avant d'avoir été encodées : la chaîne est en retard.
     let skipped = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let sk = skipped.clone();
-    let on_frame = Box::new(move |f: Frame| {
-        let mut s = lock(&m.slot);
-        if !s.stop {
-            // Image pas encore prise par l'encodeur : remplacée, son tampon resservira.
-            if let Some(old) = s.frame.replace(f) {
-                capture::recycle(old);
-                sk.fetch_add(1, Relaxed);
+    // Rappel de la capture ; refait pour la réouverture après une erreur graphique.
+    let make_on_frame = move || -> Box<dyn FnMut(Frame) + Send> {
+        let (m, sk) = (m.clone(), sk.clone());
+        Box::new(move |f: Frame| {
+            let mut s = lock(&m.slot);
+            if !s.stop {
+                // Image pas encore prise par l'encodeur : remplacée, son tampon resservira.
+                if let Some(old) = s.frame.replace(f) {
+                    capture::recycle(old);
+                    sk.fetch_add(1, Relaxed);
+                }
+                drop(s);
+                m.ready.notify_one();
             }
-            drop(s);
-            m.ready.notify_one();
-        }
-    });
+        })
+    };
     if lock(&mail.slot).stop {
         return;
     }
-    let capture = match cfg.backend.open(&source, cfg.quality, on_frame) {
+    let mut capture = match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
         Ok(c) => c,
         Err(e) => {
             fail(capture_text(&e));
@@ -570,6 +581,8 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
     // Débit réglé sur l'encodeur en service (`None` : celui de son ouverture).
     let mut tuned: Option<u32> = None;
     let period = Duration::from_micros(1_000_000 / u64::from(fps));
+    // La capture a déjà été rouverte une fois après une erreur graphique.
+    let mut reopened = false;
     // Dernière image donnée à l'encodeur, redonnée tant que la source ne bouge pas.
     let mut still: Option<Frame> = None;
     // Images redonnées depuis la dernière image de la capture.
@@ -603,7 +616,24 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                     // Sans image depuis une seconde : la source a peut-être disparu.
                     if capture.ended() {
                         drop(s);
-                        fail(vt::SOURCE_ENDED.get(lang).to_string());
+                        // Erreur graphique : une seule réouverture, sur un périphérique neuf.
+                        if capture.failed() && !reopened {
+                            reopened = true;
+                            crate::sharelog::line(format_args!("capture : réouverture après une erreur graphique"));
+                            drop(capture);
+                            match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
+                                Ok(c) => capture = c,
+                                Err(e) => {
+                                    fail(capture_text(&e));
+                                    return;
+                                }
+                            }
+                            s = lock(&mail.slot);
+                            last.1 = Instant::now();
+                            continue;
+                        }
+                        let why = if capture.failed() { vt::CAPTURE_BROKEN } else { vt::SOURCE_ENDED };
+                        fail(why.get(lang).to_string());
                         return;
                     }
                     if let Some(f) = still.take() {
@@ -1058,6 +1088,93 @@ mod tests {
         drop(sending);
         while rx.try_recv().is_ok() {}
         (lock(&tries).clone(), lock(&said).clone())
+    }
+
+    /// Capture déjà arrêtée sur une erreur graphique (`failed`) ou par sa source.
+    struct Dead {
+        failed: bool,
+    }
+
+    impl Capturing for Dead {
+        fn ended(&self) -> bool {
+            true
+        }
+        fn failed(&self) -> bool {
+            self.failed
+        }
+    }
+
+    /// Fond dont les captures sont mortes dès l'ouverture ; compte les ouvertures.
+    struct Broken {
+        failed: bool,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoBackend for Broken {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, _: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            self.opens.fetch_add(1, Relaxed);
+            Ok(Box::new(Dead { failed: self.failed }))
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            None
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    /// Partage dont la capture meurt : nombre d'ouvertures et message de ShareFailed.
+    fn share_dead(failed: bool) -> (usize, String) {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(Broken { failed, opens: opens.clone() });
+        let said = Arc::new(Mutex::new(None));
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| {
+            if let VideoUp::ShareFailed(t) = u {
+                *lock(&s) = Some(t);
+            }
+        });
+        let (net, _rx) = tmpsc::channel(8);
+        let sending = Sending::start(SendCfg {
+            backend,
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 60 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let t0 = Instant::now();
+        while lock(&said).is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(8), "ShareFailed jamais annoncé");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(sending);
+        let msg = lock(&said).clone().unwrap_or_default();
+        (opens.load(Relaxed), msg)
+    }
+
+    #[test]
+    fn graphics_failure_reopens_once_then_reports_a_distinct_message() {
+        let (opens, msg) = share_dead(true);
+        assert_eq!(opens, 2, "une réouverture, pas plus");
+        assert_eq!(msg, vt::CAPTURE_BROKEN.get(crate::i18n::language()));
+    }
+
+    #[test]
+    fn vanished_source_is_reported_without_reopening() {
+        let (opens, msg) = share_dead(false);
+        assert_eq!(opens, 1);
+        assert_eq!(msg, vt::SOURCE_ENDED.get(crate::i18n::language()));
     }
 
     #[test]

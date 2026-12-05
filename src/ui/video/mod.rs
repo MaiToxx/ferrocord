@@ -140,7 +140,7 @@ impl App {
             deafened: person && st.is_some_and(|s| s.deafened()),
             viewers: conn.map_or(0, |c| c.viewers.len()),
             paused: conn.is_some_and(|c| c.paused),
-            connecting: conn.is_some_and(|c| !matches!(c.state, StreamConnState::Connected)),
+            connecting: conn.is_some_and(|c| matches!(c.state, StreamConnState::Requested | StreamConnState::Connecting { .. })),
             tile: i.tile,
             kind: i.kind,
         }

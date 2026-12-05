@@ -47,6 +47,7 @@ pub mod t {
         ENC_SOFT = "encodeur logiciel (lent)", "software encoder (slow)";
         NO_ENCODER = "Cet ordinateur ne sait pas encoder la vidéo en H.264.", "This computer can't encode H.264 video.";
         NO_DECODER = "Cet ordinateur ne sait pas décoder la vidéo reçue (H.264).", "This computer can't decode the received video (H.264).";
+        CAPTURE_BROKEN = "La capture s'est interrompue (erreur graphique). Relancez le partage.", "Capture was interrupted (graphics error). Start sharing again.";
         SOURCE_ENDED = "La source partagée a disparu (fenêtre fermée, écran ou caméra débranché).", "The shared source is gone (window closed, screen or camera unplugged).";
     }
 }
