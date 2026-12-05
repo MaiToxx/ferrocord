@@ -75,11 +75,14 @@ pub struct Receiver {
     scan: u64,
     /// Paquets consécutifs très en retard sur le plus récent.
     behind: u8,
+    /// Recherches du marqueur faites par `assemble` (preuve d'un coût linéaire).
+    #[cfg(test)]
+    lookups: usize,
 }
 
 impl Receiver {
     pub fn new(codec: Codec) -> Self {
-        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, skip: BTreeSet::new(), scan: 0, behind: 0 }
+        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, skip: BTreeSet::new(), scan: 0, behind: 0, #[cfg(test)] lookups: 0 }
     }
 
     pub fn codec(&self) -> Codec {
@@ -118,23 +121,42 @@ impl Receiver {
     /// Paquet de bourrage (charge vide, sans marqueur) : il compte comme reçu
     /// (pas de NACK) et l'assemblage le saute.
     pub fn padding(&mut self, seq: u16, now: Instant, out: &mut Output) {
-        self.accept(seq, None, now, out);
+        self.accept(seq, None, false, now, out);
     }
 
     pub fn push(&mut self, p: Incoming, now: Instant, out: &mut Output) {
-        if p.payload.is_empty() && !p.marker {
-            return self.padding(p.seq, now, out);
-        }
-        let seq = p.seq;
-        self.accept(seq, Some(p), now, out);
+        self.push_from(p, false, now, out);
     }
 
-    /// `p` : `None` pour un paquet de bourrage.
-    fn accept(&mut self, seq: u16, p: Option<Incoming>, now: Instant, out: &mut Output) {
+    /// Paquet arrivé par retransmission (RTX) : il comble un trou, mais ne
+    /// compte jamais comme un recul de la numérotation, et un doublon tardif
+    /// d'une image déjà rendue est simplement jeté.
+    pub fn push_rtx(&mut self, p: Incoming, now: Instant, out: &mut Output) {
+        self.push_from(p, true, now, out);
+    }
+
+    fn push_from(&mut self, p: Incoming, rtx: bool, now: Instant, out: &mut Output) {
+        let seq = p.seq;
+        if p.payload.is_empty() && !p.marker {
+            return self.accept(seq, None, rtx, now, out);
+        }
+        self.accept(seq, Some(p), rtx, now, out);
+    }
+
+    /// `p` : `None` pour un paquet de bourrage ; `rtx` : arrivé par retransmission.
+    fn accept(&mut self, seq: u16, p: Option<Incoming>, rtx: bool, now: Instant, out: &mut Output) {
         let ext = self.extend(seq);
-        // Un trou connu encore ouvert (RTX très en retard) n'est pas un recul.
-        let recul = self.highest.is_some_and(|h| h > ext + MAX_GAP) && !self.missing.contains_key(&ext) && self.next.is_none_or(|n| ext < n);
-        if recul {
+        if rtx {
+            // Un RTX ne dit rien du flux : ni recul, ni redémarrage. Jeté s'il
+            // est derrière l'image à venir ou trop loin devant (ancien flux).
+            if self.next.is_some_and(|n| ext < n) || self.highest.is_some_and(|h| ext > h + MAX_GAP) {
+                return;
+            }
+        }
+        let recul = !rtx && self.highest.is_some_and(|h| h > ext + MAX_GAP) && !self.missing.contains_key(&ext) && self.next.is_none_or(|n| ext < n);
+        if rtx {
+            // Un RTX ne touche pas à `behind`.
+        } else if recul {
             // Flux reparti en arrière sur la même SSRC (émetteur redémarré, sans
             // nouvelle annonce) : au huitième paquet de suite, on repart de là.
             self.behind += 1;
@@ -229,6 +251,10 @@ impl Receiver {
             // Reprise de la recherche du marqueur là où elle s'était arrêtée.
             let mut s = self.scan.max(n);
             let end = loop {
+                #[cfg(test)]
+                {
+                    self.lookups += 1;
+                }
                 match self.buf.get(&s) {
                     None if self.skip.contains(&s) => s += 1,
                     None => break None,
@@ -457,11 +483,13 @@ mod tests {
         let now = Instant::now();
         let mut r = Receiver::new(Codec::Vp8);
         primed(&mut r, 0, now);
-        let t = Instant::now();
-        let out = feed(&mut r, big_frame(0, 1500, 0, true), now);
-        assert!(t.elapsed() < Duration::from_secs(5), "assemblage incrémental : {:?}", t.elapsed());
+        // Une petite image clé, puis la grande image, une seconde plus tard :
+        // un PLI serait de nouveau permis (PLI_EVERY), donc son absence prouve.
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), now).frames.len(), 1);
+        let now = now + Duration::from_secs(1);
+        let out = feed(&mut r, big_frame(2, 1500, 3000, false), now);
         assert_eq!(out.frames.len(), 1);
-        assert!(out.frames[0].keyframe);
+        assert_eq!(out.frames[0].ts, 3000);
         assert!(!out.pli, "aucune image clé redemandée");
         assert!(out.nack.is_empty());
     }
@@ -477,10 +505,13 @@ mod tests {
         for p in pkts {
             r.push(p, now, &mut out);
         }
-        // La recherche du marqueur n'a pas à repartir de `next` à chaque paquet.
+        // La recherche du marqueur n'a pas à repartir de `next` à chaque paquet :
+        // un nombre de recherches linéaire (l'ancien parcours en faisait ~8 millions).
         assert_eq!(r.scan, r.next.expect("calé") + 3999);
+        assert!(r.lookups < 3 * 4000, "recherches : {}", r.lookups);
         r.push(last, now, &mut out);
         assert_eq!(out.frames.len(), 1);
+        assert!(r.lookups < 4 * 4000, "recherches : {}", r.lookups);
     }
 
     #[test]
@@ -488,9 +519,11 @@ mod tests {
         let now = Instant::now();
         let mut r = Receiver::new(Codec::Vp8);
         primed(&mut r, 0, now);
-        let pkts = big_frame(0, 1500, 0, true);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), now).frames.len(), 1);
+        let pkts = big_frame(2, 1500, 3000, false);
         let held = pkts[3].clone();
-        let mut out = feed(&mut r, pkts.into_iter().filter(|p| p.seq != 3), now);
+        let now = now + Duration::from_secs(1);
+        let mut out = feed(&mut r, pkts.into_iter().filter(|p| p.seq != 5), now);
         assert!(out.frames.is_empty());
         assert!(!out.pli);
         assert_eq!(r.buf.len(), 1499);
@@ -557,6 +590,7 @@ mod tests {
         let mut r = Receiver::new(Codec::Vp8);
         primed(&mut r, 20_000, now);
         let mut out = feed(&mut r, big_frame(20_000, 10, 0, true), now);
+        let (next, highest) = (r.next, r.highest);
         // Quelques vieux paquets épars ne font pas repartir le flux.
         for k in 0..5u16 {
             r.push(Incoming { seq: k, ts: 1, marker: false, payload: vec![0x10, 0] }, now, &mut out);
@@ -566,6 +600,42 @@ mod tests {
             r.push(Incoming { seq: k, ts: 1, marker: false, payload: vec![0x10, 0] }, now, &mut out);
         }
         assert_eq!(out.frames.len(), 2);
+        assert!(!out.pli);
+        assert_eq!(r.highest, Some(highest.expect("calé") + 1));
+        assert_eq!(r.next, next.map(|n| n + 1));
+    }
+
+    /// Un doublon RTX tardif d'une image déjà rendue ne compte pas comme un recul.
+    #[test]
+    fn doublons_rtx_tardifs_sans_reset() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let now = now + Duration::from_secs(1);
+        let frame = big_frame(0, 1000, 0, true);
+        let held: Vec<Incoming> = frame.iter().filter(|p| p.seq < 8).cloned().collect();
+        let mut out = feed(&mut r, frame.into_iter().filter(|p| p.seq >= 8), now);
+        assert!(out.frames.is_empty());
+        for p in held.iter().cloned() {
+            r.push_rtx(p, now, &mut out);
+        }
+        assert_eq!(out.frames.len(), 1, "image clé rendue");
+        // La suite avance de plus de MAX_GAP, puis les mêmes RTX reviennent.
+        let later = now + Duration::from_secs(1);
+        let mut out = feed(&mut r, big_frame(1000, 600, 3000, false), later);
+        assert_eq!(out.frames.len(), 1);
+        let (next, highest) = (r.next, r.highest);
+        let much_later = later + Duration::from_secs(1);
+        for p in held {
+            r.push_rtx(p, much_later, &mut out);
+        }
+        assert!(!out.pli, "aucun PLI");
+        assert_eq!((r.next, r.highest), (next, highest));
+        assert_eq!(r.behind, 0);
+        for p in big_frame(1600, 3, 6000, false) {
+            r.push(p, much_later, &mut out);
+        }
+        assert_eq!(out.frames.len(), 2, "l'image P suivante sort");
     }
 
     #[test]

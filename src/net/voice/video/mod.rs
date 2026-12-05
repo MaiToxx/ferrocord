@@ -193,6 +193,8 @@ pub struct Link {
     tx: Option<TxContinuity>,
     /// Décalage ajouté aux horodatages des images (garde la suite croissante).
     ts_offset: u32,
+    /// Instant de la dernière image envoyée (pas du nouvel horodatage après une coupure).
+    last_frame_at: Option<Instant>,
     /// Vidéo annoncée par op 12 : (largeur, hauteur, images/s).
     active: Option<(u32, u32, u32)>,
     remotes: HashMap<u32, Remote>,
@@ -386,7 +388,11 @@ impl Link {
         }
         let rx = remote.rx.as_mut()?;
         let mut out = recv::Output::default();
-        rx.push(p, now, &mut out);
+        if is_rtx {
+            rx.push_rtx(p, now, &mut out);
+        } else {
+            rx.push(p, now, &mut out);
+        }
         let mut rtcp_out = Vec::new();
         if !out.nack.is_empty() {
             rtcp_out.push(rtcp::nack(sender, media, &out.nack));
@@ -459,11 +465,16 @@ impl Link {
                 Some(t) if t.ssrc == ssrc => (t.seq, t.rtx_seq),
                 _ => (random_seq(), random_seq()),
             };
-            // La première image doit suivre la dernière envoyée d'au moins une période.
+            // La première image suit la dernière envoyée d'au moins une période,
+            // ou du temps réellement écoulé (RTP et NTP des rapports restent d'accord).
+            let step = self.last_frame_at.map_or(MIN_TS_STEP, |t| {
+                let ticks = now.saturating_duration_since(t).as_millis().saturating_mul(90).min(1 << 30) as u32;
+                ticks.max(MIN_TS_STEP)
+            });
             if let Some(last) = self.tx.as_ref().filter(|t| t.ssrc == ssrc).and_then(|t| t.last_ts)
-                && (ts90k.wrapping_add(self.ts_offset).wrapping_sub(last) as i32) < MIN_TS_STEP as i32
+                && (ts90k.wrapping_add(self.ts_offset).wrapping_sub(last) as i32) < step as i32
             {
-                self.ts_offset = last.wrapping_add(MIN_TS_STEP).wrapping_sub(ts90k);
+                self.ts_offset = last.wrapping_add(step).wrapping_sub(ts90k);
             }
             self.sender = Some(Sender::new(codec, ssrc, self.rtx_ssrc, o.payload_type, o.rtx_payload_type, seq, rtx_seq));
         }
@@ -471,6 +482,7 @@ impl Link {
         let Some(s) = self.sender.as_mut() else { return (Vec::new(), None) };
         let pkts = s.frame(ts90k, data).unwrap_or_default();
         let sr = s.sender_report(now);
+        self.last_frame_at = Some(now);
         (pkts, sr)
     }
 

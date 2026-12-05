@@ -341,3 +341,16 @@ fn numeros_continus_apres_changement_de_codec() {
     assert_eq!(stamps.len(), 8);
     assert!(stamps.windows(2).all(|w| w[1].wrapping_sub(w[0]) as i32 >= 3000));
 }
+
+#[test]
+fn coupure_longue_horodatage_selon_le_temps_ecoule() {
+    let (mut a, _b) = pair();
+    let t = Instant::now();
+    let stamp = |a: &mut Link, ts: u32, t: Instant| header_seq_ts(&a.send_frame(Codec::H264, ts, &h264_image(1, 200, true), t).0[0]).1;
+    let before = stamp(&mut a, 3000, t);
+    a.set_state(false, 0, 0, 0);
+    a.set_state(true, 1280, 720, 30);
+    // Deux secondes plus tard, la capture repart de zéro.
+    let after = stamp(&mut a, 0, t + Duration::from_secs(2));
+    assert!(after.wrapping_sub(before) as i32 >= 180_000, "{before} puis {after}");
+}
