@@ -635,6 +635,7 @@ impl Store {
                 // peut pas le vérifier, l'op 4 dira à Discord où je suis.
                 if was.guild_id.is_some() && v.channel(was.channel_id).is_none() {
                     v.me = Some(was);
+                    crate::sharelog::line(format_args!("appel : nouvelle session, salon disparu, appel signalé interrompu"));
                     v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::INTERRUPTED).to_string());
                     return;
                 }
@@ -642,6 +643,7 @@ impl Store {
                 v.auto_rejoins.retain(|t| now.duration_since(*t) < AUTO_REJOIN_WINDOW);
                 v.me = Some(was);
                 if v.auto_rejoins.len() >= AUTO_REJOIN_MAX {
+                    crate::sharelog::line(format_args!("appel : reprises automatiques épuisées ({AUTO_REJOIN_MAX} en 5 min), arrêt"));
                     v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::EXPIRED_LOOP).to_string());
                     return;
                 }
@@ -810,6 +812,7 @@ impl Store {
                 let now = std::time::Instant::now();
                 v.auto_rejoins.retain(|t| now.duration_since(*t) < AUTO_REJOIN_WINDOW);
                 if v.auto_rejoins.len() >= AUTO_REJOIN_MAX {
+                    crate::sharelog::line(format_args!("appel : reprises automatiques épuisées ({AUTO_REJOIN_MAX} en 5 min), arrêt"));
                     v.server = None;
                     v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::EXPIRED_LOOP).to_string());
                     return;
