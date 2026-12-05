@@ -3,7 +3,7 @@
 //! suivant), abandon d'une image trop en retard puis demande d'image clé
 //! (PLI). Tout se fait à l'arrivée d'un paquet : aucune minuterie.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::{av1, h264, vp8, vp9};
@@ -11,8 +11,14 @@ use crate::video::Codec;
 
 /// Trou plus long : le flux repart de zéro (et attend une image clé).
 const MAX_GAP: u64 = 512;
-/// Paquets en attente au plus.
-const MAX_BUFFER: usize = 1024;
+/// Paquets en attente au plus : l'historique d'envoi de Ferrocord
+/// (`send::HISTORY`), pour qu'une image clé de direct en 4K (plus d'un
+/// mégaoctet, donc plus de 1 024 paquets) puisse attendre un RTX. Environ
+/// 4,5 Mo par flux reçu au pire.
+const MAX_BUFFER: usize = super::send::HISTORY;
+/// Paquets consécutifs en retard de plus de `MAX_GAP` sur le plus récent
+/// avant de conclure que l'émetteur a recommencé sa numérotation.
+const RESTART_AFTER: u8 = 8;
 /// Paquets manquants suivis à la fois (redemandés par NACK).
 const MAX_MISSING: usize = 512;
 /// Une image incomplète plus vieille que la plus récente de 500 ms est abandonnée.
@@ -61,11 +67,19 @@ pub struct Receiver {
     missing: BTreeMap<u64, Missing>,
     need_key: bool,
     last_pli: Option<Instant>,
+    /// Paquets de bourrage (charge vide, sans marqueur) reçus : comptés comme
+    /// reçus, mais sans rien porter ; l'assemblage les saute.
+    skip: BTreeSet<u64>,
+    /// Assemblage incrémental : les paquets de `next` à `scan` (exclu) sont
+    /// tous là, sans marqueur ; la recherche du marqueur reprend à `scan`.
+    scan: u64,
+    /// Paquets consécutifs très en retard sur le plus récent.
+    behind: u8,
 }
 
 impl Receiver {
     pub fn new(codec: Codec) -> Self {
-        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None }
+        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, skip: BTreeSet::new(), scan: 0, behind: 0 }
     }
 
     pub fn codec(&self) -> Codec {
@@ -91,13 +105,50 @@ impl Receiver {
     fn reset(&mut self) {
         self.buf.clear();
         self.missing.clear();
+        self.skip.clear();
         self.next = None;
         self.need_key = true;
     }
 
+    fn set_next(&mut self, n: u64) {
+        self.next = Some(n);
+        self.scan = n;
+    }
+
+    /// Paquet de bourrage (charge vide, sans marqueur) : il compte comme reçu
+    /// (pas de NACK) et l'assemblage le saute.
+    pub fn padding(&mut self, seq: u16, now: Instant, out: &mut Output) {
+        self.accept(seq, None, now, out);
+    }
+
     pub fn push(&mut self, p: Incoming, now: Instant, out: &mut Output) {
-        let ext = self.extend(p.seq);
-        if self.next.is_some_and(|n| ext < n) || self.buf.contains_key(&ext) {
+        if p.payload.is_empty() && !p.marker {
+            return self.padding(p.seq, now, out);
+        }
+        let seq = p.seq;
+        self.accept(seq, Some(p), now, out);
+    }
+
+    /// `p` : `None` pour un paquet de bourrage.
+    fn accept(&mut self, seq: u16, p: Option<Incoming>, now: Instant, out: &mut Output) {
+        let ext = self.extend(seq);
+        // Un trou connu encore ouvert (RTX très en retard) n'est pas un recul.
+        let recul = self.highest.is_some_and(|h| h > ext + MAX_GAP) && !self.missing.contains_key(&ext) && self.next.is_none_or(|n| ext < n);
+        if recul {
+            // Flux reparti en arrière sur la même SSRC (émetteur redémarré, sans
+            // nouvelle annonce) : au huitième paquet de suite, on repart de là.
+            self.behind += 1;
+            if self.behind < RESTART_AFTER {
+                return;
+            }
+            self.behind = 0;
+            self.reset();
+            self.highest = Some(ext);
+            self.last_pli = None;
+        } else {
+            self.behind = 0;
+        }
+        if self.next.is_some_and(|n| ext < n) || self.buf.contains_key(&ext) || self.skip.contains(&ext) {
             return;
         }
         match self.highest {
@@ -120,16 +171,28 @@ impl Receiver {
             None => self.highest = Some(ext),
         }
         self.missing.remove(&ext);
-        let marker = p.marker;
-        self.buf.insert(ext, p);
+        let marker = p.as_ref().is_some_and(|p| p.marker);
+        match p {
+            Some(p) => {
+                self.buf.insert(ext, p);
+            }
+            None => {
+                self.skip.insert(ext);
+            }
+        }
         if self.next.is_none() && marker {
             // Début de flux (ou reprise) : on se cale sur la fin d'une image.
             self.drop_through(ext);
         }
         self.assemble(out);
         self.give_up(out);
-        if self.buf.len() > MAX_BUFFER {
-            self.reset();
+        // Tampon plein : seule l'image bloquée la plus ancienne est abandonnée.
+        while self.buf.len() + self.skip.len() > MAX_BUFFER {
+            if self.next.is_none() {
+                self.reset();
+                break;
+            }
+            self.abandon_oldest(out);
         }
         let missing_ok = |m: &Missing| m.tries < NACK_TRIES && m.last.is_none_or(|t| now.saturating_duration_since(t) >= NACK_RETRY);
         for (s, m) in self.missing.iter_mut() {
@@ -149,22 +212,37 @@ impl Receiver {
     fn drop_through(&mut self, ext: u64) {
         self.buf = self.buf.split_off(&(ext + 1));
         self.missing = self.missing.split_off(&(ext + 1));
-        self.next = Some(ext + 1);
+        self.skip = self.skip.split_off(&(ext + 1));
+        self.set_next(ext + 1);
     }
 
     fn assemble(&mut self, out: &mut Output) {
-        while let Some(n) = self.next {
-            let mut s = n;
+        while let Some(mut n) = self.next {
+            // Le bourrage en tête n'est pas le début d'une image.
+            let start = n;
+            while self.skip.remove(&n) {
+                n += 1;
+            }
+            if n != start {
+                self.set_next(n);
+            }
+            // Reprise de la recherche du marqueur là où elle s'était arrêtée.
+            let mut s = self.scan.max(n);
             let end = loop {
                 match self.buf.get(&s) {
+                    None if self.skip.contains(&s) => s += 1,
                     None => break None,
                     Some(p) if p.marker => break Some(s),
                     Some(_) => s += 1,
                 }
             };
-            let Some(end) = end else { return };
+            let Some(end) = end else {
+                self.scan = s;
+                return;
+            };
             let parts: Vec<Incoming> = (n..=end).filter_map(|k| self.buf.remove(&k)).collect();
-            self.next = Some(end + 1);
+            self.skip = self.skip.split_off(&(end + 1));
+            self.set_next(end + 1);
             let ts = parts[0].ts;
             let data = if parts.iter().all(|p| p.ts == ts) { self.depacketize(&parts) } else { None };
             match data {
@@ -210,20 +288,28 @@ impl Receiver {
             if !stale {
                 return;
             }
-            let gap = (n..).find(|s| !self.buf.contains_key(s)).unwrap_or(n);
-            let marker = self.buf.range(gap..).find(|(_, p)| p.marker).map(|(k, _)| *k);
-            self.need_key = true;
-            match marker {
-                Some(m) => {
-                    self.drop_through(m);
-                    self.assemble(out);
-                }
-                None => {
-                    self.buf.clear();
-                    self.missing.clear();
-                    self.next = None;
-                    return;
-                }
+            self.abandon_oldest(out);
+        }
+    }
+
+    /// Abandonne l'image bloquée la plus ancienne (du trou au marqueur suivant)
+    /// et demande une image clé ; sans marqueur après le trou, tout est vidé.
+    fn abandon_oldest(&mut self, out: &mut Output) {
+        let Some(n) = self.next else { return };
+        // `assemble` a déjà avancé `scan` jusqu'au premier trou.
+        let gap = self.scan.max(n);
+        let marker = self.buf.range(gap..).find(|(_, p)| p.marker).map(|(k, _)| *k);
+        self.need_key = true;
+        match marker {
+            Some(m) => {
+                self.drop_through(m);
+                self.assemble(out);
+            }
+            None => {
+                self.buf.clear();
+                self.missing.clear();
+                self.skip.clear();
+                self.next = None;
             }
         }
     }
@@ -350,5 +436,152 @@ mod tests {
         assert!(out.pli);
         r.push(Incoming { seq: 2001, ts: 1, marker: true, payload: vec![0x10, 0] }, now, &mut out);
         assert!(out.frames.is_empty());
+    }
+
+    /// Une image de `n` paquets, numéros `first..`, horodatage `ts` ; clé ou non (VP8).
+    fn big_frame(first: u16, n: usize, ts: u32, key: bool) -> Vec<Incoming> {
+        (0..n)
+            .map(|k| {
+                let payload = match (k, key) {
+                    (0, true) => vec![0x10, 0],
+                    (0, false) => vec![0x10, 7],
+                    _ => vec![0x00, 7],
+                };
+                Incoming { seq: first.wrapping_add(k as u16), ts, marker: k + 1 == n, payload }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_de_plus_de_1024_paquets_dans_l_ordre() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let t = Instant::now();
+        let out = feed(&mut r, big_frame(0, 1500, 0, true), now);
+        assert!(t.elapsed() < Duration::from_secs(5), "assemblage incrémental : {:?}", t.elapsed());
+        assert_eq!(out.frames.len(), 1);
+        assert!(out.frames[0].keyframe);
+        assert!(!out.pli, "aucune image clé redemandée");
+        assert!(out.nack.is_empty());
+    }
+
+    #[test]
+    fn assemblage_sans_cout_quadratique() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let mut pkts = big_frame(0, 4000, 0, true);
+        let last = pkts.pop().expect("dernier paquet");
+        let mut out = Output::default();
+        for p in pkts {
+            r.push(p, now, &mut out);
+        }
+        // La recherche du marqueur n'a pas à repartir de `next` à chaque paquet.
+        assert_eq!(r.scan, r.next.expect("calé") + 3999);
+        r.push(last, now, &mut out);
+        assert_eq!(out.frames.len(), 1);
+    }
+
+    #[test]
+    fn grande_image_avec_trou_comble_tard() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let pkts = big_frame(0, 1500, 0, true);
+        let held = pkts[3].clone();
+        let mut out = feed(&mut r, pkts.into_iter().filter(|p| p.seq != 3), now);
+        assert!(out.frames.is_empty());
+        assert!(!out.pli);
+        assert_eq!(r.buf.len(), 1499);
+        r.push(held, now, &mut out);
+        assert_eq!(out.frames.len(), 1, "image rendue après le paquet en retard");
+        assert!(!out.pli);
+    }
+
+    #[test]
+    fn debordement_n_abandonne_que_l_image_bloquee() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let mut out = feed(&mut r, big_frame(0, 2, 0, true), now);
+        assert_eq!(out.frames.len(), 1);
+        // Image X bloquée par son paquet 3 (jamais livré), puis une image Y
+        // complète dont les paquets font déborder le tampon.
+        for p in big_frame(2, 2000, 100, false).into_iter().filter(|p| p.seq != 3) {
+            r.push(p, now, &mut out);
+        }
+        let y = big_frame(2002, 2300, 200, false);
+        let now = now + Duration::from_secs(1);
+        for p in &y[..2150] {
+            r.push(p.clone(), now, &mut out);
+        }
+        assert!(out.pli, "image clé redemandée");
+        assert!(r.next.is_some(), "le flux n'est pas remis à zéro");
+        assert!(r.buf.len() > 2000 && r.buf.len() <= MAX_BUFFER, "Y reste en tampon : {}", r.buf.len());
+        // Le reste de Y arrive, puis une image clé : le flux reprend.
+        for p in &y[2150..] {
+            r.push(p.clone(), now, &mut out);
+        }
+        for p in big_frame(4302, 3, 3000, true) {
+            r.push(p, now, &mut out);
+        }
+        assert!(out.frames.last().is_some_and(|f| f.keyframe && f.ts == 3000));
+    }
+
+    #[test]
+    fn flux_reparti_en_arriere() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 20_000, now);
+        let out = feed(&mut r, big_frame(20_000, 100, 0, true), now);
+        assert_eq!(out.frames.len(), 1);
+        let later = now + Duration::from_millis(100);
+        let mut out = Output::default();
+        for k in 0..7u16 {
+            r.push(Incoming { seq: k, ts: 9000, marker: false, payload: vec![0x10, 0] }, later, &mut out);
+            assert!(!out.pli, "pas encore au paquet {k}");
+        }
+        r.push(Incoming { seq: 7, ts: 9000, marker: true, payload: vec![0x10, 0] }, later, &mut out);
+        assert!(out.pli, "PLI au huitième paquet");
+        // Image clé suivante : le flux reprend.
+        for p in big_frame(8, 3, 12_000, true) {
+            r.push(p, later, &mut out);
+        }
+        assert!(out.frames.last().is_some_and(|f| f.keyframe && f.ts == 12_000));
+    }
+
+    #[test]
+    fn vieux_paquets_epars_ignores() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 20_000, now);
+        let mut out = feed(&mut r, big_frame(20_000, 10, 0, true), now);
+        // Quelques vieux paquets épars ne font pas repartir le flux.
+        for k in 0..5u16 {
+            r.push(Incoming { seq: k, ts: 1, marker: false, payload: vec![0x10, 0] }, now, &mut out);
+        }
+        r.push(Incoming { seq: 20_010, ts: 3000, marker: true, payload: vec![0x10, 1] }, now, &mut out);
+        for k in 5..10u16 {
+            r.push(Incoming { seq: k, ts: 1, marker: false, payload: vec![0x10, 0] }, now, &mut out);
+        }
+        assert_eq!(out.frames.len(), 2);
+    }
+
+    #[test]
+    fn paquet_de_bourrage_saute() {
+        let now = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, now);
+        let mut out = feed(&mut r, big_frame(0, 3, 0, true), now);
+        // Bourrage vide au numéro suivant, sans marqueur, puis une image P.
+        r.push(Incoming { seq: 3, ts: 0, marker: false, payload: Vec::new() }, now, &mut out);
+        for p in big_frame(4, 2, 3000, false) {
+            r.push(p, now, &mut out);
+        }
+        assert_eq!(out.frames.iter().map(|f| f.ts).collect::<Vec<_>>(), vec![0, 3000]);
+        assert!(!r.need_key);
+        assert!(out.nack.is_empty());
+        assert!(r.skip.is_empty());
     }
 }

@@ -234,3 +234,110 @@ fn vp9_et_av1_recus_sans_etre_envoyes() {
     assert!(c.on_rtp(meta(107, 1), &[0x0c, 0], now).is_none());
     assert!(c.on_rtp(meta(101, 1), &[0x18, 0x08, 0xaa], now).is_none());
 }
+
+fn op12_de_a() -> Value {
+    json!({"user_id": A.to_string(), "audio_ssrc": 10, "video_ssrc": 100, "streams": [{"type": "video", "ssrc": 100, "rtx_ssrc": 101, "active": true}]})
+}
+
+fn header_seq_ts(p: &RtpOut) -> (u16, u32) {
+    (u16::from_be_bytes([p.header[2], p.header[3]]), u32::from_be_bytes([p.header[4], p.header[5], p.header[6], p.header[7]]))
+}
+
+#[test]
+fn op_12_inchangee_garde_le_recepteur() {
+    let (mut a, mut b) = pair();
+    let t = Instant::now();
+    let imgs = [h264_image(0, 400, true), h264_image(1, 400, false), h264_image(2, 400, false)];
+    let sent: Vec<Vec<RtpOut>> = imgs.iter().enumerate().map(|(i, img)| a.send_frame(Codec::H264, 3000 * i as u32, img, t).0).collect();
+    let (first, _) = header_seq_ts(&sent[0][0]);
+    let r = b.on_rtp(RtpMeta { ssrc: 100, payload_type: 103, seq: first.wrapping_sub(1), ts: 0, marker: true }, &[0x41, 1], t);
+    assert!(r.is_some());
+    let mut frames = Vec::new();
+    for p in &sent[0] {
+        frames.extend(deliver(&mut b, p, t).unwrap_or_default().frames);
+    }
+    assert_eq!(frames.len(), 1);
+    // Le serveur répète la même annonce : le flux continue sans repasser par l'image clé.
+    assert_eq!(b.on_video_op(&op12_de_a(), B), Some((A, true)));
+    assert!(b.owns(100) && b.owns(101));
+    let t1 = t + Duration::from_secs(1);
+    for p in &sent[1] {
+        let r = deliver(&mut b, p, t1).unwrap_or_default();
+        assert!(r.rtcp.is_empty(), "pas de demande d'image clé");
+        frames.extend(r.frames);
+    }
+    assert_eq!(frames.len(), 2, "l'image P sort");
+    // Un changement de SSRC refait le récepteur.
+    let mut other = op12_de_a();
+    other["video_ssrc"] = json!(200);
+    other["streams"] = json!([{"ssrc": 200, "rtx_ssrc": 201, "active": true}]);
+    assert_eq!(b.on_video_op(&other, B), Some((A, true)));
+    assert!(b.owns(200) && !b.owns(100) && !b.owns(101));
+}
+
+#[test]
+fn rtx_d_un_ancien_codec_ne_refait_pas_le_recepteur() {
+    let both = [Codec::H264, Codec::Vp8];
+    let mut b = Link::new(offers(&both, &both), false);
+    b.on_ready(&json!({"ssrc": 20}), 20);
+    b.on_video_op(&op12_de_a(), B);
+    let t = Instant::now();
+    let media = |pt: u8, seq: u16| RtpMeta { ssrc: 100, payload_type: pt, seq, ts: 0, marker: true };
+    assert!(b.on_rtp(media(103, 1), &[0x41, 1], t).is_some());
+    assert_eq!(b.remotes[&100].rx.as_ref().map(Receiver::codec), Some(Codec::H264));
+    // L'émetteur passe à VP8 : un paquet média change le codec.
+    assert!(b.on_rtp(media(105, 2), &[0x10, 1], t).is_some());
+    assert_eq!(b.remotes[&100].rx.as_ref().map(Receiver::codec), Some(Codec::Vp8));
+    // Un RTX de l'ancien codec (H.264, type 104) est jeté.
+    let rtx = RtpMeta { ssrc: 101, payload_type: 104, seq: 9, ts: 0, marker: true };
+    assert!(b.on_rtp(rtx, &[0, 1, 0x41, 1], t).is_none());
+    assert_eq!(b.remotes[&100].rx.as_ref().map(Receiver::codec), Some(Codec::Vp8));
+}
+
+#[test]
+fn numeros_continus_apres_coupure_et_rallumage() {
+    let (mut a, _b) = pair();
+    let t = Instant::now();
+    let mut heads = Vec::new();
+    let mut send = |a: &mut Link, n: u32| {
+        for i in 0..n {
+            let img = h264_image(i as u8, 3000, i == 0);
+            heads.extend(a.send_frame(Codec::H264, 3000 * i, &img, t).0.iter().map(|p| (header_seq_ts(p), p.header[1] & 0x80 != 0)));
+        }
+    };
+    send(&mut a, 10);
+    a.set_state(false, 0, 0, 0);
+    a.set_state(true, 1280, 720, 30);
+    // L'horloge de capture repart de zéro à la reprise.
+    send(&mut a, 10);
+    assert!(heads.windows(2).all(|w| w[1].0.0 == w[0].0.0.wrapping_add(1)), "numéros consécutifs");
+    // Un horodatage par image, croissant d'au moins une période.
+    let per_frame: Vec<u32> = heads.iter().filter(|h| h.1).map(|h| h.0.1).collect();
+    assert_eq!(per_frame.len(), 20);
+    assert!(per_frame.windows(2).all(|w| w[1].wrapping_sub(w[0]) as i32 >= 3000), "{per_frame:?}");
+}
+
+#[test]
+fn numeros_continus_apres_changement_de_codec() {
+    let both = [Codec::H264, Codec::Vp8];
+    let mut a = Link::new(offers(&both, &both), false);
+    a.on_ready(&json!({"ssrc": 10, "streams": [{"ssrc": 100, "rtx_ssrc": 101}]}), 10);
+    a.on_session(&json!({"video_codec": "H264"}));
+    a.set_state(true, 640, 360, 30);
+    let t = Instant::now();
+    let mut heads = Vec::new();
+    for i in 0..5u32 {
+        heads.extend(a.send_frame(Codec::H264, 3000 * i, &h264_image(i as u8, 200, i == 0), t).0.iter().map(header_seq_ts));
+    }
+    a.on_session(&json!({"video_codec": "VP8"}));
+    let mut key = vec![0x50, 0x0c, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01];
+    key.extend((0..200u32).map(|i| i as u8));
+    for i in 5..8u32 {
+        heads.extend(a.send_frame(Codec::Vp8, 3000 * i, &key, t).0.iter().map(header_seq_ts));
+    }
+    assert!(heads.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(1)), "numéros consécutifs");
+    let mut stamps: Vec<u32> = heads.iter().map(|h| h.1).collect();
+    stamps.dedup();
+    assert_eq!(stamps.len(), 8);
+    assert!(stamps.windows(2).all(|w| w[1].wrapping_sub(w[0]) as i32 >= 3000));
+}
