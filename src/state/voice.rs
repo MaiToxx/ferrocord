@@ -152,6 +152,9 @@ pub fn clamp_volume(v: f32) -> f32 {
 pub enum VoiceEvent {
     /// Nouvelle session (READY) : rien de l'ancienne ne vaut.
     Reset,
+    /// Fin des parts du READY (salons et états de chaque serveur appliqués) :
+    /// un appel interrompu par la nouvelle session est rejoint, ou signalé.
+    Settled,
     /// Salons vocaux et états d'un serveur (READY, GUILD_CREATE) : remplacent l'existant.
     Guild { guild_id: u64, channels: Vec<VoiceChannel>, states: Vec<VoiceState> },
     ChannelUpsert(VoiceChannel),
@@ -169,6 +172,11 @@ pub enum VoiceEvent {
     Speaking { user_id: u64, speaking: bool },
     Failed(String),
     Closed,
+    /// La connexion vocale a été coupée et se reprend (reprise ou nouvelle session) :
+    /// l'appel reste ouvert, seul l'affichage change.
+    Reconnecting,
+    /// La reprise a abouti.
+    Resumed,
     /// Session vocale expirée (4006, 4009) : l'op 4 repart pour en obtenir une neuve.
     Expired,
     /// Périphérique audio en panne pendant l'appel (`None` : réparé).
@@ -364,6 +372,16 @@ pub struct VoiceStates {
     /// Instants des dernières op 4 renvoyées d'elles-mêmes après une session
     /// vocale expirée (lot « fiable » : jamais en boucle).
     auto_rejoins: Vec<std::time::Instant>,
+    /// La connexion vocale est coupée et se reprend : l'appel reste ouvert
+    /// (`conn` ne change pas : un retour à `Connecting` rouvrirait la tâche), le
+    /// panneau dit « connexion » sans la dernière latence.
+    pub link_down: bool,
+    /// Serveur vocal réattribué (point d'accès nul) : Discord met plus de
+    /// 15 s à en donner un autre sans que ce soit une panne.
+    pub awaiting_server: bool,
+    /// Salon où j'étais quand une nouvelle session (READY) a tout effacé ;
+    /// rejoint ou signalé une fois les parts du READY appliquées.
+    rejoin: Option<MyVoice>,
     /// Compteur des changements de présence vocale (qui est où, qui partage) :
     /// les listes qui en dépendent ne se refont qu'à son changement.
     rev: u64,
@@ -523,6 +541,9 @@ impl VoiceStates {
         self.codes = None;
         self.e2ee = E2ee::Off;
         self.audio_problem = None;
+        self.link_down = false;
+        self.awaiting_server = false;
+        self.rejoin = None;
     }
 
     /// Session et serveur connus : la passerelle vocale peut s'ouvrir.
@@ -533,6 +554,8 @@ impl VoiceStates {
         if let (Some(session_id), Some((endpoint, token))) = (&self.session_id, &self.server) {
             self.conn = VoiceConnState::Connecting { endpoint: endpoint.clone(), token: token.clone(), session_id: session_id.clone() };
             // Connexion neuve : rien n'est encore chiffré de bout en bout.
+            self.link_down = false;
+            self.awaiting_server = false;
             self.codes = None;
             self.e2ee = E2ee::Off;
         }
@@ -591,7 +614,44 @@ impl Store {
         let me = self.me.as_ref().map(|u| u.id);
         let v = &mut self.voice;
         match e {
-            VoiceEvent::Reset => v.clear(),
+            VoiceEvent::Reset => {
+                // Nouvelle session : tout est effacé, mon appel compris. Le salon où
+                // j'étais est retenu pour le rejoindre quand les serveurs seront là.
+                let was = v.me;
+                // Les reprises automatiques se comptent d'une session à l'autre : sinon
+                // une session qui s'invalide sans cesse rejoindrait sans fin. Un vidage
+                // complet du magasin (autre compte, déconnexion) les efface.
+                let auto_rejoins = std::mem::take(&mut v.auto_rejoins);
+                v.clear();
+                v.rejoin = was;
+                v.auto_rejoins = auto_rejoins;
+            }
+            VoiceEvent::Settled => {
+                let Some(was) = v.rejoin.take() else { return };
+                if v.me.is_some() {
+                    return;
+                }
+                // Salon de serveur disparu : rien à rejoindre. Appel privé : on ne
+                // peut pas le vérifier, l'op 4 dira à Discord où je suis.
+                if was.guild_id.is_some() && v.channel(was.channel_id).is_none() {
+                    v.me = Some(was);
+                    crate::sharelog::line(format_args!("appel : nouvelle session, salon disparu, appel signalé interrompu"));
+                    v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::INTERRUPTED).to_string());
+                    return;
+                }
+                let now = std::time::Instant::now();
+                v.auto_rejoins.retain(|t| now.duration_since(*t) < AUTO_REJOIN_WINDOW);
+                v.me = Some(was);
+                if v.auto_rejoins.len() >= AUTO_REJOIN_MAX {
+                    crate::sharelog::line(format_args!("appel : reprises automatiques épuisées ({AUTO_REJOIN_MAX} en 5 min), arrêt"));
+                    v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::EXPIRED_LOOP).to_string());
+                    return;
+                }
+                v.auto_rejoins.push(now);
+                crate::sharelog::line(format_args!("appel : nouvelle session, salon rejoint de nouveau ({} sur {AUTO_REJOIN_MAX})", v.auto_rejoins.len()));
+                v.conn = VoiceConnState::Joining;
+                self.push_command(Cmd::Voice(VoiceCmd::Join { guild_id: was.guild_id, channel_id: was.channel_id }));
+            }
             VoiceEvent::Guild { guild_id, channels, states } => {
                 v.forget_guild(guild_id);
                 for c in channels {
@@ -676,6 +736,7 @@ impl Store {
                 if v.me.is_some_and(|m| m.guild_id == guild_id) {
                     match endpoint {
                         Some(e) => {
+                            v.awaiting_server = false;
                             v.server = Some((e, token));
                             // Nouveau serveur vocal : la connexion est à refaire.
                             if !matches!(v.conn, VoiceConnState::Idle) {
@@ -685,6 +746,9 @@ impl Store {
                         }
                         None => {
                             v.server = None;
+                            v.awaiting_server = true;
+                            crate::sharelog::line(format_args!("appel : serveur vocal retiré par Discord, attente d'un autre"));
+                            v.link_down = false;
                             v.conn = VoiceConnState::Joining;
                         }
                     }
@@ -693,6 +757,7 @@ impl Store {
             VoiceEvent::Connected => {
                 if v.me.is_some() {
                     v.conn = VoiceConnState::Connected { ping_ms: None };
+                    v.link_down = false;
                 }
             }
             VoiceEvent::Ping(ms) => {
@@ -709,19 +774,36 @@ impl Store {
             }
             VoiceEvent::Failed(why) => {
                 if v.me.is_some() {
+                    v.link_down = false;
                     v.conn = VoiceConnState::Failed(why);
                 }
             }
+            // Coupure en cours de reprise : `conn` reste `Connected` (un retour à
+            // `Connecting` ferait rouvrir l'appel par `voice_want`), le panneau
+            // lit `link_down`.
+            VoiceEvent::Reconnecting => {
+                if v.me.is_some() && matches!(v.conn, VoiceConnState::Connected { .. }) {
+                    v.link_down = true;
+                }
+            }
+            VoiceEvent::Resumed => v.link_down = false,
             VoiceEvent::Closed => {
                 v.speaking.clear();
                 v.codes = None;
                 v.e2ee = E2ee::Off;
-                if matches!(v.conn, VoiceConnState::Connected { .. }) {
+                v.link_down = false;
+                // Retiré du salon ou appel terminé (4014, 4022) avant ou après l'op 4 :
+                // le jeton ne vaut plus. Sans le serveur oublié, la tâche se relançait
+                // aussitôt avec lui (état `Connecting` inchangé), et un VOICE_STATE_UPDATE
+                // me concernant le rétablissait. On attend un VOICE_SERVER_UPDATE neuf.
+                if matches!(v.conn, VoiceConnState::Connected { .. } | VoiceConnState::Connecting { .. }) {
                     v.conn = VoiceConnState::Joining;
+                    v.server = None;
                 }
             }
             VoiceEvent::Expired => {
                 let Some(my) = v.me else { return };
+                v.link_down = false;
                 v.speaking.clear();
                 v.codes = None;
                 v.e2ee = E2ee::Off;
@@ -730,11 +812,13 @@ impl Store {
                 let now = std::time::Instant::now();
                 v.auto_rejoins.retain(|t| now.duration_since(*t) < AUTO_REJOIN_WINDOW);
                 if v.auto_rejoins.len() >= AUTO_REJOIN_MAX {
+                    crate::sharelog::line(format_args!("appel : reprises automatiques épuisées ({AUTO_REJOIN_MAX} en 5 min), arrêt"));
                     v.server = None;
                     v.conn = VoiceConnState::Failed(crate::i18n::tr(crate::i18n::table::voice::t::EXPIRED_LOOP).to_string());
                     return;
                 }
                 v.auto_rejoins.push(now);
+                crate::sharelog::line(format_args!("appel : session vocale expirée, op 4 renvoyée ({} sur {AUTO_REJOIN_MAX})", v.auto_rejoins.len()));
                 // Discord répond à l'op 4 par une session et un serveur neufs.
                 v.server = None;
                 v.conn = VoiceConnState::Joining;
@@ -808,6 +892,9 @@ impl Store {
             v.session_id = None;
         }
         v.server = None;
+        v.awaiting_server = false;
+        v.link_down = false;
+        v.rejoin = None;
         v.speaking.clear();
         v.me = Some(here);
         v.conn = VoiceConnState::Joining;
@@ -1153,6 +1240,150 @@ mod tests {
         s.voice_leave();
         assert!(s.voice.codes.is_none());
         assert_eq!(s.voice.e2ee, E2ee::Off, "plus dans l'appel : plus rien de chiffré");
+    }
+
+    /// Rejoint VOC, serveur et session connus, ouverture demandée (`Connecting`).
+    fn connecting(s: &mut Store, token: &str) {
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: Some("v.example.invalid".into()), token: Secret::new(token.into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, VOC)), session_id: Some("sess".into()) }));
+        assert!(matches!(s.voice.conn, VoiceConnState::Connecting { .. }));
+        voice_cmds(s);
+    }
+
+    /// Une coupure en cours de reprise ne ferme ni ne rouvre l'appel : `conn`
+    /// reste `Connected` (un retour à `Connecting` le rouvrirait), seul le drapeau
+    /// d'affichage change, et la latence d'avant la coupure ne s'affiche plus.
+    #[test]
+    fn a_cut_in_progress_keeps_the_call_open_and_only_flags_the_link() {
+        use crate::state::audio_prefs::AudioPrefs;
+        use crate::state::voice_link::CallWant;
+        let audio = AudioPrefs::default();
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        s.apply(Event::Voice(VoiceEvent::Ping(31)));
+        assert!(!s.voice.link_down);
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        assert!(s.voice.link_down);
+        assert!(matches!(s.voice.conn, VoiceConnState::Connected { ping_ms: Some(31) }));
+        assert_eq!(s.voice_want(&audio).call, CallWant::Keep, "la tâche d'appel n'est pas rouverte");
+        s.apply(Event::Voice(VoiceEvent::Resumed));
+        assert!(!s.voice.link_down);
+        // Nouvelle session après une coupure : « connecté » de nouveau.
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        assert!(!s.voice.link_down);
+        // Un arrêt définitif efface le drapeau avec le reste.
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        s.apply(Event::Voice(VoiceEvent::Failed("x".into())));
+        assert!(!s.voice.link_down);
+        // Hors connexion établie, une coupure n'allume rien.
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        assert!(!s.voice.link_down);
+    }
+
+    /// 4014 ou 4022 avant ou après l'op 4 : le jeton ne vaut plus, la tâche ne
+    /// repart pas avec lui (avant : relance immédiate en boucle).
+    #[test]
+    fn a_closed_connection_forgets_its_token_until_a_new_server_arrives() {
+        use crate::state::audio_prefs::AudioPrefs;
+        use crate::state::voice_link::CallWant;
+        let audio = AudioPrefs::default();
+        for connected in [false, true] {
+            let mut s = store(vec![]);
+            connecting(&mut s, "ancien");
+            if connected {
+                s.apply(Event::Voice(VoiceEvent::Connected));
+            }
+            s.apply(Event::Voice(VoiceEvent::Closed));
+            assert_eq!(s.voice.conn, VoiceConnState::Joining, "connecté : {connected}");
+            assert_eq!(s.voice_want(&audio).call, CallWant::Wait);
+            // Un VOICE_STATE_UPDATE à moi, même salon : toujours en attente.
+            s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, VOC)), session_id: Some("sess".into()) }));
+            assert_eq!(s.voice.conn, VoiceConnState::Joining);
+            assert_eq!(s.voice_want(&audio).call, CallWant::Wait);
+            // Le serveur suivant ouvre avec le jeton neuf.
+            s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: Some("w.example.invalid".into()), token: Secret::new("neuf".into()) }));
+            let CallWant::Open(t) = s.voice_want(&audio).call else { panic!("{:?}", s.voice_want(&audio).call) };
+            assert_eq!((t.endpoint, t.token.expose()), ("w.example.invalid", "neuf"));
+        }
+    }
+
+    /// Serveur vocal retiré (point d'accès nul) : attente plus longue que celle de l'op 4.
+    #[test]
+    fn a_withdrawn_voice_server_waits_longer_than_an_op4_answer() {
+        use crate::state::audio_prefs::AudioPrefs;
+        use crate::state::voice_link::CallWant;
+        let audio = AudioPrefs::default();
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: None, token: Secret::new(String::new()) }));
+        assert_eq!(s.voice_want(&audio).call, CallWant::WaitServer);
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: Some("w.example.invalid".into()), token: Secret::new("neuf".into()) }));
+        assert!(matches!(s.voice_want(&audio).call, CallWant::Open(_)));
+        assert!(!s.voice.awaiting_server);
+        // Rejoindre ensuite un salon : l'attente ordinaire.
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: None, token: Secret::new(String::new()) }));
+        s.voice_leave();
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        assert_eq!(s.voice_want(&audio).call, CallWant::Wait);
+    }
+
+    /// Nouvelle session (READY) pendant un appel : le salon est rejoint, une
+    /// seule op 4 part, et pas plus de [`AUTO_REJOIN_MAX`] fois par fenêtre.
+    #[test]
+    fn a_new_session_rejoins_the_call_it_erased() {
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        let ready = |s: &mut Store| {
+            s.apply(Event::Voice(VoiceEvent::Reset));
+            s.apply(Event::Voice(VoiceEvent::Guild { guild_id: G, channels: vec![chan(VOC, 0, vec![])], states: vec![state(BOB, VOC)] }));
+            assert_eq!(s.voice.me, None, "avant la fin du READY, rien n'est rejoint");
+            s.apply(Event::Voice(VoiceEvent::Settled));
+        };
+        ready(&mut s);
+        assert_eq!(s.voice.me, Some(MyVoice { guild_id: Some(G), channel_id: VOC }));
+        assert_eq!(s.voice.conn, VoiceConnState::Joining);
+        assert_eq!(voice_cmds(&mut s), vec![VoiceCmd::Join { guild_id: Some(G), channel_id: VOC }]);
+        // Un Settled sans nouvelle session ne renvoie rien.
+        s.apply(Event::Voice(VoiceEvent::Settled));
+        assert!(voice_cmds(&mut s).is_empty());
+        // Trois en tout dans la fenêtre, puis le message de boucle.
+        for _ in 1..AUTO_REJOIN_MAX {
+            ready(&mut s);
+            assert_eq!(voice_cmds(&mut s), vec![VoiceCmd::Join { guild_id: Some(G), channel_id: VOC }]);
+        }
+        ready(&mut s);
+        assert!(voice_cmds(&mut s).is_empty(), "pas de boucle d'op 4");
+        assert!(matches!(s.voice.conn, VoiceConnState::Failed(_)));
+    }
+
+    /// Hors de tout appel, un READY ne rejoint rien ; salon disparu : un message ;
+    /// appel privé : rejoint sans pouvoir vérifier.
+    #[test]
+    fn a_new_session_outside_a_call_joins_nothing_and_a_vanished_channel_is_reported() {
+        let mut idle = store(vec![]);
+        idle.apply(Event::Voice(VoiceEvent::Reset));
+        idle.apply(Event::Voice(VoiceEvent::Settled));
+        assert!(idle.voice.me.is_none() && voice_cmds(&mut idle).is_empty());
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Reset));
+        s.apply(Event::Voice(VoiceEvent::Guild { guild_id: G, channels: vec![chan(SMALL, 0, vec![])], states: vec![] }));
+        s.apply(Event::Voice(VoiceEvent::Settled));
+        assert!(voice_cmds(&mut s).is_empty());
+        assert!(matches!(&s.voice.conn, VoiceConnState::Failed(m) if !m.is_empty()));
+        s.voice_leave();
+        voice_cmds(&mut s);
+        s.voice_join_call(77);
+        voice_cmds(&mut s);
+        s.apply(Event::Voice(VoiceEvent::Reset));
+        s.apply(Event::Voice(VoiceEvent::Settled));
+        assert_eq!(voice_cmds(&mut s), vec![VoiceCmd::Join { guild_id: None, channel_id: 77 }]);
     }
 
     #[test]

@@ -180,6 +180,8 @@ pub(super) fn decode_shared(kind: &str, d: &str, shared: &Shared) -> Vec<Event> 
         "READY" => {
             out.push(Event::Voice(VoiceEvent::Reset));
             out.extend(shared.guilds().iter().filter_map(|g| g.read::<RawGuildPart>().ok()?.event()));
+            // Serveurs appliqués : un appel que la nouvelle session a effacé se rejoint.
+            out.push(Event::Voice(VoiceEvent::Settled));
         }
         "GUILD_CREATE" => {
             if let Some(e) = shared.guild().and_then(|g| g.read::<RawGuildPart>().ok()).and_then(RawGuildPart::event) {
@@ -302,6 +304,7 @@ mod tests {
                     if let Ok(r) = serde_json::from_str::<RawReady>(d) {
                         out.extend(r.guilds.into_iter().filter_map(|g| g.0?.event()));
                     }
+                    out.push(Event::Voice(VoiceEvent::Settled));
                 }
                 "GUILD_CREATE" => {
                     if let Some(e) = serde_json::from_str::<RawGuildPart>(d).ok().and_then(RawGuildPart::event) {

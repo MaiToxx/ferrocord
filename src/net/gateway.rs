@@ -729,12 +729,15 @@ where
                 continue;
             }
             // Vocal (phase 4) : op 4 après un geste ; avant READY/RESUMED, gardée.
+            // Jamais pendant un décodage : le READY décodé hors boucle fait
+            // émettre Settled avant `established` ; un Join lu à ce moment-là
+            // serait effacé par l'oubli de session (op 4 perdue).
             v = async {
                 match subs.voice.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if subs.voice.is_some() => {
+            }, if subs.voice.is_some() && job.is_none() => {
                 match v {
                     Some(c) => {
                         subs.gw_video.on_voice(&c);

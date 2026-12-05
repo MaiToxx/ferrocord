@@ -47,6 +47,9 @@ use tokio::sync::mpsc as tmpsc;
 
 /// Attente de la réponse de Discord à l'op 4 avant d'annoncer l'échec.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Facteur de [`JOIN_TIMEOUT`] quand Discord a retiré le serveur vocal : la
+/// réattribution est plus lente qu'une réponse à l'op 4 (une minute en tout).
+const WAIT_SERVER_PATIENCE: u32 = 4;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -225,8 +228,8 @@ pub struct Voice {
     /// Volume et muet réglés par personne (gardés hors appel, appliqués en entrant).
     users: HashMap<u64, (f32, bool)>,
     ptt: bool,
-    /// Attente de la réponse à l'op 4 en cours (numéro).
-    waiting: Option<u64>,
+    /// Attente de la réponse à l'op 4 en cours (numéro, patience en multiples du délai).
+    waiting: Option<(u64, u32)>,
     waits: u64,
     /// Ma caméra voulue (gardée pour l'appel suivant).
     camera: Option<Option<String>>,
@@ -362,6 +365,16 @@ impl Voice {
     }
 
     fn start(&mut self, t: &CallTarget<'_>, settings: Settings) {
+        // Journal : à chaque lancement, dire pourquoi (la cause d'un appel qui
+        // repart ne se lisait nulle part).
+        let why = if self.running.is_some() {
+            "nouveau serveur ou nouvelle session"
+        } else if self.generation > 0 {
+            "reprise après l'arrêt de la tâche précédente"
+        } else {
+            "première connexion"
+        };
+        crate::sharelog::line(format_args!("appel : tâche lancée n° {} ({why})", self.generation + 1));
         self.stop();
         self.generation += 1;
         self.wants.clear();
@@ -384,14 +397,18 @@ impl Voice {
         self.sync_output();
     }
 
-    fn start_wait(&mut self) {
-        if self.waiting.is_some() {
+    /// Attend la réponse de Discord à l'op 4 : `patience` fois le délai ordinaire (la
+    /// réattribution d'un serveur vocal est plus lente qu'une réponse).
+    fn start_wait(&mut self, patience: u32) {
+        // Une attente au moins aussi patiente tourne déjà ; une plus longue la remplace
+        // (la minuterie précédente, devenue périmée, est ignorée à son échéance).
+        if self.waiting.is_some_and(|(_, p)| p >= patience) {
             return;
         }
         self.waits += 1;
         let n = self.waits;
-        self.waiting = Some(n);
-        let (tx, wake, d) = (self.up_tx.clone(), self.wake.clone(), self.opts.join_timeout);
+        self.waiting = Some((n, patience));
+        let (tx, wake, d) = (self.up_tx.clone(), self.wake.clone(), self.opts.join_timeout.saturating_mul(patience));
         self.rt.spawn(async move {
             tokio::time::sleep(d).await;
             if tx.send((0, Up::Timeout(n))).is_ok() {
@@ -465,8 +482,9 @@ impl Voice {
             let current = self.running.as_ref().is_some_and(|r| r.generation == generation);
             match up {
                 Up::Timeout(n) => {
-                    if self.waiting == Some(n) {
+                    if self.waiting.is_some_and(|(w, _)| w == n) {
                         self.waiting = None;
+                        crate::sharelog::line(format_args!("appel : pas de réponse de Discord, échec annoncé"));
                         self.voice_out.push(VoiceEvent::Failed(crate::i18n::tr(vt::NO_ANSWER).to_string()));
                     }
                 }
@@ -529,14 +547,18 @@ impl VoiceLink for Voice {
             self.clips.settings(&s);
             self.settings = Some(s);
         }
-        if !matches!(want.call, CallWant::Wait) {
+        if !matches!(want.call, CallWant::Wait | CallWant::WaitServer) {
             self.waiting = None;
         }
         match want.call {
             CallWant::Stop => self.stop(),
             CallWant::Wait => {
                 self.stop();
-                self.start_wait();
+                self.start_wait(1);
+            }
+            CallWant::WaitServer => {
+                self.stop();
+                self.start_wait(WAIT_SERVER_PATIENCE);
             }
             CallWant::Open(t) => {
                 if !self.running.as_ref().is_some_and(|r| r.key.is(&t)) {

@@ -50,15 +50,17 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(codec: Codec, ssrc: u32, rtx_ssrc: u32, payload_type: u8, rtx_payload_type: u8) -> Self {
+    /// `seq` et `rtx_seq` : premiers numéros de séquence du flux et de son RTX
+    /// (la suite de ceux d'un émetteur précédent sur la même SSRC, RFC 3550 §5.1).
+    pub fn new(codec: Codec, ssrc: u32, rtx_ssrc: u32, payload_type: u8, rtx_payload_type: u8, seq: u16, rtx_seq: u16) -> Self {
         Sender {
             ssrc,
             rtx_ssrc,
             payload_type,
             rtx_payload_type,
             codec,
-            seq: 0,
-            rtx_seq: 0,
+            seq,
+            rtx_seq,
             history: VecDeque::with_capacity(HISTORY),
             packets: 0,
             octets: 0,
@@ -91,6 +93,16 @@ impl Sender {
         }
         self.last_ts = ts90k;
         Some(out)
+    }
+
+    /// Prochains numéros de séquence (flux, RTX).
+    pub fn next_seqs(&self) -> (u16, u16) {
+        (self.seq, self.rtx_seq)
+    }
+
+    /// Horodatage de la dernière image envoyée ; `None` : rien envoyé.
+    pub fn last_sent_ts(&self) -> Option<u32> {
+        (self.packets > 0).then_some(self.last_ts)
     }
 
     /// Retransmissions RTX des paquets demandés encore dans l'historique.
@@ -138,7 +150,7 @@ mod tests {
 
     #[test]
     fn paquets_marqueur_et_rtx() {
-        let mut s = Sender::new(Codec::Vp8, 10, 11, 105, 106);
+        let mut s = Sender::new(Codec::Vp8, 10, 11, 105, 106, 0, 0);
         let frame = vec![0u8; 3000];
         let p = s.frame(90_000, &frame).unwrap_or_default();
         assert_eq!(p.len(), 3);
@@ -155,7 +167,7 @@ mod tests {
 
     #[test]
     fn historique_borne() {
-        let mut s = Sender::new(Codec::Vp8, 1, 2, 105, 106);
+        let mut s = Sender::new(Codec::Vp8, 1, 2, 105, 106, 0, 0);
         for i in 0..HISTORY as u32 + 10 {
             s.frame(i * 3000, &[0x10]);
         }
@@ -165,7 +177,7 @@ mod tests {
 
     #[test]
     fn rapport_toutes_les_5_s() {
-        let mut s = Sender::new(Codec::H264, 1, 2, 103, 104);
+        let mut s = Sender::new(Codec::H264, 1, 2, 103, 104, 0, 0);
         let t = Instant::now();
         assert!(s.sender_report(t).is_some());
         assert!(s.sender_report(t + Duration::from_secs(1)).is_none());

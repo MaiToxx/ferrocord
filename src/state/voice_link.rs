@@ -26,6 +26,9 @@ pub enum CallWant<'a> {
     /// Op 4 envoyée, Discord n'a pas encore répondu : rien ne tourne, et
     /// faute de réponse au bout de 15 s, l'échec est annoncé.
     Wait,
+    /// Comme `Wait`, mais Discord a retiré le serveur vocal (point d'accès nul) :
+    /// la réattribution peut prendre bien plus de 15 s, l'attente est plus longue.
+    WaitServer,
     /// Session et serveur connus : ouvrir (ou rouvrir si autre chose).
     Open(CallTarget<'a>),
     /// Connexion établie : la garder.
@@ -53,6 +56,7 @@ impl Store {
                 CallWant::Open(CallTarget { guild_id: my.guild_id, channel_id: my.channel_id, user_id, endpoint, session_id, token })
             }
             (VoiceConnState::Connected { .. }, Some(_), Some(_)) => CallWant::Keep,
+            (VoiceConnState::Joining, Some(_), _) if v.awaiting_server => CallWant::WaitServer,
             (VoiceConnState::Joining, Some(_), _) => CallWant::Wait,
             _ => CallWant::Stop,
         };

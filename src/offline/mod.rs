@@ -170,6 +170,33 @@ fn key(dir: &Path, create: bool) -> Option<crypt::Key> {
     Some(k)
 }
 
+/// Clés déchiffrées gardées par le fil des fichiers, une par dossier : la
+/// clé n'est relue du disque et passée par DPAPI qu'une fois, pas à chaque
+/// écriture. Une clé dont le fichier a disparu (effacement, autre
+/// instance) n'est pas réutilisée : elle ne déchiffrerait plus rien au
+/// prochain lancement.
+#[derive(Default)]
+pub(crate) struct Keys(std::collections::HashMap<PathBuf, crypt::Key>);
+
+impl Keys {
+    /// La clé du dossier, créée au besoin ([`key`] avec `create`).
+    pub(crate) fn get(&mut self, dir: &Path) -> Option<&crypt::Key> {
+        if !dir.join(KEY_FILE).exists() {
+            self.0.remove(dir);
+        }
+        if !self.0.contains_key(dir) {
+            let k = key(dir, true)?;
+            self.0.insert(dir.to_path_buf(), k);
+        }
+        self.0.get(dir)
+    }
+
+    /// Le dossier a été effacé (en tout ou en partie) : la clé est oubliée.
+    pub(crate) fn forget(&mut self, dir: &Path) {
+        self.0.remove(dir);
+    }
+}
+
 /// Lit l'instantané d'un compte.
 pub fn read(dir: &Path, user: u64) -> Option<Snapshot> {
     let sealed = std::fs::read(user_file(dir, user)).ok()?;
@@ -179,8 +206,12 @@ pub fn read(dir: &Path, user: u64) -> Option<Snapshot> {
 
 /// Enregistre l'instantané d'un compte (chiffré).
 pub fn write(dir: &Path, user: u64, snapshot: Snapshot) -> Option<()> {
-    let key = key(dir, true)?;
-    let sealed = crypt::seal(&key, user, snapshot.encode())?;
+    write_with(dir, user, snapshot, &mut Keys::default())
+}
+
+/// Comme [`write`], avec la clé déjà déchiffrée du fil si elle y est.
+fn write_with(dir: &Path, user: u64, snapshot: Snapshot, keys: &mut Keys) -> Option<()> {
+    let sealed = crypt::seal(keys.get(dir)?, user, snapshot.encode())?;
     write_atomic(&user_file(dir, user), &sealed).ok()
 }
 
@@ -228,6 +259,7 @@ impl OfflineFiles {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (tx, events) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("ferrocord-historique".into()).spawn(move || {
+            let mut keys = Keys::default();
             for job in rx {
                 let Some(dir) = &dir else {
                     if let Job::Load(user) = job {
@@ -244,11 +276,20 @@ impl OfflineFiles {
                         wake();
                     }
                     Job::Save(user, s) => {
-                        let _ = write(dir, user, *s);
+                        let _ = write_with(dir, user, *s, &mut keys);
                     }
-                    Job::Purge(user) => purge(dir, user),
-                    Job::KeepOnly(users) => keep_only(dir, &users),
-                    Job::PurgeAll => purge_all(dir),
+                    Job::Purge(user) => {
+                        purge(dir, user);
+                        keys.forget(dir);
+                    }
+                    Job::KeepOnly(users) => {
+                        keep_only(dir, &users);
+                        keys.forget(dir);
+                    }
+                    Job::PurgeAll => {
+                        purge_all(dir);
+                        keys.forget(dir);
+                    }
                     Job::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -297,7 +338,7 @@ mod tests {
         Snapshot {
             version: VERSION,
             me: SUser { id: user, name: "Moi".into(), ..Default::default() },
-            chans: vec![SChan { id: 9, more: false, msgs: vec![SMsg { id: 1, content: text.into(), author: "Alice".into(), ..Default::default() }] }],
+            chans: vec![Arc::new(SChan { id: 9, more: false, msgs: vec![SMsg { id: 1, content: text.into(), author: "Alice".into(), ..Default::default() }] })],
             ..Default::default()
         }
     }
@@ -345,7 +386,7 @@ mod tests {
         let dir = temp_dir("mesure");
         let msgs: Vec<SMsg> = (0..50).map(|i| SMsg { id: 1000 + i, content: "é".repeat(150) + &"x".repeat(150), author: "Alice".into(), mentions: vec![(5, "Moi".into())], ..Default::default() }).collect();
         let mut s = snap(5, "");
-        s.chans = (0..20).map(|c| SChan { id: 100 + c, more: true, msgs: msgs.clone() }).collect();
+        s.chans = (0..20).map(|c| Arc::new(SChan { id: 100 + c, more: true, msgs: msgs.clone() })).collect();
         let at = Instant::now();
         write(&dir, 5, s.clone()).unwrap();
         let wrote = at.elapsed();

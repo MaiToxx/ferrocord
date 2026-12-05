@@ -128,6 +128,34 @@ pub struct RtpMeta {
     pub marker: bool,
 }
 
+/// Écart minimal d'horodatage (une période à 90 kHz, 30 images/s) entre la
+/// dernière image envoyée et la première d'un nouvel émetteur sur la même SSRC.
+const MIN_TS_STEP: u32 = 3_000;
+
+/// Numéro de séquence de départ au hasard (RFC 3550 §5.1).
+fn random_seq() -> u16 {
+    let mut b = [0u8; 2];
+    if aws_lc_rs::rand::fill(&mut b).is_err() {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u8(2);
+        return h.finish() as u16;
+    }
+    u16::from_be_bytes(b)
+}
+
+/// Ce que l'émetteur suivant sur la même SSRC reprend de celui qu'on a
+/// retiré (changement de codec, vidéo coupée puis rallumée) : sans cela, les
+/// numéros et l'horodatage repartaient de zéro et le récepteur distant les
+/// prenait pour de vieux paquets.
+struct TxContinuity {
+    ssrc: u32,
+    seq: u16,
+    rtx_seq: u16,
+    /// Horodatage de sortie de la dernière image envoyée.
+    last_ts: Option<u32>,
+}
+
 /// Flux vidéo d'un autre participant.
 struct Remote {
     user: u64,
@@ -161,6 +189,12 @@ pub struct Link {
     /// Codec d'envoi (Session Description).
     send_codec: Option<Codec>,
     sender: Option<Sender>,
+    /// Numéros à reprendre au prochain émetteur.
+    tx: Option<TxContinuity>,
+    /// Décalage ajouté aux horodatages des images (garde la suite croissante).
+    ts_offset: u32,
+    /// Instant de la dernière image envoyée (pas du nouvel horodatage après une coupure).
+    last_frame_at: Option<Instant>,
     /// Vidéo annoncée par op 12 : (largeur, hauteur, images/s).
     active: Option<(u32, u32, u32)>,
     remotes: HashMap<u32, Remote>,
@@ -227,8 +261,16 @@ impl Link {
         let codec = offer.or_else(|| self.offers.iter().find(|o| o.encode && o.packetizable())).map(|o| o.codec);
         if codec != self.send_codec {
             self.send_codec = codec;
-            self.sender = None;
+            self.retire_sender();
         }
+    }
+
+    /// Retire l'émetteur en gardant de quoi continuer ses numéros.
+    fn retire_sender(&mut self) {
+        let Some(s) = self.sender.take() else { return };
+        let (seq, rtx_seq) = s.next_seqs();
+        let last_ts = s.last_sent_ts().or_else(|| self.tx.as_ref().and_then(|t| t.last_ts));
+        self.tx = Some(TxContinuity { ssrc: s.ssrc, seq, rtx_seq, last_ts });
     }
 
     /// Codec d'envoi : celui de la Session Description, à défaut le premier encodable.
@@ -244,7 +286,7 @@ impl Link {
     pub fn set_state(&mut self, active: bool, width: u32, height: u32, fps: u32) -> Value {
         if !active {
             self.active = None;
-            self.sender = None;
+            self.retire_sender();
             return json!({"op": 12, "d": {"audio_ssrc": self.audio_ssrc, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []}});
         }
         self.active = Some((width, height, fps));
@@ -275,13 +317,19 @@ impl Link {
         if user == me {
             return None;
         }
-        self.user_left(user);
         let ssrc32 = |v: &Value| v.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v != 0);
         let streams = d["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
         let video = ssrc32(&d["video_ssrc"]).or_else(|| streams.iter().find_map(|s| ssrc32(&s["ssrc"])));
         let any_active = streams.is_empty() || streams.iter().any(|s| s["active"].as_bool().unwrap_or(true));
-        let Some(video) = video.filter(|_| any_active) else { return Some((user, false)) };
-        self.remotes.insert(video, Remote { user, rx: None });
+        let Some(video) = video.filter(|_| any_active) else {
+            self.user_left(user);
+            return Some((user, false));
+        };
+        // Même personne, même SSRC, flux toujours actif : on garde le récepteur
+        // (un neuf jetterait l'image clé qui suit) et on ne refait que la table RTX.
+        let kept = self.remotes.remove(&video).filter(|r| r.user == user);
+        self.user_left(user);
+        self.remotes.insert(video, kept.unwrap_or(Remote { user, rx: None }));
         let rtx = streams.iter().find(|s| ssrc32(&s["ssrc"]) == Some(video)).and_then(|s| ssrc32(&s["rtx_ssrc"]));
         self.rtx.insert(rtx.unwrap_or(video.wrapping_add(1)), video);
         Some((user, true))
@@ -331,11 +379,20 @@ impl Link {
         let sender = self.feedback_ssrc();
         let remote = self.remotes.get_mut(&media)?;
         if remote.rx.as_ref().is_none_or(|r| r.codec() != codec) {
+            // Un RTX n'ouvre ni ne change le codec : celui d'un ancien codec
+            // détruirait le récepteur du nouveau et son image clé en cours.
+            if is_rtx {
+                return None;
+            }
             remote.rx = Some(Receiver::new(codec));
         }
         let rx = remote.rx.as_mut()?;
         let mut out = recv::Output::default();
-        rx.push(p, now, &mut out);
+        if is_rtx {
+            rx.push_rtx(p, now, &mut out);
+        } else {
+            rx.push(p, now, &mut out);
+        }
         let mut rtcp_out = Vec::new();
         if !out.nack.is_empty() {
             rtcp_out.push(rtcp::nack(sender, media, &out.nack));
@@ -402,11 +459,30 @@ impl Link {
         }
         if self.sender.as_ref().is_none_or(|s| s.codec != codec) {
             let Some(o) = self.offer_for(codec) else { return (Vec::new(), None) };
-            self.sender = Some(Sender::new(codec, self.video_ssrc, self.rtx_ssrc, o.payload_type, o.rtx_payload_type));
+            self.retire_sender();
+            let ssrc = self.video_ssrc;
+            let (seq, rtx_seq) = match &self.tx {
+                Some(t) if t.ssrc == ssrc => (t.seq, t.rtx_seq),
+                _ => (random_seq(), random_seq()),
+            };
+            // La première image suit la dernière envoyée d'au moins une période,
+            // ou du temps réellement écoulé (RTP et NTP des rapports restent d'accord).
+            let step = self.last_frame_at.map_or(MIN_TS_STEP, |t| {
+                let ticks = now.saturating_duration_since(t).as_millis().saturating_mul(90).min(1 << 30) as u32;
+                ticks.max(MIN_TS_STEP)
+            });
+            if let Some(last) = self.tx.as_ref().filter(|t| t.ssrc == ssrc).and_then(|t| t.last_ts)
+                && (ts90k.wrapping_add(self.ts_offset).wrapping_sub(last) as i32) < step as i32
+            {
+                self.ts_offset = last.wrapping_add(step).wrapping_sub(ts90k);
+            }
+            self.sender = Some(Sender::new(codec, ssrc, self.rtx_ssrc, o.payload_type, o.rtx_payload_type, seq, rtx_seq));
         }
+        let ts90k = ts90k.wrapping_add(self.ts_offset);
         let Some(s) = self.sender.as_mut() else { return (Vec::new(), None) };
         let pkts = s.frame(ts90k, data).unwrap_or_default();
         let sr = s.sender_report(now);
+        self.last_frame_at = Some(now);
         (pkts, sr)
     }
 

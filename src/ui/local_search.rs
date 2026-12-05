@@ -12,7 +12,7 @@
 use super::App;
 use crate::i18n::table::journal::{f as jf, t as jt};
 use crate::i18n::Lang;
-use crate::offline::vault::{Kind, Payload};
+use crate::offline::vault::Kind;
 use crate::plugins::{self, Id as Plugin};
 use crate::state::local_index::{self, LocalIndex};
 use crate::state::search::{self as s, Hit, Sort};
@@ -210,12 +210,14 @@ impl App {
         if !self.local_search.known.as_ref().is_some_and(|k| k.contains(&user)) {
             return;
         }
-        let payload = Payload::Index(Box::new(self.local_search.index.for_saving()));
+        // Seulement ce qui a changé, partagé (`Arc`) : rien n'est copié ici,
+        // le fil des fichiers l'ajoute à son journal.
+        let delta = self.local_search.index.take_delta();
         if let Some(files) = self.journal.vault.files() {
             if self.local_search.index.is_empty() {
                 files.purge(Kind::Index, user);
             } else {
-                files.save(user, payload);
+                files.append_index(user, delta);
             }
         }
     }
@@ -283,7 +285,7 @@ impl App {
         if disk != self.local_search.disk {
             if disk {
                 self.local_search.disk = true;
-                self.local_search.index.dirty = !self.local_search.index.is_empty();
+                self.local_search.index.mark_all();
             } else {
                 // L'index reste en mémoire ; le fichier part.
                 self.local_search_wipe(false);
@@ -327,6 +329,10 @@ impl App {
             let chans = &self.store.chans;
             ls.revs.retain(|c, _| chans.contains_key(c));
         }
+        if !self.local_search.disk {
+            // Rien n'est enregistré : inutile de suivre les changements.
+            self.local_search.index.discard_changes();
+        }
         if self.local_search.index.dirty && self.local_search.last_save.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
             self.local_search_save();
         }
@@ -344,6 +350,14 @@ impl App {
         self.local_search.index.dirty = dirty;
     }
 
+    /// Le journal du compte est reparti de zéro (clé recréée, fichier effacé
+    /// de l'extérieur) : tout l'index est à lui redonner au prochain enregistrement.
+    pub(in crate::ui) fn local_search_fresh(&mut self, user: u64) {
+        if self.local_search.on && self.local_search.disk && self.local_search.user == Some(user) {
+            self.local_search.index.mark_all();
+        }
+    }
+
     /// À la fermeture : l'index est enregistré (le fil est attendu par le journal).
     pub(in crate::ui) fn local_search_exit(&mut self) {
         // Ce que le fil a déjà lu arrive d'abord : il est fusionné avant d'être réécrit.
@@ -353,6 +367,14 @@ impl App {
         }
         if self.local_search.on && self.local.loaded {
             self.local_search_save();
+            // Le journal est compacté (fil des fichiers) avant de partir.
+            if self.local_search.disk
+                && let Some(user) = self.local_search.user
+                && self.local_search.loaded == Some(user)
+                && let Some(files) = self.journal.vault.files()
+            {
+                files.finish_index(user);
+            }
         }
     }
 
@@ -477,6 +499,56 @@ mod tests {
         app.set_plugin(Plugin::LocalSearch, false);
         app.logic_pass();
         assert_eq!(app.local_search_len(), 0);
+    }
+
+    /// Deux enregistrements séparés par un seul message nouveau : le second
+    /// n'ajoute que lui au journal (rien n'est recopié ni réécrit), et la
+    /// fermeture compacte en un seul enregistrement.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_save_appends_only_the_new_message() {
+        use crate::account::AccountKey;
+        use crate::offline::vault::Vault;
+        use crate::settings::Account;
+        let root = std::env::temp_dir().join(format!("ferrocord-test-recherche-ajout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let net = Net::default();
+        let mut app = app(net.clone());
+        app.prefs.now.accounts = vec![Account { user_id: Some(1), ..Account::new(AccountKey::of_user(1)) }];
+        app.set_plugin(Plugin::Drafts, false);
+        app.set_plugin(Plugin::Scheduled, false);
+        app.attach_vault(Vault::new(Some(root.clone()), Arc::new(|| {})));
+        app.logic_pass();
+        app.journal.vault.flush(Duration::from_secs(10));
+        app.logic_pass();
+        app.local_search_save();
+        app.journal.vault.flush(Duration::from_secs(10));
+        let file = root.join("recherche").join("1.bin");
+        let head = std::fs::read(&file).expect("index enregistré");
+        let first = head.len() as u64;
+        // Un seul message de plus, enregistré une minute plus tard.
+        net.events.lock().unwrap().push(Event::MessageCreate(message(13, C, "réunion reportée")));
+        app.logic_pass();
+        assert!(app.local_search.index.dirty);
+        app.local_search_save();
+        app.journal.vault.flush(Duration::from_secs(10));
+        let grown = std::fs::metadata(&file).unwrap().len() - first;
+        assert!(grown > 0 && grown < first, "seule la différence est ajoutée : +{grown} octets sur {first}");
+        assert_eq!(&std::fs::read(&file).unwrap()[..head.len()], &head[..], "les octets déjà écrits ne sont pas touchés : ajout, pas réécriture");
+        // Rien de changé : rien n'est écrit.
+        app.local_search_save();
+        app.journal.vault.flush(Duration::from_secs(10));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), first + grown);
+        // Fermeture : compacté, et tout y est encore.
+        app.local_search_exit();
+        app.journal.vault.flush(Duration::from_secs(10));
+        assert!(std::fs::metadata(&file).unwrap().len() < first + grown, "deux enregistrements réunis en un");
+        assert_eq!(app.local_search_len(), 4);
+        app.journal.vault.files().unwrap().load(Kind::Index, 1);
+        app.journal.vault.flush(Duration::from_secs(10));
+        let back = app.journal.vault.poll();
+        assert!(matches!(&back[..], [crate::offline::vault::VaultEvent { user: 1, data: crate::offline::vault::Loaded::Index(Some(ix)) }] if ix.len() == 4), "{back:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Avec un disque : enregistré (chiffré) seulement si l'historique hors

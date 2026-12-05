@@ -10,8 +10,11 @@
 //! visibles au moment de l'enregistrement y figurent.
 
 use super::model::{Attachment, Avatar, Channel, ChannelKind, Dm, Guild, ImageHash, ImageRef, Message, User};
-use super::store::{ChanState, Store};
+use super::store::{ChanState, Rev, Store};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Version du format : un autre numéro est ignoré (rien n'est affiché).
 pub const VERSION: u32 = 1;
@@ -29,13 +32,47 @@ pub const MAX_BYTES: usize = 4 << 20;
 pub struct Snapshot {
     pub version: u32,
     pub me: SUser,
-    pub guilds: Vec<SGuild>,
-    pub dms: Vec<SDm>,
+    /// Partagés d'un instantané au suivant tant qu'ils n'ont pas changé
+    /// ([`Capture`]) : ni recopiés, ni refaits.
+    #[serde(with = "shared")]
+    pub guilds: Arc<Vec<SGuild>>,
+    #[serde(with = "shared")]
+    pub dms: Arc<Vec<SDm>>,
     /// Serveur et salon affichés à l'enregistrement.
     pub guild: Option<u64>,
     pub channel: Option<u64>,
-    /// Du plus récemment ouvert au moins récent.
-    pub chans: Vec<SChan>,
+    /// Du plus récemment ouvert au moins récent ; un salon dont les messages
+    /// n'ont pas changé est le même (`Arc`) qu'à l'instantané précédent.
+    #[serde(with = "shared_each")]
+    pub chans: Vec<Arc<SChan>>,
+}
+
+/// Valeur partagée écrite et relue comme si elle ne l'était pas.
+mod shared {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &Arc<T>, s: S) -> Result<S::Ok, S::Error> {
+        (**v).serialize(s)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Arc<T>, D::Error> {
+        T::deserialize(d).map(Arc::new)
+    }
+}
+
+/// Liste de valeurs partagées, idem.
+mod shared_each {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &[Arc<T>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|a| &**a))
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Vec<Arc<T>>, D::Error> {
+        Ok(Vec::<T>::deserialize(d)?.into_iter().map(Arc::new).collect())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -240,33 +277,88 @@ impl SMsg {
     }
 }
 
-impl Snapshot {
+/// Ce que les instantanés successifs d'une session ont en commun : la liste
+/// des serveurs et salons, celle des MP et chaque salon ne sont refaits que
+/// si leur empreinte (ou la version du salon) a changé ; sinon l'instantané
+/// reprend le même `Arc`. Un seul message nouveau ne recopie donc que son
+/// salon, et plus les noms de tous les salons du compte.
+#[derive(Default)]
+pub struct Capture {
+    guilds: Option<(u64, Arc<Vec<SGuild>>)>,
+    dms: Option<(u64, Arc<Vec<SDm>>)>,
+    /// Version, nombre de messages et « plus anciens existent » du salon à l'instantané précédent.
+    chans: HashMap<u64, (ChanKey, Arc<SChan>)>,
+}
+
+type ChanKey = (Rev, usize, bool);
+
+/// Empreinte des serveurs et salons tels qu'un instantané les garderait.
+fn guilds_hash(store: &Store) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for g in &store.guilds {
+        (g.id, &g.name, g.icon, g.channels.len()).hash(&mut h);
+        for c in &g.channels {
+            (c.id, &c.name, kind_code(c.kind), c.position, c.parent, store.is_hidden(c.id)).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn dms_hash(store: &Store) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for d in &store.dms {
+        (d.id, &d.name, d.last_message, d.avatar.image, d.avatar.default, &d.recipients).hash(&mut h);
+    }
+    h.finish()
+}
+
+impl Capture {
     /// Instantané du magasin ; `None` avant toute session (rien à garder).
-    pub fn capture(store: &Store) -> Option<Snapshot> {
+    pub fn snapshot(&mut self, store: &Store) -> Option<Snapshot> {
         let me = store.me.as_ref()?;
-        let guilds = store
-            .guilds
-            .iter()
-            .map(|g| SGuild {
-                id: g.id,
-                name: g.name.clone(),
-                icon: match g.icon {
-                    Some(ImageRef::GuildIcon { hash, .. }) => Some(hash.to_string()),
-                    _ => None,
-                },
-                channels: g
-                    .channels
-                    .iter()
-                    .filter(|c| !store.is_hidden(c.id))
-                    .map(|c| SChannel { id: c.id, name: c.name.clone(), kind: kind_code(c.kind), position: c.position, parent: c.parent })
-                    .collect(),
-            })
-            .collect();
-        let dms = store
-            .dms
-            .iter()
-            .map(|d| SDm { id: d.id, name: d.name.clone(), last_message: d.last_message, avatar: SAvatar::of(&d.avatar), recipients: d.recipients.clone() })
-            .collect();
+        let sig = guilds_hash(store);
+        let guilds = match &self.guilds {
+            Some((s, v)) if *s == sig => v.clone(),
+            _ => {
+                let v = Arc::new(
+                    store
+                        .guilds
+                        .iter()
+                        .map(|g| SGuild {
+                            id: g.id,
+                            name: g.name.clone(),
+                            icon: match g.icon {
+                                Some(ImageRef::GuildIcon { hash, .. }) => Some(hash.to_string()),
+                                _ => None,
+                            },
+                            channels: g
+                                .channels
+                                .iter()
+                                .filter(|c| !store.is_hidden(c.id))
+                                .map(|c| SChannel { id: c.id, name: c.name.clone(), kind: kind_code(c.kind), position: c.position, parent: c.parent })
+                                .collect(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                self.guilds = Some((sig, v.clone()));
+                v
+            }
+        };
+        let sig = dms_hash(store);
+        let dms = match &self.dms {
+            Some((s, v)) if *s == sig => v.clone(),
+            _ => {
+                let v = Arc::new(
+                    store
+                        .dms
+                        .iter()
+                        .map(|d| SDm { id: d.id, name: d.name.clone(), last_message: d.last_message, avatar: SAvatar::of(&d.avatar), recipients: d.recipients.clone() })
+                        .collect::<Vec<_>>(),
+                );
+                self.dms = Some((sig, v.clone()));
+                v
+            }
+        };
         let mut open: Vec<(u64, &ChanState)> = store
             .chans
             .iter()
@@ -275,16 +367,31 @@ impl Snapshot {
             .collect();
         // Le salon affiché d'abord, puis du plus récemment ouvert au moins récent.
         open.sort_by_key(|(id, cs)| (Some(*id) != store.channel, std::cmp::Reverse(cs.last_view), *id));
-        let chans = open
+        open.truncate(MAX_CHANNELS);
+        let mut cache = std::mem::take(&mut self.chans);
+        let chans: Vec<Arc<SChan>> = open
             .into_iter()
-            .take(MAX_CHANNELS)
             .map(|(id, cs)| {
+                let key = (cs.rev, cs.msgs.len(), cs.more);
+                if let Some((k, c)) = cache.remove(&id).filter(|(k, _)| *k == key) {
+                    self.chans.insert(id, (k, c.clone()));
+                    return c;
+                }
                 let keep: Vec<&Message> = cs.msgs.iter().filter(|m| m.system.is_none() && !m.meta.is_gone()).collect();
                 let cut = keep.len().saturating_sub(MAX_PER_CHANNEL);
-                SChan { id, more: cs.more || cut > 0, msgs: keep[cut..].iter().map(|m| SMsg::of(m, cs.stamped.get(&m.id))).collect() }
+                let c = Arc::new(SChan { id, more: cs.more || cut > 0, msgs: keep[cut..].iter().map(|m| SMsg::of(m, cs.stamped.get(&m.id))).collect() });
+                self.chans.insert(id, (key, c.clone()));
+                c
             })
             .collect();
         Some(Snapshot { version: VERSION, me: SUser { id: me.id, name: me.name.clone(), avatar: SAvatar::of(&me.avatar) }, guilds, dms, guild: store.guild, channel: store.channel, chans })
+    }
+}
+
+impl Snapshot {
+    /// Instantané du magasin ; `None` avant toute session (rien à garder).
+    pub fn capture(store: &Store) -> Option<Snapshot> {
+        Capture::default().snapshot(store)
     }
 
     /// Texte à enregistrer, sous [`MAX_BYTES`] : les salons les moins récents

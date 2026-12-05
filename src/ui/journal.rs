@@ -361,6 +361,7 @@ impl App {
             match e.data {
                 Loaded::Journal(j) => self.journal_loaded(e.user, j),
                 Loaded::Index(i) => self.local_search_loaded(e.user, i),
+                Loaded::Fresh => self.local_search_fresh(e.user),
                 Loaded::Raw(kind, bytes) => self.e3_loaded(kind, e.user, bytes),
             }
         }

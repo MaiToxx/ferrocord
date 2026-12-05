@@ -14,14 +14,14 @@
 use super::App;
 use crate::i18n::table::offline::{f as of, t as ot};
 use crate::offline::{OfflineDisk, OfflineEvent, Quiet};
-use crate::state::offline::Snapshot;
+use crate::state::offline::Capture;
 use crate::theme::Tokens;
 use eframe::egui;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 /// Écart minimal entre deux enregistrements.
-pub const SAVE_EVERY: Duration = Duration::from_secs(30);
+pub const SAVE_EVERY: Duration = Duration::from_secs(180);
 /// Attente au plus, à la fermeture, de l'écriture du dernier instantané.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
@@ -41,11 +41,14 @@ pub(in crate::ui) struct OfflineUi {
     swept: bool,
     /// Option telle que lue dans `local.toml` à la dernière image.
     enabled: Option<bool>,
+    /// Ce que les instantanés de la session ont en commun (serveurs, MP,
+    /// salons inchangés) : pas refait d'un enregistrement à l'autre.
+    capture: Capture,
 }
 
 impl Default for OfflineUi {
     fn default() -> Self {
-        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None }
+        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None, capture: Capture::default() }
     }
 }
 
@@ -109,6 +112,7 @@ impl App {
             self.offline.asked = None;
             self.offline.last_save = None;
             self.offline.saved = None;
+            self.offline.capture = Capture::default();
         }
         // Session qui s'ouvre (pas encore READY) : son instantané est demandé une fois.
         if let Some(u) = user
@@ -164,7 +168,7 @@ impl App {
         if self.offline.saved == Some(sig) {
             return;
         }
-        if let Some(snap) = Snapshot::capture(&self.store) {
+        if let Some(snap) = self.offline.capture.snapshot(&self.store) {
             self.offline.backend.save(user, snap);
             self.offline.saved = Some(sig);
         }
@@ -253,6 +257,7 @@ mod tests {
     use crate::account::{AccountKey, MemoryVault, Token};
     use crate::settings::{Account, Settings, SettingsLink, SettingsUpdate};
     use crate::state::model::{Channel, ChannelKind, Guild, Message, User};
+    use crate::state::offline::Snapshot;
     use crate::state::{Cmd, Event, Store};
     use std::sync::{Arc, Mutex};
 
@@ -432,6 +437,29 @@ mod tests {
         // Aucun jeton dans ce qui part sur le disque.
         let text = log.saves[0].1.clone().encode();
         assert!(!text.windows(b"faux.jeton".len()).any(|w| w == b"faux.jeton"));
+    }
+
+    /// Deux enregistrements séparés par un seul message nouveau : les listes
+    /// des serveurs et des MP ne sont ni refaites ni recopiées, et les
+    /// enregistrements sont espacés de minutes, pas de secondes.
+    #[test]
+    fn successive_saves_share_the_lists_that_did_not_change() {
+        assert!(SAVE_EVERY >= Duration::from_secs(120), "écritures espacées");
+        let (net, disk) = (Net::default(), Disk::default());
+        let mut app = app(net.clone(), disk.clone());
+        until_session(&mut app);
+        net.events.lock().unwrap().push(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![guild()], dms: Vec::new() });
+        net.events.lock().unwrap().push(Event::History { channel_id: CHAN, before: None, messages: vec![msg(10, "un")] });
+        app.logic_pass();
+        app.offline_save();
+        net.events.lock().unwrap().push(Event::MessageCreate(msg(11, "deux")));
+        app.logic_pass();
+        app.offline_save();
+        let log = disk.0.lock().unwrap();
+        assert_eq!(log.saves.len(), 2, "le second message change la signature");
+        let (a, b) = (&log.saves[0].1, &log.saves[1].1);
+        assert!(Arc::ptr_eq(&a.guilds, &b.guilds) && Arc::ptr_eq(&a.dms, &b.dms), "serveurs et MP partagés");
+        assert_eq!(b.chans[0].msgs.len(), 2);
     }
 
     #[test]
