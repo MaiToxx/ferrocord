@@ -401,10 +401,7 @@ impl VoiceStates {
 
     pub fn clear(&mut self) {
         let (mute, deaf) = (self.self_mute, self.self_deaf);
-        // Les reprises automatiques se comptent d'une session à l'autre : sinon
-        // une session qui s'invalide sans cesse rejoindrait sans fin.
-        let auto_rejoins = std::mem::take(&mut self.auto_rejoins);
-        *self = VoiceStates { self_mute: mute, self_deaf: deaf, mute_choice: self.mute_choice, auto_rejoins, rev: self.rev.wrapping_add(1), ..Default::default() };
+        *self = VoiceStates { self_mute: mute, self_deaf: deaf, mute_choice: self.mute_choice, rev: self.rev.wrapping_add(1), ..Default::default() };
     }
 
     /// Révision des présences vocales : change à chaque arrivée, départ,
@@ -621,8 +618,13 @@ impl Store {
                 // Nouvelle session : tout est effacé, mon appel compris. Le salon où
                 // j'étais est retenu pour le rejoindre quand les serveurs seront là.
                 let was = v.me;
+                // Les reprises automatiques se comptent d'une session à l'autre : sinon
+                // une session qui s'invalide sans cesse rejoindrait sans fin. Un vidage
+                // complet du magasin (autre compte, déconnexion) les efface.
+                let auto_rejoins = std::mem::take(&mut v.auto_rejoins);
                 v.clear();
                 v.rejoin = was;
+                v.auto_rejoins = auto_rejoins;
             }
             VoiceEvent::Settled => {
                 let Some(was) = v.rejoin.take() else { return };

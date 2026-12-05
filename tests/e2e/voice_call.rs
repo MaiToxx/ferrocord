@@ -44,6 +44,7 @@ const STOP: u8 = 0;
 const WAIT_OP4: u8 = 1;
 const OPEN: u8 = 2;
 const KEEP: u8 = 3;
+const WAIT_SERVER: u8 = 4;
 
 impl Want {
     fn new(server: &FakeVoice) -> Self {
@@ -55,6 +56,7 @@ impl Want {
         let call = match self.call {
             STOP => CallWant::Stop,
             WAIT_OP4 => CallWant::Wait,
+            WAIT_SERVER => CallWant::WaitServer,
             OPEN => CallWant::Open(target),
             _ => CallWant::Keep,
         };
@@ -227,4 +229,31 @@ async fn op4_sans_reponse_annonce_l_echec() {
     want.sync(&mut v);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::Failed(_))));
+}
+
+/// Point d'accès nul (serveur vocal réattribué) : la patience est de quatre fois le
+/// délai d'une réponse à l'op 4, et elle remplace une attente ordinaire déjà lancée.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_server_waits_four_times_longer() {
+    let dev = FakeAudio::new();
+    let server = FakeVoice::start().await;
+    let mut v = Voice::new(tokio::runtime::Handle::current(), opts(&dev), Arc::new(|| {}));
+    let mut want = Want::new(&server);
+    want.call = WAIT_SERVER;
+    want.sync(&mut v);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::Failed(_))), "pas d'échec après 2 délais");
+    until(&mut v, "échec après 4 délais", |e| matches!(e, VoiceEvent::Failed(_))).await;
+
+    // Op 4 envoyée (attente ordinaire), puis point d'accès nul : la patience longue
+    // remplace la minuterie courte, qui ne doit plus annoncer d'échec.
+    want.call = STOP;
+    want.sync(&mut v);
+    want.call = WAIT_OP4;
+    want.sync(&mut v);
+    want.call = WAIT_SERVER;
+    want.sync(&mut v);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::Failed(_))), "la minuterie courte est remplacée");
+    until(&mut v, "échec à l'échéance longue", |e| matches!(e, VoiceEvent::Failed(_))).await;
 }

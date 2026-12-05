@@ -317,7 +317,7 @@ struct Ctx<'a> {
 
 async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, ctl: &mut mpsc::Receiver<VoiceCtl>, ev: &mpsc::Sender<VoiceEvent>) -> CloseReason {
     let Some(url) = cfg.hosts.url(&p.endpoint) else {
-        crate::sharelog::line(format_args!("connexion : point d'accès refusé par la vérification de l'adresse du serveur vocal (url) : {}", super::log_safe(&p.endpoint)));
+        crate::sharelog::line(format_args!("{} : point d'accès refusé par la vérification de l'adresse du serveur vocal (url) : {}", label(&p.kind), super::log_safe(&p.endpoint)));
         return CloseReason::BadEndpoint;
     };
     // Le lien vidéo sait dès l'ouverture si c'est un direct : la file de
@@ -790,7 +790,7 @@ impl Ctx<'_> {
             return Err(stop(&self.p.kind, CloseReason::Unreachable, &format!("Ready incomplet ({missing} absent ou illisible)")));
         };
         if !self.cfg.hosts.udp_ok(ip) {
-            crate::sharelog::line(format_args!("connexion : adresse UDP du Ready refusée par la vérification de l'adresse publique (udp_ok) : {}", super::log_safe(&ip.to_string())));
+            crate::sharelog::line(format_args!("{} : adresse UDP du Ready refusée par la vérification de l'adresse publique (udp_ok) : {}", label(&self.p.kind), super::log_safe(&ip.to_string())));
             return Err(End::Stop(CloseReason::BadEndpoint));
         }
         let modes: Vec<&str> = d["modes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();

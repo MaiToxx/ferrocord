@@ -130,7 +130,7 @@ pub enum CloseReason {
     Unsupported,
     /// Point d'accès ou adresse UDP refusés par [`VoiceHosts`].
     BadEndpoint,
-    /// Serveur injoignable : connexion, découverte d'adresse ou reprises épuisées.
+    /// Serveur injoignable : connexion ou reprises épuisées (un appel jamais établi, ou un direct).
     Unreachable,
 }
 
@@ -230,7 +230,8 @@ pub struct VoiceConfig {
     pub hosts: VoiceHosts,
     /// Attente avant une reprise ; doublée à chaque échec consécutif.
     pub reconnect_base: Duration,
-    /// Reprises consécutives sans succès avant d'abandonner.
+    /// Reprises consécutives sans succès après lesquelles un appel jamais établi et le
+    /// direct abandonnent ; un appel déjà établi continue avec une attente plafonnée.
     pub max_resumes: u32,
     /// Intervalle de battement le plus court accepté du serveur.
     pub min_heartbeat: Duration,

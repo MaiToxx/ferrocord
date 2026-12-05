@@ -114,3 +114,66 @@ async fn moderation_patches_the_member_with_the_reason() {
     assert!(!r.headers.iter().any(|(n, _)| n == "x-audit-log-reason"));
     s.client.until("modération refusée", |e| matches!(e, Event::Voice(VoiceEvent::ModFailed { .. }))).await;
 }
+
+/// READY contenant le serveur vocal (même jeu de données que le GUILD_CREATE).
+fn ready_with_voice_guild(s: &Setup, with_guild: bool) -> Value {
+    let mut p = ready_with_resume(&s.gw, "ready_user_classic");
+    if with_guild {
+        p["d"]["guilds"].as_array_mut().expect("guilds").push(fixture("guild_create_voice")["d"].clone());
+    }
+    p
+}
+
+/// Appel en cours (serveur reçu, `Connecting`), muet, puis session invalidée :
+/// la nouvelle session efface l'appel, le client le rejoint par une op 4 vers le
+/// même salon avec le muet d'avant. Seul essai qui couvre le côté réseau (oubli du
+/// salon et de l'op 4 en attente à la session neuve, départ effectif de l'op 4).
+async fn call_then_invalid_session() -> Setup {
+    let mut s = connected_with(USER_TOKEN, "ready_user_classic", |p| {
+        p["d"]["guilds"].as_array_mut().expect("guilds").push(fixture("guild_create_voice")["d"].clone());
+    })
+    .await;
+    s.client.until("salons vocaux", |e| matches!(e, Event::Voice(VoiceEvent::Guild { guild_id: VOCAL, .. }))).await;
+    assert_eq!(s.client.store.voice_join(SALON), Ok(()));
+    s.client.flush();
+    s.conn.recv_op(4).await;
+    s.client.store.voice_set_mute(true);
+    s.client.flush();
+    s.conn.recv_op(4).await;
+    s.conn.dispatch_fixture("voice_state_update", 2).await;
+    s.client.until("mon état vocal", |e| matches!(e, Event::Voice(VoiceEvent::StateUpdate { user_id: ME, .. }))).await;
+    let mut server = fixture("voice_server_update");
+    server["d"]["token"] = "jeton-vocal-de-test".into();
+    s.conn.dispatch("VOICE_SERVER_UPDATE", 3, server["d"].clone()).await;
+    s.client.until("serveur vocal", |e| matches!(e, Event::Voice(VoiceEvent::Server { .. }))).await;
+    assert!(matches!(s.client.store.voice.conn, VoiceConnState::Connecting { .. }));
+    s.conn.invalid_session(false).await;
+    s.conn.expect_closed().await;
+    s
+}
+
+#[tokio::test]
+async fn an_invalidated_session_rejoins_the_call_with_the_same_state() {
+    let mut s = call_then_invalid_session().await;
+    let mut conn = s.gw.accept().await;
+    conn.hello_identify(QUIET).await;
+    conn.send(ready_with_voice_guild(&s, true)).await;
+    s.client.until("nouveau READY et serveurs vocaux", |e| matches!(e, Event::Voice(VoiceEvent::Settled))).await;
+    let p = conn.recv_op(4).await;
+    assert_eq!(p["d"], json!({ "guild_id": VOCAL.to_string(), "channel_id": SALON.to_string(), "self_mute": true, "self_deaf": false }));
+    assert_eq!(s.client.store.voice.conn, VoiceConnState::Joining);
+    assert!(s.client.store.voice.me.is_some_and(|m| m.channel_id == SALON));
+}
+
+#[tokio::test]
+async fn an_invalidated_session_without_the_voice_server_sends_no_op4_and_fails() {
+    let mut s = call_then_invalid_session().await;
+    let mut conn = s.gw.accept().await;
+    conn.hello_identify(QUIET).await;
+    conn.send(ready_with_voice_guild(&s, false)).await;
+    s.client.until("nouveau READY et serveurs vocaux", |e| matches!(e, Event::Voice(VoiceEvent::Settled))).await;
+    assert!(matches!(&s.client.store.voice.conn, VoiceConnState::Failed(m) if !m.is_empty()), "{:?}", s.client.store.voice.conn);
+    // Rien n'est parti : le prochain paquet est un heartbeat demandé.
+    conn.request_heartbeat().await;
+    assert_eq!(conn.recv().await["op"], 1);
+}

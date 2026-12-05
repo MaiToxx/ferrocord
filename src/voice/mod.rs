@@ -228,8 +228,8 @@ pub struct Voice {
     /// Volume et muet réglés par personne (gardés hors appel, appliqués en entrant).
     users: HashMap<u64, (f32, bool)>,
     ptt: bool,
-    /// Attente de la réponse à l'op 4 en cours (numéro).
-    waiting: Option<u64>,
+    /// Attente de la réponse à l'op 4 en cours (numéro, patience en multiples du délai).
+    waiting: Option<(u64, u32)>,
     waits: u64,
     /// Ma caméra voulue (gardée pour l'appel suivant).
     camera: Option<Option<String>>,
@@ -400,12 +400,14 @@ impl Voice {
     /// Attend la réponse de Discord à l'op 4 : `patience` fois le délai ordinaire (la
     /// réattribution d'un serveur vocal est plus lente qu'une réponse).
     fn start_wait(&mut self, patience: u32) {
-        if self.waiting.is_some() {
+        // Une attente au moins aussi patiente tourne déjà ; une plus longue la remplace
+        // (la minuterie précédente, devenue périmée, est ignorée à son échéance).
+        if self.waiting.is_some_and(|(_, p)| p >= patience) {
             return;
         }
         self.waits += 1;
         let n = self.waits;
-        self.waiting = Some(n);
+        self.waiting = Some((n, patience));
         let (tx, wake, d) = (self.up_tx.clone(), self.wake.clone(), self.opts.join_timeout.saturating_mul(patience));
         self.rt.spawn(async move {
             tokio::time::sleep(d).await;
@@ -480,7 +482,7 @@ impl Voice {
             let current = self.running.as_ref().is_some_and(|r| r.generation == generation);
             match up {
                 Up::Timeout(n) => {
-                    if self.waiting == Some(n) {
+                    if self.waiting.is_some_and(|(w, _)| w == n) {
                         self.waiting = None;
                         crate::sharelog::line(format_args!("appel : pas de réponse de Discord, échec annoncé"));
                         self.voice_out.push(VoiceEvent::Failed(crate::i18n::tr(vt::NO_ANSWER).to_string()));

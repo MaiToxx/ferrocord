@@ -105,6 +105,9 @@ pub struct StreamConn {
     pub viewers: Vec<u64>,
     pub paused: bool,
     server: Option<(String, Secret)>,
+    /// Le nouvel essai avec le même jeton, après une fermeture en `Connected`, est
+    /// parti ; remis à zéro par un serveur neuf.
+    retried: bool,
 }
 
 impl StreamConn {
@@ -206,6 +209,7 @@ impl Streams {
                 match endpoint {
                     Some(e) => {
                         c.server = Some((e, token));
+                        c.retried = false;
                         // Nouveau serveur : la connexion est à refaire.
                         c.state = StreamConnState::Requested;
                         c.try_connecting();
@@ -234,15 +238,18 @@ impl Streams {
             StreamEvent::Closed { key } => {
                 let c = self.conns.get_mut(&key)?;
                 match c.state {
-                    // Fermé après avoir tenu : un seul nouvel essai avec le même jeton.
-                    StreamConnState::Connected => {
+                    // Fermé après avoir tenu : un seul nouvel essai avec le même jeton. Si
+                    // cet essai atteint « prêt » puis se fait refermer, la boucle serait
+                    // sans limite : on attend alors un serveur neuf.
+                    StreamConnState::Connected if !c.retried => {
+                        c.retried = true;
                         c.state = StreamConnState::Requested;
                         c.try_connecting();
                     }
                     // Fermé avant d'avoir abouti (4006, 4009, 4014, 4022) : ce jeton ne
                     // vaut plus. Garder `Connecting` relançait la tâche aussitôt, sans
                     // délai ni limite ; on attend un STREAM_SERVER_UPDATE neuf.
-                    StreamConnState::Connecting { .. } => {
+                    StreamConnState::Connecting { .. } | StreamConnState::Connected => {
                         c.server = None;
                         c.state = StreamConnState::Requested;
                     }
@@ -317,6 +324,19 @@ mod tests {
         assert!(matches!(s.get("call:1:2").map(|c| &c.state), Some(StreamConnState::Connecting { .. })));
         s.apply(StreamEvent::Closed { key: "call:1:2".into() });
         assert_eq!(s.get("call:1:2").map(|c| &c.state), Some(&StreamConnState::Requested));
+        // Le nouvel essai atteint « prêt » puis se fait refermer : plus de relance
+        // sans serveur neuf (sinon la boucle tourne sans fin).
+        server(&mut s, "g.example.invalid", "troisieme");
+        s.apply(StreamEvent::Connected { key: "call:1:2".into() });
+        s.apply(StreamEvent::Closed { key: "call:1:2".into() });
+        assert!(matches!(s.get("call:1:2").map(|c| &c.state), Some(StreamConnState::Connecting { .. })));
+        s.apply(StreamEvent::Connected { key: "call:1:2".into() });
+        s.apply(StreamEvent::Closed { key: "call:1:2".into() });
+        assert_eq!(s.get("call:1:2").map(|c| &c.state), Some(&StreamConnState::Requested), "sans serveur : pas de relance");
+        s.apply(StreamEvent::Closed { key: "call:1:2".into() });
+        assert_eq!(s.get("call:1:2").map(|c| &c.state), Some(&StreamConnState::Requested));
+        server(&mut s, "h.example.invalid", "quatrieme");
+        assert!(matches!(s.get("call:1:2").map(|c| &c.state), Some(StreamConnState::Connecting { .. })));
     }
 
     #[test]
