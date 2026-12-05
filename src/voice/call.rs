@@ -287,6 +287,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     }
                 }
                 Some(NetEvent::Closed(r)) => {
+                    crate::sharelog::line(format_args!("appel : connexion fermée ({r:?})"));
                     match r {
                         CloseReason::SessionExpired(_) => out.event(VoiceEvent::Expired),
                         CloseReason::Disconnected(_) => out.event(VoiceEvent::Closed),
