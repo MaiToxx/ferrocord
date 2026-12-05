@@ -256,6 +256,9 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                 }
                 // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
                 Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::EndToEnd(_)) => {}
+                // Le direct garde son état « connecté » pendant une reprise ; le journal seul le dit.
+                Some(NetEvent::Reconnecting) => crate::sharelog::line(format_args!("direct : coupure, reprise en cours")),
+                Some(NetEvent::Resumed) => crate::sharelog::line(format_args!("direct : reprise réussie")),
                 Some(NetEvent::Closed(r)) => {
                     crate::sharelog::line(format_args!("direct : connexion fermée ({r:?})"));
                     match r {

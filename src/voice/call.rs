@@ -254,6 +254,14 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(NetEvent::Audio { user_id, seq, opus, .. }) => media.send(PlayMsg::Packet { user_id, seq, opus }),
                 Some(NetEvent::Ready { .. }) => out.event(VoiceEvent::Connected),
                 Some(NetEvent::Ping(ms)) => out.event(VoiceEvent::Ping(ms)),
+                Some(NetEvent::Reconnecting) => {
+                    crate::sharelog::line(format_args!("appel : coupure, reprise en cours"));
+                    out.event(VoiceEvent::Reconnecting);
+                }
+                Some(NetEvent::Resumed) => {
+                    crate::sharelog::line(format_args!("appel : reprise réussie"));
+                    out.event(VoiceEvent::Resumed);
+                }
                 Some(NetEvent::EndToEnd(e)) => out.event(VoiceEvent::EndToEnd(e2ee_up(e))),
                 // « Je parle » de la passerelle sans son derrière n'allume rien :
                 // l'audio reçu décide ; son arrêt, lui, éteint tout de suite.

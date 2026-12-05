@@ -89,6 +89,10 @@ struct Heard {
     full: u32,
     /// Dernier paquet audio arrivé, quel que soit son sort.
     last: Option<Instant>,
+    /// Trous d'au moins [`HEARD_GAP`] entre deux paquets, depuis la dernière
+    /// ligne, et le plus long : une ligne par trou remplissait le journal.
+    gaps: u32,
+    longest: Duration,
 }
 
 /// Intervalle entre deux lignes du journal de l'écoute (écrites seulement s'il y a eu un refus).
@@ -100,17 +104,24 @@ impl Heard {
     /// Un paquet audio vient d'arriver : note un trou, écrit la ligne due.
     fn tick(&mut self, now: Instant) {
         if let Some(gap) = self.last.map(|t| now.saturating_duration_since(t)).filter(|g| *g >= HEARD_GAP) {
-            crate::sharelog::line(format_args!("écoute : aucun paquet audio pendant {} ms", gap.as_millis()));
+            self.gaps += 1;
+            self.longest = self.longest.max(gap);
         }
         self.last = Some(now);
         let since = *self.since.get_or_insert(now);
         if now.saturating_duration_since(since) < HEARD_EVERY {
             return;
         }
-        if self.unknown + self.sealed + self.e2ee + self.full > 0 {
+        if self.unknown + self.sealed + self.e2ee + self.full + self.gaps > 0 {
             crate::sharelog::line(format_args!(
-                "écoute : {} trames lues, écartées : émetteur inconnu {}, clé de transport {}, chiffrement de bout en bout {}, lecteur en retard {}",
-                self.played, self.unknown, self.sealed, self.e2ee, self.full
+                "écoute : {} trames lues, écartées : émetteur inconnu {}, clé de transport {}, chiffrement de bout en bout {}, lecteur en retard {} ; trous de plus de 2 s : {} (le plus long {} ms)",
+                self.played,
+                self.unknown,
+                self.sealed,
+                self.e2ee,
+                self.full,
+                self.gaps,
+                self.longest.as_millis()
             ));
         }
         *self = Heard { since: Some(now), last: self.last, ..Heard::default() };
@@ -198,9 +209,98 @@ impl State {
 const STABLE_FACTOR: u32 = 30;
 
 enum End {
-    /// Coupure à réparer par une reprise.
-    Lost,
+    /// Coupure à réparer par une reprise, et sa cause (pour le journal).
+    Lost(Cause),
     Stop(CloseReason),
+}
+
+/// Pourquoi une connexion a été coupée : écrit dans la ligne « coupée » du
+/// journal, que seul un mot par cause (jamais un texte venu du réseau) alimente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// Fermeture par le serveur, avec son code (absent : sans code).
+    Close(Option<u16>),
+    /// Erreur du WebSocket, ou flux terminé.
+    Socket,
+    /// Pas de Hello (op 8) après l'ouverture.
+    NoHello,
+    /// Battement envoyé, jamais accusé.
+    NoAck,
+    /// Ouverture du WebSocket expirée.
+    OpenTimeout,
+    /// Ouverture refusée par le serveur, avec son statut HTTP.
+    OpenRefused(u16),
+    /// Ouverture en échec (réseau, TLS, poignée de main).
+    OpenFailed,
+    /// Requête d'ouverture impossible à construire.
+    BadRequest,
+    /// Envoi impossible sur le WebSocket.
+    SendFailed,
+    /// Socket UDP impossible à lier ou à connecter.
+    Udp,
+    /// Adresse publique jamais découverte.
+    Discovery,
+}
+
+impl Cause {
+    fn text(self) -> String {
+        match self {
+            Cause::Close(Some(c)) => format!("fermeture par le serveur (code {c})"),
+            Cause::Close(None) => "fermeture par le serveur (sans code)".into(),
+            Cause::Socket => "erreur du WebSocket".into(),
+            Cause::NoHello => "pas de Hello".into(),
+            Cause::NoAck => "battement non accusé".into(),
+            Cause::OpenTimeout => "ouverture expirée".into(),
+            Cause::OpenRefused(s) => format!("ouverture refusée (statut HTTP {s})"),
+            Cause::OpenFailed => "ouverture en échec".into(),
+            Cause::BadRequest => "requête d'ouverture impossible".into(),
+            Cause::SendFailed => "envoi impossible".into(),
+            Cause::Udp => "socket UDP impossible".into(),
+            Cause::Discovery => "adresse publique non découverte".into(),
+        }
+    }
+
+    /// Refus HTTP à la poignée de main (4xx, dont 429) : réessayer vite ne servirait à rien.
+    fn is_refusal(self) -> bool {
+        matches!(self, Cause::OpenRefused(s) if (400..500).contains(&s))
+    }
+
+    /// Cause d'une ouverture de WebSocket en échec.
+    fn of_open(e: &tokio_tungstenite::tungstenite::Error) -> Cause {
+        match e {
+            tokio_tungstenite::tungstenite::Error::Http(r) => Cause::OpenRefused(r.status().as_u16()),
+            _ => Cause::OpenFailed,
+        }
+    }
+}
+
+/// Arrêt définitif, avec sa cause écrite au journal (un arrêt « injoignable »
+/// ou « non pris en charge » a plusieurs origines).
+fn stop(kind: &ConnKind, reason: CloseReason, why: &str) -> End {
+    crate::sharelog::line(format_args!("{} : arrêt {reason:?} : {why}", label(kind)));
+    End::Stop(reason)
+}
+
+/// Début des lignes du journal d'une connexion : l'appel et le direct passent
+/// par la même tâche, rien d'autre ne les distinguerait.
+fn label(kind: &ConnKind) -> &'static str {
+    match kind {
+        ConnKind::Voice => "connexion (appel)",
+        ConnKind::Stream { .. } => "connexion (direct)",
+    }
+}
+
+/// Attente avant l'essai suivant, `failures` échecs d'affilée : doublée à
+/// chaque échec jusqu'à 32 fois la base. Après un refus HTTP d'un appel qui
+/// a déjà été établi, bien plus longue (240 fois la base, 2 minutes avec les
+/// réglages ordinaires) : le serveur dit non, inutile de l'importuner.
+fn backoff(base: Duration, failures: u32, refused: bool) -> Duration {
+    let step = base.saturating_mul(1 << failures.saturating_sub(1).min(5));
+    if refused {
+        step.max(base.saturating_mul(240))
+    } else {
+        step
+    }
 }
 
 struct Ctx<'a> {
@@ -211,6 +311,8 @@ struct Ctx<'a> {
     st: State,
     /// Codec d'envoi annoncé à l'appelant (qui suppose H.264 tant qu'on ne lui dit rien).
     told_codec: Codec,
+    /// `Reconnecting` a été annoncé, `Resumed` pas encore.
+    reconnecting: bool,
 }
 
 async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, ctl: &mut mpsc::Receiver<VoiceCtl>, ev: &mpsc::Sender<VoiceEvent>) -> CloseReason {
@@ -221,7 +323,12 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
     // Le lien vidéo sait dès l'ouverture si c'est un direct : la file de
     // contrôle est lue avant la première identification (voir `State::idle`).
     let video = video::Link::new(cfg.video_codecs.clone(), matches!(p.kind, ConnKind::Stream { .. }));
-    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, video, ..State::default() }, told_codec: Codec::H264 };
+    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, video, ..State::default() }, told_codec: Codec::H264, reconnecting: false };
+    let lbl = label(&p.kind);
+    // Les appels ne s'abandonnent pas : une fois établi, un appel se rouvre
+    // tant que l'utilisateur ne raccroche pas (le direct garde sa limite).
+    let call = matches!(p.kind, ConnKind::Voice);
+    let mut established = false;
     let mut failures = 0u32;
     loop {
         // Réseau changé (Wi-Fi vers Ethernet, VPN) : la reprise garderait une
@@ -251,29 +358,49 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
                 };
                 match opened {
                     Ok(Ok((ws, _))) => session(ws, &mut cx, ctl).await,
-                    Ok(Err(_)) | Err(_) => End::Lost,
+                    Ok(Err(e)) => End::Lost(Cause::of_open(&e)),
+                    Err(_) => End::Lost(Cause::OpenTimeout),
                 }
             }
-            Err(_) => End::Lost,
+            Err(_) => End::Lost(Cause::BadRequest),
         };
-        if let End::Stop(reason) = end {
-            crate::sharelog::line(format_args!("connexion : arrêt ({reason:?}) après {} s", began.elapsed().as_secs()));
-            return reason;
-        }
-        crate::sharelog::line(format_args!("connexion : coupée après {} s, échec n° {}, identifiée : {}", began.elapsed().as_secs(), failures + 1, cx.st.identified));
+        let cause = match end {
+            End::Stop(reason) => {
+                crate::sharelog::line(format_args!("{lbl} : arrêt ({reason:?}) après {} s", began.elapsed().as_secs()));
+                return reason;
+            }
+            End::Lost(c) => c,
+        };
+        crate::sharelog::line(format_args!("{lbl} : coupée après {} s, échec n° {}, identifiée : {}, cause : {}", began.elapsed().as_secs(), failures + 1, cx.st.identified, cause.text()));
         // Une session ne remet le compteur à zéro que si elle a tenu : acceptée
         // puis refermée aussitôt par le serveur, elle se rouvrait deux à trois
         // fois par seconde, sans fin (audit 0.1.33 ; même garde que la
         // passerelle principale).
-        if std::mem::take(&mut cx.st.live) && began.elapsed() >= cfg.reconnect_base.saturating_mul(STABLE_FACTOR) {
+        let live = std::mem::take(&mut cx.st.live);
+        established |= live;
+        if live && began.elapsed() >= cfg.reconnect_base.saturating_mul(STABLE_FACTOR) {
             failures = 0;
         }
-        failures += 1;
-        if failures > cfg.max_resumes {
-            return CloseReason::Unreachable;
+        failures = failures.saturating_add(1);
+        // Le panneau cesse d'afficher « connecté » et la dernière latence.
+        if established && !cx.reconnecting {
+            cx.reconnecting = true;
+            if cx.emit(VoiceEvent::Reconnecting).await.is_err() {
+                return CloseReason::Requested;
+            }
+        }
+        let beyond = failures > cfg.max_resumes;
+        if beyond {
+            if !(call && established) {
+                crate::sharelog::line(format_args!("{lbl} : abandon après {failures} échecs"));
+                return CloseReason::Unreachable;
+            }
+            // Reprises épuisées : nouvelle identification (op 0, nouvelle socket
+            // et nouvelle découverte), qui peut avoir une route que la reprise n'a pas.
+            cx.st.identified = false;
         }
         // Attente doublée à chaque échec, avec gigue (jamais à heure fixe).
-        let wait = crate::net::backoff::equal_jitter(cfg.reconnect_base.saturating_mul(1 << (failures - 1).min(5)), crate::net::backoff::unit());
+        let wait = crate::net::backoff::equal_jitter(backoff(cfg.reconnect_base, failures, beyond && cause.is_refusal()), crate::net::backoff::unit());
         // Pendant l'attente, l'audio à envoyer est jeté ; une demande d'arrêt est servie.
         let deadline = Instant::now() + wait;
         loop {
@@ -378,7 +505,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         v
     };
     if ws.send(WsMsg::text(first.to_string())).await.is_err() {
-        return End::Lost;
+        return End::Lost(Cause::SendFailed);
     }
     let mut hb: Option<Heartbeat> = None;
     let mut disc: Option<Discovery> = None;
@@ -399,16 +526,19 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
             m = ws.next() => match m {
                 Some(Ok(WsMsg::Text(t))) => cx.on_json(&mut ws, t.as_str(), &mut hb, &mut disc).await,
                 Some(Ok(WsMsg::Binary(b))) => cx.on_binary(&mut ws, &b).await,
-                Some(Ok(WsMsg::Close(f))) => match close_action(f.map(|f| u16::from(f.code))) {
-                    None => Err(End::Lost),
-                    Some(r) => Err(End::Stop(r)),
-                },
+                Some(Ok(WsMsg::Close(f))) => {
+                    let code = f.map(|f| u16::from(f.code));
+                    match close_action(code) {
+                        None => Err(End::Lost(Cause::Close(code))),
+                        Some(r) => Err(End::Stop(r)),
+                    }
+                }
                 Some(Ok(_)) => Ok(()),
-                Some(Err(_)) | None => Err(End::Lost),
+                Some(Err(_)) | None => Err(End::Lost(Cause::Socket)),
             },
             _ = sleep_opt(hb_at) => cx.heartbeat(&mut ws, &mut hb).await,
             // Pas de Hello : connexion muette, à reprendre.
-            _ = tokio::time::sleep_until(hello_by), if hb.is_none() => Err(End::Lost),
+            _ = tokio::time::sleep_until(hello_by), if hb.is_none() => Err(End::Lost(Cause::NoHello)),
             _ = sleep_opt(disc_at) => cx.retry_discovery(&mut disc).await,
             // La trame de silence n'est jamais chiffrée de bout en bout.
             _ = sleep_opt(keep_at) => {
@@ -473,6 +603,16 @@ impl Ctx<'_> {
         self.ev.send(e).await.map_err(|_| End::Stop(CloseReason::Requested))
     }
 
+    /// La connexion a abouti (Session Description ou Resumed) ; après une
+    /// coupure annoncée, l'appelant apprend que c'est réparé.
+    async fn mark_live(&mut self) -> Step {
+        self.st.live = true;
+        if std::mem::take(&mut self.reconnecting) {
+            self.emit(VoiceEvent::Resumed).await?;
+        }
+        Ok(())
+    }
+
     /// `video_codec` de la Session Description ou Update : l'encodeur est
     /// prévenu quand le codec d'envoi change (y compris d'une connexion à la
     /// suivante).
@@ -488,7 +628,7 @@ impl Ctx<'_> {
     }
 
     async fn send(ws: &mut Ws, v: Value) -> Step {
-        ws.send(WsMsg::text(v.to_string())).await.map_err(|_| End::Lost)
+        ws.send(WsMsg::text(v.to_string())).await.map_err(|_| End::Lost(Cause::SendFailed))
     }
 
     async fn flush(ws: &mut Ws, out: Vec<Outgoing>) -> Step {
@@ -502,7 +642,7 @@ impl Ctx<'_> {
                     WsMsg::binary(b)
                 }
             };
-            ws.send(m).await.map_err(|_| End::Lost)?;
+            ws.send(m).await.map_err(|_| End::Lost(Cause::SendFailed))?;
         }
         Ok(())
     }
@@ -517,7 +657,7 @@ impl Ctx<'_> {
         let d = &env.d;
         // Journal : tout sauf la parole (5), les battements (6) et l'accueil (8).
         if !matches!(env.op, 5 | 6 | 8) {
-            crate::sharelog::line(format_args!("connexion : opération {} reçue", env.op));
+            crate::sharelog::line(format_args!("{} : opération {} reçue", label(&self.p.kind), env.op));
         }
         match env.op {
             8 => {
@@ -528,14 +668,14 @@ impl Ctx<'_> {
             }
             2 => return self.on_ready(d, disc).await,
             4 => {
-                let mode = d["mode"].as_str().and_then(Mode::from_name).ok_or(End::Stop(CloseReason::Unsupported))?;
+                let mode = d["mode"].as_str().and_then(Mode::from_name).ok_or_else(|| stop(&self.p.kind, CloseReason::Unsupported, "mode de chiffrement inconnu"))?;
                 let key: Option<Vec<u8>> = d["secret_key"].as_array().map(|a| a.iter().filter_map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok())).collect());
-                let key: [u8; 32] = key.and_then(|k| k.try_into().ok()).ok_or(End::Stop(CloseReason::Unsupported))?;
-                self.st.cipher = Some(Cipher::new(mode, key).ok_or(End::Stop(CloseReason::Unsupported))?);
+                let key: [u8; 32] = key.and_then(|k| k.try_into().ok()).ok_or_else(|| stop(&self.p.kind, CloseReason::Unsupported, "clé de session illisible"))?;
+                self.st.cipher = Some(Cipher::new(mode, key).ok_or_else(|| stop(&self.p.kind, CloseReason::Unsupported, "clé de session refusée par le mode"))?);
                 self.st.last_rtp = Some(Instant::now());
                 let first = !self.st.identified;
                 self.st.identified = true;
-                self.st.live = true;
+                self.mark_live().await?;
                 let mut out = Vec::new();
                 self.e2ee.on_op(4, Some(d), None, &mut out);
                 Self::flush(ws, out).await?;
@@ -572,7 +712,7 @@ impl Ctx<'_> {
                 }
             }
             9 => {
-                self.st.live = true;
+                self.mark_live().await?;
                 // « Je parle » est redit à chaque reprise : un changement fait
                 // pendant la coupure, ou parti sur la connexion mourante,
                 // n'est pas arrivé au serveur. Sur un direct, « son partagé »
@@ -641,23 +781,29 @@ impl Ctx<'_> {
         let ip = d["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
         let port = d["port"].as_u64().and_then(|p| u16::try_from(p).ok());
         let (Some(ssrc), Some(ip), Some(port)) = (ssrc, ip, port) else {
-            return Err(End::Stop(CloseReason::Unreachable));
+            // Violation du protocole : l'arrêt reste, mais le champ manquant est dit.
+            let missing = match (ssrc, ip, port) {
+                (None, _, _) => "ssrc",
+                (_, None, _) => "ip",
+                _ => "port",
+            };
+            return Err(stop(&self.p.kind, CloseReason::Unreachable, &format!("Ready incomplet ({missing} absent ou illisible)")));
         };
         if !self.cfg.hosts.udp_ok(ip) {
             crate::sharelog::line(format_args!("connexion : adresse UDP du Ready refusée par la vérification de l'adresse publique (udp_ok) : {}", super::log_safe(&ip.to_string())));
             return Err(End::Stop(CloseReason::BadEndpoint));
         }
         let modes: Vec<&str> = d["modes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        let mode = Mode::choose(&modes).ok_or(End::Stop(CloseReason::Unsupported))?;
+        let mode = Mode::choose(&modes).ok_or_else(|| stop(&self.p.kind, CloseReason::Unsupported, "aucun mode de chiffrement commun"))?;
         let local: SocketAddr = match (self.cfg.hosts, ip) {
             // Tests : jamais d'écoute hors de la boucle locale.
             (super::VoiceHosts::Loopback, _) => (IpAddr::from([127, 0, 0, 1]), 0).into(),
             (_, IpAddr::V4(_)) => (IpAddr::from([0, 0, 0, 0]), 0).into(),
             (_, IpAddr::V6(_)) => (IpAddr::from([0u16; 8]), 0).into(),
         };
-        let sock = UdpSocket::bind(local).await.map_err(|_| End::Stop(CloseReason::Unreachable))?;
+        let sock = UdpSocket::bind(local).await.map_err(|_| End::Lost(Cause::Udp))?;
         // Socket « connectée » : seuls les paquets du serveur vocal sont lus.
-        sock.connect((ip, port)).await.map_err(|_| End::Stop(CloseReason::Unreachable))?;
+        sock.connect((ip, port)).await.map_err(|_| End::Lost(Cause::Udp))?;
         let _ = sock.send(&rtp::discovery_request(ssrc)).await;
         self.st.ssrc = ssrc;
         self.st.video.on_ready(d, ssrc);
@@ -669,7 +815,7 @@ impl Ctx<'_> {
     async fn retry_discovery(&mut self, disc: &mut Option<Discovery>) -> Step {
         let Some(d) = disc.as_mut() else { return Ok(()) };
         if d.tries >= DISCOVERY_TRIES {
-            return Err(End::Stop(CloseReason::Unreachable));
+            return Err(End::Lost(Cause::Discovery));
         }
         d.tries += 1;
         d.next = Instant::now() + self.cfg.discovery_timeout;
@@ -686,7 +832,7 @@ impl Ctx<'_> {
         }
         self.st.seq_ack = i64::from(u16::from_be_bytes([b[0], b[1]]));
         let op = b[2];
-        crate::sharelog::line(format_args!("connexion : opération binaire {op} reçue ({} octets)", b.len()));
+        crate::sharelog::line(format_args!("{} : opération binaire {op} reçue ({} octets)", label(&self.p.kind), b.len()));
         if (21..=31).contains(&op) {
             let mut out = Vec::new();
             self.e2ee.on_op(op, None, Some(&b[3..]), &mut out);
@@ -710,7 +856,7 @@ impl Ctx<'_> {
         let Some(h) = hb.as_mut() else { return Ok(()) };
         // Heartbeat précédent jamais accusé : connexion morte, on reprend.
         if h.pending.is_some() {
-            return Err(End::Lost);
+            return Err(End::Lost(Cause::NoAck));
         }
         let nonce = now_ms();
         h.pending = Some((nonce, Instant::now()));
@@ -1075,5 +1221,65 @@ mod route_tests {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sock.connect(server.local_addr().unwrap()).await.unwrap();
         assert!(!route_changed(&sock));
+    }
+
+    /// Chaque cause a son mot dans la ligne « coupée », et les refus HTTP se distinguent.
+    #[test]
+    fn every_cut_says_its_cause() {
+        assert!(Cause::Close(Some(1006)).text().contains("1006"));
+        assert!(Cause::Close(None).text().contains("sans code"));
+        assert!(Cause::OpenRefused(429).text().contains("429"));
+        let all = [
+            Cause::Socket,
+            Cause::NoHello,
+            Cause::NoAck,
+            Cause::OpenTimeout,
+            Cause::OpenFailed,
+            Cause::BadRequest,
+            Cause::SendFailed,
+            Cause::Udp,
+            Cause::Discovery,
+            Cause::Close(Some(4015)),
+            Cause::OpenRefused(403),
+        ];
+        let texts: std::collections::BTreeSet<String> = all.iter().map(|c| c.text()).collect();
+        assert_eq!(texts.len(), all.len(), "une cause, un texte");
+        let http = |s: u16| tokio_tungstenite::tungstenite::Error::Http(Box::new(tokio_tungstenite::tungstenite::http::Response::builder().status(s).body(None).unwrap()));
+        assert_eq!(Cause::of_open(&http(429)), Cause::OpenRefused(429));
+        assert!(Cause::of_open(&http(429)).is_refusal() && Cause::of_open(&http(403)).is_refusal());
+        assert!(!Cause::of_open(&http(502)).is_refusal(), "une panne du serveur n'est pas un refus");
+        assert_eq!(Cause::of_open(&tokio_tungstenite::tungstenite::Error::ConnectionClosed), Cause::OpenFailed);
+        assert!(!Cause::NoAck.is_refusal());
+    }
+
+    #[test]
+    fn lines_say_call_or_stream() {
+        assert_eq!(label(&ConnKind::Voice), "connexion (appel)");
+        assert_eq!(label(&ConnKind::Stream { stream_key: "call:1:2".into() }), "connexion (direct)");
+    }
+
+    /// Attente doublée jusqu'à 32 fois la base, et bien plus longue après un refus HTTP.
+    #[test]
+    fn backoff_doubles_then_caps_and_refusals_wait_longer() {
+        let base = Duration::from_millis(500);
+        let secs = |f, r| backoff(base, f, r).as_secs_f64();
+        assert_eq!((secs(1, false), secs(2, false), secs(5, false)), (0.5, 1.0, 8.0));
+        assert_eq!((secs(6, false), secs(50, false), secs(u32::MAX, false)), (16.0, 16.0, 16.0));
+        assert_eq!((secs(1, true), secs(50, true)), (120.0, 120.0));
+    }
+
+    /// Les trous d'écoute sont comptés, pas écrits un à un.
+    #[test]
+    fn listening_gaps_are_counted() {
+        let mut h = Heard::default();
+        let t0 = Instant::now();
+        h.tick(t0);
+        h.tick(t0 + Duration::from_millis(2500));
+        h.tick(t0 + Duration::from_millis(2600));
+        h.tick(t0 + Duration::from_millis(4900));
+        assert_eq!((h.gaps, h.longest), (2, Duration::from_millis(2500)));
+        // Cinq secondes écoulées : la ligne est due, les compteurs repartent de zéro.
+        h.tick(t0 + Duration::from_millis(5300));
+        assert_eq!((h.gaps, h.longest), (0, Duration::ZERO));
     }
 }

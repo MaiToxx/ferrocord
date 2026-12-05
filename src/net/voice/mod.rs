@@ -103,6 +103,12 @@ pub enum VoiceEvent {
     /// État du chiffrement de bout en bout de nos trames, à chaque changement
     /// (au départ : [`e2ee::EndToEnd::Off`], qui n'est donc pas annoncé).
     EndToEnd(e2ee::EndToEnd),
+    /// Coupure d'une connexion qui avait abouti : une reprise est en cours
+    /// (annoncé une fois par série de coupures). Jamais un retour à « se
+    /// connecte » : l'appel reste ouvert.
+    Reconnecting,
+    /// La reprise a abouti (Resumed ou nouvelle session) après `Reconnecting`.
+    Resumed,
     /// Dernier événement : la tâche s'arrête.
     Closed(CloseReason),
 }
@@ -136,6 +142,10 @@ pub fn close_action(code: Option<u16>) -> Option<CloseReason> {
         None | Some(1000 | 1001 | 1006 | 1011 | 1012 | 4015) => None,
         Some(c @ (4014 | 4022)) => Some(CloseReason::Disconnected(c)),
         Some(c @ (4006 | 4009)) => Some(CloseReason::SessionExpired(c)),
+        // Codes du protocole WebSocket (1002, 1007, 1008, 1013, 1014…) : fermeture
+        // par un intermédiaire, pas un refus de Discord (ses codes sont dès 4000).
+        // La reprise reste bornée par la politique de reprise de la connexion.
+        Some(c) if c < 4000 => None,
         Some(c) => Some(CloseReason::Refused(c)),
     }
 }
@@ -278,6 +288,10 @@ mod tests {
         assert_eq!(close_action(Some(4022)), Some(CloseReason::Disconnected(4022)));
         assert_eq!(close_action(Some(4006)), Some(CloseReason::SessionExpired(4006)));
         assert_eq!(close_action(Some(4009)), Some(CloseReason::SessionExpired(4009)));
+        // Codes du protocole WebSocket : reprise, pas un refus.
+        for c in [1002, 1007, 1008, 1013, 1014, 3000] {
+            assert_eq!(close_action(Some(c)), None, "code {c}");
+        }
         for c in [4001, 4002, 4003, 4004, 4005, 4011, 4012, 4016, 4017, 4020, 4021, 4999] {
             assert_eq!(close_action(Some(c)), Some(CloseReason::Refused(c)));
         }

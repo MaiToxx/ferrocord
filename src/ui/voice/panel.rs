@@ -140,6 +140,8 @@ impl App {
         let lang = self.lang;
         let v = &self.store.voice;
         let (status, color, ping) = match &v.conn {
+            // Coupure en cours de reprise : « Connexion au vocal… », sans la dernière latence.
+            VoiceConnState::Connected { .. } if v.link_down => (vt::JOINING.get(lang).to_string(), t.colors.idle, None),
             VoiceConnState::Connected { ping_ms } => (vt::CONNECTED.get(lang).to_string(), t.colors.online, ping_ms.map(|p| vf::ping(lang, p))),
             VoiceConnState::Failed(why) => (vf::failed(lang, why), t.colors.danger, None),
             VoiceConnState::Idle | VoiceConnState::Joining | VoiceConnState::Connecting { .. } => (vt::JOINING.get(lang).to_string(), t.colors.idle, None),

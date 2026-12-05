@@ -21,8 +21,19 @@ const XCHACHA: &str = "aead_xchacha20_poly1305_rtpsize";
 const OTHER: u64 = 41_771_983_423_143_937;
 const OTHER_SSRC: u32 = 777;
 
-/// Prochain événement qui n'est pas un ping.
+/// Prochain événement qui n'est pas un ping ni l'annonce d'une coupure ou
+/// d'une reprise (ces deux-là ont leurs propres essais : [`next_raw`]).
 async fn next(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
+    loop {
+        match next_raw(rx).await {
+            VoiceEvent::Reconnecting | VoiceEvent::Resumed => {}
+            e => return e,
+        }
+    }
+}
+
+/// Prochain événement qui n'est pas un ping.
+async fn next_raw(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
     loop {
         match within("événement vocal", rx.recv()).await {
             Some(VoiceEvent::Ping(_)) => {}
@@ -275,21 +286,112 @@ async fn voice_final_close_codes() {
     }
 }
 
+/// Un appel qui n'a jamais abouti garde sa limite : serveur injoignable dès le
+/// départ, l'échec est annoncé (quatre essais coupés avec la config d'essai).
 #[tokio::test]
-async fn voice_unreachable_after_failed_resumes() {
+async fn voice_never_established_is_unreachable_after_failed_attempts() {
     let mut server = FakeVoice::start().await;
     let (_tx, mut rx) = start(&server, Box::new(Passthrough));
-    let mut c = server.accept().await;
-    server.handshake(&mut c, &[AES], 0).await;
-    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
-    c.drop_abruptly();
-    // Chaque reprise est coupée avant d'aboutir : trois essais (config), puis abandon.
-    for _ in 0..3 {
-        let mut c = server.accept().await;
-        c.recv_op(7).await;
-        c.drop_abruptly();
+    for _ in 0..4 {
+        server.accept().await.drop_abruptly();
     }
     assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Unreachable));
+}
+
+/// Un appel établi ne s'abandonne plus : huit reprises refusées de suite, puis
+/// le serveur revient. Passé la limite des reprises (op 7), une identification
+/// neuve (op 0) repart ; l'appel se rétablit sans jamais fermer (`Unreachable`),
+/// et la coupure n'est annoncée qu'une fois.
+#[tokio::test]
+async fn voice_established_call_survives_eight_refused_resumes() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.drop_abruptly();
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Reconnecting);
+    // Config d'essai : trois reprises (op 7), puis des identifications neuves (op 0).
+    for i in 0..8 {
+        let mut c = server.accept().await;
+        let first = c.recv().await;
+        let Msg::Json(first) = first else { panic!("{first:?}") };
+        assert_eq!(first["op"], if i < 3 { 7 } else { 0 }, "essai {i}");
+        c.drop_abruptly();
+    }
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(h.identify["session_id"], SESSION);
+    // Rétabli : « repris », puis « prêt » de la nouvelle session.
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Resumed);
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::Opus(b"revenu".to_vec())).await;
+    c.recv_op(5).await;
+    assert_eq!(server.recv_audio(&h.cipher).await.3, b"revenu".to_vec());
+    drop(tx);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
+}
+
+/// Coupure puis reprise réussie : « reconnexion » annoncée, puis « repris » après l'op 9.
+#[tokio::test]
+async fn voice_announces_the_cut_and_the_resumption() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.drop_abruptly();
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Reconnecting);
+    // Une reprise coupée de plus : toujours pas de second « reconnexion ».
+    server.accept().await.drop_abruptly();
+    let mut c = server.accept().await;
+    c.recv_op(7).await;
+    c.hello(30_000.0).await;
+    c.send(json!({"op": 9, "d": null})).await;
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Resumed);
+    // Une coupure plus tard : annoncée de nouveau.
+    c.drop_abruptly();
+    assert_eq!(next_raw(&mut rx).await, VoiceEvent::Reconnecting);
+    drop(tx);
+}
+
+/// Découverte d'adresse sans réponse cinq fois de suite à la première
+/// connexion : nouvelle connexion (op 0) au lieu d'un arrêt « injoignable ».
+#[tokio::test]
+async fn voice_failed_discovery_retries_instead_of_giving_up() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    c.hello(30_000.0).await;
+    c.recv_op(0).await;
+    c.send(json!({"op": 2, "d": {"ssrc": MY_SSRC, "ip": "127.0.0.1", "port": server.udp_port(), "modes": [AES], "heartbeat_interval": 1}})).await;
+    // Les cinq demandes de découverte restent sans réponse.
+    for _ in 0..5 {
+        server.recv_udp().await;
+    }
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(h.identify["session_id"], SESSION);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    drop(tx);
+    assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
+}
+
+/// Fermetures par un intermédiaire (codes WebSocket, pas ceux de Discord) : reprise.
+#[tokio::test]
+async fn voice_resumes_after_a_websocket_level_close() {
+    for code in [1002, 1008, 1013] {
+        let mut server = FakeVoice::start().await;
+        let (tx, mut rx) = start(&server, Box::new(Passthrough));
+        let mut c = server.accept().await;
+        server.handshake(&mut c, &[AES], 0).await;
+        assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+        c.close(code).await;
+        let mut c = server.accept().await;
+        c.recv_op(7).await;
+        drop(tx);
+        assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested), "code {code}");
+    }
 }
 
 #[tokio::test]
