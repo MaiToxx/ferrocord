@@ -35,12 +35,30 @@ const SPEAKING_EVERY: usize = 100 * RATE_PER_MS;
 pub trait AudioStreams: Send {
     /// Dernière erreur depuis l'ouverture (périphérique perdu…), une fois.
     fn take_error(&self) -> Option<AudioError>;
+    /// Un sens en erreur s'est rétabli depuis le dernier appel (une fois) :
+    /// le bandeau d'erreur doit s'effacer.
+    fn take_recovered(&self) -> bool {
+        false
+    }
 }
 
 impl AudioStreams for Streams {
     fn take_error(&self) -> Option<AudioError> {
         Streams::take_error(self)
     }
+    fn take_recovered(&self) -> bool {
+        Streams::take_recovered(self)
+    }
+}
+
+/// Attente avant de retenter une ouverture ratée : 2, 5, puis 10 s (plafond).
+/// `attempt` : nombre d'échecs de suite, 1 pour le premier.
+pub(super) fn retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match attempt {
+        0 | 1 => 2,
+        2 => 5,
+        _ => 10,
+    })
 }
 
 /// Qui ouvre les périphériques : Windows en vrai, un faux dans les tests.
@@ -402,7 +420,11 @@ impl Media {
         let playback = playback_fn(shared, rx, up, far);
         let (input, output) = (prefs.input_device.clone(), prefs.output_device.clone());
         let (streams, err) = match backend.open(input.as_deref(), output.as_deref(), capture, playback) {
-            Ok(s) => (Some(s), None),
+            // Un sens raté alors que l'autre tourne : son erreur est montrée tout de suite.
+            Ok(s) => {
+                let err = s.take_error();
+                (Some(s), err)
+            }
             Err(e) => (None, Some(e)),
         };
         (Media { streams, play: tx }, err)
@@ -442,6 +464,10 @@ impl Media {
         self.streams.as_ref()?.take_error()
     }
 
+    pub(super) fn take_recovered(&self) -> bool {
+        self.streams.as_ref().is_some_and(|s| s.take_recovered())
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.streams.is_some()
     }
@@ -452,6 +478,47 @@ mod tests {
     use super::*;
     use crate::audio::engine::{Engine, FRAME};
     use crate::voice::Settings;
+
+    #[test]
+    fn open_retries_are_spaced_2_5_10() {
+        let secs: Vec<u64> = (0..6).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [2, 2, 5, 10, 10, 10]);
+    }
+
+    /// Faux flux qui a une erreur, puis un rétablissement.
+    struct Flaky(std::sync::atomic::AtomicU8);
+
+    impl AudioStreams for Flaky {
+        fn take_error(&self) -> Option<AudioError> {
+            (self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then_some(AudioError::NoDevice { input: true })
+        }
+        fn take_recovered(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst) >= 2
+        }
+    }
+
+    /// Sens raté à l'ouverture, l'autre tourne : l'erreur est rendue tout de suite.
+    struct Partial;
+
+    impl AudioBackend for Partial {
+        fn open(&self, _: Option<&str>, _: Option<&str>, _: CaptureFn, _: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
+            Ok(Box::new(Flaky(Default::default())))
+        }
+    }
+
+    #[test]
+    fn partial_open_shows_its_error_at_once_and_recovery_is_reported() {
+        let settings = settings(|_| {});
+        let shared = Arc::new(Shared::new(&settings, false));
+        let (net, _net_rx) = tmpsc::channel(8);
+        let (up, _up_rx) = tmpsc::unbounded_channel();
+        let (m, err) = Media::open(&Partial, &settings.prefs, shared, net, up, &HashMap::new());
+        assert!(m.is_open(), "la lecture tourne");
+        assert_eq!(err, Some(AudioError::NoDevice { input: true }));
+        assert!(!m.take_recovered());
+        assert_eq!(m.take_error(), None);
+        assert!(m.take_recovered(), "rétabli : le bandeau doit s'effacer");
+    }
 
     fn sine(n: usize, amp: f32) -> Vec<f32> {
         (0..n).map(|i| amp * (i as f32 * 0.05).sin()).collect()

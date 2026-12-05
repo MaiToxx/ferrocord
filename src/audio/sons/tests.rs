@@ -355,3 +355,11 @@ fn la_notice_est_ecrite_une_fois() {
     // La notice n'est le son d'aucun événement.
     assert_eq!(Releve::default().actualiser(&sons), (0, 0));
 }
+
+/// Une panique du décodeur tiers sur un MP3 hostile devient un format refusé.
+#[test]
+fn un_decodeur_qui_panique_refuse_le_fichier() {
+    assert_eq!(perso::decoder(perso::PANIQUE_DE_TEST.to_vec(), "mp3"), Err(Refus::Format));
+    // Un MP3 corrompu ordinaire est refusé de la même façon, sans panique.
+    assert_eq!(perso::decoder(vec![0xFF, 0xFB, 0x90, 0x00, 1, 2, 3], "mp3"), Err(Refus::Format));
+}

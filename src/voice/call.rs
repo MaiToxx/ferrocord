@@ -1,7 +1,7 @@
 //! Tâche d'un appel : connexion vocale (DAVE comme chiffrement de bout en
 //! bout), périphériques, et ce qui remonte vers l'état vocal.
 
-use super::media::{error_text, AudioUp, Media, PlayMsg, Shared};
+use super::media::{error_text, retry_delay, AudioUp, Media, PlayMsg, Shared};
 use super::video::{voice_config, Receiving, Report, SendCfg, Sending};
 use super::{Msg, Options, Player, Settings, Up, STREAM_AUDIO};
 use crate::state::video::{Tile, VideoSink};
@@ -213,6 +213,11 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut media = Media::closed();
     let mut asked = devices(&settings);
     let mut opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
+    // Ouverture ratée de bout en bout : nouvelle tentative à 2, 5, puis 10 s,
+    // avec un seul message tant que l'erreur ne change pas.
+    let mut retries: u32 = 0;
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut shown: Option<String> = None;
     let mut coding: Option<Task<(EndToEnd, VoiceCodes)>> = None;
     // Qualités demandées pas encore parties (la dernière remplace la précédente).
     let mut wants: Option<Vec<(u64, u8)>> = None;
@@ -234,8 +239,23 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     media = m;
                     *lock_player(&video.player) = Some(media.player());
                     video.in_call.store(true, std::sync::atomic::Ordering::Relaxed);
-                    out.event(VoiceEvent::AudioProblem(err));
+                    if media.is_open() {
+                        retries = 0;
+                        retry_at = None;
+                    } else {
+                        retries += 1;
+                        retry_at = Some(tokio::time::Instant::now() + retry_delay(retries));
+                    }
+                    // Les reprises qui échouent encore de la même façon ne redisent rien.
+                    if !(retries > 1 && err == shown) {
+                        out.event(VoiceEvent::AudioProblem(err.clone()));
+                    }
+                    shown = err;
                 }
+            }
+            _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() && opening.is_none() => {
+                retry_at = None;
+                opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
             }
             c = joined(&mut coding) => match c {
                 // Le groupe a changé pendant le calcul (arrivée, départ, retour
@@ -351,10 +371,13 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(Msg::Settings(n)) => {
                     shared.set(&n);
                     settings = n;
-                    // Une ouverture en cours se termine d'abord (voir plus haut).
-                    if devices(&settings) != asked && opening.is_none() {
+                    // Une ouverture en cours (peut-être figée) est abandonnée : son
+                    // résultat, s'il vient, est lâché avec elle ; la nouvelle la remplace.
+                    if devices(&settings) != asked {
                         asked = devices(&settings);
                         close_media(std::mem::replace(&mut media, Media::closed()));
+                        retries = 0;
+                        retry_at = None;
                         opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
                     }
                 }
@@ -377,7 +400,13 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
             },
             _ = check.tick(), if media.is_open() => {
                 if let Some(e) = media.take_error() {
-                    out.event(VoiceEvent::AudioProblem(Some(error_text(&e))));
+                    let text = error_text(&e);
+                    shown = Some(text.clone());
+                    out.event(VoiceEvent::AudioProblem(Some(text)));
+                } else if media.take_recovered() {
+                    // Rétabli : le bandeau d'erreur s'efface.
+                    shown = None;
+                    out.event(VoiceEvent::AudioProblem(None));
                 }
             }
         }
