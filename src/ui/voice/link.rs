@@ -108,7 +108,7 @@ impl App {
             }
             E2ee::Pending => {}
             E2ee::Off => {
-                let r = ui.add(egui::Label::new(RichText::new(vt::E2EE_OFF.get(self.lang)).small().color(t.colors.idle)).truncate().sense(egui::Sense::hover()).selectable(false));
+                let r = ui.add(egui::Label::new(RichText::new(vt::E2EE_OFF.get(self.lang)).small().color(t.voice_status_ink(crate::theme::VoiceStatus::EncryptionOff))).truncate().sense(egui::Sense::hover()).selectable(false));
                 r.on_hover_text(vt::E2EE_OFF_TIP.get(self.lang));
             }
         }

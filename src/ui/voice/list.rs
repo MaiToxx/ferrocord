@@ -85,17 +85,17 @@ impl App {
         let (rect, resp) = crate::ui::util::keyed_row(ui, size, ("salon-vocal", c.id), Sense::click());
         // Les boutons de fin de ligne sont au-dessus de la ligne : elle reste survolée sous eux.
         let hovered = resp.contains_pointer();
+        let open = self.store.channel == Some(c.id);
+        let occupied = self.store.voice.count(c.id) > 0;
+        let look = t.voice_row_look(mine, open, hovered, occupied);
         let p = ui.painter();
-        if mine {
-            p.rect_filled(rect, t.r_row(), col.selected);
-        } else if hovered {
-            p.rect_filled(rect, t.r_row(), col.row_hover);
+        if let Some(fill) = look.fill {
+            p.rect_filled(rect, t.r_row(), fill);
         }
         let indent = if indented { t.spacing.channel_indent } else { 0.0 };
         let (icon_rect, text_left) = t.channel_row_parts(rect, indent);
         // Salon occupé : haut-parleur vert, comme dans le client.
-        let occupied = self.store.voice.count(c.id) > 0;
-        let icon_color = if occupied { col.online } else if mine { col.text_strong } else { col.faint };
+        let icon_color = look.icon;
         if c.stage {
             ticons::paint(Icon::Megaphone, p, icon_rect, icon_color);
         } else {
@@ -139,9 +139,13 @@ impl App {
                 }
             }
         }
-        let text_color = if mine { col.text_strong } else if hovered { col.text } else { col.muted };
+        let text_color = look.text;
         let text_rect = Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(right.max(text_left), rect.bottom()));
-        let (galley, spots) = crate::ui::emoji::truncated(ui, &c.name, &TextStyle::Body.resolve(ui.style()), text_color, text_rect.width());
+        let mut font = TextStyle::Body.resolve(ui.style());
+        if look.weight != crate::theme::Weight::Regular {
+            font.family = crate::ui::fonts::weighted(look.weight);
+        }
+        let (galley, spots) = crate::ui::emoji::truncated(ui, &c.name, &font, text_color, text_rect.width());
         let pos = Align2::LEFT_CENTER.align_size_within_rect(galley.size(), text_rect).min;
         crate::ui::emoji::paint_spots(ui, pos, &galley, &spots);
         ui.painter().galley(pos, galley, text_color);
@@ -171,7 +175,8 @@ impl App {
         if movable {
             resp.dnd_set_drag_payload(DraggedMember(s.user_id));
         }
-        if resp.hovered() {
+        let hovered = resp.hovered();
+        if hovered {
             ui.painter().rect_filled(rect, t.r_row(), col.row_hover);
         }
         // Sous le nom du salon : l'avatar commence où le nom commençait.
@@ -194,6 +199,7 @@ impl App {
         // Icônes de fin de ligne, de droite à gauche : l'icône du jeu (quand la liste
         // des jeux déjà chargée la connaît), « EN DIRECT », puis les états.
         let game = if s.self_stream { self.voice_game(s.user_id) } else { None };
+        let icon_ink = t.voice_user_icon_ink();
         let mut marks = Vec::new();
         if let Some(icon) = game.as_ref().and_then(|g| g.icon) {
             marks.push(Mark::Game(icon, game.as_ref().map(|g| g.name.clone()).unwrap_or_default()));
@@ -202,27 +208,27 @@ impl App {
             marks.push(Mark::Live);
         }
         if s.self_video {
-            marks.push(Mark::Drawn(VIcon::Camera, col.muted, vt::VIDEO.get(lang)));
+            marks.push(Mark::Drawn(VIcon::Camera, icon_ink, vt::VIDEO.get(lang)));
         }
         if s.deaf {
             marks.push(Mark::Drawn(VIcon::HeadphonesOff, col.danger, vt::SERVER_DEAFENED.get(lang)));
         } else if s.self_deaf {
-            marks.push(Mark::Drawn(VIcon::HeadphonesOff, col.muted, vt::SELF_DEAFENED.get(lang)));
+            marks.push(Mark::Drawn(VIcon::HeadphonesOff, icon_ink, vt::SELF_DEAFENED.get(lang)));
         }
         if s.mute {
             marks.push(Mark::Drawn(VIcon::MicOff, col.danger, vt::SERVER_MUTED.get(lang)));
         } else if s.self_mute && !s.self_deaf {
-            marks.push(Mark::Drawn(VIcon::MicOff, col.muted, vt::SELF_MUTED.get(lang)));
+            marks.push(Mark::Drawn(VIcon::MicOff, icon_ink, vt::SELF_MUTED.get(lang)));
         }
         if self.local.prefs.voice.user(s.user_id).muted {
-            marks.push(Mark::Drawn(VIcon::MicOff, col.faint, vt::LOCAL_MUTE.get(lang)));
+            marks.push(Mark::Drawn(VIcon::MicOff, if t.calque() { icon_ink } else { col.faint }, vt::LOCAL_MUTE.get(lang)));
         }
         if s.request_to_speak.is_some() {
             marks.push(Mark::Drawn(VIcon::Hand, col.text, vt::HAND.get(lang)));
         }
         // Icônes d'état : 16 dans le client.
         let side = t.voice_state_icon();
-        let mut right = rect.right() - t.spacing.item_x / 2.0;
+        let mut right = rect.right() - t.voice_user_edge();
         for (i, m) in marks.into_iter().enumerate() {
             let (r, tip) = match m {
                 Mark::Drawn(icon, color, tip) => {
@@ -243,7 +249,7 @@ impl App {
             ui.interact(r, ui.scope_id().with(("voix-icone", s.user_id, i)), Sense::hover()).on_hover_text(tip);
             right = r.left() - t.spacing.item_x / 2.0;
         }
-        let color = if speaking { col.text_strong } else { col.muted };
+        let color = t.voice_user_ink(speaking, hovered);
         let text_rect = Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(right.max(text_left), rect.bottom()));
         // Tag de serveur de la personne, après son nom. Le nom complet d'abord, comme dans
         // le client : le tag ne reste que s'il tient, ou si la ligne est assez large pour deux.
