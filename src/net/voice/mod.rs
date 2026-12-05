@@ -140,13 +140,23 @@ pub fn close_action(code: Option<u16>) -> Option<CloseReason> {
     }
 }
 
+/// Domaines de Discord où peut se trouver un serveur vocal (le domaine lui-même ou un sous-domaine).
+const DISCORD_DOMAINS: [&str; 6] = ["discord.media", "discord.gg", "discord.com", "discordapp.com", "discordapp.net", "discord.net"];
+
+/// Texte venu du réseau, rendu sûr pour le journal de partage : ASCII
+/// imprimable sans danger (lettres, chiffres, `.-:[]`), le reste remplacé
+/// par `?`, 100 caractères au plus.
+pub fn log_safe(s: &str) -> String {
+    s.chars().take(100).map(|c| if c.is_ascii_alphanumeric() || ".-:[]".contains(c) { c } else { '?' }).collect()
+}
+
 /// Règle des adresses où partent le jeton vocal et l'audio. Le point
 /// d'accès vient du réseau (VOICE_SERVER_UPDATE), l'adresse UDP du serveur
 /// vocal (Ready) : seuls ceux de Discord sont acceptés.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceHosts {
-    /// `wss://<sous-domaine>.discord.media` (ou `.discord.gg`), port quelconque ;
-    /// adresse UDP publique.
+    /// `wss://` vers un domaine de Discord ([`DISCORD_DOMAINS`]) ou une adresse IP
+    /// publique, port quelconque ; adresse UDP publique.
     Discord,
     /// Tests seulement : `ws://127.0.0.1:<port>` et UDP sur 127.0.0.1.
     Loopback,
@@ -163,11 +173,24 @@ impl VoiceHosts {
             VoiceHosts::Discord => "wss",
             VoiceHosts::Loopback => "ws",
         };
-        let u = reqwest::Url::parse(&format!("{scheme}://{endpoint}/?v=8")).ok()?;
+        let mut u = reqwest::Url::parse(&format!("{scheme}://{endpoint}/?v=8")).ok()?;
         let ok = match self {
             VoiceHosts::Discord => {
                 // Le port varie selon le serveur (443, 2087, 2096…) : seul l'hôte compte.
-                u.domain().is_some_and(|h| h.ends_with(".discord.media") || h.ends_with(".discord.gg"))
+                if let Some(h) = u.domain() {
+                    // Casse déjà ignorée par l'analyse ; un point final est toléré (et retiré).
+                    let h = h.trim_end_matches('.').to_string();
+                    let ok = DISCORD_DOMAINS.iter().any(|d| h == *d || h.strip_suffix(d).is_some_and(|r| r.ends_with('.')));
+                    if ok {
+                        u.set_host(Some(&h)).ok()?;
+                    }
+                    ok
+                } else {
+                    // Pas un nom de domaine : adresse IP littérale (v6 entre crochets), publique seulement.
+                    let h = u.host_str()?;
+                    let h = h.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(h);
+                    h.parse::<IpAddr>().is_ok_and(|ip| self.udp_ok(ip))
+                }
             }
             VoiceHosts::Loopback => u.host_str() == Some("127.0.0.1") && u.port().is_some(),
         };
@@ -182,7 +205,9 @@ impl VoiceHosts {
                 IpAddr::V4(v) => !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_multicast() || v.is_broadcast()),
                 IpAddr::V6(v) => {
                     let s = v.segments()[0];
-                    !(v.is_loopback() || v.is_unspecified() || v.is_multicast() || s & 0xFE00 == 0xFC00 || s & 0xFFC0 == 0xFE80)
+                    // Une adresse IPv4 écrite en IPv6 (::ffff:a.b.c.d) suit les règles de l'IPv4.
+                    let mapped = v.to_ipv4_mapped().is_some_and(|m| !self.udp_ok(IpAddr::V4(m)));
+                    !(mapped || v.is_loopback() || v.is_unspecified() || v.is_multicast() || s & 0xFE00 == 0xFC00 || s & 0xFFC0 == 0xFE80)
                 }
             },
         }
@@ -275,6 +300,30 @@ mod tests {
             "evil.tld#.discord.media",
             "127.0.0.1:443",
             "évil.discord.media",
+            "localhost",
+            "localhost:443",
+            "evildiscord.media",
+            "evildiscord.gg:443",
+            "discord.media.evil.com",
+            "discord.media.evil.com.",
+            "x.discord.media.evil.com:443",
+            "10.0.0.1",
+            "192.168.1.1:443",
+            "169.254.1.1",
+            "[::1]:443",
+            "[fe80::1]",
+            "[fd00::1]:2096",
+            "[::ffff:127.0.0.1]:443",
+            "[::ffff:10.0.0.1]",
+            "0.0.0.0",
+            "127.1",
+            "2130706433",
+            "c.discord.media\\x",
+            "c.discord.media#",
+            "c.discord.media?x=1",
+            "c.discord.media@evil.com",
+            "wss://c.discord.media/chemin",
+            "c.discord.média",
         ] {
             assert_eq!(d.url(bad), None, "{bad} devrait être refusé");
         }
@@ -283,11 +332,43 @@ mod tests {
     }
 
     #[test]
+    fn discord_domains_and_public_ips() {
+        let d = VoiceHosts::Discord;
+        for dom in ["discord.media", "discord.gg", "discord.com", "discordapp.com", "discordapp.net", "discord.net"] {
+            assert_eq!(d.url(dom).as_deref(), Some(format!("wss://{dom}/?v=8").as_str()), "{dom} nu");
+            let sub = format!("c-cdg09-abcd.{dom}:2087");
+            assert_eq!(d.url(&sub).as_deref(), Some(format!("wss://c-cdg09-abcd.{dom}:2087/?v=8").as_str()), "{sub}");
+            assert_eq!(d.url(&format!("a.b.{dom}")).as_deref(), Some(format!("wss://a.b.{dom}/?v=8").as_str()));
+        }
+        assert_eq!(d.url("hote.discord.media.").as_deref(), Some("wss://hote.discord.media/?v=8"));
+        assert_eq!(d.url("hote.discord.media.:2096").as_deref(), Some("wss://hote.discord.media:2096/?v=8"));
+        assert_eq!(d.url("C-CDG09.Discord.MEDIA:443").as_deref(), Some("wss://c-cdg09.discord.media/?v=8"));
+        assert_eq!(d.url("DISCORD.GG").as_deref(), Some("wss://discord.gg/?v=8"));
+        assert_eq!(d.url("162.159.130.234").as_deref(), Some("wss://162.159.130.234/?v=8"));
+        assert_eq!(d.url("162.159.130.234:2087").as_deref(), Some("wss://162.159.130.234:2087/?v=8"));
+        assert_eq!(d.url("[2606:4700::1]").as_deref(), Some("wss://[2606:4700::1]/?v=8"));
+        assert_eq!(d.url("[2606:4700::1]:2096").as_deref(), Some("wss://[2606:4700::1]:2096/?v=8"));
+        // Le mode des essais ne s'ouvre pas aux domaines de Discord.
+        assert_eq!(VoiceHosts::Loopback.url("c.discord.media:443"), None);
+    }
+
+    #[test]
+    fn log_text_is_clean() {
+        assert_eq!(log_safe("c-cdg09.discord.media:443"), "c-cdg09.discord.media:443");
+        assert_eq!(log_safe("[2606:4700::1]:2096"), "[2606:4700::1]:2096");
+        assert_eq!(log_safe("a b/c?d@e\\f\n\u{e9}\"x"), "a?b?c?d?e?f???x");
+        assert_eq!(log_safe(&"a".repeat(500)).len(), 100);
+        assert_eq!(log_safe(&"é".repeat(500)).chars().count(), 100);
+        assert_eq!(log_safe(""), "");
+    }
+
+    #[test]
     fn udp_addresses() {
         let ok = |s: &str| VoiceHosts::Discord.udp_ok(s.parse().unwrap_or(IpAddr::from([0, 0, 0, 0])));
         assert!(ok("162.159.130.234"));
         assert!(ok("2606:4700::1"));
-        for bad in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "224.0.0.1"] {
+        assert!(ok("::ffff:162.159.130.234"));
+        for bad in ["::ffff:127.0.0.1", "::ffff:10.0.0.1","127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "224.0.0.1"] {
             assert!(!ok(bad), "{bad}");
         }
         assert!(VoiceHosts::Loopback.udp_ok(IpAddr::from([127, 0, 0, 1])));
