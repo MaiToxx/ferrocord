@@ -18,14 +18,27 @@
 //! la première écriture de la session remplaçait le fichier (audit 0.1.53,
 //! constat 12).
 
-use super::{crypt, key, keep_only, key_bytes, purge, purge_all, user_file, write_atomic};
+use super::{crypt, key, keep_only, key_bytes, purge, purge_all, user_file, write_atomic, Keys};
 use crate::state::journal::Journal;
-use crate::state::local_index::LocalIndex;
+use crate::state::local_index::{Delta, LocalIndex};
 use std::{
+    collections::HashMap,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
+
+/// Début d'un index en journal : suivi d'enregistrements `longueur (4 octets,
+/// petit-boutiste)` + texte chiffré. Un fichier qui n'en commence pas est
+/// l'ancien format (un seul bloc chiffré), relu une fois puis remplacé.
+const LOG_MAGIC: &[u8; 4] = b"FIX2";
+/// Le journal est compacté (réécrit en un seul enregistrement) au plus tard
+/// toutes les 30 min s'il a grandi, et dès qu'il dépasse cette taille.
+const COMPACT_EVERY: Duration = Duration::from_secs(30 * 60);
+const COMPACT_BYTES: usize = 8 << 20;
+/// Différences gardées en attente quand le fichier n'a pas pu être écrit.
+const MAX_BACKLOG: usize = 64;
 
 /// Ce qui est gardé, et dans quel dossier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +68,6 @@ impl Kind {
 /// Contenu à enregistrer (encodé dans le fil).
 pub enum Payload {
     Journal(Box<Journal>),
-    Index(Box<LocalIndex>),
     /// Petit contenu déjà encodé par son plugin (lot E3).
     Raw(Kind, Vec<u8>),
 }
@@ -64,7 +76,6 @@ impl Payload {
     fn kind(&self) -> Kind {
         match self {
             Payload::Journal(_) => Kind::Journal,
-            Payload::Index(_) => Kind::Index,
             Payload::Raw(kind, _) => *kind,
         }
     }
@@ -72,7 +83,6 @@ impl Payload {
     fn encode(self, user: u64) -> Vec<u8> {
         match self {
             Payload::Journal(j) => j.encode(user),
-            Payload::Index(i) => i.encode(user),
             Payload::Raw(_, bytes) => bytes,
         }
     }
@@ -115,10 +125,187 @@ fn read_blob(dir: &Path, user: u64) -> Result<Option<Vec<u8>>, Unread> {
     Ok(key(dir, false).and_then(|k| crypt::open(&k, user, &sealed)))
 }
 
-fn write_blob(dir: &Path, user: u64, plain: Vec<u8>) -> Option<()> {
-    let key = key(dir, true)?;
-    let sealed = crypt::seal(&key, user, plain)?;
+fn write_blob(dir: &Path, user: u64, plain: Vec<u8>, keys: &mut Keys) -> Option<()> {
+    let sealed = crypt::seal(keys.get(dir)?, user, plain)?;
     write_atomic(&user_file(dir, user), &sealed).ok()
+}
+
+/// Index relu d'un fichier, et ce qu'il faut savoir pour y ajouter à la suite.
+pub(crate) struct IndexRead {
+    pub index: LocalIndex,
+    /// Octets du fichier qui forment des enregistrements entiers.
+    pub valid: usize,
+    pub records: usize,
+    /// Ancien format (un seul bloc), à remplacer.
+    pub legacy: bool,
+    /// Fin abîmée ou tronquée (écriture interrompue) : ignorée.
+    pub torn: bool,
+}
+
+/// Rejoue un fichier d'index : journal (enregistrements entiers seulement, la
+/// fin tronquée ou abîmée est ignorée) ou ancien format. `None` : ni l'un ni
+/// l'autre (autre clé, autre compte, contenu abîmé dès le début).
+pub(crate) fn replay(key: &crypt::Key, user: u64, raw: &[u8]) -> Option<IndexRead> {
+    let Some(mut rest) = raw.strip_prefix(&LOG_MAGIC[..]) else {
+        let index = LocalIndex::decode(&crypt::open(key, user, raw)?, user)?;
+        return Some(IndexRead { index, valid: raw.len(), records: 1, legacy: true, torn: false });
+    };
+    let mut index = LocalIndex::default();
+    let (mut valid, mut records, mut torn) = (LOG_MAGIC.len(), 0, false);
+    while !rest.is_empty() {
+        let record = (|| {
+            let (len, tail) = rest.split_first_chunk::<4>()?;
+            let (sealed, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+            let delta = Delta::decode(&crypt::open(key, user, sealed)?, user)?;
+            Some((delta, tail))
+        })();
+        let Some((delta, tail)) = record else {
+            torn = true;
+            break;
+        };
+        valid += rest.len() - tail.len();
+        rest = tail;
+        records += 1;
+        index.apply(delta);
+    }
+    Some(IndexRead { index, valid, records, legacy: false, torn })
+}
+
+/// Un enregistrement du journal : longueur, puis texte chiffré.
+fn frame(key: &crypt::Key, user: u64, plain: Vec<u8>) -> Option<Vec<u8>> {
+    let sealed = crypt::seal(key, user, plain)?;
+    let mut out = Vec::with_capacity(4 + sealed.len());
+    out.extend_from_slice(&u32::try_from(sealed.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&sealed);
+    Some(out)
+}
+
+/// Fichier d'index tout neuf : l'index entier en un seul enregistrement.
+pub(crate) fn index_file(key: &crypt::Key, user: u64, index: &LocalIndex) -> Option<Vec<u8>> {
+    let mut out = LOG_MAGIC.to_vec();
+    out.extend_from_slice(&frame(key, user, index.encode(user))?);
+    Some(out)
+}
+
+/// Ajoute `bytes` après les `valid` premiers octets du fichier (ce qui suit,
+/// fin abîmée d'une écriture interrompue, est coupé), puis le fait atteindre
+/// le disque. `valid` nul : le fichier commence par son en-tête.
+fn append_at(path: &Path, valid: usize, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    f.set_len(valid as u64)?;
+    f.seek(SeekFrom::Start(valid as u64))?;
+    if valid == 0 {
+        f.write_all(LOG_MAGIC)?;
+    }
+    f.write_all(bytes)?;
+    f.sync_data()
+}
+
+/// Où en est le journal d'un compte, dans le fil.
+struct Log {
+    valid: usize,
+    records: usize,
+    compacted: Instant,
+}
+
+/// Journaux d'index du fil : ajouts, compactage, différences en attente.
+#[derive(Default)]
+struct IndexLogs {
+    logs: HashMap<u64, Log>,
+    backlog: HashMap<u64, Vec<Delta>>,
+}
+
+impl IndexLogs {
+    /// Ajoute la différence au journal du compte. Fichier présent mais pas
+    /// lu, ou écriture refusée : elle attend la suivante.
+    fn append(&mut self, dir: &Path, keys: &mut Keys, user: u64, delta: Delta) {
+        let mut queue = self.backlog.remove(&user).unwrap_or_default();
+        if !delta.is_empty() {
+            queue.push(delta);
+        }
+        if queue.is_empty() || self.try_append(dir, keys, user, &queue).is_some() {
+            return;
+        }
+        self.logs.remove(&user);
+        let extra = queue.len().saturating_sub(MAX_BACKLOG);
+        queue.drain(..extra);
+        self.backlog.insert(user, queue);
+    }
+
+    fn try_append(&mut self, dir: &Path, keys: &mut Keys, user: u64, queue: &[Delta]) -> Option<()> {
+        let key = keys.get(dir)?;
+        let path = user_file(dir, user);
+        if !self.logs.contains_key(&user) {
+            let log = match std::fs::read(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Log { valid: 0, records: 0, compacted: Instant::now() },
+                Err(_) => return None,
+                // Fichier lisible et entier : on continue à sa suite.
+                Ok(raw) => match replay(key, user, &raw) {
+                    Some(r) if !r.legacy && !r.torn => Log { valid: r.valid, records: r.records, compacted: Instant::now() },
+                    // Ancien format, fin abîmée, ou illisible : réécrit en entier avec la différence.
+                    found => {
+                        let mut index = found.map(|r| r.index).unwrap_or_default();
+                        for d in queue {
+                            index.apply(d.clone());
+                        }
+                        write_atomic(&path, &index_file(key, user, &index)?).ok()?;
+                        let valid = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
+                        self.logs.insert(user, Log { valid, records: 1, compacted: Instant::now() });
+                        return Some(());
+                    }
+                },
+            };
+            self.logs.insert(user, log);
+        }
+        let log = self.logs.get_mut(&user)?;
+        for d in queue {
+            let framed = frame(key, user, d.encode(user))?;
+            append_at(&path, log.valid, &framed).ok()?;
+            log.valid = log.valid.max(LOG_MAGIC.len()) + framed.len();
+            log.records += 1;
+        }
+        if log.valid > COMPACT_BYTES || (log.records > 1 && log.compacted.elapsed() >= COMPACT_EVERY) {
+            self.compact(dir, keys, user);
+        }
+        Some(())
+    }
+
+    /// Réécrit le journal du compte en un seul enregistrement (rien à faire
+    /// s'il n'en a qu'un).
+    fn compact(&mut self, dir: &Path, keys: &mut Keys, user: u64) {
+        let Some(key) = keys.get(dir) else { return };
+        let path = user_file(dir, user);
+        let Some(read) = std::fs::read(&path).ok().and_then(|raw| replay(key, user, &raw)) else { return };
+        let Some(bytes) = index_file(key, user, &read.index) else { return };
+        if write_atomic(&path, &bytes).is_ok() {
+            self.logs.insert(user, Log { valid: bytes.len(), records: 1, compacted: Instant::now() });
+        }
+    }
+
+    /// Fermeture : ce qui attendait est écrit, le journal compacté s'il a grandi.
+    fn finish(&mut self, dir: &Path, keys: &mut Keys, user: u64) {
+        self.append(dir, keys, user, Delta::default());
+        if self.logs.get(&user).is_some_and(|l| l.records > 1) {
+            self.compact(dir, keys, user);
+        }
+    }
+
+    /// Les fichiers du dossier ont été effacés : l'état n'est plus le bon.
+    fn forget(&mut self, users: Option<u64>) {
+        match users {
+            Some(u) => {
+                self.logs.remove(&u);
+                self.backlog.remove(&u);
+            }
+            None => {
+                self.logs.clear();
+                self.backlog.clear();
+            }
+        }
+    }
 }
 
 fn decoded(kind: Kind, user: u64, bytes: Option<Vec<u8>>) -> Loaded {
@@ -130,7 +317,21 @@ fn decoded(kind: Kind, user: u64, bytes: Option<Vec<u8>>) -> Loaded {
 }
 
 fn load(root: &Path, kind: Kind, user: u64) -> Result<Loaded, Unread> {
-    Ok(decoded(kind, user, read_blob(&kind.dir(root), user)?))
+    let dir = kind.dir(root);
+    if kind == Kind::Index {
+        // Journal d'ajouts (ou ancien fichier entier) : rejoué dans ce fil.
+        let raw = match std::fs::read(user_file(&dir, user)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(decoded(kind, user, None)),
+            Err(_) => return Err(Unread),
+        };
+        if key_bytes(&dir).is_err() {
+            return Err(Unread);
+        }
+        let index = key(&dir, false).and_then(|k| replay(&k, user, &raw)).map(|r| Box::new(r.index));
+        return Ok(Loaded::Index(index));
+    }
+    Ok(decoded(kind, user, read_blob(&dir, user)?))
 }
 
 /// Délais avant chaque relecture d'un fichier présent mais pas lu : serrés
@@ -151,6 +352,10 @@ struct Retry {
 enum Job {
     Load(Kind, u64),
     Save(u64, Payload),
+    /// Différence de l'index de recherche, ajoutée à son journal.
+    Append(u64, Box<Delta>),
+    /// Fermeture : le journal de l'index est compacté.
+    Finish(u64),
     Purge(Kind, u64),
     KeepOnly(Kind, Vec<u64>),
     PurgeAll(Kind),
@@ -191,6 +396,8 @@ impl VaultFiles {
                 });
             };
             let mut retries: Vec<Retry> = Vec::new();
+            let mut keys = Keys::default();
+            let mut logs = IndexLogs::default();
             // Le fil s'arrête quand l'interface rend `VaultFiles` (file fermée).
             loop {
                 let job = match retries.iter().map(|r| r.due).min() {
@@ -219,18 +426,35 @@ impl VaultFiles {
                     }
                     Job::Save(user, payload) => {
                         let dir = payload.kind().dir(&root);
-                        let _ = write_blob(&dir, user, payload.encode(user));
+                        let _ = write_blob(&dir, user, payload.encode(user), &mut keys);
                     }
+                    Job::Append(user, delta) => logs.append(&Kind::Index.dir(&root), &mut keys, user, *delta),
+                    Job::Finish(user) => logs.finish(&Kind::Index.dir(&root), &mut keys, user),
                     Job::Purge(kind, user) => {
-                        purge(&kind.dir(&root), user);
+                        let dir = kind.dir(&root);
+                        purge(&dir, user);
+                        keys.forget(&dir);
+                        if kind == Kind::Index {
+                            logs.forget(None);
+                        }
                         forget(&mut retries, &|r| (r.kind, r.user) == (kind, user));
                     }
                     Job::KeepOnly(kind, users) => {
-                        keep_only(&kind.dir(&root), &users);
+                        let dir = kind.dir(&root);
+                        keep_only(&dir, &users);
+                        keys.forget(&dir);
+                        if kind == Kind::Index {
+                            logs.forget(None);
+                        }
                         forget(&mut retries, &|r| r.kind == kind && !users.contains(&r.user));
                     }
                     Job::PurgeAll(kind) => {
-                        purge_all(&kind.dir(&root));
+                        let dir = kind.dir(&root);
+                        purge_all(&dir);
+                        keys.forget(&dir);
+                        if kind == Kind::Index {
+                            logs.forget(None);
+                        }
                         forget(&mut retries, &|r| r.kind == kind);
                     }
                     Job::Flush(done) => {
@@ -250,6 +474,16 @@ impl VaultFiles {
 
     pub fn save(&self, user: u64, payload: Payload) {
         let _ = self.jobs.send(Job::Save(user, payload));
+    }
+
+    /// Ajoute à l'index enregistré ce qui a changé depuis (journal en ajout seul).
+    pub fn append_index(&self, user: u64, delta: Delta) {
+        let _ = self.jobs.send(Job::Append(user, Box::new(delta)));
+    }
+
+    /// Fermeture : le journal de l'index est compacté (ce qui attendait est écrit d'abord).
+    pub fn finish_index(&self, user: u64) {
+        let _ = self.jobs.send(Job::Finish(user));
     }
 
     pub fn purge(&self, kind: Kind, user: u64) {
@@ -409,6 +643,100 @@ mod tests {
         assert!(matches!(&vault.poll()[..], [VaultEvent { user: 42, data: Loaded::Raw(Kind::Drafts, None) }]));
         drop(held);
         vault.release();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn put(ix: &mut LocalIndex, id: u64, text: &str) {
+        assert!(ix.upsert(&message(id, 9, text), None));
+    }
+
+    /// Journal de l'index : chaque enregistrement n'ajoute que la différence,
+    /// la relecture rejoue tout, une fin tronquée est ignorée (et coupée à
+    /// l'écriture suivante), l'ancien fichier entier est relu puis remplacé,
+    /// et la fermeture compacte.
+    #[test]
+    fn the_index_journal_appends_replays_and_compacts() {
+        let root = temp_root("index-journal");
+        let dir = Kind::Index.dir(&root);
+        let path = user_file(&dir, 42);
+        let (mut keys, mut logs) = (Keys::default(), IndexLogs::default());
+        let size = || std::fs::metadata(&path).map_or(0, |m| m.len());
+        let replayed = |keys: &mut Keys| {
+            let raw = std::fs::read(&path).unwrap();
+            replay(keys.get(&dir).unwrap(), 42, &raw).expect("relu")
+        };
+
+        let mut ix = LocalIndex::default();
+        for id in 1..=20 {
+            put(&mut ix, id, &format!("un texte assez long pour compter {id}"));
+        }
+        logs.append(&dir, &mut keys, 42, ix.take_delta());
+        let first = size();
+        put(&mut ix, 21, "un seul message de plus");
+        ix.remove(3);
+        logs.append(&dir, &mut keys, 42, ix.take_delta());
+        let second = size() - first;
+        assert!(second < first / 4, "seule la différence est écrite : {second} octets après {first}");
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(6).any(|w| w == b"assez "), "chiffré au repos");
+        let r = replayed(&mut keys);
+        assert!(r.records == 2 && !r.torn && !r.legacy && r.valid as u64 == size());
+        assert_eq!(r.index.encode(42), ix.encode(42), "rejouer le journal = l'index complet");
+
+        // Écriture interrompue : la fin abîmée est ignorée.
+        let good = size();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[200, 0, 0, 0, 1, 2, 3]).unwrap();
+        let r = replayed(&mut keys);
+        assert!(r.torn && r.valid as u64 == good && r.index.len() == ix.len());
+        // Un fil neuf (autre lancement) coupe cette fin avant d'ajouter.
+        let mut logs = IndexLogs::default();
+        put(&mut ix, 22, "après la coupure");
+        logs.append(&dir, &mut keys, 42, ix.take_delta());
+        let r = replayed(&mut keys);
+        assert!(!r.torn && r.index.encode(42) == ix.encode(42));
+
+        // Fermeture : un seul enregistrement.
+        logs.append(&dir, &mut keys, 42, Delta::default());
+        put(&mut ix, 23, "dernier");
+        logs.append(&dir, &mut keys, 42, ix.take_delta());
+        logs.finish(&dir, &mut keys, 42);
+        let r = replayed(&mut keys);
+        assert!(r.records == 1 && r.index.encode(42) == ix.encode(42));
+
+        // Ancien format (un seul bloc chiffré) : relu, puis remplacé au premier ajout.
+        let key = keys.get(&dir).unwrap();
+        std::fs::write(&path, crypt::seal(key, 42, ix.encode(42)).unwrap()).unwrap();
+        let r = replayed(&mut keys);
+        assert!(r.legacy && r.index.len() == ix.len());
+        let mut logs = IndexLogs::default();
+        put(&mut ix, 24, "après la migration");
+        logs.append(&dir, &mut keys, 42, ix.take_delta());
+        let r = replayed(&mut keys);
+        assert!(!r.legacy && !r.torn && r.index.encode(42) == ix.encode(42));
+        // Chargé par le fil comme l'interface le demande.
+        assert!(matches!(load(&root, Kind::Index, 42), Ok(Loaded::Index(Some(back))) if back.len() == ix.len()));
+        // Fichier d'un autre compte : rien.
+        assert!(matches!(load(&root, Kind::Index, 43), Ok(Loaded::Index(None))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Le fil se sert de sa clé déchiffrée : plus de DPAPI ni de relecture du
+    /// fichier de clé à chaque écriture, mais une clé perdue n'est pas gardée.
+    #[test]
+    fn the_thread_keeps_the_key_and_drops_it_with_its_file() {
+        let root = temp_root("cle-gardee");
+        let dir = Kind::Index.dir(&root);
+        let mut keys = Keys::default();
+        assert!(keys.get(&dir).is_some());
+        let sealed_key = std::fs::read(dir.join(super::super::KEY_FILE)).unwrap();
+        // Le fichier de clé retiré (et remplacé par un autre) : la clé gardée n'est pas réutilisée.
+        std::fs::remove_file(dir.join(super::super::KEY_FILE)).unwrap();
+        assert!(keys.get(&dir).is_some());
+        assert_ne!(std::fs::read(dir.join(super::super::KEY_FILE)).unwrap(), sealed_key);
+        // Une clé gardée sert sans relire le fichier : illisible, elle sert encore.
+        let again = std::fs::read(dir.join(super::super::KEY_FILE)).unwrap();
+        assert!(keys.get(&dir).is_some());
+        assert_eq!(std::fs::read(dir.join(super::super::KEY_FILE)).unwrap(), again);
         let _ = std::fs::remove_dir_all(&root);
     }
 

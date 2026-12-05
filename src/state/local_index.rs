@@ -5,12 +5,20 @@
 //! mémoire (les plus anciens partent d'abord), au plus [`MAX_FILE`] octets
 //! une fois enregistré. Chercher, c'est parcourir ces entrées : quelques
 //! millisecondes au plus, pendant la frappe. Ni egui ni réseau ici.
+//!
+//! Sur le disque, l'index est un journal en ajout seul : chaque
+//! enregistrement n'écrit que la différence ([`Delta`] : messages ajoutés ou
+//! modifiés, identifiants retirés), rejouée à la lecture ; le fichier entier
+//! n'est réécrit que rarement (compactage, par le fil des fichiers). Les
+//! messages sont partagés (`Arc`) : la différence ne copie aucun texte sur
+//! le fil d'interface.
 
 use super::model::Message;
 use super::offline::SMsg;
 use super::search::{fold, Has, Query, Scope, Sort};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const VERSION: u32 = 1;
 /// Messages gardés au plus.
@@ -22,17 +30,17 @@ pub const MAX_FILE: usize = 6 << 20;
 /// Coût fixe compté par message (identifiants, structures).
 const BASE_COST: usize = 96;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 struct Entry {
     chan: u64,
-    msg: SMsg,
+    /// Partagé avec les différences à enregistrer : jamais copié.
+    msg: Arc<SMsg>,
     /// Texte et noms des fichiers, en minuscules sans accents.
-    #[serde(skip)]
     folded: String,
 }
 
 impl Entry {
-    fn new(chan: u64, msg: SMsg) -> Entry {
+    fn new(chan: u64, msg: Arc<SMsg>) -> Entry {
         let mut folded = fold(&msg.content);
         for f in &msg.files {
             folded.push('\n');
@@ -63,11 +71,63 @@ impl Entry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Saved {
+#[derive(Serialize)]
+struct EntryOut<'a> {
+    chan: u64,
+    msg: &'a SMsg,
+}
+
+#[derive(Serialize)]
+struct RecordOut<'a> {
     version: u32,
     user: u64,
-    entries: Vec<Entry>,
+    entries: &'a [EntryOut<'a>],
+    del: &'a [u64],
+}
+
+#[derive(Deserialize)]
+struct EntryIn {
+    chan: u64,
+    msg: SMsg,
+}
+
+/// Même forme que l'ancien fichier entier (sans `del`) : il se relit tel quel.
+#[derive(Deserialize)]
+struct RecordIn {
+    version: u32,
+    user: u64,
+    entries: Vec<EntryIn>,
+    #[serde(default)]
+    del: Vec<u64>,
+}
+
+/// Ce qui a changé dans l'index depuis le dernier enregistrement : messages
+/// ajoutés ou modifiés (partagés, pas copiés) et identifiants retirés.
+#[derive(Clone, Debug, Default)]
+pub struct Delta {
+    pub put: Vec<(u64, Arc<SMsg>)>,
+    pub del: Vec<u64>,
+}
+
+impl Delta {
+    pub fn is_empty(&self) -> bool {
+        self.put.is_empty() && self.del.is_empty()
+    }
+
+    /// Texte d'un enregistrement du journal, pour le compte `user`.
+    pub fn encode(&self, user: u64) -> Vec<u8> {
+        let entries: Vec<EntryOut> = self.put.iter().map(|(chan, msg)| EntryOut { chan: *chan, msg }).collect();
+        serde_json::to_vec(&RecordOut { version: VERSION, user, entries: &entries, del: &self.del }).unwrap_or_default()
+    }
+
+    /// Relit un enregistrement ; abîmé, d'une autre version ou d'un autre compte : `None`.
+    pub fn decode(bytes: &[u8], user: u64) -> Option<Delta> {
+        let r: RecordIn = serde_json::from_slice(bytes).ok()?;
+        if r.version != VERSION || r.user != user {
+            return None;
+        }
+        Some(Delta { put: r.entries.into_iter().map(|e| (e.chan, Arc::new(e.msg))).collect(), del: r.del })
+    }
 }
 
 /// La requête demande ce que l'index ne sait pas (épinglé, type d'auteur,
@@ -88,6 +148,9 @@ pub struct LocalIndex {
     bytes: usize,
     /// Changé depuis le dernier enregistrement.
     pub dirty: bool,
+    /// Identifiants ajoutés, modifiés ou retirés depuis le dernier
+    /// enregistrement ([`Self::take_delta`]).
+    touched: BTreeSet<u64>,
 }
 
 impl LocalIndex {
@@ -106,17 +169,64 @@ impl LocalIndex {
     pub fn clear(&mut self) {
         self.dirty |= !self.entries.is_empty();
         self.entries.clear();
+        self.touched.clear();
         self.bytes = 0;
     }
 
-    fn put(&mut self, e: Entry) {
+    /// `track` : l'entrée est à enregistrer (pas celle qui vient du disque).
+    /// Les plus anciens partis pour tenir les bornes sont toujours suivis.
+    fn put(&mut self, e: Entry, track: bool) {
+        if track {
+            self.touched.insert(e.msg.id);
+        }
         self.bytes += e.cost();
         if let Some(old) = self.entries.insert(e.msg.id, e) {
             self.bytes -= old.cost();
         }
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            let Some((_, old)) = self.entries.pop_first() else { break };
+            let Some((id, old)) = self.entries.pop_first() else { break };
             self.bytes -= old.cost();
+            self.touched.insert(id);
+        }
+    }
+
+    /// Tout est à enregistrer (le fichier n'existe pas encore).
+    pub fn mark_all(&mut self) {
+        self.touched = self.entries.keys().copied().collect();
+        self.dirty = !self.entries.is_empty();
+    }
+
+    /// Rien n'est enregistré : les changements suivis ne servent à rien.
+    pub fn discard_changes(&mut self) {
+        if !self.touched.is_empty() {
+            self.touched.clear();
+        }
+    }
+
+    /// Ce qui a changé depuis le dernier appel : seulement les messages
+    /// touchés, partagés par `Arc` (aucun texte copié).
+    pub fn take_delta(&mut self) -> Delta {
+        self.dirty = false;
+        let touched = std::mem::take(&mut self.touched);
+        let mut delta = Delta::default();
+        for id in touched {
+            match self.entries.get(&id) {
+                Some(e) => delta.put.push((e.chan, e.msg.clone())),
+                None => delta.del.push(id),
+            }
+        }
+        delta
+    }
+
+    /// Rejoue un enregistrement du journal (rien n'est suivi : c'est déjà sur le disque).
+    pub fn apply(&mut self, delta: Delta) {
+        for id in delta.del {
+            if let Some(old) = self.entries.remove(&id) {
+                self.bytes -= old.cost();
+            }
+        }
+        for (chan, msg) in delta.put {
+            self.put(Entry::new(chan, msg), false);
         }
     }
 
@@ -130,7 +240,7 @@ impl LocalIndex {
         if self.entries.get(&m.id).is_some_and(|e| e.msg.content == *content && e.msg.edited == m.edited && e.msg.files.len() == m.attachments.len()) {
             return false;
         }
-        self.put(Entry::new(m.channel_id, SMsg::of(m, raw)));
+        self.put(Entry::new(m.channel_id, Arc::new(SMsg::of(m, raw))), true);
         self.dirty = true;
         true
     }
@@ -139,6 +249,7 @@ impl LocalIndex {
         if let Some(old) = self.entries.remove(&id) {
             self.bytes -= old.cost();
             self.dirty = true;
+            self.touched.insert(id);
         }
     }
 
@@ -174,20 +285,12 @@ impl LocalIndex {
         if q.sort == Sort::Oldest { found.collect() } else { found.rev().collect() }
     }
 
-    /// Copie à enregistrer : sans les textes repliés, que le fichier ne
-    /// contient pas (la moitié de la copie, refaite à chaque enregistrement).
-    /// Elle ne sert qu'à [`Self::encode`] : chercher dedans ne trouverait rien.
-    pub fn for_saving(&self) -> LocalIndex {
-        let entries = self.entries.iter().map(|(id, e)| (*id, Entry { chan: e.chan, msg: e.msg.clone(), folded: String::new() })).collect();
-        LocalIndex { entries, bytes: self.bytes, dirty: false }
-    }
-
     /// Ajoute ce qui a été relu du disque ; ce que la session a déjà rangé
     /// (plus frais) n'est pas remplacé.
     pub fn merge(&mut self, other: LocalIndex) {
         for (id, e) in other.entries {
             if !self.entries.contains_key(&id) {
-                self.put(e);
+                self.put(e, false);
             }
         }
     }
@@ -195,15 +298,9 @@ impl LocalIndex {
     /// Texte à enregistrer pour le compte `user` ; au-delà de [`MAX_FILE`],
     /// les plus anciens n'y sont pas.
     pub fn encode(&self, user: u64) -> Vec<u8> {
-        let mut entries: Vec<&Entry> = self.entries.values().collect();
+        let mut entries: Vec<EntryOut> = self.entries.values().map(|e| EntryOut { chan: e.chan, msg: &e.msg }).collect();
         loop {
-            #[derive(Serialize)]
-            struct Out<'a> {
-                version: u32,
-                user: u64,
-                entries: &'a [&'a Entry],
-            }
-            let bytes = serde_json::to_vec(&Out { version: VERSION, user, entries: &entries }).unwrap_or_default();
+            let bytes = serde_json::to_vec(&RecordOut { version: VERSION, user, entries: &entries, del: &[] }).unwrap_or_default();
             if bytes.len() <= MAX_FILE || entries.is_empty() {
                 return bytes;
             }
@@ -215,14 +312,12 @@ impl LocalIndex {
     /// Relit l'index du compte `user` ; abîmé, d'une autre version ou d'un
     /// autre compte : `None`.
     pub fn decode(bytes: &[u8], user: u64) -> Option<LocalIndex> {
-        let s: Saved = serde_json::from_slice(bytes).ok()?;
-        if s.version != VERSION || s.user != user {
-            return None;
-        }
+        let mut delta = Delta::decode(bytes, user)?;
+        // Les plus récents d'abord, bornés comme l'index.
+        let skip = delta.put.len().saturating_sub(MAX_ENTRIES);
+        delta.put.drain(..skip);
         let mut index = LocalIndex::default();
-        for e in s.entries.into_iter().rev().take(MAX_ENTRIES) {
-            index.put(Entry::new(e.chan, e.msg));
-        }
+        index.apply(delta);
         Some(index)
     }
 }
@@ -343,8 +438,66 @@ mod tests {
         session.upsert(&fresh, None);
         session.merge(back);
         assert_eq!(session.message(2000).unwrap().content, "version fraîche");
-        // La copie à enregistrer donne le même fichier que l'index lui-même.
-        assert_eq!(session.for_saving().encode(7), session.encode(7));
         assert_eq!(session.len(), big.len());
+    }
+
+    /// Chaque enregistrement n'emporte que ce qui a changé, sans copier un
+    /// seul texte : les messages de la différence sont ceux de l'index.
+    #[test]
+    fn the_saved_difference_shares_messages_and_holds_only_what_changed() {
+        let mut ix = index();
+        let first = ix.take_delta();
+        assert_eq!(first.put.len(), 4);
+        assert!(first.del.is_empty() && !ix.dirty);
+        assert!(ix.take_delta().is_empty(), "rien de changé : rien à écrire");
+        // Un seul message nouveau, un autre retiré.
+        let mut e = message(14, 100, "nouveau");
+        e.guild_id = Some(1);
+        assert!(ix.upsert(&e, None));
+        ix.remove(12);
+        let before = Arc::strong_count(&ix.entries[&14].msg);
+        let delta = ix.take_delta();
+        assert_eq!(delta.put.iter().map(|(_, m)| m.id).collect::<Vec<_>>(), vec![14]);
+        assert_eq!(delta.del, vec![12]);
+        assert!(Arc::ptr_eq(&delta.put[0].1, &ix.entries[&14].msg), "même message, pas une copie");
+        assert_eq!(Arc::strong_count(&ix.entries[&14].msg), before + 1);
+        // Reprise de ce qui vient du disque : rien à réenregistrer.
+        let mut fresh = LocalIndex::default();
+        fresh.merge(ix.clone());
+        assert!(fresh.take_delta().is_empty());
+        // Tout marquer (le fichier n'existe pas encore) : tout part.
+        fresh.mark_all();
+        assert_eq!(fresh.take_delta().put.len(), fresh.len());
+    }
+
+    /// Rejouer les différences, dans l'ordre, redonne l'index complet.
+    #[test]
+    fn replaying_the_differences_gives_the_full_index() {
+        let mut ix = LocalIndex::default();
+        let mut replayed = LocalIndex::default();
+        let mut records = Vec::new();
+        for round in 0..3u64 {
+            for k in 0..4u64 {
+                let id = 100 + round * 10 + k;
+                assert!(ix.upsert(&message(id, 100, &format!("message {id}")), None));
+            }
+            if round == 1 {
+                ix.remove(100);
+                let mut edited = message(111, 100, "modifié");
+                edited.edited = true;
+                assert!(ix.upsert(&edited, None));
+            }
+            records.push(ix.take_delta().encode(7));
+        }
+        for r in &records {
+            replayed.apply(Delta::decode(r, 7).expect("enregistrement"));
+        }
+        assert_eq!(replayed.len(), ix.len());
+        assert_eq!(replayed.encode(7), ix.encode(7));
+        assert!(replayed.message(100).is_none());
+        assert_eq!(replayed.message(111).unwrap().content, "modifié");
+        assert!(Delta::decode(&records[0], 8).is_none(), "autre compte");
+        // L'ancien fichier entier se relit comme un enregistrement.
+        assert_eq!(LocalIndex::decode(&ix.encode(7), 7).unwrap().len(), ix.len());
     }
 }

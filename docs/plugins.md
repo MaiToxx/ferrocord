@@ -85,6 +85,27 @@ ou un autre fil.
 - Ne rien démarrer « au cas où » : le fil ou la minuterie naît à la
   première utilisation, plugin activé.
 
+## Écritures sur le disque des plugins locaux
+
+La recherche locale et l'historique hors ligne écrivent sans rien coûter à
+l'image :
+
+- **Index de la recherche locale** : journal en ajout seul
+  (`src/offline/vault.rs`). Chaque enregistrement (au plus une fois par
+  minute) n'ajoute que les messages ajoutés, modifiés ou retirés, partagés
+  par `Arc` avec l'index : aucun texte n'est copié sur le fil d'interface.
+  Le fichier entier n'est réécrit que par le fil des fichiers : au plus
+  toutes les 30 min s'il a grandi, quand il dépasse 8 Mio, et à la
+  fermeture. Une fin de journal tronquée par une coupure est ignorée, puis
+  coupée à l'écriture suivante ; l'ancien format (un seul bloc chiffré) est
+  relu une fois, puis remplacé.
+- **Historique hors ligne** : au plus un instantané toutes les 3 min, et un
+  dernier à la fermeture. Les listes de serveurs et de MP, comme chaque salon
+  dont les messages n'ont pas bougé, sont reprises de l'instantané précédent
+  (`state::offline::Capture`) au lieu d'être refaites.
+- Le fil des fichiers garde la clé déchiffrée : la clé n'est relue du disque
+  et déprotégée (DPAPI) qu'une fois, et oubliée avec son fichier.
+
 ## Réglages propres
 
 Le plugin **déclare** ses réglages ; la fenêtre (modale à pied : Enregistrer,

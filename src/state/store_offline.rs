@@ -92,8 +92,9 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use crate::state::model::{Channel, ChannelKind, Dm, Guild, Message, User};
-    use crate::state::offline::Snapshot;
+    use crate::state::offline::{Capture, Snapshot};
     use crate::state::{Cmd, Event, Store, HISTORY_PAGE};
+    use std::sync::Arc;
 
     const ME: u64 = 1_000_000_000_000_000_001;
     const G: u64 = 2_000_000_000_000_000_001;
@@ -154,18 +155,45 @@ mod tests {
         assert!(Snapshot::decode(br#"{"version":1,"me":{"id":5,"plus":1},"inconnu":[1]}"#).is_some());
     }
 
+    /// Deux instantanés séparés par un seul message nouveau ne recopient ni
+    /// la liste des serveurs et salons, ni celle des MP, ni les salons qui
+    /// n'ont pas bougé ; seul le salon touché est refait. Le fichier écrit
+    /// est le même qu'avec une capture à neuf.
+    #[test]
+    fn a_new_message_only_recaptures_its_own_channel() {
+        let mut s = online();
+        let mut cap = Capture::default();
+        let first = cap.snapshot(&s).unwrap();
+        let again = cap.snapshot(&s).unwrap();
+        assert!(Arc::ptr_eq(&first.guilds, &again.guilds) && Arc::ptr_eq(&first.dms, &again.dms));
+        assert!(first.chans.iter().zip(&again.chans).all(|(a, b)| Arc::ptr_eq(a, b)), "rien n'a changé : rien n'est refait");
+        s.apply(Event::MessageCreate(msg(5_000, CHAN, "un seul de plus")));
+        let next = cap.snapshot(&s).unwrap();
+        assert!(Arc::ptr_eq(&first.guilds, &next.guilds) && Arc::ptr_eq(&first.dms, &next.dms), "serveurs et MP partagés");
+        let by_id = |snap: &Snapshot, id: u64| snap.chans.iter().find(|c| c.id == id).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&by_id(&first, CHAN), &by_id(&next, CHAN)), "le salon touché est refait");
+        assert!(by_id(&next, CHAN).msgs.iter().any(|m| m.content == "un seul de plus"));
+        assert!(Arc::ptr_eq(&by_id(&first, OTHER), &by_id(&next, OTHER)), "l'autre salon est le même");
+        assert_eq!(next.clone().encode(), Snapshot::capture(&s).unwrap().encode(), "même fichier qu'une capture à neuf");
+        // Un nom de salon qui change : la liste des serveurs est refaite.
+        s.guilds[0].channels[0].name = "renommé".into();
+        let renamed = cap.snapshot(&s).unwrap();
+        assert!(!Arc::ptr_eq(&first.guilds, &renamed.guilds) && renamed.guilds[0].channels[0].name == "renommé");
+        assert!(Arc::ptr_eq(&first.dms, &renamed.dms));
+    }
+
     #[test]
     fn oversized_snapshot_drops_oldest_channels() {
         let mut snap = Snapshot::capture(&online()).unwrap();
         let big = "x".repeat(4000);
         for c in &mut snap.chans {
-            for m in &mut c.msgs {
+            for m in &mut Arc::make_mut(c).msgs {
                 m.content = big.clone();
             }
         }
         let template = snap.chans[0].clone();
         for i in 0..40 {
-            snap.chans.push(crate::state::offline::SChan { id: 9_000 + i, ..template.clone() });
+            snap.chans.push(Arc::new(crate::state::offline::SChan { id: 9_000 + i, ..(*template).clone() }));
         }
         let bytes = snap.encode();
         assert!(bytes.len() <= crate::state::offline::MAX_BYTES, "{}", bytes.len());
