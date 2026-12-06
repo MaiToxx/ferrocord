@@ -293,7 +293,10 @@ impl Tokens {
         }
         let faint = c.faint.gamma_multiply(0.5);
         let rest = if s.dm { self.dm_rest_ink() } else { c.channel_idle };
-        let text = if s.selected || s.unread || s.hovered { c.text_strong } else if s.emphasized { c.text } else if s.muted { faint } else { rest };
+        // Ligne muette survolée (hors MP) : le texte fort à moitié au moins, jusqu'à tenir `MIN_MUTED`
+        // sur le fond de survol ; un MP muet est au texte discret du client, à pleine opacité.
+        let muted_text = if s.dm { self.client_faint(c.faint) } else { faint };
+        let text = if s.selected || s.unread { c.text_strong } else if s.hovered { if s.muted && !s.dm { self.muted_hot_ink(c.row_hover) } else { c.text_strong } } else if s.emphasized { c.text } else if s.muted { muted_text } else { rest };
         let icon = if s.selected {
             c.text_strong
         } else if s.unread {
@@ -317,13 +320,35 @@ impl Tokens {
         if self.shell() { self.spacing.item_x } else { 0.0 }
     }
 
-    /// Nom et chevron d'une catégorie : couleur des salons au repos, texte fort au survol (client) ; atténuée ailleurs.
-    pub fn category_ink(&self, hot: bool) -> Color32 {
-        match (self.shell(), hot) {
-            (true, true) => self.colors.text_strong,
-            (true, false) => self.colors.channel_idle,
+    /// Nom et chevron d'une catégorie : couleur des salons au repos, texte fort au survol (client) ;
+    /// atténuée ailleurs. Catégorie muette (client) : `faint` à moitié au repos, le texte fort à moitié
+    /// au moins au survol, jusqu'à tenir `MIN_MUTED` sur `bg1`.
+    pub fn category_ink(&self, hot: bool, muted: bool) -> Color32 {
+        match (self.shell(), hot, muted) {
+            (true, true, true) => self.muted_hot_ink(self.colors.bg1),
+            (true, false, true) => self.colors.faint.gamma_multiply(0.5),
+            (true, true, false) => self.colors.text_strong,
+            (true, false, false) => self.colors.channel_idle,
             _ => self.colors.muted,
         }
+    }
+
+    /// Encre d'une ligne ou d'une catégorie muette survolée : le texte fort à 50 %, augmenté par pas
+    /// de 1 % jusqu'au premier taux qui tient `MIN_MUTED` sur `ground` (50 % en Sombre, Cendre et Onyx,
+    /// un peu plus en Clair).
+    pub fn muted_hot_ink(&self, ground: Color32) -> Color32 {
+        let strong = self.colors.text_strong;
+        (50..=100).map(|k| strong.gamma_multiply(k as f32 / 100.0)).find(|c| contrast_ratio(over(*c, ground), ground) >= super::MIN_MUTED).unwrap_or(strong)
+    }
+
+    /// Pastille vocale du rail : (fond, icône). Calqués : fond du vert positif du client quand je suis
+    /// connecté, noir sinon, icône blanche ; `None` ailleurs (le rail garde `bg3` et le texte fort).
+    pub fn rail_voice_disc(&self, connected: bool) -> Option<(Color32, Color32)> {
+        if !self.shell() {
+            return None;
+        }
+        let green = if self.base == Preset::Clair { Color32::from_rgb(0x26, 0x91, 0x53) } else { Color32::from_rgb(0x3d, 0x9e, 0x60) };
+        Some((if connected { green } else { Color32::BLACK }, Color32::WHITE))
     }
 
     /// Côté du chevron d'une catégorie : 12 dans le client.
@@ -463,10 +488,19 @@ impl Tokens {
 
     /// Ce que peint une ligne de salon vocal de la colonne des salons.
     /// `mine` : j'y suis connecté ; `open` : c'est le salon de la vue principale ;
-    /// `occupied` : au moins une personne y est. Calqués : encre, icône et graisse des
+    /// `occupied` : au moins une personne y est ; `unread` : le salon a des messages non lus (texte fort
+    /// dans tous les préréglages, le reste inchangé). Calqués : encre, icône et graisse des
     /// salons, fond « sélectionné » seulement si le salon est ouvert, survol des salons.
     /// Ailleurs : le rendu d'avant.
-    pub fn voice_row_look(&self, mine: bool, open: bool, hovered: bool, occupied: bool) -> VoiceRowLook {
+    pub fn voice_row_look(&self, mine: bool, open: bool, hovered: bool, occupied: bool, unread: bool) -> VoiceRowLook {
+        let mut look = self.voice_row_base(mine, open, hovered, occupied);
+        if unread {
+            look.text = self.colors.text_strong;
+        }
+        look
+    }
+
+    fn voice_row_base(&self, mine: bool, open: bool, hovered: bool, occupied: bool) -> VoiceRowLook {
         let c = &self.colors;
         if self.shell() {
             let ink = self.channel_row_ink(RowState { selected: mine || open, hovered, ..RowState::default() });
@@ -860,7 +894,15 @@ mod tests {
             let muted = t.channel_row_ink(RowState { muted: true, ..Default::default() });
             assert_eq!((muted.text, muted.icon), (c.faint.gamma_multiply(0.5), c.faint.gamma_multiply(0.5)), "{}", p.key());
             let muted_hot = t.channel_row_ink(RowState { muted: true, hovered: true, ..Default::default() });
-            assert_eq!(muted_hot.text, c.text_strong, "{}", p.key());
+            // Survolée, la ligne muette ne passe plus au texte fort plein : 50 % au moins, 3:1 sur le survol.
+            assert_eq!(muted_hot.text, t.muted_hot_ink(c.row_hover), "{}", p.key());
+            assert!(contrast_ratio(over(muted_hot.text, c.row_hover), c.row_hover) >= super::super::MIN_MUTED, "{}", p.key());
+            assert_eq!(muted_hot.icon, c.faint.gamma_multiply(0.5), "{} : l'icône garde son encre de muet", p.key());
+            if p != Preset::Clair {
+                assert_eq!(muted_hot.text, c.text_strong.gamma_multiply(0.5), "{}", p.key());
+            }
+            // Un MP muet survolé garde le texte fort.
+            assert_eq!(t.channel_row_ink(RowState { muted: true, hovered: true, dm: true, ..Default::default() }).text, c.text_strong, "{}", p.key());
             assert_eq!(t.unread_mark_dx(), 1.0);
         }
         // Les autres préréglages : pas de 36, demi-gras ouvert, muet à 70 %, graisse normale au repos.
@@ -878,12 +920,17 @@ mod tests {
         for p in CALQUES {
             let t = p.tokens();
             assert_eq!((t.category_inset() + t.spacing.channels_pad, t.category_chevron()), (16.0, 12.0), "{}", p.key());
-            assert_eq!((t.category_ink(false), t.category_ink(true)), (t.colors.channel_idle, t.colors.text_strong), "{}", p.key());
+            assert_eq!((t.category_ink(false, false), t.category_ink(true, false)), (t.colors.channel_idle, t.colors.text_strong), "{}", p.key());
+            // Catégorie muette : `faint` à moitié au repos, au moins 3:1 sur la colonne au survol.
+            assert_eq!(t.category_ink(false, true), t.colors.faint.gamma_multiply(0.5), "{}", p.key());
+            assert_eq!(t.category_ink(true, true), t.muted_hot_ink(t.colors.bg1), "{}", p.key());
+            assert!(contrast_ratio(over(t.category_ink(true, true), t.colors.bg1), t.colors.bg1) >= super::super::MIN_MUTED, "{}", p.key());
             assert_eq!(t.guild_title_weight(), Weight::Demi);
             assert_eq!(t.guild_chevron_color(), t.colors.text_strong);
         }
         let t = Preset::Rouille.tokens();
-        assert_eq!((t.category_inset(), t.category_ink(true), t.guild_title_weight()), (0.0, t.colors.muted, Weight::Demi));
+        assert_eq!((t.category_inset(), t.category_ink(true, false), t.guild_title_weight()), (0.0, t.colors.muted, Weight::Demi));
+        assert_eq!((t.category_ink(false, true), t.category_ink(true, true)), (t.colors.muted, t.colors.muted), "Rouille inchangé");
     }
 
     /// Fils : texte à 36 du bord de la liste, trait de 2 à 24, coude de 6, bout 4 avant le texte.
@@ -917,7 +964,11 @@ mod tests {
             assert_eq!(t.find_fill(false) == t.colors.bg0, t.is_light(), "{}", p.key());
             let rest = t.channel_row_ink(RowState { dm: true, ..Default::default() });
             assert_eq!((rest.text, rest.icon), (t.dm_rest_ink(), t.colors.channel_idle), "{}", p.key());
+            // MP muet au repos : le texte discret du client à pleine opacité ; l'icône ne change pas.
+            let muted = t.channel_row_ink(RowState { dm: true, muted: true, ..Default::default() });
+            assert_eq!((muted.text, muted.icon), (t.client_faint(t.colors.faint), t.colors.faint.gamma_multiply(0.5)), "{}", p.key());
         }
+        assert_eq!(Preset::Onyx.tokens().channel_row_ink(RowState { dm: true, muted: true, ..Default::default() }).text, Color32::from_rgb(0x81, 0x82, 0x8a));
         let dark = Preset::Sombre.tokens();
         assert_eq!(dark.find_fill(false), Color32::from_black_alpha(31));
         assert_eq!(dark.find_stroke().color, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 51));
@@ -974,30 +1025,56 @@ mod tests {
 
     const QUATRE: [Preset; 4] = [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair];
 
+    /// Pastille vocale du rail : noir au repos, vert positif du client connecté, icône blanche lisible.
+    #[test]
+    fn rail_voice_disc_follows_the_client() {
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let green = if p == Preset::Clair { rgb(0x269153) } else { rgb(0x3d9e60) };
+            assert_eq!(t.rail_voice_disc(true), Some((green, Color32::WHITE)), "{}", p.key());
+            assert_eq!(t.rail_voice_disc(false), Some((Color32::BLACK, Color32::WHITE)), "{}", p.key());
+            for connected in [false, true] {
+                let (fill, icon) = t.rail_voice_disc(connected).expect("pastille");
+                assert!(contrast_ratio(icon, fill) >= super::super::MIN_MUTED, "{} {connected}", p.key());
+            }
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens().rail_voice_disc(true), None, "{}", p.key());
+        }
+    }
+
     /// Salon vocal : encre, icône et graisse des salons ; fond « sélectionné » seulement ouvert.
     #[test]
     fn voice_row_look() {
         for p in QUATRE {
             let t = p.tokens();
             let c = &t.colors;
-            let idle = t.voice_row_look(false, false, false, false);
+            let idle = t.voice_row_look(false, false, false, false, false);
             assert_eq!((idle.fill, idle.text, idle.icon, idle.weight), (None, c.channel_idle, c.channel_idle, Weight::Medium), "{}", p.key());
-            let hot = t.voice_row_look(false, false, true, false);
+            let hot = t.voice_row_look(false, false, true, false, false);
             assert_eq!((hot.fill, hot.text), (Some(c.row_hover), c.text_strong), "{}", p.key());
-            let mine = t.voice_row_look(true, false, false, true);
+            let mine = t.voice_row_look(true, false, false, true, false);
             assert_eq!((mine.fill, mine.text, mine.weight, mine.icon), (None, c.text_strong, Weight::Medium, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon), "{} : connecté, le haut-parleur prend l'icône forte", p.key());
-            let away = t.voice_row_look(false, false, false, true);
+            let away = t.voice_row_look(false, false, false, true, false);
             assert_eq!(away.icon, c.online, "{} : occupé sans moi, il garde le vert", p.key());
-            assert_eq!(t.voice_row_look(false, true, false, true).icon, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon, "{} : ouvert", p.key());
-            assert_eq!(t.voice_row_look(true, true, false, false).fill, Some(c.selected), "{}", p.key());
+            assert_eq!(t.voice_row_look(false, true, false, true, false).icon, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon, "{} : ouvert", p.key());
+            assert_eq!(t.voice_row_look(true, true, false, false, false).fill, Some(c.selected), "{}", p.key());
+        }
+        // Non lu : le texte fort dans tous les préréglages, le reste inchangé.
+        for p in Preset::ALL {
+            let t = p.tokens();
+            let (plain, unread) = (t.voice_row_look(false, false, false, false, false), t.voice_row_look(false, false, false, false, true));
+            assert_eq!(unread.text, t.colors.text_strong, "{}", p.key());
+            assert_eq!((unread.fill, unread.icon, unread.weight), (plain.fill, plain.icon, plain.weight), "{}", p.key());
         }
         let r = Preset::Rouille.tokens();
         let c = &r.colors;
-        let mine = r.voice_row_look(true, false, false, false);
+        let mine = r.voice_row_look(true, false, false, false, false);
         assert_eq!((mine.fill, mine.text, mine.icon, mine.weight), (Some(c.selected), c.text_strong, c.text_strong, Weight::Regular));
-        let idle = r.voice_row_look(false, false, false, false);
+        let idle = r.voice_row_look(false, false, false, false, false);
         assert_eq!((idle.fill, idle.text, idle.icon), (None, c.muted, c.faint));
-        assert_eq!(r.voice_row_look(false, false, true, true).text, c.text);
+        assert_eq!(r.voice_row_look(false, false, true, true, false).text, c.text);
     }
 
     /// Occupants : nom en couleur des salons au repos, fort au survol et en parlant ; icônes

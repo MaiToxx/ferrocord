@@ -240,7 +240,21 @@ flou 36. Une modale pose en plus le voile `scrim`. Dans les préréglages
 calqués, le menu a l'ombre 0 × 12, flou 24 (Sombre, Onyx) ou 36 (Clair), et
 les ombres sont plus légères (jeton `shadow`, valeurs relevées sur le client).
 Les fenêtres, infobulles et la carte de profil prennent le fond `window_bg`
-quand il est posé (surface haute).
+quand il est posé (surface haute). Les notifications, bulles et encarts posés
+sur une fenêtre prennent le fond `highest_bg` (surface la plus haute : Sombre,
+Onyx et Clair ; transparent ailleurs, chaque usage garde alors son fond), par
+`Tokens::highest_fill`.
+
+Gabarit commun des préréglages calqués (`theme/commun.rs`, `theme/appel.rs`) :
+gris du client en aides pures (`tint_*` pour les fonds à 8, 12 et 20 ou 24 %,
+`edge_*` pour les filets à 4 jusqu'à 52 %), ombres basse et moyenne
+(`shadow_low`, `shadow_medium`), voile des commandes posées sur un média (noir à
+56 %), cadres de la fenêtre modale, de la notification et du sélecteur
+d'expressions, états des boutons, barres de défilement, barre des non-lus et
+curseur. Chaque aide rend la valeur du client dans les préréglages calqués et
+`None`, `Shadow::NONE` ou le rendu d'avant ailleurs : Rouille, Minuit, Contraste
+élevé, Compact et Aéré ne changent pas d'un pixel. Une valeur qui n'atteint pas
+`MIN_TEXT` ou `MIN_MUTED` est ramenée à la couleur la plus proche qui l'atteint.
 
 ## 6. États
 
@@ -525,9 +539,10 @@ avatar de 32 avec pastille de présence, nom à la couleur du rôle, activité e
 
 ### Carte de profil
 Niveau 2 : surface haute, rayon 8 (bande de bannière comprise), ombre de
-fenêtre et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
+menu (Sombre, Onyx, Clair) et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
 recadrée au centre (jamais déformée), coins du haut arrondis ; à défaut la
-couleur d'accent du compte. Dans le profil complet, bannière de 0,35 fois la
+couleur d'accent du compte, de la même hauteur (0,35 fois la largeur de la carte, soit 105
+pour 300) dans les préréglages calqués. Dans le profil complet, bannière de 0,35 fois la
 largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière, cerclé du fond de
 la carte, avec sa décoration (1,2 fois le côté de l'avatar). Thème du profil :
 fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
@@ -681,7 +696,9 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
   texte à 36 ; cases, ronds et chevrons restent à droite), séparateur de 8 + 1 + 8 dont le filet va
   d'un bord de ligne à l'autre, rayon 2, contour `panel_border` (Onyx). Infobulle du rail : nom de 176 au plus.
 - Migration : `theme.toml` passe en version 11 (`tokens_v10`), puis 12 (`tokens_v11` : largeur
-  d'embed et en-tête de groupe des membres), puis 13 (`tokens_v12` : marge du panneau utilisateur).
+  d'embed et en-tête de groupe des membres), puis 13 (`tokens_v12` : marge du panneau utilisateur),
+  puis 14 (`tokens_v13` : surface la plus haute `highest_bg`, aplat critique de Clair `#d22d39`,
+  texte des boutons secondaires d'Onyx `#dcdcdf`, barre des citations d'Onyx `#383940`).
 - Salon (lot « salon-relevé ») : en-tête du serveur avec le chevron collé au nom (16, à 2), catégories
   de 24 de haut, boutons d'en-tête de 32 à 8, infobulle à flèche de 7 à 11 de son bouton, nom du
   serveur demi-gras ; ces valeurs ne touchent que les préréglages calqués.

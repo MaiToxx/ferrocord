@@ -493,7 +493,7 @@ impl App {
                                         let collapsed = rules.collapsed(c.id);
                                         // Nom et chevron passent au texte fort sous le pointeur (lu à l'image d'avant).
                                         let head_id = ui.scope_id().with(("categorie", c.id));
-                                        let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()));
+                                        let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()), false);
                                         // La rangée fait 24, pas la hauteur des contrôles (32) ni celle du texte.
                                         let controls = ui.spacing().interact_size.y;
                                         if row_h > 0.0 {

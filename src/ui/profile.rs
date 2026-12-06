@@ -1721,7 +1721,9 @@ mod tests {
         let (bare, _) = height(&mut app, 1600.0);
         with_full_profile(&mut app);
         let (full, _) = height(&mut app, 1600.0);
-        assert!(full.height() > bare.height() + 20.0, "profil fourni : {} contre {}", full.height(), bare.height());
+        // La bande de bannière a la même hauteur (105) avec ou sans image dans les préréglages calqués :
+        // un profil fourni n'est plus plus haut que le nu du seul fait de l'image.
+        assert!(full.height() >= bare.height(), "profil fourni : {} contre {}", full.height(), bare.height());
         assert!(full.height() < 1000.0, "pas de hauteur fixe : {}", full.height());
         // Fenêtre basse : la carte y tient, « Voir le profil complet » reste peint.
         let (small, text) = height(&mut app, 300.0);

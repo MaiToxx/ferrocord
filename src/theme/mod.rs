@@ -9,7 +9,9 @@
 //!
 //! Ne dépend pas de `net/`. Les E/S disque vivent dans `watch` (fil à part).
 
+mod appel;
 mod boxes;
+mod commun;
 mod contrast;
 mod field;
 mod file;
@@ -34,9 +36,11 @@ const MEDIA_VEIL_ALPHA: u8 = 178;
 pub const BOX_CONTRAST: f64 = 2.0;
 pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse_skipping, ThemeError};
 pub use presets::Preset;
-pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
+pub use chat::{BannerLook, EmbedText, PollLook, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
 pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
 pub use amis::ActiveCard;
+pub use appel::TileLabelLook;
+pub use commun::{client_grey, client_grey_pct, BannerButton, ButtonStates, ButtonTone, JumpBar, ScrollKind, SliderLook, CLIENT_OVERLAY_ALPHA};
 pub use salon::ComposerPlus;
 pub use shell::{over, RowInk, RowState, ThreadTree, VoiceRowLook, VoiceStatus, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
@@ -369,6 +373,7 @@ tokens! {
         panel_bg: Color32;
         danger_bg: Color32;
         window_bg: Color32;
+        highest_bg: Color32;
     }
     typography: Typography = "typographie", SECTION_TYPOGRAPHY {
         body: f32 [8.0, 32.0, 0.5];
@@ -645,6 +650,10 @@ impl Tokens {
         v.text_cursor.stroke.color = c.accent;
         v.hyperlink_color = c.link;
         v.slider_trailing_fill = true;
+        // Poignée ronde du client sur les curseurs d'egui restés non convertis.
+        if self.calque() {
+            v.handle_shape = egui::style::HandleShape::Circle;
+        }
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         let r = self.r_control();
         let w = &mut v.widgets;
@@ -1031,6 +1040,10 @@ impl Tokens {
             s.spacing.menu_margin = self.menu_margin();
             // Boutons, champs et lignes de menu : même hauteur minimale.
             s.spacing.interact_size.y = self.spacing.control_height;
+            // Rail de 4 des curseurs du client (celui d'egui, 8, ailleurs).
+            if self.calque() {
+                s.spacing.slider_rail_height = 4.0;
+            }
             // Pas de fondu d'egui au bord des zones de défilement : il prend le fond du
             // cadre le plus proche, pas celui qui est réellement dessous (dégradé d'un
             // profil, colonne des paramètres, image de fond) et posait une bande d'une
@@ -1282,10 +1295,10 @@ impl Tokens {
     pub fn r_profile(&self) -> CornerRadius {
         self.r_panel()
     }
-    /// Ombre de la carte de profil : celle d'une fenêtre dans les préréglages
+    /// Ombre de la carte de profil : celle d'un menu dans les préréglages
     /// relevés sur le client, aucune ailleurs.
     pub fn profile_shadow(&self) -> egui::Shadow {
-        if self.exact() { self.shadow(Elevation::Window) } else { egui::Shadow::NONE }
+        if self.exact() { self.shadow(Elevation::Menu) } else { egui::Shadow::NONE }
     }
     /// Contour de la carte de profil : un filet blanc à 8 % dans les préréglages
     /// sombres relevés sur le client, le contour ordinaire ailleurs.
@@ -1423,14 +1436,15 @@ impl Tokens {
     }
 
     /// Carte de profil : hauteur de la bannière (proportions des bannières
-    /// de Discord, 17:6), ou de la bande unie quand il n'y en a pas (60 pour
-    /// un avatar de 80).
+    /// de Discord, 17:6), ou de la bande unie quand il n'y en a pas : 105 pour
+    /// 300 de large dans les préréglages calqués, avec ou sans image ; ailleurs
+    /// 60 pour un avatar de 80.
     pub fn profile_banner(&self, has_banner: bool) -> f32 {
         match (has_banner, self.calque()) {
-            // 105 pour 300 de large dans les calqués.
-            (true, true) => (self.layout.profile_width * 0.35).round(),
+            // 105 pour 300 de large dans les calqués (valeur relevée sur le client).
+            (_, true) => (self.layout.profile_width * 0.35).round(),
             (true, false) => (self.layout.profile_width * 6.0 / 17.0).round(),
-            (false, _) => (self.layout.profile_avatar * 0.75).round(),
+            (false, false) => (self.layout.profile_avatar * 0.75).round(),
         }
     }
 
@@ -1633,9 +1647,13 @@ mod tests {
         for (p, panel) in [(Preset::Sombre, 0x202024), (Preset::Onyx, 0x000000), (Preset::Clair, 0xfbfbfb)] {
             assert_eq!(p.tokens().panel_bg(), rgb(panel), "{}", p.key());
         }
-        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx] {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             assert_eq!(p.tokens().danger_fill(), rgb(0xd22d39), "{}", p.key());
         }
+        // Clair : blanc sur l'aplat critique tient 4,5:1, et 4,5:1 encore sur le rail (`#f3f3f4`)
+        // pour le texte qui le borde.
+        let clair = Preset::Clair.tokens();
+        assert!(contrast_ratio(clair.colors.on_accent, clair.danger_fill()) >= MIN_TEXT);
         // Jeton transparent : fond moyen de `bg0` et `bg1`, rouge foncé depuis `danger`.
         let mut t = Preset::Rouille.tokens();
         assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT);
@@ -1763,6 +1781,14 @@ mod tests {
             assert_eq!(left - avatar.right(), 12.0, "{}", p.key());
             assert_eq!(t.profile_banner(true), 105.0, "{}", p.key());
         }
+        // Bande sans image : 105 dans les quatre calqués, 60 pour un avatar de 80 ailleurs.
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(p.tokens().profile_banner(false), 105.0, "{}", p.key());
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(t.profile_banner(false), (t.layout.profile_avatar * 0.75).round(), "{}", p.key());
+        }
         let t = Preset::Rouille.tokens();
         let (avatar, left) = t.member_row_parts(row);
         assert_eq!((left - avatar.right(), t.dm_row_parts(row).1), (t.spacing.item_x, left));
@@ -1776,6 +1802,49 @@ mod tests {
         assert_eq!((dark.width, dark.color), (1.0, Color32::from_white_alpha(20)));
         assert_eq!(Preset::Clair.tokens().profile_stroke(), Preset::Clair.tokens().border());
         assert_eq!(Preset::Cendre.tokens().profile_stroke(), Preset::Cendre.tokens().border());
+    }
+
+    /// La carte de profil porte l'ombre des menus dans les préréglages relevés sur le client.
+    #[test]
+    fn profile_shadow_is_the_menu_shadow_in_exact_presets() {
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!(t.profile_shadow(), t.shadow(Elevation::Menu), "{}", p.key());
+        }
+        let sombre = Preset::Sombre.tokens().profile_shadow();
+        assert_eq!((sombre.offset, sombre.blur, sombre.color.a()), ([0, 12], 24, 61));
+        let clair = Preset::Clair.tokens().profile_shadow();
+        assert_eq!((clair.offset, clair.blur, clair.color.a()), ([0, 12], 36, 31));
+        for p in [Preset::Cendre, Preset::Rouille] {
+            assert_eq!(p.tokens().profile_shadow(), egui::Shadow::NONE, "{}", p.key());
+        }
+    }
+
+    /// Le vert des aplats qui portent du texte tient 4,5:1 dans tous les préréglages.
+    #[test]
+    fn success_fill_carries_text_in_every_preset() {
+        for p in Preset::ALL {
+            let t = p.tokens();
+            assert!(contrast_ratio(t.colors.on_accent, t.success_fill()) >= MIN_TEXT, "{}", p.key());
+        }
+    }
+
+    /// Poignée ronde et rail de 4 sur les curseurs d'egui des préréglages calqués ; ceux d'egui ailleurs.
+    #[test]
+    fn egui_sliders_follow_the_client_in_calque_presets() {
+        let default = egui::Visuals::dark().handle_shape;
+        for p in Preset::ALL {
+            let t = p.tokens();
+            let circle = t.visuals().handle_shape == egui::style::HandleShape::Circle;
+            assert_eq!(circle, p.calque(), "{}", p.key());
+            if !p.calque() {
+                assert_eq!(t.visuals().handle_shape, default, "{}", p.key());
+            }
+            let ctx = egui::Context::default();
+            t.apply(&ctx);
+            let rail = ctx.global_style().spacing.slider_rail_height;
+            assert_eq!(rail, if p.calque() { 4.0 } else { egui::Spacing::default().slider_rail_height }, "{}", p.key());
+        }
     }
 
     /// Cases et boutons radio d'egui : 20 de côté et 12 avant le libellé dans les

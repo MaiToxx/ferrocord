@@ -113,6 +113,8 @@ token_texts! {
                     ["Red fill", "Background of mention badges and destructive buttons (transparent: derived from the error text)"];
         window_bg = ["Fond des fenêtres", "Surface haute\u{a0}: fenêtres, infobulles et carte de profil (transparent\u{a0}: fond principal, fond des menus ou fond du profil selon l'usage)"],
                     ["Window background", "Raised surface: windows, tooltips and the profile card (transparent: main background, menu background or profile background, depending on use)"];
+        highest_bg = ["Fond le plus haut", "Surface la plus haute\u{a0}: notifications, bulles et encarts posés sur une fenêtre (transparent\u{a0}: le fond d'avant de chaque usage)"],
+                     ["Topmost background", "Highest surface: notifications, bubbles and insets laid on a window (transparent: each use's previous background)"];
     }
     typography {
         body = ["Taille du texte", "Texte courant\u{a0}: messages, salons, libellés"],
