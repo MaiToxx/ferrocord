@@ -48,8 +48,10 @@ pub struct Reads {
 
 impl Reads {
     pub(super) fn reset(&mut self, states: Option<Vec<ReadState>>, heads: Vec<(u64, u64)>) {
+        // `failed` survit au READY : `retry_failed` le compare à l'`acked` que
+        // celui-ci vient de poser (un accusé dépassé sur le serveur n'est pas
+        // renvoyé), et le READY d'une session neuve précède `Connected`.
         self.pending.clear();
-        self.failed.clear();
         self.due = None;
         self.heads = heads.into_iter().collect();
         self.synced = states.is_some();
@@ -225,6 +227,9 @@ impl Reads {
         if self.pending.is_empty() {
             self.due = None;
         }
+        // Le geste le plus récent prime : un accusé perdu plus tôt ne doit pas
+        // le défaire au retour de la connexion.
+        self.failed.remove(&channel);
         self.acked.insert(channel, id - 1);
         let head = self.heads.entry(channel).or_insert(0);
         *head = (*head).max(id);

@@ -10,6 +10,14 @@
 //! écouteurs sont des fonctions courtes (réveiller une tâche, envoyer un
 //! message), appelées sur un fil du système.
 //!
+//! Choix du signal d'adresse plutôt que du changement de connectivité
+//! (`NotifyNetworkConnectivityHintChange`) ou d'interface
+//! (`NotifyIpInterfaceChange`) : c'est une API de Windows 10 2004 au moins,
+//! importée statiquement (raw-dylib), qui couvre une carte réseau ou le Wi-Fi
+//! qui revient. Une panne de box ou de fournisseur qui se termine sans
+//! changement d'adresse n'est pas signalée : l'attente de reconnexion suit
+//! alors son cours normal.
+//!
 //! Ailleurs que sous Windows, rien n'est abonné : les attentes restent celles
 //! d'avant.
 
@@ -34,6 +42,7 @@ impl Registry {
         l
     }
 
+    #[cfg(any(windows, test))]
     fn fire(&self) {
         let alive: Vec<Listener> = {
             let mut all = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

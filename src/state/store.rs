@@ -1565,18 +1565,26 @@ impl Store {
 
     /// Retour de la connexion : les pages d'historique que la coupure a fait
     /// échouer (erreur de transport, pas un refus du serveur) sont redemandées
-    /// une fois, sans attendre un clic sur « Réessayer ». Le salon affiché
-    /// d'abord, puis quelques autres au plus (une ou deux commandes chacun).
+    /// une fois, sans attendre un clic sur « Réessayer ». Quelques salons au
+    /// plus (une ou deux commandes chacun), le salon affiché en dernier.
     fn retry_failed_history(&mut self) {
         /// Salons redemandés au plus par reconnexion.
         const MAX_RETRIED: usize = 8;
         let transport = |p: &Option<Problem>| p.as_ref().is_some_and(|p| matches!(p, Problem::Network(_) | Problem::TooManyRequests | Problem::Http(500..)));
         let mut ids: Vec<u64> = self.chans.iter().filter(|(_, cs)| transport(&cs.error) || transport(&cs.error_newer)).map(|(id, _)| *id).collect();
         ids.sort_unstable();
-        if let Some(i) = ids.iter().position(|id| Some(*id) == self.channel) {
+        // Le salon affiché est gardé d'abord (jamais écarté par la borne), mais
+        // redemandé en dernier : `rest::left_channel` retient la dernière
+        // demande d'historique comme salon affiché et annule les attentes des
+        // autres, donc le dernier émis doit être celui qu'on regarde.
+        let shown = ids.iter().position(|id| Some(*id) == self.channel);
+        if let Some(i) = shown {
             ids.swap(0, i);
         }
         ids.truncate(MAX_RETRIED);
+        if shown.is_some() {
+            ids.rotate_left(1);
+        }
         for id in ids {
             let Some(cs) = self.chans.get(&id) else { continue };
             let (top, bottom, loaded) = (transport(&cs.error), transport(&cs.error_newer), cs.loaded);
@@ -2157,6 +2165,28 @@ mod tests {
         s.apply(Event::Status(Status::Resuming));
         s.apply(Event::Status(Status::Connected));
         assert!(s.take_commands().is_empty());
+    }
+
+    /// Deux salons en erreur de transport : le salon affiché est redemandé en
+    /// dernier, car le réseau tient la dernière demande pour le salon affiché
+    /// et annule les attentes des autres.
+    #[test]
+    fn the_shown_channel_is_asked_last_when_the_connection_returns() {
+        let mut s = store();
+        for id in [50, 200] {
+            s.guilds[0].channels.push(Channel { id, name: id.to_string(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(Vec::new()), slowmode: 0 });
+        }
+        s.select_channel(CHAN);
+        s.take_commands();
+        for id in [50, CHAN, 200] {
+            let cs = s.chans.entry(id).or_default();
+            cs.error = Some(Problem::Network("coupé".into()));
+            cs.loading = false;
+        }
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        let asked: Vec<u64> = s.take_commands().into_iter().filter_map(|c| if let Cmd::History { channel_id, .. } = c { Some(channel_id) } else { None }).collect();
+        assert_eq!(asked, vec![50, 200, CHAN]);
     }
 
     /// Chargement de l'historique ancien : une seule demande à la fois, et

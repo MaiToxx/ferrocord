@@ -399,12 +399,14 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         // Le retour du réseau (ou la sortie de veille) écourte l'attente : un
         // court délai au hasard (la rafale de signaux d'une carte qui se
         // reconnecte, mille tâches qui repartent ensemble), puis l'essai.
-        // L'espacement des Identify reste tenu par `identifies`.
+        // L'espacement des Identify reste tenu par `identifies`. L'attente
+        // minimale (fenêtre de débit entière après 4008 ou 4015) reste un
+        // plancher : le signal ne change rien à la fenêtre de Discord.
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = subs.net_wake.notified() => {
                 let jitter = Duration::from_millis((super::backoff::unit() * NET_WAKE_JITTER_MS as f64) as u64);
-                tokio::time::sleep(jitter.min(wait)).await;
+                tokio::time::sleep(jitter.max(min_wait).min(wait)).await;
             }
         }
     }
@@ -744,7 +746,7 @@ where
         match process(w, input, false, hosts, out) {
             Ok(Control::Hello(iv)) => break iv,
             Ok(Control::BadHello) => return Err(Lost(Cause::BadHello).into()),
-            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("décodage interrompu".into())).into()),
+            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("decoder panicked".into())).into()),
             Ok(_) => {}
             Err(e) => return Ok(End::BadCompression(e)),
         }
@@ -798,7 +800,10 @@ where
                     return Ok(End::Reconnect);
                 }
                 // Accusé peut-être pas encore lu pendant un décodage : on attend la fin.
-                if !acked && job.is_none() {
+                // Le battement de sondage (retour du réseau) a sa propre échéance :
+                // son accusé n'est pas encore dû si le battement régulier tombe
+                // dans la fenêtre d'un aller-retour.
+                if !acked && job.is_none() && probe_by.is_none() {
                     // Connexion zombie : fermée avec un code qui garde la session
                     // (ni 1000 ni 1001), puis reprise.
                     gw.close(CLOSE_RESUMABLE).await;
@@ -856,6 +861,11 @@ where
                 match v {
                     Some(c) => {
                         subs.gw_video.on_voice(&c);
+                        // Départ pendant la coupure : plus d'op 18/22 à envoyer
+                        // au RESUMED, après l'op 4 de départ.
+                        if matches!(c, crate::state::voice::VoiceCmd::Leave) {
+                            subs.video_held.clear();
+                        }
                         if let Some(p) = subs.op4.on_cmd(&c).map(|p| subs.gw_video.op4(&p)) {
                             if *established {
                                 if gw.queue(p) {
@@ -1035,7 +1045,7 @@ where
                 }
                 *established = true;
             }
-            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("décodage interrompu".into())).into()),
+            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("decoder panicked".into())).into()),
             Ok(Control::HeartbeatRequest) => gw.heartbeat(last_seq).await?,
             Ok(Control::Ack) => {
                 acked = true;

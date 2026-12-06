@@ -326,8 +326,10 @@ impl Images {
         if let Some(tx) = images.tx.clone() {
             let (flag, ctx) = (images.net_back.clone(), images.ctx.clone());
             images._net = Some(crate::platform::netwatch::listen(move || {
-                flag.store(true, Ordering::Release);
+                // D'abord l'oubli des attentes, ensuite le drapeau : une image qui
+                // commence entre les deux ne doit pas retomber sur l'ancienne échéance.
                 let _ = tx.send(ToWorker::NetworkBack);
+                flag.store(true, Ordering::Release);
                 ctx.request_repaint();
             }));
         }

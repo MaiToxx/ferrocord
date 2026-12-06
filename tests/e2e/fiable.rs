@@ -51,6 +51,21 @@ async fn close_4008_waits_a_full_window_then_resumes() {
     assert_eq!(conn.hello_resume(QUIET).await["seq"], 1);
 }
 
+/// Le retour du réseau n'écourte pas la fenêtre entière d'une fermeture 4008 :
+/// le signal ne change rien à ce que Discord impose.
+#[tokio::test]
+async fn the_network_coming_back_does_not_shorten_a_4008_window() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    let at = Instant::now();
+    s.conn.close(4008).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.client.network_changed();
+    let mut conn = s.gw.accept().await;
+    let waited = at.elapsed();
+    assert!(waited >= BASE * 60, "revenu trop tôt après 4008 et signal : {waited:?}");
+    assert_eq!(conn.hello_resume(QUIET).await["seq"], 1);
+}
+
 /// Reprise que le serveur ferme sans RESUMED ni op 9, trois fois : la session
 /// est abandonnée et un Identify neuf part par la passerelle par défaut,
 /// au lieu d'une reprise retentée sans fin.

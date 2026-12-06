@@ -2479,8 +2479,9 @@ nouveau n'est envoyé à Discord par ce lot.
 | Codes 4008 (trop de commandes) et 4015 | session gardée, attente d'une fenêtre entière (60 s) avant de revenir |
 | Codes 4004, 4010 à 4014 | arrêt définitif, aucune reconnexion (inchangé) |
 | Reconnexion | recul exponentiel (1 s, 2 s, 4 s… plafond 60 s) avec gigue (entre la moitié et la totalité du délai) ; le compteur ne revient à zéro qu'après 30 s de session établie, plus à chaque READY |
-| RESUME refusé 3 fois de suite | Identify neuf (plus de reprise en boucle) |
-| Adresse de reprise injoignable 3 fois de suite | retour à l'adresse de passerelle par défaut |
+| RESUME refusé 3 fois de suite (le serveur répond au RESUME par une trame de fermeture ou une op 9) | Identify neuf (plus de reprise en boucle) |
+| Adresse de reprise injoignable 3 fois de suite (coupure du transport, Hello absent, fin de flux, connexion zombie) | retour à l'adresse de passerelle par défaut, session gardée |
+| Retour du réseau et sortie de veille (signal de Windows) | attente de reconnexion écourtée (gigue de 1 s au plus, sauf l'attente d'une fenêtre entière après 4008 ou 4015, qui reste un plancher) ; en session, un battement hors rythme part aussitôt (un envoi de plus vers Discord) et son accusé est exigé sous 5 s, sinon fermeture 4000 et RESUME |
 | Connexion, attente du Hello, envoi d'une trame | 20 s au plus chacun |
 | Identify | toujours par `gwlimit` : 5 s entre deux, 1000 par jour (inchangé) |
 
