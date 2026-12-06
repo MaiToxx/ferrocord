@@ -46,6 +46,9 @@ pub(super) struct VoiceUi {
     confirm: Option<menu::Confirm>,
     /// Appui-pour-parler enfoncé à l'image précédente.
     ptt: bool,
+    /// Boutons de souris tenus d'après les événements (milieu, latéral 1, latéral 2) : jamais lus
+    /// dans l'état du pointeur d'egui, que la perte du focus ne vide pas.
+    mouse_held: [bool; 3],
     /// Ce qui a été vu à l'image précédente (sons d'arrivée, de départ, de muet).
     heard: Option<Heard>,
     /// Muet ou sourdine changés à la main : `local.toml` ne les remplace plus.
@@ -74,6 +77,7 @@ impl Default for VoiceUi {
             codes_asked: false,
             confirm: None,
             ptt: false,
+            mouse_held: [false; 3],
             heard: None,
             touched: false,
             volume_edit: None,
@@ -299,13 +303,21 @@ impl App {
         use crate::state::keys::Action;
         self.voice_ptt_key();
         let held = self.voice.ptt;
+        // Les boutons de souris se suivent par leurs événements : egui ne
+        // vide pas l'état du pointeur quand la fenêtre perd le focus, et un
+        // bouton relâché dans le jeu resterait « tenu ».
+        let mut mouse = self.voice.mouse_held;
+        ui.input(|i| track_mouse(&mut mouse, &i.events));
+        self.voice.mouse_held = mouse;
         let down = [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| {
             self.nav.bindings.get(a).is_some_and(|c| {
                 ui.input(|i| {
                     let pressed = match c.key.as_str() {
-                        "Mouse3" => i.pointer.button_down(egui::PointerButton::Middle),
-                        "Mouse4" => i.pointer.button_down(egui::PointerButton::Extra1),
-                        "Mouse5" => i.pointer.button_down(egui::PointerButton::Extra2),
+                        "Mouse3" => mouse[0],
+                        "Mouse4" => mouse[1],
+                        "Mouse5" => mouse[2],
+                        // Touche de ponctuation retenue par son code : egui n'a pas son nom.
+                        name if crate::voice::ptt_keys::oem_code(name).is_some() => i.focused && crate::voice::ptt_keys::oem_code(name).is_some_and(crate::voice::key_down),
                         name => egui::Key::from_name(name).is_some_and(|k| i.key_down(k)),
                     };
                     chord_held(c, pressed, held, i.modifiers)
@@ -367,6 +379,27 @@ impl App {
     }
 }
 
+/// Met à jour les boutons de souris tenus (milieu, latéral 1, latéral 2) d'après
+/// les événements d'une image : vrai à l'enfoncement, faux au relâchement et
+/// quand la fenêtre perd le focus (le relâchement a lieu ailleurs).
+fn track_mouse(held: &mut [bool; 3], events: &[egui::Event]) {
+    for e in events {
+        match e {
+            egui::Event::PointerButton { button, pressed, .. } => {
+                let slot = match button {
+                    egui::PointerButton::Middle => 0,
+                    egui::PointerButton::Extra1 => 1,
+                    egui::PointerButton::Extra2 => 2,
+                    _ => continue,
+                };
+                held[slot] = *pressed;
+            }
+            egui::Event::WindowFocused(false) => *held = [false; 3],
+            _ => {}
+        }
+    }
+}
+
 /// Le raccourci est tenu : sa touche ou son bouton est enfoncé, avec les
 /// modificateurs qu'il demande à l'enfoncement (ceux en plus, courir ou
 /// s'accroupir, ne gênent pas) ; une fois l'appui commencé (`held`), seule la
@@ -413,6 +446,46 @@ mod ptt_tests {
         let cmds = app.store.take_commands();
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    fn side_button(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn mouse_buttons_are_tracked_by_events_and_cleared_when_the_window_loses_focus() {
+        let mut held = [false; 3];
+        track_mouse(&mut held, &[side_button(true)]);
+        assert_eq!(held, [false, true, false]);
+        track_mouse(&mut held, &[egui::Event::WindowFocused(false)]);
+        assert_eq!(held, [false; 3]);
+        track_mouse(&mut held, &[side_button(true), side_button(false)]);
+        assert_eq!(held, [false; 3]);
+    }
+
+    /// Bouton latéral tenu dans la fenêtre, Alt+Tab, bouton relâché dans le
+    /// jeu : le micro ne reste pas ouvert.
+    #[test]
+    fn a_side_button_released_elsewhere_does_not_leave_the_mic_open() {
+        use crate::state::keys::Action;
+        use crate::state::voice::VoiceCmd;
+        use crate::state::Cmd;
+        use crate::ui::keys::tests::{app, frame};
+        let mut app = app();
+        app.set_shortcut(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, Vec::new());
+        frame(&mut app, vec![side_button(true)]);
+        assert!(app.voice.ptt);
+        let _ = app.store.take_commands();
+        // Une seule passe du suivi, pour lire la file avant que l'image ne la vide.
+        let ctx = app.ctx.clone();
+        let raw = egui::RawInput { events: vec![egui::Event::WindowFocused(false)], ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| app.voice_ptt(ui));
+        assert!(!app.voice.ptt);
+        assert!(app.store.take_commands().contains(&Cmd::Voice(VoiceCmd::SetPtt(false))));
+        // Les passes suivantes ne le rouvrent pas.
+        frame(&mut app, Vec::new());
+        assert!(!app.voice.ptt);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Appui-pour-parler global : crochet clavier bas niveau de Windows
 //! (`WH_KEYBOARD_LL`), pour que la touche marche quand la fenêtre n'a pas le
 //! focus, et lecture de l'état asynchrone des boutons de souris (aucun
-//! crochet de souris : un seul `GetAsyncKeyState` par passe de capture).
+//! crochet de souris : un `GetAsyncKeyState` par bouton choisi et par passe de
+//! capture, plus les modificateurs seulement à l'enfoncement et seulement si
+//! le raccourci en exige).
 //! Seul fichier `unsafe` du vocal : l'API Win32 l'exige, et aucune crate déjà
 //! présente ne l'enveloppe.
 //!
@@ -11,7 +13,9 @@
 //! touches choisies (`ptt_keys::filter`) : aucune autre frappe n'est lue ni
 //! retenue, et toutes sont transmises telles quelles au reste du système.
 //! Une minuterie du même fil relâche un appui dont le relâchement a échappé
-//! au crochet (fenêtre élevée au premier plan).
+//! au crochet (fenêtre élevée au premier plan), sans jamais toucher à un
+//! appui de moins de 100 ms : Windows appelle le crochet avant de mettre à
+//! jour l'état asynchrone de la touche.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use super::ptt_keys::{Target, Targets};
@@ -43,15 +47,16 @@ fn pack_opt(t: &Option<Target>) -> u64 {
 
 #[cfg(windows)]
 mod imp {
-    use super::super::ptt_keys::{filter, mods_ok, stale, Mods, Targets};
+    use super::super::ptt_keys::{filter, mouse_step, stale, Mods, Targets};
     use super::{pack_opt, unpack, PRESSED};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, OnceLock};
     use std::thread::JoinHandle;
+    use std::time::Instant;
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT, WM_TIMER,
     };
@@ -60,8 +65,19 @@ mod imp {
     static TARGETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     /// Boutons de souris surveillés, lus par la capture.
     static MOUSE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-    /// Délai de la minuterie anti-blocage (ms).
-    const WATCHDOG_MS: u32 = 250;
+    /// Bouton de souris retenu comme enfoncé (un par case) : les modificateurs
+    /// ne sont exigés qu'au passage de relâché à enfoncé.
+    static MOUSE_HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    /// Instant (ms depuis le premier appui lu) où chaque touche a été vue enfoncée.
+    static PRESS_AT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    /// Délai de la minuterie anti-blocage (ms) : un relâchement manqué est
+    /// repris moins de 100 + 150 ms après (jamais en dessous de l'âge minimal).
+    const WATCHDOG_MS: u32 = 150;
+
+    fn now_ms() -> u64 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 
     fn down(vk: u16) -> bool {
         // SAFETY: GetAsyncKeyState ne prend qu'un entier et ne touche à
@@ -73,22 +89,47 @@ mod imp {
         Mods { ctrl: down(VK_CONTROL.0), alt: down(VK_MENU.0), shift: down(VK_SHIFT.0) }
     }
 
-    /// Un bouton de souris choisi est tenu (modificateurs voulus compris).
+    /// Un bouton de souris choisi est tenu. Les modificateurs voulus ne sont
+    /// lus qu'au passage de relâché à enfoncé ; ensuite seul le bouton compte.
     pub fn mouse_pressed() -> bool {
-        MOUSE.iter().any(|m| unpack(m.load(Ordering::Relaxed)).is_some_and(|t| down(t.vk as u16) && mods_ok(&t, mods())))
+        let mut any = false;
+        for (slot, held) in MOUSE.iter().zip(&MOUSE_HELD) {
+            let Some(t) = unpack(slot.load(Ordering::Relaxed)) else {
+                held.store(false, Ordering::Relaxed);
+                continue;
+            };
+            let now = mouse_step(&t, held.load(Ordering::Relaxed), down(t.vk as u16), mods);
+            held.store(now, Ordering::Relaxed);
+            any |= now;
+        }
+        any
     }
 
-    /// Boutons de souris à surveiller (le reste des cases est vidé).
+    /// Boutons de souris à surveiller (le reste des cases est vidé) ; un
+    /// changement de bouton remet à zéro l'état « tenu ».
     pub fn set_mouse(t: &Targets) {
-        for (slot, t) in MOUSE.iter().zip(t) {
-            slot.store(pack_opt(t), Ordering::Relaxed);
+        for ((slot, held), t) in MOUSE.iter().zip(&MOUSE_HELD).zip(t) {
+            let new = pack_opt(t);
+            if slot.swap(new, Ordering::Relaxed) != new {
+                held.store(false, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Le premier chiffre du pavé numérique tenu, s'il y en a un (0 à 9) :
-    /// egui donne le même nom à ce pavé et à la rangée du haut.
-    pub fn numpad_down() -> Option<u8> {
-        (0u8..=9).find(|n| down(0x60 + u16::from(*n)))
+    /// La touche de code virtuel `vk` est tenue à cet instant (choix du
+    /// raccourci : egui ne distingue ni le pavé numérique de la rangée du
+    /// haut, ni la place d'une touche de ponctuation selon la disposition).
+    pub fn key_down(vk: u32) -> bool {
+        u16::try_from(vk).is_ok_and(down)
+    }
+
+    /// Caractère (en majuscule) que donne la touche de code `vk` dans la
+    /// disposition en cours, pour l'afficher ; `None` si elle n'en donne pas.
+    pub fn vk_char(vk: u32) -> Option<char> {
+        // SAFETY: MapVirtualKeyW ne prend que deux entiers.
+        let c = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) };
+        // Le bit de poids fort signale une touche morte (accent) : son caractère reste lisible.
+        char::from_u32(c & 0x7FFF_FFFF).filter(|c| !c.is_control() && !c.is_whitespace()).map(|c| c.to_uppercase().next().unwrap_or(c))
     }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -97,10 +138,14 @@ mod imp {
             // `lparam` pointe un KBDLLHOOKSTRUCT valide le temps de l'appel ;
             // on n'en lit qu'un champ, sans le garder.
             let vk = unsafe { (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode };
-            for (slot, pressed) in TARGETS.iter().zip(&PRESSED) {
+            for ((slot, pressed), at) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT) {
+                let was = pressed.load(Ordering::Relaxed);
                 if let Some(t) = unpack(slot.load(Ordering::Relaxed))
-                    && let Some(p) = filter(&t, wparam.0 as u32, vk, mods)
+                    && let Some(p) = filter(&t, wparam.0 as u32, vk, was, mods)
                 {
+                    if p && !was {
+                        at.store(now_ms(), Ordering::Relaxed);
+                    }
                     pressed.store(p, Ordering::Relaxed);
                 }
             }
@@ -110,11 +155,12 @@ mod imp {
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
-    /// Relâche un appui que l'état asynchrone dit fini.
+    /// Relâche un appui que l'état asynchrone dit fini (et qui dure depuis
+    /// assez longtemps pour que cet état soit à jour).
     fn release_stale() {
-        for (slot, pressed) in TARGETS.iter().zip(&PRESSED) {
+        for ((slot, pressed), at) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT) {
             if let Some(t) = unpack(slot.load(Ordering::Relaxed))
-                && stale(pressed.load(Ordering::Relaxed), down(t.vk as u16))
+                && stale(pressed.load(Ordering::Relaxed), down(t.vk as u16), now_ms().saturating_sub(at.load(Ordering::Relaxed)))
             {
                 pressed.store(false, Ordering::Relaxed);
             }
@@ -222,12 +268,16 @@ mod imp {
 
     pub fn set_mouse(_t: &Targets) {}
 
-    pub fn numpad_down() -> Option<u8> {
+    pub fn key_down(_vk: u32) -> bool {
+        false
+    }
+
+    pub fn vk_char(_vk: u32) -> Option<char> {
         None
     }
 }
 
-pub use imp::{numpad_down, Hook};
+pub use imp::{key_down, vk_char, Hook};
 
 
 /// Cibles au clavier seulement (le crochet) et aux boutons de souris seulement
@@ -281,5 +331,7 @@ mod tests {
         let mut h = None;
         sync(&mut h, [mouse, None]);
         assert!(h.is_none());
+        // Les statiques globales ne restent pas posées pour les autres essais.
+        sync(&mut h, [None, None]);
     }
 }

@@ -263,7 +263,9 @@ impl App {
 
     /// Périphériques d'entrée ou de sortie connus du service audio local,
     /// pour les menus du panneau utilisateur (lot profil) ; la liste est
-    /// demandée une fois si elle manque (`None` tant qu'elle n'est pas là).
+    /// demandée si elle manque ou si elle date de plus de `DEVICES_TTL`, hors du
+    /// fil d'interface (`None` tant qu'elle n'est pas là, l'ancienne reste
+    /// affichée pendant la nouvelle demande).
     pub(in crate::ui) fn audio_devices(&mut self, input: bool) -> Option<Vec<DeviceInfo>> {
         self.voice_cfg.want_devices();
         if input { self.voice_cfg.inputs.clone() } else { self.voice_cfg.outputs.clone() }
@@ -363,8 +365,8 @@ impl App {
                 }
             }
             InputMode::PushToTalk => {
-                self.ptt_key_row(ui, Action::PushToTalk, (at::PTT_KEY, at::PTT_KEY_TIP));
-                self.ptt_key_row(ui, Action::PushToTalk2, (at::PTT_KEY2, at::PTT_KEY2_TIP));
+                self.ptt_key_row(ui, t, Action::PushToTalk, (at::PTT_KEY, at::PTT_KEY_TIP));
+                self.ptt_key_row(ui, t, Action::PushToTalk2, (at::PTT_KEY2, at::PTT_KEY2_TIP));
                 super::super::appearance::row(ui, at::PTT_RELEASE.get(lang), at::PTT_RELEASE_TIP.get(lang), |ui| {
                     let r = ui.add(egui::Slider::new(&mut v.ptt_release_ms, 0..=RELEASE_MAX_MS).custom_formatter(|n, _| af::ms(lang, n as u32)));
                     super::super::a11y::name(ui.ctx(), r.id, at::PTT_RELEASE.get(lang));
@@ -570,11 +572,11 @@ impl App {
     /// « Retirer ». Une seule source : l'action `vocal_appui_pour_parler` (ou
     /// son second raccourci) de `keys.toml`, la même que la page « Raccourcis
     /// clavier ».
-    fn ptt_key_row(&mut self, ui: &mut egui::Ui, action: Action, (label, tip): (crate::i18n::Text, crate::i18n::Text)) {
+    fn ptt_key_row(&mut self, ui: &mut egui::Ui, t: &Tokens, action: Action, (label, tip): (crate::i18n::Text, crate::i18n::Text)) {
         let lang = self.lang;
         if self.voice_cfg.capturing_key == Some(action) {
             let mut pending = self.voice_cfg.pending_mod;
-            let got = ui.input(|i| captured(&i.events, &mut pending, crate::voice::numpad_down));
+            let got = ui.input(|i| captured(&i.events, &mut pending, crate::voice::key_down));
             self.voice_cfg.pending_mod = pending;
             if let Some(c) = got {
                 if let Some(chord) = c.chord {
@@ -589,9 +591,8 @@ impl App {
         }
         let capturing = self.voice_cfg.capturing_key == Some(action);
         let busy = self.voice_cfg.capturing_key.is_some();
-        let current = self.shortcut(action).map(Chord::to_text);
-        // Une touche sans code de touche virtuelle ne marche que fenêtre au premier plan.
-        let window_only = !capturing && self.shortcut(action).is_some_and(|c| crate::voice::ptt_keys::vk_of_ptt(&c.key).is_none());
+        let current = self.shortcut(action).map(|c| crate::ui::keys::chord_label(lang, c));
+        let window_only = !capturing && self.shortcut(action).is_some_and(window_only);
         let mut start = false;
         let mut clear = false;
         super::super::appearance::row(ui, label.get(lang), tip.get(lang), |ui| {
@@ -601,9 +602,7 @@ impl App {
             clear = current.is_some() && !busy && ui.button(at::PTT_CLEAR.get(lang)).clicked();
         });
         if window_only {
-            super::super::appearance::row(ui, "", "", |ui| {
-                ui.label(RichText::new(at::PTT_WINDOW_ONLY.get(lang)).small());
-            });
+            note(ui, t, at::PTT_WINDOW_ONLY.get(lang));
         }
         if start {
             self.voice_cfg.capturing_key = Some(action);
@@ -613,6 +612,11 @@ impl App {
             self.set_shortcut(action, None);
         }
     }
+}
+
+/// Une touche sans code de touche virtuelle ne marche que fenêtre au premier plan.
+fn window_only(c: &Chord) -> bool {
+    crate::voice::ptt_keys::vk_of_ptt(&c.key).is_none()
 }
 
 /// Ce que le choix d'une touche a trouvé : la combinaison (`None` : Échap,
@@ -625,15 +629,32 @@ struct Captured {
 
 /// Touche de modification seule : retenue au relâchement, pour ne pas
 /// avaler Ctrl ou Maj quand on veut une combinaison.
+/// Chiffre d'une touche de la rangée du haut (ou du pavé, egui les confond).
+fn digit_of(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::Num0 => 0,
+        Key::Num1 => 1,
+        Key::Num2 => 2,
+        Key::Num3 => 3,
+        Key::Num4 => 4,
+        Key::Num5 => 5,
+        Key::Num6 => 6,
+        Key::Num7 => 7,
+        Key::Num8 => 8,
+        Key::Num9 => 9,
+        _ => return None,
+    })
+}
+
 fn is_modifier(key: Key) -> bool {
     matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight)
 }
 
 /// Premier événement utile du choix : une touche (les modificateurs seuls au
 /// relâchement), ou le bouton du milieu ou un bouton latéral de la souris
-/// (jamais le clic gauche ou droit, qui servent à cliquer). `numpad` dit quel
-/// chiffre du pavé est tenu, egui ne distinguant pas le pavé de la rangée du haut.
-fn captured(events: &[egui::Event], pending: &mut Option<Key>, numpad: impl Fn() -> Option<u8>) -> Option<Captured> {
+/// (jamais le clic gauche ou droit, qui servent à cliquer). `key_down` dit si une
+/// touche de code virtuel donné est tenue à cet instant.
+fn captured(events: &[egui::Event], pending: &mut Option<Key>, key_down: impl Fn(u32) -> bool) -> Option<Captured> {
     for e in events {
         match e {
             egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
@@ -645,8 +666,12 @@ fn captured(events: &[egui::Event], pending: &mut Option<Key>, numpad: impl Fn()
                     continue;
                 }
                 let mut chord = crate::ui::keys::chord_of(*key, *modifiers);
-                if let Some(n) = numpad().filter(|_| matches!(key, Key::Num0 | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9)) {
+                // egui ne distingue ni le pavé de la rangée du haut, ni la place d'une
+                // touche de ponctuation selon la disposition : l'état asynchrone le dit.
+                if let Some(n) = digit_of(*key).filter(|n| key_down(0x60 + u32::from(*n))) {
                     chord.key = format!("Numpad{n}");
+                } else if let Some(name) = crate::voice::ptt_keys::oem_name(&chord.key, &key_down) {
+                    chord.key = name;
                 }
                 return Some(Captured { chord: Some(chord), consume: Some((*key, *modifiers)) });
             }
@@ -732,7 +757,7 @@ mod tests {
 
     #[test]
     fn side_and_middle_buttons_can_be_chosen_but_not_the_click_buttons() {
-        let name = |b| captured(&[pointer(b)], &mut None, || None).and_then(|c| c.chord).map(|c| c.key);
+        let name = |b| captured(&[pointer(b)], &mut None, |_| false).and_then(|c| c.chord).map(|c| c.key);
         assert_eq!(name(egui::PointerButton::Extra1).as_deref(), Some("Mouse4"));
         assert_eq!(name(egui::PointerButton::Extra2).as_deref(), Some("Mouse5"));
         assert_eq!(name(egui::PointerButton::Middle).as_deref(), Some("Mouse3"));
@@ -745,27 +770,41 @@ mod tests {
         let shift = egui::Modifiers { shift: true, ..Default::default() };
         let mut pending = None;
         // Pressée seule : rien encore (elle pourrait ouvrir une combinaison).
-        assert_eq!(captured(&[key_event(Key::ShiftLeft, true, shift)], &mut pending, || None), None);
-        let got = captured(&[key_event(Key::ShiftLeft, false, egui::Modifiers::NONE)], &mut pending, || None).and_then(|c| c.chord).unwrap();
+        assert_eq!(captured(&[key_event(Key::ShiftLeft, true, shift)], &mut pending, |_| false), None);
+        let got = captured(&[key_event(Key::ShiftLeft, false, egui::Modifiers::NONE)], &mut pending, |_| false).and_then(|c| c.chord).unwrap();
         assert_eq!((got.key.as_str(), got.shift), ("ShiftLeft", false));
         // Maj puis V : la combinaison, pas la touche Maj.
         let mut pending = None;
-        let got = captured(&[key_event(Key::ShiftLeft, true, shift), key_event(Key::V, true, shift)], &mut pending, || None).and_then(|c| c.chord).unwrap();
+        let got = captured(&[key_event(Key::ShiftLeft, true, shift), key_event(Key::V, true, shift)], &mut pending, |_| false).and_then(|c| c.chord).unwrap();
         assert_eq!((got.key.as_str(), got.shift), ("V", true));
         // 0 du pavé : egui dit « 0 », l'état asynchrone dit le pavé.
-        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, || Some(0)).and_then(|c| c.chord).unwrap();
+        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, |v| v == 0x60).and_then(|c| c.chord).unwrap();
         assert_eq!(got.key, "Numpad0");
-        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, || None).and_then(|c| c.chord).unwrap();
+        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, |_| false).and_then(|c| c.chord).unwrap();
         assert_eq!(got.key, "0");
         // Échap annule.
-        assert_eq!(captured(&[key_event(Key::Escape, true, egui::Modifiers::NONE)], &mut None, || None).map(|c| c.chord), Some(None));
+        assert_eq!(captured(&[key_event(Key::Escape, true, egui::Modifiers::NONE)], &mut None, |_| false).map(|c| c.chord), Some(None));
     }
 
     #[test]
     fn a_key_without_a_virtual_code_is_flagged_window_only() {
-        use crate::voice::ptt_keys::vk_of_ptt;
-        assert!(vk_of_ptt("CapsLock").is_some() && vk_of_ptt("Mouse4").is_some());
-        assert!(vk_of_ptt("Copy").is_none());
+        let flagged = |k: &str| window_only(&Chord::parse(k).unwrap());
+        assert!(!flagged("CapsLock") && !flagged("Mouse4") && !flagged("Numpad0") && !flagged("Oem222"));
+        assert!(flagged("NumLock") && flagged("Copy"));
+    }
+
+    #[test]
+    fn a_punctuation_key_and_the_numpad_keep_their_real_place() {
+        // ² en AZERTY : egui dit « Backtick », la touche tenue a le code 0xDE.
+        let got = captured(&[key_event(Key::Backtick, true, egui::Modifiers::NONE)], &mut None, |v| v == 0xDE).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "Oem222");
+        let got = captured(&[key_event(Key::Backtick, true, egui::Modifiers::NONE)], &mut None, |v| v == 0xC0).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "Backtick");
+        // Le 0 du pavé tenu ne rebaptise pas la touche 3 de la rangée du haut.
+        let got = captured(&[key_event(Key::Num3, true, egui::Modifiers::NONE)], &mut None, |v| v == 0x60).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "3");
+        let got = captured(&[key_event(Key::Num3, true, egui::Modifiers::NONE)], &mut None, |v| v == 0x63).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "Numpad3");
     }
 
     #[test]

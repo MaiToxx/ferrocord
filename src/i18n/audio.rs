@@ -37,7 +37,7 @@ pub mod t {
         PTT_KEY = "Raccourci", "Shortcut";
         PTT_KEY_TIP = "Touche ou bouton de souris (milieu, latéraux) à maintenir pour parler. Les autres touches de modification tenues en même temps ne gênent pas. Un jeu lancé en administrateur peut cacher la touche à Ferrocord.", "Key or mouse button (middle, side) to hold down to talk. Other modifier keys held at the same time do not matter. A game running as administrator may hide the key from Ferrocord.";
         PTT_KEY2 = "Second raccourci", "Second shortcut";
-        PTT_KEY2_TIP = "Une seconde touche ou un second bouton pour parler, au choix des deux.", "A second key or button to talk with, either one works.";
+        PTT_KEY2_TIP = "Une seconde touche ou un second bouton pour parler, l'un ou l'autre suffit.", "A second key or button to talk with, either one works.";
         PTT_WINDOW_ONLY = "Ne marche que quand Ferrocord a le clavier.", "Only works while Ferrocord has the keyboard.";
         PTT_NONE = "Aucune touche", "No key";
         PTT_SET = "Choisir la touche", "Record key";

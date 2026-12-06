@@ -43,7 +43,7 @@ pub mod t {
         MARK_ALL_YES = "Confirmer", "Confirm";
         SHORTCUTS = "Raccourcis clavier", "Keyboard shortcuts";
         SHORTCUTS_EDITABLE = "Raccourcis modifiables", "Editable shortcuts";
-        MOUSE_NOTE = "Boutons 4 et 5 de la souris\u{a0}: revenir en arrière, aller en avant.", "Mouse buttons 4 and 5: go back, go forward.";
+        MOUSE_NOTE = "Boutons 4 et 5 de la souris\u{a0}: revenir en arrière, aller en avant (sauf s'ils servent à l'appui-pour-parler).", "Mouse buttons 4 and 5: go back, go forward (unless used for push to talk).";
         TYPING_NOTE = "Une touche seule (sans Ctrl ni Alt) ne se déclenche pas pendant la saisie d'un texte.", "A key alone (without Ctrl or Alt) does nothing while you are typing.";
         FILE_NOTE = "Enregistrés dans keys.toml, à côté de theme.toml.", "Saved in keys.toml, next to theme.toml.";
         EDIT_IN_SETTINGS = "Modifier les raccourcis", "Edit shortcuts";
@@ -66,6 +66,18 @@ pub mod t {
         KEY_HOME = "Origine", "Home";
         KEY_END = "Fin", "End";
         KEY_TAB = "Tab", "Tab";
+        KEY_MOUSE3 = "Bouton du milieu", "Middle button";
+        KEY_MOUSE4 = "Bouton 4 de la souris", "Mouse button 4";
+        KEY_MOUSE5 = "Bouton 5 de la souris", "Mouse button 5";
+        KEY_NUMPAD = "Pavé ", "Numpad ";
+        KEY_CAPS_LOCK = "Verr. Maj", "Caps Lock";
+        KEY_SHIFT_LEFT = "Maj gauche", "Left Shift";
+        KEY_SHIFT_RIGHT = "Maj droite", "Right Shift";
+        KEY_CTRL_LEFT = "Ctrl gauche", "Left Ctrl";
+        KEY_CTRL_RIGHT = "Ctrl droite", "Right Ctrl";
+        KEY_ALT_LEFT = "Alt gauche", "Left Alt";
+        KEY_ALT_RIGHT = "Alt droite", "Right Alt";
+        KEY_OEM = "Touche ", "Key ";
         ACT_QUICK_SWITCHER = "Sélecteur rapide", "Quick switcher";
         ACT_INBOX = "Boîte de réception", "Inbox";
         ACT_SHORTCUTS = "Liste des raccourcis", "Shortcut list";

@@ -95,7 +95,21 @@ pub(super) fn chord_label(lang: Lang, c: &Chord) -> String {
             s.push('+');
         }
     }
+    if let Some(label) = coded_key_label(lang, &c.key) {
+        s.push_str(&label);
+        return s;
+    }
     let key = match c.key.as_str() {
+        "Mouse3" => nt::KEY_MOUSE3.get(lang),
+        "Mouse4" => nt::KEY_MOUSE4.get(lang),
+        "Mouse5" => nt::KEY_MOUSE5.get(lang),
+        "CapsLock" => nt::KEY_CAPS_LOCK.get(lang),
+        "ShiftLeft" => nt::KEY_SHIFT_LEFT.get(lang),
+        "ShiftRight" => nt::KEY_SHIFT_RIGHT.get(lang),
+        "ControlLeft" => nt::KEY_CTRL_LEFT.get(lang),
+        "ControlRight" => nt::KEY_CTRL_RIGHT.get(lang),
+        "AltLeft" => nt::KEY_ALT_LEFT.get(lang),
+        "AltRight" => nt::KEY_ALT_RIGHT.get(lang),
         "Escape" => nt::KEY_ESCAPE.get(lang),
         "PageUp" => nt::KEY_PAGE_UP.get(lang),
         "PageDown" => nt::KEY_PAGE_DOWN.get(lang),
@@ -114,6 +128,17 @@ pub(super) fn chord_label(lang: Lang, c: &Chord) -> String {
     };
     s.push_str(key);
     s
+}
+
+/// Nom lisible d'une touche retenue par son numéro : « Pavé 0 » pour
+/// `Numpad0`, le caractère de la disposition en cours pour une touche de
+/// ponctuation (`Oem222`, « ² » en AZERTY).
+fn coded_key_label(lang: Lang, key: &str) -> Option<String> {
+    if let Some(n) = key.strip_prefix("Numpad").filter(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(format!("{}{n}", nt::KEY_NUMPAD.get(lang)));
+    }
+    let code = crate::voice::ptt_keys::oem_code(key)?;
+    Some(crate::voice::vk_char(code).map_or_else(|| format!("{}{code}", nt::KEY_OEM.get(lang)), String::from))
 }
 
 /// Libellé d'une action, avec sa combinaison s'il y en a une (infobulles).
@@ -382,8 +407,11 @@ impl App {
         // Onglets (lot E2) : Ctrl+Tab, Ctrl+W, et Ctrl+chiffre quand la barre est affichée.
         self.tabs_keys(ui);
         self.guild_number_keys(ui);
-        // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus.
-        let (ptt_back, ptt_forward) = (self.nav.bindings.ptt_uses("Mouse4"), self.nav.bindings.ptt_uses("Mouse5"));
+        // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus (en
+        // mode appui-pour-parler seulement), ni pendant qu'on le choisit.
+        let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        let choosing = self.voice_cfg.capturing_key();
+        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5"));
         let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
             self.step_history(false);
@@ -790,6 +818,21 @@ pub(super) mod tests {
 
     pub(in super::super) fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn mouse_buttons_numpad_and_modifier_keys_have_readable_names() {
+        let label = |lang, k: &str| chord_label(lang, &Chord::parse(k).unwrap());
+        assert_eq!(label(Lang::Fr, "Mouse4"), "Bouton 4 de la souris");
+        assert_eq!(label(Lang::En, "Mouse4"), "Mouse button 4");
+        assert_eq!(label(Lang::Fr, "Mouse3"), "Bouton du milieu");
+        assert_eq!(label(Lang::Fr, "Numpad0"), "Pavé 0");
+        assert_eq!(label(Lang::En, "Numpad7"), "Numpad 7");
+        assert_eq!(label(Lang::Fr, "Shift+V"), "Maj+V");
+        assert_eq!(label(Lang::Fr, "ShiftLeft"), "Maj gauche");
+        assert_eq!(label(Lang::Fr, "CapsLock"), "Verr. Maj");
+        // Une touche de ponctuation retenue par son code garde un nom lisible.
+        assert!(!label(Lang::Fr, "Oem222").is_empty());
     }
 
     const ALT: egui::Modifiers = egui::Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: false };

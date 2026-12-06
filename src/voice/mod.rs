@@ -24,9 +24,14 @@ mod player;
 mod ptt_hook;
 pub(crate) mod ptt_keys;
 
-/// Chiffre du pavé numérique tenu à cet instant (choix du raccourci d'appui-pour-parler).
-pub(crate) fn numpad_down() -> Option<u8> {
-    ptt_hook::numpad_down()
+/// La touche de code virtuel `vk` est tenue à cet instant (choix du raccourci d'appui-pour-parler).
+pub(crate) fn key_down(vk: u32) -> bool {
+    ptt_hook::key_down(vk)
+}
+
+/// Caractère que donne la touche de code `vk` dans la disposition en cours.
+pub(crate) fn vk_char(vk: u32) -> Option<char> {
+    ptt_hook::vk_char(vk)
 }
 mod recorder;
 mod stream;
