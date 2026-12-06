@@ -51,6 +51,21 @@ impl Ring {
         n
     }
 
+    /// Lecteur : prend une trame entière de référence d'écho, d'un âge tenu.
+    /// Le surplus au-delà de `keep` est jeté (retard borné) ; s'il manque de
+    /// quoi remplir `out`, il reçoit des zéros et RIEN n'est consommé : une
+    /// trame prise à moitié décalerait la référence de façon durable.
+    /// Rend vrai si une trame a été prise.
+    pub fn pop_frame(&self, keep: usize, out: &mut [f32]) -> bool {
+        self.trim_to(keep.max(out.len()));
+        if self.len() < out.len() {
+            out.fill(0.0);
+            return false;
+        }
+        self.pop(out);
+        true
+    }
+
     /// Lecteur : jette les plus anciens pour n'en garder que `keep` (retard borné).
     pub fn trim_to(&self, keep: usize) {
         let tail = self.tail.load(Ordering::Relaxed);
@@ -78,6 +93,26 @@ mod tests {
         assert_eq!(r.pop(&mut out), 2);
         assert_eq!(&out[..2], &[7.0, 8.0]);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn pop_frame_holds_the_age_and_never_takes_half_a_frame() {
+        let r = Ring::new(64);
+        let mut out = [9.0; 4];
+        // Manque : zéros, et rien n'est consommé.
+        r.push(&[1.0, 2.0]);
+        assert!(!r.pop_frame(6, &mut out));
+        assert_eq!(out, [0.0; 4]);
+        assert_eq!(r.len(), 2);
+        // Complété : la trame part entière.
+        r.push(&[3.0, 4.0, 5.0]);
+        assert!(r.pop_frame(6, &mut out));
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+        // Trop en avance : le surplus le plus ancien est jeté, l'âge reste borné.
+        r.push(&(10..30).map(|v| v as f32).collect::<Vec<_>>());
+        assert!(r.pop_frame(6, &mut out));
+        assert_eq!(out, [24.0, 25.0, 26.0, 27.0]);
+        assert_eq!(r.len(), 2);
     }
 
     #[test]

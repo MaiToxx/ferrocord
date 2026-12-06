@@ -85,6 +85,9 @@ struct Peer {
     pend_len: usize,
     idle: u32,
     last_voice: Option<Instant>,
+    /// Des paquets ont été avancés sans être décodés (sourdine, personne
+    /// rendue muette) : le décodeur repart de zéro au prochain décodage.
+    stale: bool,
 }
 
 impl Peer {
@@ -97,35 +100,68 @@ impl Peer {
             pend_len: 0,
             idle: 0,
             last_voice: None,
+            stale: false,
         })
     }
 
     /// Remplit `out` (une trame stéréo) ; rend faux si la personne n'a rien à jouer.
     fn render(&mut self, out: &mut [f32]) -> bool {
+        if self.stale {
+            // Après des paquets avancés sans décodage : état neuf, rien de périmé.
+            self.dec.reset_state();
+            self.pend_pos = 0;
+            self.pend_len = 0;
+            self.stale = false;
+        }
+        let len = out.len();
+        let active = self.advance(len, Some(out));
+        if !active {
+            self.pend_len = 0;
+        }
+        active
+    }
+
+    /// Avance le tampon de gigue d'une trame comme `render`, sans décoder :
+    /// la voix n'est pas entendue (sourdine, personne rendue muette).
+    fn skip(&mut self, len: usize) {
+        self.stale = true;
+        self.advance(len, None);
+    }
+
+    /// Consomme `len` échantillons stéréo ; avec `out`, ils sont décodés et
+    /// copiés, sans lui seule la durée des paquets compte. Rend faux si la
+    /// personne n'avait rien à jouer.
+    fn advance(&mut self, len: usize, mut out: Option<&mut [f32]>) -> bool {
         let mut filled = 0;
         // Borne : chaque tour consomme un paquet ou une trame de masquage.
         for _ in 0..8 {
             if self.pend_pos < self.pend_len {
-                let n = (self.pend_len - self.pend_pos).min(out.len() - filled);
-                out[filled..filled + n].copy_from_slice(&self.pend[self.pend_pos..self.pend_pos + n]);
+                let n = (self.pend_len - self.pend_pos).min(len - filled);
+                if let Some(o) = out.as_deref_mut() {
+                    o[filled..filled + n].copy_from_slice(&self.pend[self.pend_pos..self.pend_pos + n]);
+                }
                 filled += n;
                 self.pend_pos += n;
             }
-            if filled == out.len() {
+            if filled == len {
                 break;
             }
+            let decode = out.is_some();
             let n = match self.jitter.pop() {
-                Next::Packet(p) => self.dec.decode(p, &mut self.pend),
-                Next::Recover(p) => self.dec.recover(p, &mut self.pend),
-                Next::Conceal => self.dec.conceal(&mut self.pend),
+                Next::Packet(p) if decode => self.dec.decode(p, &mut self.pend),
+                Next::Packet(p) => codec::packet_samples(p),
+                Next::Recover(p) if decode => self.dec.recover(p, &mut self.pend),
+                Next::Conceal if decode => self.dec.conceal(&mut self.pend),
+                Next::Recover(_) | Next::Conceal => FRAME,
                 Next::Silent => break,
             };
             self.pend_pos = 0;
             self.pend_len = n * 2;
         }
-        out[filled..].fill(0.0);
+        if let Some(o) = out {
+            o[filled..].fill(0.0);
+        }
         if filled == 0 {
-            self.pend_len = 0;
             self.idle += 1;
             false
         } else {
@@ -195,21 +231,32 @@ impl Capture {
     }
 
     fn frame(&mut self, out: &mut Vec<Vec<u8>>) {
-        if let Some(p) = &mut self.processor {
-            p.process(&mut self.cap, &self.far_end);
+        if self.muted {
+            // Micro coupé : la chaîne ne tourne pas (seul l'historique du son
+            // joué avance, pour reprendre sans réapprendre l'écho), la porte
+            // ne s'apprend rien. Le niveau reste mesuré pour le vumètre.
+            if let Some(p) = &mut self.processor {
+                p.idle(&self.far_end);
+            }
+            self.level_db = rms_db(&self.cap);
+            if let Some(tap) = &mut self.tap {
+                tap(&[]);
+            }
+            self.open = false;
+            return;
         }
-        self.level_db = rms_db(&self.cap);
+        // Le niveau décide de la porte : mesuré avant le gain automatique.
+        self.level_db = match &mut self.processor {
+            Some(p) => p.process(&mut self.cap, &self.far_end),
+            None => rms_db(&self.cap),
+        };
         let want = match self.gate {
             Gate::Voice { .. } => self.vad.update(self.level_db),
             Gate::PushToTalk { pressed } => pressed,
         };
         if let Some(tap) = &mut self.tap {
             // Enregistrement local : ce qui est émis, sinon un silence.
-            if want && !self.muted { tap(&self.cap) } else { tap(&[]) }
-        }
-        if self.muted {
-            self.open = false;
-            return;
+            if want { tap(&self.cap) } else { tap(&[]) }
         }
         if want {
             // libopus : un paquet de 2 octets ou moins est une trame DTX à ne pas envoyer.
@@ -242,7 +289,8 @@ impl Capture {
         self.muted = b;
     }
 
-    /// Niveau de la dernière trame capturée (après traitement), en dBFS.
+    /// Niveau de la dernière trame capturée (après traitement, avant le gain
+    /// automatique), en dBFS.
     pub fn input_level_db(&self) -> f32 {
         self.level_db
     }
@@ -345,18 +393,21 @@ impl Playback {
     fn render_mix(&mut self) {
         self.mix.fill(0.0);
         for (id, peer) in self.peers.iter_mut() {
-            // On consomme même sans l'entendre : le tampon reste à l'heure.
+            let p = self.prefs.get(id).copied().unwrap_or_default();
+            // Voix entendue, ou enregistrée : sinon le tampon avance (il reste
+            // à l'heure) sans rien décoder.
+            let heard = !self.deafened && !p.muted;
+            if !heard && self.tap.is_none() {
+                peer.skip(self.scratch.len());
+                continue;
+            }
             if !peer.render(&mut self.scratch) {
                 continue;
             }
             if let Some(tap) = &mut self.tap {
                 tap(Some(*id), &self.scratch);
             }
-            if self.deafened {
-                continue;
-            }
-            let p = self.prefs.get(id).copied().unwrap_or_default();
-            if p.muted {
+            if !heard {
                 continue;
             }
             for (m, s) in self.mix.iter_mut().zip(&self.scratch) {

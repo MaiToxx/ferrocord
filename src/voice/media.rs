@@ -25,6 +25,10 @@ use tokio::sync::mpsc as tmpsc;
 const RATE_PER_MS: usize = 48;
 /// Son joué gardé pour l'annulation d'écho : trois trames au plus.
 const MAX_FAR: usize = 3 * crate::audio::engine::FRAME;
+/// Âge visé de la référence d'écho : une trame plus une période de lecture
+/// (480). Le surplus est jeté à chaque trame, de sorte que l'âge ne dérive
+/// plus avec les rappels en retard ni avec l'écart d'horloge.
+const FAR_KEEP: usize = crate::audio::engine::FRAME + 480;
 /// Volume d'entrée appliqué par morceaux de cette taille (tampon préalloué).
 const CAP_CHUNK: usize = 4096;
 const PLAY_CHUNK: usize = 2048;
@@ -244,13 +248,17 @@ struct Tunable {
 }
 
 impl Processor for Tunable {
-    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) {
+    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) -> f32 {
         let b = self.shared.dsp.load(Relaxed);
         if b != self.bits {
             self.bits = b;
             self.chain.set_settings(DspSettings::from_bits(b));
         }
-        self.chain.process(mono, far_end);
+        self.chain.process(mono, far_end)
+    }
+
+    fn idle(&mut self, far_end: &[f32]) {
+        self.chain.idle(far_end);
     }
 }
 
@@ -302,9 +310,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
                 *d = x * gain;
             }
             let frames = eng.push_with(b, |f| {
-                far.trim_to(MAX_FAR);
-                let n = far.pop(f);
-                f[n..].fill(0.0);
+                far.pop_frame(FAR_KEEP, f);
             });
             for f in frames {
                 // Les silences de fin partent avec l'arrêt de l'émission (connexion vocale).

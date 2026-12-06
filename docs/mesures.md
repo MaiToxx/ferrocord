@@ -1387,6 +1387,21 @@ quelques pour cent.
   change qu'à l'arrondi près (mêmes essais d'atténuation et de double
   parole). Le rééchantillonnage (périphérique qui n'est pas à 48 kHz) est
   une interpolation cubique : rien à y gagner.
+- Vocal, chaîne du micro (lot L08). La porte de voix et le vumètre décident
+  sur le niveau d'avant le gain automatique (`Processor::process` le rend) ;
+  le gain ne monte que sur une trame qui dépasse de 12 dB le bruit de fond
+  appris, et revient vers 0 dB dans le silence et le bruit constant. La
+  référence d'écho garde un âge fixe (une trame plus 480 échantillons ;
+  `Ring::pop_frame`, une trame jamais prise à moitié) et un changement de
+  retard décale les coefficients du filtre au lieu de les effacer. Un bloc de
+  micro à zéro exact ne fait qu'avancer l'historique du son joué (ni suivi du
+  retard, ni filtrage), le passe-haut et les moyennes de l'écho ramènent à
+  zéro les valeurs sous 1e-30 (plus de nombres sous-normaux). Micro coupé :
+  la chaîne ne tourne plus, seul l'historique du son joué avance
+  (`Processor::idle`). Sourdine ou personne rendue muette : le tampon de
+  gigue avance sans décoder (`Peer::skip`), le décodeur repart à neuf à la
+  reprise. Tampon de gigue : une pause ne remet plus à zéro le compteur de
+  stabilité, le délai redescend entre deux phrases.
 
 **Lot « textures » (0.1.50) : l'image vidéo n'est plus recopiée sur le fil
 d'interface.** Une fois la conversion ramenée à 0,3 ms, le poste le plus

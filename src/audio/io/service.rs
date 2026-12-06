@@ -6,7 +6,7 @@
 
 use super::ring::Ring;
 use super::{inputs, open, outputs, Streams};
-use crate::audio::dsp::level::{rms_db, VoiceGate, FLOOR_DB};
+use crate::audio::dsp::level::{VoiceGate, FLOOR_DB};
 use crate::audio::dsp::{DspSettings, VoiceChain};
 use crate::audio::Processor;
 use crate::state::audio_prefs::{AudioEvent, AudioService, InputMode, Meter, AudioPrefs};
@@ -16,8 +16,8 @@ use std::sync::{mpsc, Arc, Mutex};
 const FRAME: usize = 960;
 /// Retard de l'écoute de soi borné à 100 ms (on jette le surplus).
 const MAX_LOOP: usize = 4_800;
-/// Son joué gardé pour l'annulation d'écho : trois trames au plus.
-const MAX_FAR: usize = 3 * FRAME;
+/// Âge visé de la référence d'écho : une trame plus une période de lecture (480).
+const FAR_KEEP: usize = FRAME + 480;
 const PLAY_CHUNK: usize = 2_048;
 
 /// Réglages lus par les fils audio à chaque trame (sans verrou).
@@ -124,14 +124,13 @@ fn loopback(shared: Arc<Shared>, prefs: &AudioPrefs) -> (super::CaptureFn, super
                 dsp = bits;
                 chain.set_settings(DspSettings::from_bits(bits));
             }
-            played.trim_to(MAX_FAR);
-            let n = played.pop(&mut far);
-            far[n..].iter_mut().for_each(|v| *v = 0.0);
+            played.pop_frame(FAR_KEEP, &mut far);
             // Même ordre que l'appel (`audio::engine::Capture`) : traitement,
             // puis la porte sur la voix traitée, pour que le seuil réglé ici
             // vaille tel quel en appel.
-            chain.process(&mut frame, &far);
-            let level = rms_db(&frame);
+            // Le niveau rendu est celui d'avant le gain automatique : la porte
+            // et le vumètre ne voient pas un bruit de fond gonflé.
+            let level = chain.process(&mut frame, &far);
             gate.auto = s.auto.load(Relaxed);
             gate.threshold_db = Shared::load(&s.threshold);
             let open = gate.update(level) || !s.voice_mode.load(Relaxed);

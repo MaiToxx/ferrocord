@@ -19,5 +19,12 @@ pub mod sons;
 /// Traitement de la capture (suppression d'écho, de bruit, gain…) appliqué
 /// avant la porte et l'encodage.
 pub trait Processor: Send {
-    fn process(&mut self, mono: &mut [f32] /* 960 */, far_end: &[f32] /* dernière trame lue, mono, pour l'écho */);
+    /// Traite la trame sur place et rend son niveau (dBFS) mesuré AVANT le
+    /// gain automatique : la porte de voix et le vumètre décident sur ce
+    /// niveau, que le gain ne gonfle pas.
+    fn process(&mut self, mono: &mut [f32] /* 960 */, far_end: &[f32] /* dernière trame lue, mono, pour l'écho */) -> f32;
+
+    /// Micro coupé : la trame n'est pas traitée, mais l'historique du son
+    /// joué avance, pour que l'annulation d'écho reprenne sans réapprendre.
+    fn idle(&mut self, _far_end: &[f32]) {}
 }

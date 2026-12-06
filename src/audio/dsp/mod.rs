@@ -117,7 +117,8 @@ impl VoiceChain {
 }
 
 impl Processor for VoiceChain {
-    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) {
+    /// Rend le niveau d'avant le gain automatique (voir [`Processor::process`]).
+    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) -> f32 {
         let s = self.settings;
         if s.high_pass {
             self.high_pass.process(mono);
@@ -133,8 +134,17 @@ impl Processor for VoiceChain {
         {
             rnn.process(mono, s.rnnoise);
         }
+        let level = level::rms_db(mono);
         if s.auto_gain {
-            self.agc.process(mono);
+            self.agc.apply(mono, level);
+        }
+        level
+    }
+
+    /// Micro coupé : seul l'historique du son joué avance (une copie).
+    fn idle(&mut self, far_end: &[f32]) {
+        if self.settings.echo_cancellation {
+            self.echo.feed_far(far_end);
         }
     }
 }
@@ -159,6 +169,72 @@ mod tests {
         let copy = x.clone();
         chain.process(&mut x, &copy);
         assert_eq!(x, copy);
+    }
+
+    fn white_noise(seed: &mut u32, rms_db: f32) -> Vec<f32> {
+        // Uniforme sur ±a : efficace a/√3.
+        let a = 10f32.powf(rms_db / 20.0) * 3f32.sqrt();
+        (0..960)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                a * ((*seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0)
+            })
+            .collect()
+    }
+
+    fn voice(frame: usize, rms_db: f32) -> Vec<f32> {
+        let amp = 10f32.powf(rms_db / 20.0) * 2f32.sqrt();
+        (0..960).map(|i| amp * (2.0 * std::f32::consts::PI * 440.0 * (frame * 960 + i) as f32 / 48_000.0).sin()).collect()
+    }
+
+    /// Chaîne par défaut et porte automatique : un bruit de fond à -45 dBFS
+    /// ne rouvre pas la porte (le gain ne le gonfle plus), une voix à -25 dBFS
+    /// l'ouvre, et le gain à son début n'excède pas celui de la voix seule.
+    #[test]
+    fn steady_noise_keeps_the_auto_gate_closed_and_the_voice_opens_it() {
+        let far = vec![0.0f32; 960];
+        let mut chain = VoiceChain::new(DspSettings::default());
+        let mut gate = level::VoiceGate::new(true, -40.0);
+        let mut seed = 5;
+        let mut opened_late = 0;
+        for f in 0..500 {
+            let mut x = white_noise(&mut seed, -45.0);
+            let l = chain.process(&mut x, &far);
+            if gate.update(l) && f >= 100 {
+                opened_late += 1;
+            }
+        }
+        assert_eq!(opened_late, 0, "la porte reste fermée sur le bruit");
+        assert!(chain.agc.gain_db() < 0.5, "gain {}", chain.agc.gain_db());
+        // Voix seule : référence du gain après quelques trames.
+        let mut alone = VoiceChain::new(DspSettings::default());
+        let mut gate_alone = level::VoiceGate::new(true, -40.0);
+        let (mut opened, mut opened_alone) = (false, false);
+        for f in 0..10 {
+            let mut x = voice(f, -25.0);
+            opened |= gate.update(chain.process(&mut x, &far));
+            let mut y = voice(f, -25.0);
+            opened_alone |= gate_alone.update(alone.process(&mut y, &far));
+        }
+        assert!(opened && opened_alone, "une voix à -25 dBFS ouvre la porte");
+        assert!(chain.agc.gain_db() <= alone.agc.gain_db() + 1.5, "{} contre {}", chain.agc.gain_db(), alone.agc.gain_db());
+    }
+
+    /// Le niveau rendu est celui d'avant le gain.
+    #[test]
+    fn the_level_is_measured_before_the_gain() {
+        let far = vec![0.0f32; 960];
+        let mut chain = VoiceChain::new(DspSettings { high_pass: false, noise_suppression: false, echo_cancellation: false, auto_gain: true, rnnoise: 0 });
+        // Un court silence d'abord : le bruit de fond de la pièce est appris.
+        for _ in 0..15 {
+            chain.process(&mut vec![1e-5f32; 960], &far);
+        }
+        for f in 0..200 {
+            let mut x = voice(f, -40.0);
+            let l = chain.process(&mut x, &far);
+            assert!((l + 40.0).abs() < 0.5, "niveau {l}");
+        }
+        assert!(chain.agc.gain_db() > 10.0, "le gain a bien monté");
     }
 
     #[test]
