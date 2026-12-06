@@ -266,6 +266,7 @@ fn settle(rx: &mpsc::Receiver<Ctl>, wait: Duration, reopen: (bool, bool), curren
     let mut msgs = Vec::new();
     loop {
         match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Ctl::Stop) => return None,
             Ok(m) => msgs.push(m),
             Err(mpsc::RecvTimeoutError::Timeout) => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -332,6 +333,74 @@ fn still_awaited(state: &AtomicU8, count: &AtomicUsize) -> bool {
         count.fetch_sub(1, SeqCst);
     }
     awaited
+}
+
+/// Ce que le corps d'une ouverture a pour annoncer son verdict à l'appelant.
+struct Announce {
+    state: Arc<AtomicU8>,
+    count: &'static AtomicUsize,
+    ready: mpsc::Sender<Result<(), AudioError>>,
+}
+
+impl Announce {
+    /// Annonce le verdict ; `false` si l'ouverture avait été abandonnée (plus
+    /// personne n'attend : le corps doit s'arrêter là).
+    fn send(self, verdict: Result<(), AudioError>) -> bool {
+        if !still_awaited(&self.state, self.count) {
+            return false;
+        }
+        let _ = self.ready.send(verdict);
+        true
+    }
+}
+
+/// Lance `body` sur un fil et attend son verdict au plus `wait`. Au-delà, le
+/// fil est abandonné et compté dans `count` (il rend sa place en revenant) ;
+/// `count` au plafond, l'ouverture échoue tout de suite sans créer de fil.
+/// Rend le fil et le canal qui se ferme quand il se termine.
+fn open_bounded(wait: Duration, count: &'static AtomicUsize, body: impl FnOnce(Announce) + Send + 'static) -> Result<(std::thread::JoinHandle<()>, mpsc::Receiver<()>), AudioError> {
+    // Des ouvertures figées déjà abandonnées gardent chacune un fil : pas un de plus.
+    if count.load(SeqCst) >= MAX_ABANDONED {
+        return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
+    }
+    let (ready_tx, ready) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel::<()>();
+    let state = Arc::new(AtomicU8::new(AWAITED));
+    let announce = Announce { state: state.clone(), count, ready: ready_tx };
+    let thread = std::thread::Builder::new()
+        .name("ferrocord-audio".into())
+        .spawn(move || {
+            let _done = done_tx;
+            body(announce);
+        })
+        .map_err(backend)?;
+    match ready.recv_timeout(wait) {
+        Ok(Ok(())) => Ok((thread, done)),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if give_up(&state, count) {
+                // Pilote figé : le fil est laissé (il rend sa place et s'arrête s'il finit un jour).
+                crate::sharelog::line(format_args!("son : ouverture sans réponse après {} s, abandonnée", wait.as_secs()));
+                return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
+            }
+            // Le fil a fini au dernier instant : son résultat est en route.
+            match ready.recv() {
+                Ok(Ok(())) => Ok((thread, done)),
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(e)
+                }
+                Err(_) => Err(AudioError::Backend("audio thread stopped".into())),
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = thread.join();
+            Err(AudioError::Backend("audio thread stopped".into()))
+        }
+    }
 }
 
 /// Publie l'état des sens : l'erreur du premier sens qui en a une (le micro
@@ -425,6 +494,7 @@ impl Side {
                 Ok(s) => stream = Some(s),
                 Err(e) => {
                     self.chosen_failed = Some(Instant::now());
+                    crate::sharelog::line(format_args!("son : {} voulu présent mais non ouvert ({})", if input { "le micro" } else { "la sortie" }, kind_of(&e)));
                     first_err = Some(e);
                 }
             }
@@ -561,66 +631,25 @@ impl Running {
             error: Mutex::new(None),
             recovered: AtomicBool::new(false),
         });
-        // Des ouvertures figées déjà abandonnées gardent chacune un fil : pas un de plus.
-        if ABANDONED.load(SeqCst) >= MAX_ABANDONED {
-            return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
-        }
         let (ctl, rx) = mpsc::channel();
-        let (ready_tx, ready) = mpsc::channel();
-        let (done_tx, done) = mpsc::channel::<()>();
         let (s, tx) = (shared.clone(), ctl.clone());
-        let state = Arc::new(AtomicU8::new(AWAITED));
-        let st = state.clone();
-        let thread = std::thread::Builder::new()
-            .name("ferrocord-audio".into())
-            .spawn(move || {
-                let _done = done_tx;
-                let host = cpal::default_host();
-                let mut sides: Vec<Side> = [Side::new(true, input), Side::new(false, output)].into_iter().filter(|s| if s.input { open.0 } else { open.1 }).collect();
-                let results: Vec<Result<(), AudioError>> = sides.iter_mut().map(|side| side.open(&host, &s, &tx)).collect();
-                let mut shown = None;
-                publish(&sides, &mut shown, &s);
-                let verdict = start_verdict(results);
-                // Ouverture abandonnée entre-temps : plus personne n'attend, on s'arrête.
-                if !still_awaited(&st, &ABANDONED) {
-                    return;
-                }
-                let failed = verdict.is_err();
-                let _ = ready_tx.send(verdict);
-                drop(ready_tx);
-                if !failed {
-                    run(&host, &mut sides, &s, &tx, &rx, &mut shown);
-                }
-            })
-            .map_err(backend)?;
-        match ready.recv_timeout(OPEN_WAIT) {
-            Ok(Ok(())) => Ok(Running { ctl, thread: Some(thread), done, shared }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
+        let (thread, done) = open_bounded(OPEN_WAIT, &ABANDONED, move |announce| {
+            let host = cpal::default_host();
+            let mut sides: Vec<Side> = [Side::new(true, input), Side::new(false, output)].into_iter().filter(|s| if s.input { open.0 } else { open.1 }).collect();
+            let results: Vec<Result<(), AudioError>> = sides.iter_mut().map(|side| side.open(&host, &s, &tx)).collect();
+            let mut shown = None;
+            publish(&sides, &mut shown, &s);
+            let verdict = start_verdict(results);
+            let failed = verdict.is_err();
+            // Ouverture abandonnée entre-temps : plus personne n'attend, on s'arrête.
+            if announce.send(verdict) && !failed {
+                run(&host, &mut sides, &s, &tx, &rx, &mut shown);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if give_up(&state, &ABANDONED) {
-                    // Pilote figé : le fil est laissé (il rend sa place et s'arrête s'il finit un jour).
-                    let _ = ctl.send(Ctl::Stop);
-                    crate::sharelog::line(format_args!("son : ouverture sans réponse après {} s, abandonnée", OPEN_WAIT.as_secs()));
-                    return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
-                }
-                // Le fil a fini au dernier instant : son résultat est en route.
-                match ready.recv() {
-                    Ok(Ok(())) => Ok(Running { ctl, thread: Some(thread), done, shared }),
-                    Ok(Err(e)) => {
-                        let _ = thread.join();
-                        Err(e)
-                    }
-                    Err(_) => Err(AudioError::Backend("audio thread stopped".into())),
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = thread.join();
-                Err(AudioError::Backend("audio thread stopped".into()))
-            }
-        }
+        })
+        .inspect_err(|_| {
+            let _ = ctl.send(Ctl::Stop);
+        })?;
+        Ok(Running { ctl, thread: Some(thread), done, shared })
     }
 
     pub(super) fn take_error(&self) -> Option<AudioError> {
@@ -782,6 +811,11 @@ mod tests {
         tx.send(Ctl::Lost { input: true, numero: 3 }).unwrap();
         tx.send(Ctl::Stop).unwrap();
         assert_eq!(settle(&rx, Duration::from_millis(20), (false, true), gens), None);
+        // Et il rend la main tout de suite, sans attendre la fin du recul.
+        tx.send(Ctl::Stop).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(settle(&rx, Duration::from_secs(2), (false, true), gens), None);
+        assert!(t0.elapsed() < Duration::from_millis(500));
         // File fermée.
         drop(tx);
         assert_eq!(settle(&rx, Duration::from_millis(20), (true, true), gens), None);
@@ -811,6 +845,52 @@ mod tests {
         assert!(still_awaited(&state, &count));
         assert!(!give_up(&state, &count));
         assert_eq!(count.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn a_stuck_open_gives_up_after_the_wait_and_is_counted() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = mpsc::channel::<()>();
+        let (after_tx, after) = mpsc::channel::<bool>();
+        let t0 = Instant::now();
+        let r = open_bounded(Duration::from_millis(50), &COUNT, move |announce| {
+            let _ = held.recv();
+            // La suite ne doit pas s'exécuter : l'ouverture est abandonnée.
+            let _ = after_tx.send(announce.send(Ok(())));
+        });
+        assert!(matches!(r, Err(AudioError::Backend(ref m)) if m == crate::audio::io::OPEN_TIMEOUT));
+        assert!(t0.elapsed() >= Duration::from_millis(50) && t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(COUNT.load(SeqCst), 1);
+        release.send(()).unwrap();
+        assert_eq!(after.recv_timeout(Duration::from_secs(5)), Ok(false), "le fil apprend qu'il est abandonné");
+        let end = Instant::now() + Duration::from_secs(5);
+        while COUNT.load(SeqCst) != 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(COUNT.load(SeqCst), 0, "la place est rendue");
+    }
+
+    #[test]
+    fn an_open_is_refused_without_a_thread_when_the_cap_is_reached() {
+        static COUNT: AtomicUsize = AtomicUsize::new(MAX_ABANDONED);
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let res = open_bounded(Duration::from_secs(5), &COUNT, move |_| r.store(true, SeqCst));
+        assert!(matches!(res, Err(AudioError::Backend(_))));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!ran.load(SeqCst));
+        assert_eq!(COUNT.load(SeqCst), MAX_ABANDONED);
+    }
+
+    #[test]
+    fn an_open_that_answers_in_time_returns_its_thread() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let (thread, _done) = open_bounded(Duration::from_secs(5), &COUNT, |announce| {
+            announce.send(Ok(()));
+        })
+        .unwrap();
+        thread.join().unwrap();
+        assert_eq!(COUNT.load(SeqCst), 0);
     }
 
     fn shared() -> Shared {

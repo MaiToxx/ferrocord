@@ -247,7 +247,7 @@ impl Voice {
             if waiting && self.clips.out.is_none() {
                 // Les sons mis en file pendant l'attente échouent tout de suite, avec la
                 // dernière raison, au lieu de partir bien après le clic.
-                if let Some(why) = self.clips.open_why.clone() {
+                if let Some(why) = self.clips.open_why.clone().filter(|_| !self.clips.queue.is_empty()) {
                     self.fail_queued(&why);
                 }
             }
