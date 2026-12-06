@@ -272,3 +272,88 @@ async fn vp8_negocie_puis_envoye() {
     assert_eq!(next(&mut rx).await, VoiceEvent::SendCodec(Codec::H264));
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
+
+/// Chiffrement de bout en bout dont la clé arrive quand l'essai le décide.
+struct Gated {
+    key: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Gated {
+    fn has_key(&self) -> bool {
+        self.key.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl voice::e2ee::FrameCrypto for Gated {
+    fn max_protocol_version(&self) -> u16 {
+        0
+    }
+    fn on_op(&mut self, _: u8, _: Option<&serde_json::Value>, _: Option<&[u8]>, _: &mut Vec<voice::e2ee::Outgoing>) {}
+    fn on_users(&mut self, _: &[u64]) {}
+    fn encrypt(&mut self, opus: &[u8]) -> Option<Vec<u8>> {
+        Some(opus.to_vec())
+    }
+    fn decrypt(&mut self, _: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+    fn verification_code(&self, _: u64) -> Option<String> {
+        None
+    }
+    fn end_to_end(&self) -> voice::e2ee::EndToEnd {
+        if self.has_key() { voice::e2ee::EndToEnd::On(1) } else { voice::e2ee::EndToEnd::Pending }
+    }
+    fn encrypt_video(&mut self, _: Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        self.has_key().then(|| frame.to_vec())
+    }
+    fn decrypt_video(&mut self, _: u64, _: Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+}
+
+/// Pas de clé de bout en bout avant le premier spectateur : soixante images
+/// donnent un seul `VideoHeld(true)` et une seule demande d'image clé, puis la
+/// clé arrive et `VideoHeld(false)` suit, sans autre demande entre-temps.
+#[tokio::test]
+async fn trou_d_envoi_une_seule_demande_puis_reprise() {
+    let key = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Gated { key: key.clone() }), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(voice::e2ee::EndToEnd::Pending));
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    for n in 0..60u32 {
+        ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: n == 0, ts90k: n * 3000, data: image(n as u8, 2000, n == 0) })).await;
+    }
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoHeld(true));
+    assert_eq!(next(&mut rx).await, VoiceEvent::KeyframeRequested);
+    // La clé arrive (un opcode binaire de DAVE fait relire l'état) : reprise annoncée, et rien d'autre avant.
+    key.store(true, std::sync::atomic::Ordering::Relaxed);
+    c.send_binary(vec![0, 1, 25, 9]).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoHeld(false));
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(voice::e2ee::EndToEnd::On(1)));
+    // L'image clé de reprise part.
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 200_000, data: image(1, 2000, true) })).await;
+    let (pt, _, _, ts, _, _) = next_rtp(&server, &h).await;
+    assert_eq!((pt, ts), (103, 200_000));
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Images jetées avant que la vidéo soit annoncée : l'annonce réclame tout de
+/// suite une image clé (sans attendre l'écart minimal entre deux images clés).
+#[tokio::test]
+async fn annonce_apres_des_images_jetees_demande_une_image_cle_tout_de_suite() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let _h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    // Première image clé partie avant l'annonce : jetée.
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 0, data: image(1, 2000, true) })).await;
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::KeyframeNow);
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}

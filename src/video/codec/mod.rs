@@ -83,6 +83,17 @@ pub trait Decoder: Send {
     /// la suivante, et rien n'est alloué par image en régime établi. Sans
     /// effet pour un décodeur qui n'en fait rien.
     fn recycle(&mut self, _frame: Frame) {}
+
+    /// Décode une image pour garder la chaîne de référence intacte, sans en
+    /// rien montrer : le décodeur avance, mais la sortie n'est ni recopiée ni
+    /// convertie. Sert à rattraper un retard (images en attente derrière).
+    /// Par défaut, un décodage ordinaire dont l'image est rendue aussitôt.
+    fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+        if let Some(img) = self.decode(f)? {
+            self.recycle(img);
+        }
+        Ok(())
+    }
 }
 
 pub trait Encoder: Send {
@@ -144,6 +155,16 @@ pub fn encoder(c: Codec, w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn E
         Codec::H264 => hardware_encoder(w, h, fps, bps).or_else(|| software_encoder(w, h, fps, bps)),
         Codec::Vp8 => vp8_encoder(w, h, fps, bps),
         Codec::Vp9 | Codec::Av1 => None,
+    }
+}
+
+/// Encodeur de la carte graphique seulement, sans le repli logiciel de
+/// [`encoder`] : sert à savoir si le matériel est revenu. Les autres codecs
+/// n'ont qu'un encodeur, rendu tel quel.
+pub fn hardware_only_encoder(c: Codec, w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
+    match c {
+        Codec::H264 => hardware_encoder(w, h, fps, bps),
+        _ => encoder(c, w, h, fps, bps),
     }
 }
 

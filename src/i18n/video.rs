@@ -42,6 +42,7 @@ pub mod t {
         END_UNAVAILABLE = "Le direct est indisponible (panne de Discord).", "The stream is unavailable (Discord outage).";
         NO_CAMERA = "Aucune caméra n'est branchée.", "No camera is plugged in.";
         ENCODER_MUTE = "il ne rend aucune image", "it outputs no frames";
+        ENCODER_UNAVAILABLE = "aucun encodeur matériel disponible", "no hardware encoder available";
         SHARE_REDUCED = "débit réduit (réseau)", "bitrate reduced (network)";
         ENC_HARD = "encodeur de la carte graphique", "graphics card encoder";
         ENC_SOFT = "encodeur logiciel (lent)", "software encoder (slow)";

@@ -820,6 +820,8 @@ pub struct MfDecoder {
     bytes: Vec<u8>,
     /// Plans de la dernière image rendue ([`Decoder::recycle`]).
     spare: Planes,
+    /// Décodage « sans montrer » en cours ([`Decoder::decode_skip`]) : la sortie n'est ni copiée ni convertie.
+    skip: bool,
 }
 
 /// Les trois plans d'une image I420 : Y, U, V.
@@ -945,7 +947,7 @@ impl MfDecoder {
     }
 
     fn with(codec: Codec, mft: IMFTransform, activate: Option<IMFActivate>) -> Self {
-        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, bytes: Vec::new(), spare: Planes::default() }
+        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, bytes: Vec::new(), spare: Planes::default(), skip: false }
     }
 
     /// VP8 : type d'entrée à la taille de l'image clé (posé au premier
@@ -1095,8 +1097,13 @@ impl MfDecoder {
                         self.flush();
                         return Err(e);
                     }
-                    sample_bytes(&s, &mut self.bytes).map_err(hr)?;
                     self.out = None;
+                    if self.skip {
+                        // Décodée pour la chaîne de référence, jamais copiée : une image vide dit seulement « sortie ».
+                        last = Some(Frame { width: 0, height: 0, pts_us, data: FrameData::I420 { y: Vec::new(), u: Vec::new(), v: Vec::new() } });
+                        continue;
+                    }
+                    sample_bytes(&s, &mut self.bytes).map_err(hr)?;
                     // Deux images sorties d'un coup : seule la dernière est montrée.
                     if let Some(old) = last.take() {
                         self.recycle(old);
@@ -1113,6 +1120,13 @@ impl MfDecoder {
 }
 
 impl Decoder for MfDecoder {
+    fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+        self.skip = true;
+        let r = self.decode(f);
+        self.skip = false;
+        r.map(|_| ())
+    }
+
     fn recycle(&mut self, frame: Frame) {
         if let FrameData::I420 { y, u, v } = frame.data {
             self.spare = [y, u, v];

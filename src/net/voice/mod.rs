@@ -96,6 +96,13 @@ pub enum VoiceEvent {
     VideoState { user_id: u64, active: bool },
     /// Un abonné demande une image clé (PLI ou FIR) : forcer la prochaine.
     KeyframeRequested,
+    /// Une image clé tout de suite, sans attendre l'écart minimal entre deux
+    /// images clés : l'envoi vient de redevenir possible après un trou.
+    KeyframeNow,
+    /// `true` : rien de ce qui est encodé ne peut partir (la clé de bout en
+    /// bout manque), l'encodeur n'a plus à être nourri. `false` : la clé est
+    /// là, l'envoi reprend sur une image clé.
+    VideoHeld(bool),
     /// Paquets vidéo que les abonnés n'ont pas reçus et ont redemandés (NACK).
     VideoLoss(u32),
     /// Codec vidéo à envoyer (Session Description ou Update) : l'encodeur suit.

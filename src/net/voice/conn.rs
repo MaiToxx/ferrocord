@@ -157,6 +157,12 @@ struct State {
     /// Une image n'a pas pu partir (connexion ou DAVE pas prêts) : rien ne
     /// part plus avant une image clé, que les suivantes ne se décodent pas sans elle.
     video_gap: bool,
+    /// `VideoHeld(true)` dit à l'encodeur de ne plus rien produire : la clé de
+    /// bout en bout manque. Levé (`VideoHeld(false)`) quand elle arrive.
+    video_held: bool,
+    /// Image clé déjà demandée pour ce trou : une seule demande par trou, les
+    /// images clés suivantes seraient jetées de la même façon.
+    key_asked: bool,
     /// Mise en forme des images H.264 envoyées (SPS conforme, SPS et PPS aux images clés).
     h264: video::h264::Normalizer,
     /// Dernier état du chiffrement de bout en bout annoncé à l'appelant
@@ -487,7 +493,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         // l'ouverture, elles étaient oubliées ici : un direct regardé restait
         // sans image, et une caméra pouvait commencer par une image partielle.
         video.inherit_wants(&mut cx.st.video);
-        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, told_e2ee: cx.st.told_e2ee, ..State::default() };
+        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
         let mut v = json!({"op": 0, "d": {
             "server_id": cx.server_id(),
             "user_id": cx.p.user_id.to_string(),
@@ -845,6 +851,13 @@ impl Ctx<'_> {
     /// Annonce l'état du chiffrement de bout en bout quand il a changé.
     async fn tell_e2ee(&mut self) -> Step {
         let now = self.e2ee.end_to_end();
+        // La clé est arrivée : l'encodeur reprend, sur une image clé servie tout de suite.
+        if self.st.video_held && now != EndToEnd::Pending {
+            self.st.video_held = false;
+            self.st.key_asked = false;
+            crate::sharelog::line(format_args!("vidéo : la clé de bout en bout est là, l'envoi reprend"));
+            self.emit(VoiceEvent::VideoHeld(false)).await?;
+        }
         if now == self.st.told_e2ee {
             return Ok(());
         }
@@ -931,7 +944,14 @@ impl Ctx<'_> {
         if self.st.video.screen() && !self.st.speaking {
             Self::send(ws, json!({"op": 5, "d": {"speaking": SPEAKING_SOUNDSHARE, "delay": 0, "ssrc": self.st.ssrc}})).await?;
         }
-        Self::send(ws, self.st.video.set_state(true, w, h, fps)).await
+        Self::send(ws, self.st.video.set_state(true, w, h, fps)).await?;
+        // Des images ont été jetées faute de vidéo annoncée : la première image
+        // clé qui suit n'attend pas l'écart minimal entre deux images clés.
+        if self.st.video_gap && !self.st.video_held {
+            self.st.key_asked = false;
+            self.emit(VoiceEvent::KeyframeNow).await?;
+        }
+        Ok(())
     }
 
     /// Paquet vidéo ou RTX : extension de délai de lecture ajoutée, puis scellé.
@@ -1072,6 +1092,11 @@ impl Ctx<'_> {
         // est demandée à l'encodeur, et les images intermédiaires sont jetées.
         if self.st.video_gap && !f.keyframe {
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Une seule demande par trou : l'encodeur la garde, les suivantes
+            // ne feraient que lui faire produire des images clés jetées aussi.
+            if std::mem::replace(&mut self.st.key_asked, true) {
+                return Ok(());
+            }
             return match self.ev.try_send(VoiceEvent::KeyframeRequested) {
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(End::Stop(CloseReason::Requested)),
                 _ => Ok(()),
@@ -1090,8 +1115,13 @@ impl Ctx<'_> {
             }
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.st.video_gap = true;
+            // L'encodeur cesse de produire des images que rien ne peut emporter.
+            if !std::mem::replace(&mut self.st.video_held, true) {
+                return self.emit(VoiceEvent::VideoHeld(true)).await;
+            }
             return Ok(());
         };
+        self.st.key_asked = false;
         if self.st.video_gap {
             crate::sharelog::line(format_args!("vidéo : l'envoi reprend sur une image clé de {} octets", f.data.len()));
         }

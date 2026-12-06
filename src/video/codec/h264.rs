@@ -147,6 +147,17 @@ fn pack(src: &[u8], stride: usize, w: usize, h: usize) -> Option<Vec<u8>> {
 }
 
 impl Decoder for H264Decoder {
+    fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+        if f.codec != Codec::H264 {
+            return Err(CodecError::WrongCodec(f.codec));
+        }
+        if f.data.is_empty() {
+            return Err(CodecError::Corrupt("image vide".into()));
+        }
+        // Image décodée pour la chaîne de référence, jamais copiée en plans.
+        self.dec.decode(&f.data).map(|_| ()).map_err(|e| CodecError::Corrupt(e.to_string()))
+    }
+
     fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
         if f.codec != Codec::H264 {
             return Err(CodecError::WrongCodec(f.codec));

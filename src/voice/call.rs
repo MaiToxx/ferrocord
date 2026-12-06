@@ -2,7 +2,7 @@
 //! bout), périphériques, et ce qui remonte vers l'état vocal.
 
 use super::media::{error_text, retry_delay, AudioUp, Media, PlayMsg, Shared};
-use super::video::{voice_config, Receiving, Report, SendCfg, Sending};
+use super::video::{voice_config, Announce, Receiving, Report, SendCfg, Sending};
 use super::{Msg, Options, Player, Settings, Up, STREAM_AUDIO};
 use crate::state::video::{Tile, VideoSink};
 use crate::state::video_link::VideoUp;
@@ -57,7 +57,7 @@ pub(super) struct VideoCx {
 }
 
 impl VideoCx {
-    fn camera(&self, opts: &Options, source: Option<String>, net: &tmpsc::Sender<VoiceCtl>, me: u64, codec: Codec) -> Sending {
+    fn camera(&self, opts: &Options, source: Option<String>, net: &tmpsc::Sender<VoiceCtl>, announce: &tmpsc::UnboundedSender<Announce>, me: u64, codec: Codec) -> Sending {
         Sending::start(SendCfg {
             backend: opts.video.clone(),
             source,
@@ -67,16 +67,33 @@ impl VideoCx {
             tile: Tile::Camera(me),
             sink: self.sink.clone(),
             net: net.clone(),
+            announce: Some(announce.clone()),
             report: self.report.clone(),
             fail: VideoUp::CameraFailed,
         })
     }
 }
 
-/// Coupe ma caméra : plus rien n'est capturé ni annoncé.
-fn camera_off(cam: &mut Option<(Option<String>, Sending)>, net: &tmpsc::Sender<VoiceCtl>) {
+/// Ma caméra et la vidéo annoncée à la connexion, tenues par la seule tâche
+/// d'appel : le fil d'envoi lui dit la taille à annoncer ([`Announce`]), elle
+/// ne la relaie que si cette caméra est encore la sienne. Une annonce qui
+/// arrive après « caméra coupée » (encodeur long à ouvrir) est donc ignorée,
+/// au lieu de rallumer la caméra chez les autres sur une image figée.
+type Camera = Option<(Option<String>, Sending)>;
+
+/// Coupe ma caméra : plus rien n'est capturé, « coupée » est à annoncer. Dite
+/// par `pending`, que la boucle sert dès que la file de la connexion a de la
+/// place : jamais perdue, jamais attendue dans la boucle.
+fn camera_off(cam: &mut Camera, pending: &mut Option<VoiceCtl>) {
     if cam.take().is_some() {
-        let _ = net.try_send(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 });
+        *pending = Some(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 });
+    }
+}
+
+/// Taille annoncée par le fil d'envoi : relayée seulement si `cam` est encore cette vidéo.
+fn relay_announce(cam: &Camera, a: Announce, pending: &mut Option<VoiceCtl>) {
+    if cam.as_ref().is_some_and(|(_, s)| s.generation() == a.generation) {
+        *pending = Some(VoiceCtl::VideoState { active: true, width: a.width, height: a.height, fps: a.fps });
     }
 }
 
@@ -206,7 +223,12 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut send_codec = Codec::H264;
     let (aud_tx, mut aud_rx) = tmpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(&settings, ptt));
-    let mut cam = camera.map(|c| (c.clone(), video.camera(&opts, c, &net, me, send_codec)));
+    let (announce_tx, mut announce_rx) = tmpsc::unbounded_channel::<Announce>();
+    // Vidéo annoncée voulue, pas encore partie (la dernière remplace la précédente).
+    let mut video_state: Option<VoiceCtl> = None;
+    // Trou d'envoi signalé par la connexion : la caméra ne nourrit plus l'encodeur.
+    let mut held = false;
+    let mut cam: Camera = camera.map(|c| (c.clone(), video.camera(&opts, c, &net, &announce_tx, me, send_codec)));
     let mut receiving = Receiving::new(opts.video.clone(), video.sink.clone(), net.clone(), video.report.clone());
     let devices = |s: &Settings| (s.prefs.input_device.clone(), s.prefs.output_device.clone());
     // Périphériques en cours d'ouverture (ou ouverts) et leur ouverture en cours.
@@ -265,6 +287,17 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     p.send(VoiceCtl::SinkWants(w));
                 }
             }
+            a = announce_rx.recv() => {
+                if let Some(a) = a {
+                    relay_announce(&cam, a, &mut video_state);
+                }
+            }
+            // Même règle que pour `wants` : jamais d'attente sur la file de la connexion.
+            p = net.reserve(), if video_state.is_some() => {
+                if let (Ok(p), Some(v)) = (p, video_state.take()) {
+                    p.send(v);
+                }
+            }
             e = net_rx.recv() => match e {
                 Some(NetEvent::Audio { user_id, seq, opus, .. }) => media.send(PlayMsg::Packet { user_id, seq, opus }),
                 Some(NetEvent::Ready { .. }) => out.event(VoiceEvent::Connected),
@@ -302,6 +335,17 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(NetEvent::KeyframeRequested) => {
                     if let Some((_, c)) = &cam {
                         c.keyframe();
+                    }
+                }
+                Some(NetEvent::KeyframeNow) => {
+                    if let Some((_, c)) = &cam {
+                        c.keyframe_now();
+                    }
+                }
+                Some(NetEvent::VideoHeld(on)) => {
+                    held = on;
+                    if let Some((_, c)) = &cam {
+                        c.hold(on);
                     }
                 }
                 Some(NetEvent::VideoLoss(n)) => {
@@ -353,12 +397,16 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     break;
                 }
                 Some(Msg::Camera(want)) => match want {
-                    None => camera_off(&mut cam, &net),
+                    None => camera_off(&mut cam, &mut video_state),
                     Some(src) => {
                         if cam.as_ref().is_none_or(|(s, _)| *s != src) {
                             // Autre caméra : la précédente s'arrête d'abord.
                             drop(cam.take());
-                            cam = Some((src.clone(), video.camera(&opts, src, &net, me, send_codec)));
+                            let c = video.camera(&opts, src.clone(), &net, &announce_tx, me, send_codec);
+                            if held {
+                                c.hold(true);
+                            }
+                            cam = Some((src, c));
                         }
                     }
                 },
@@ -422,4 +470,165 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
 
 fn lock_player(p: &Player) -> MutexGuard<'_, Option<mpsc::Sender<super::media::PlayMsg>>> {
     p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::video_link::VideoUp;
+    use crate::video::capture::{CaptureError, Source, SourceKind};
+    use crate::video::codec::{CodecError, Decoder, Encoder};
+    use crate::video::{EncodedFrame, Frame, FrameData};
+    use super::super::video::{Capturing, VideoBackend};
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    type Feed = Box<dyn FnMut(Frame) + Send>;
+
+    struct Alive;
+
+    impl Capturing for Alive {
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    struct NullEnc;
+
+    impl Encoder for NullEnc {
+        fn encode(&mut self, _: &Frame, _: bool) -> Result<Vec<EncodedFrame>, CodecError> {
+            Ok(Vec::new())
+        }
+        fn set_bitrate(&mut self, _: u32) {}
+    }
+
+    /// Caméra dont l'encodeur met le temps qu'on lui laisse à s'ouvrir.
+    struct Slow {
+        feed: Mutex<Option<Feed>>,
+        /// Vrai quand le fil d'envoi est entré dans l'ouverture de l'encodeur.
+        entered: std::sync::atomic::AtomicBool,
+        /// Levée pour laisser l'ouverture se finir.
+        go: (Mutex<bool>, Condvar),
+    }
+
+    impl VideoBackend for Slow {
+        fn cameras(&self) -> Vec<Source> {
+            vec![Source { id: "camera:1".into(), name: String::new(), kind: SourceKind::Camera }]
+        }
+        fn open(&self, _: &Source, _: crate::video::capture::Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            *self.feed.lock().unwrap_or_else(|p| p.into_inner()) = Some(on_frame);
+            Ok(Box::new(Alive))
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            self.entered.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut open = self.go.0.lock().unwrap_or_else(|p| p.into_inner());
+            while !*open {
+                open = self.go.1.wait(open).unwrap_or_else(|p| p.into_inner());
+            }
+            Some(Box::new(NullEnc))
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &crate::video::capture::Source) -> Option<Arc<dyn super::super::AudioBackend>> {
+            None
+        }
+    }
+
+    fn wait_for(what: &str, ok: &dyn Fn() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start(backend: &Arc<Slow>, announce: &tmpsc::UnboundedSender<Announce>, net: &tmpsc::Sender<VoiceCtl>) -> Sending {
+        Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: None,
+            quality: Quality::HD_30,
+            screen: false,
+            codec: Codec::H264,
+            tile: Tile::Camera(1),
+            sink: VideoSink::default(),
+            net: net.clone(),
+            announce: Some(announce.clone()),
+            report: Arc::new(|_: VideoUp| {}),
+            fail: VideoUp::CameraFailed,
+        })
+    }
+
+    fn slow() -> Arc<Slow> {
+        Arc::new(Slow { feed: Mutex::new(None), entered: Default::default(), go: (Mutex::new(false), Condvar::new()) })
+    }
+
+    fn feed_one(b: &Slow) {
+        wait_for("capture ouverte", &|| b.feed.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+        let f = Frame { width: 64, height: 36, pts_us: 0, data: FrameData::I420 { y: vec![0; 64 * 36], u: vec![0; 64 * 9], v: vec![0; 64 * 9] } };
+        if let Some(feed) = b.feed.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            feed(f);
+        }
+        wait_for("ouverture de l'encodeur commencée", &|| b.entered.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn release(b: &Slow) {
+        *b.go.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        b.go.1.notify_all();
+    }
+
+    /// Caméra coupée pendant l'ouverture de l'encodeur : la taille annoncée
+    /// ensuite par le fil d'envoi n'est jamais relayée, « coupée » reste voulu.
+    #[test]
+    fn a_camera_turned_off_while_the_encoder_opens_is_never_announced_again() {
+        let backend = slow();
+        let (net, _net_rx) = tmpsc::channel(64);
+        let (tx, mut rx) = tmpsc::unbounded_channel();
+        let mut cam: Camera = Some((None, start(&backend, &tx, &net)));
+        let mut pending = None;
+        feed_one(&backend);
+        camera_off(&mut cam, &mut pending);
+        assert_eq!(pending, Some(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 }));
+        release(&backend);
+        // Le fil finit d'ouvrir son encodeur et annonce sa taille, trop tard.
+        let late = loop {
+            if let Ok(a) = rx.try_recv() {
+                break a;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        relay_announce(&cam, late, &mut pending);
+        assert_eq!(pending, Some(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 }), "l'annonce d'une caméra coupée est ignorée");
+    }
+
+    /// Une caméra rallumée à la place : l'annonce de l'ancienne ne compte pas, celle de la nouvelle oui.
+    #[test]
+    fn only_the_current_camera_is_announced() {
+        let backend = slow();
+        release(&backend);
+        let (net, _net_rx) = tmpsc::channel(64);
+        let (tx, mut rx) = tmpsc::unbounded_channel();
+        let old = start(&backend, &tx, &net);
+        let old_generation = old.generation();
+        let mut cam: Camera = Some((None, old));
+        let mut pending = None;
+        feed_one(&backend);
+        let first = loop {
+            if let Ok(a) = rx.try_recv() {
+                break a;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(first.generation, old_generation);
+        camera_off(&mut cam, &mut pending);
+        let fresh = start(&backend, &tx, &net);
+        assert_ne!(fresh.generation(), old_generation);
+        let fresh_generation = fresh.generation();
+        cam = Some((None, fresh));
+        relay_announce(&cam, first, &mut pending);
+        assert_eq!(pending, Some(VoiceCtl::VideoState { active: false, width: 0, height: 0, fps: 0 }), "annonce de l'ancienne caméra ignorée");
+        let now = Announce { generation: fresh_generation, width: 1280, height: 720, fps: 30 };
+        relay_announce(&cam, now, &mut pending);
+        assert_eq!(pending, Some(VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }));
+    }
 }
