@@ -10,7 +10,8 @@ use crate::ui::{Backend, Wake};
 use std::sync::Arc;
 
 pub struct Session {
-    rt: tokio::runtime::Runtime,
+    /// `None` seulement pendant la fermeture (voir le `Drop`).
+    rt: Option<tokio::runtime::Runtime>,
     conn: Option<Connection>,
     wake: Option<Wake>,
     endpoints: Endpoints,
@@ -39,14 +40,34 @@ impl Session {
             .enable_all()
             .build()
             .expect("runtime tokio");
-        Self { rt, conn: None, wake: None, endpoints, watch: Arc::default(), interest: Arc::default() }
+        Self { rt: Some(rt), conn: None, wake: None, endpoints, watch: Arc::default(), interest: Arc::default() }
     }
 
     /// Runtime partagé avec le chargement des images.
     pub fn handle(&self) -> &tokio::runtime::Handle {
-        self.rt.handle()
+        self.rt().handle()
+    }
+
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("runtime tokio vivant hors fermeture")
     }
 }
+
+/// Fermer l'application n'attend pas une tâche bloquante qui ne rend jamais
+/// la main (ouverture d'un pilote audio figé, coffre qui ne répond plus) : sans
+/// cela, la chute du runtime l'attendrait sans fin et le processus resterait
+/// là, en empêchant tout nouveau lancement.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.conn = None;
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(SHUTDOWN_WAIT);
+        }
+    }
+}
+
+/// Attente des tâches bloquantes à la fermeture, au plus.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Default for Session {
     fn default() -> Self {
@@ -67,7 +88,7 @@ impl Backend for Session {
         // Le mode (bureau ou Ferrocord) est relu : un changement du réglage
         // vaut pour cette connexion ; versions et machine restent celles du lancement.
         let endpoints = Endpoints { identity: self.endpoints.identity.reread_mode(), ..self.endpoints.clone() };
-        self.conn = Some(net::connect_filtered(self.rt.handle(), token, endpoints, wake, self.watch.clone(), self.interest.clone()));
+        self.conn = Some(net::connect_filtered(self.rt().handle(), token, endpoints, wake, self.watch.clone(), self.interest.clone()));
     }
 
     fn set_list_watch(&mut self, watch: Arc<crate::state::members::ListWatch>) {
@@ -115,7 +136,7 @@ impl Backend for Session {
             return None;
         }
         let wake = self.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
-        Some(net::remote_auth::start(self.rt.handle(), ep, wake))
+        Some(net::remote_auth::start(self.rt().handle(), ep, wake))
     }
 }
 
@@ -127,5 +148,22 @@ pub fn env_token() -> Option<Result<Token, TokenError>> {
     match Token::parse(&text) {
         Err(TokenError::Empty) => None,
         other => Some(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Une tâche bloquante figée ne retient pas la fermeture de la session.
+    #[test]
+    fn shutdown_is_bounded() {
+        let session = Session::new();
+        session.handle().spawn_blocking(|| std::thread::sleep(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        drop(session);
+        assert!(start.elapsed() < Duration::from_secs(5), "fermeture en {:?}", start.elapsed());
     }
 }

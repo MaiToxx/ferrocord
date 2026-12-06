@@ -61,6 +61,11 @@ pub(super) struct Clips {
     out: Option<Media>,
     out_shared: Arc<Shared>,
     opening: Option<u64>,
+    /// Ouvertures de la sortie ratées de suite, et pas de nouvelle tentative avant.
+    open_fails: u32,
+    open_retry_at: Option<std::time::Instant>,
+    /// Raison du dernier échec : dite tout de suite aux sons mis en file pendant l'attente.
+    open_why: Option<String>,
     generation: u64,
     recording: Option<Recording>,
     ups: Vec<ClipUp>,
@@ -78,6 +83,9 @@ impl Clips {
             out: None,
             out_shared: Arc::new(Shared::new(&settings, false)),
             opening: None,
+            open_fails: 0,
+            open_retry_at: None,
+            open_why: None,
             generation: 0,
             recording: None,
             ups: Vec::new(),
@@ -233,7 +241,19 @@ impl Voice {
         let watching = self.streams.values().any(|r| matches!(r.key.role, super::stream::Role::Watch { .. }));
         let need = self.running.is_none() && (watching || !self.clips.wanted.is_empty() || self.files.wants_output());
         if need {
-            if self.clips.out.is_none() && self.clips.opening.is_none() {
+            // Sans sortie du tout, on ne retente qu'à 2, 5, puis 10 s d'écart
+            // (sinon chaque image rouvrirait un hôte audio pour rien).
+            let waiting = self.clips.open_retry_at.is_some_and(|t| std::time::Instant::now() < t);
+            if waiting && self.clips.out.is_none() {
+                // Les sons mis en file pendant l'attente échouent tout de suite, avec la
+                // dernière raison, au lieu de partir bien après le clic.
+                if !self.clips.queue.is_empty()
+                    && let Some(why) = self.clips.open_why.clone()
+                {
+                    self.fail_queued(&why);
+                }
+            }
+            if self.clips.out.is_none() && self.clips.opening.is_none() && !waiting {
                 self.clips.generation += 1;
                 let generation = self.clips.generation;
                 self.clips.opening = Some(generation);
@@ -248,6 +268,7 @@ impl Voice {
             return;
         }
         self.clips.opening = None;
+        (self.clips.open_fails, self.clips.open_retry_at, self.clips.open_why) = (0, None, None);
         if let Some(m) = self.clips.out.take() {
             // Un appel a pu prendre la place entre-temps : sa file reste.
             if self.running.is_none() {
@@ -256,6 +277,14 @@ impl Voice {
             super::call::close_media(m);
         }
         self.clip_flush();
+    }
+
+    /// Les sons en file échouent, faute de sortie.
+    fn fail_queued(&mut self, why: &str) {
+        for q in std::mem::take(&mut self.clips.queue) {
+            self.clips.wanted.remove(&q.key);
+            self.clips.ups.push(ClipUp::Failed { key: q.key, why: mf::play_failed(crate::i18n::language(), why) });
+        }
     }
 
     pub(super) fn on_clip(&mut self, m: ClipMsg) {
@@ -293,13 +322,14 @@ impl Voice {
                 self.clips.opening = None;
                 if let Some(why) = err {
                     super::call::close_media(media);
+                    self.clips.open_fails += 1;
+                    self.clips.open_retry_at = Some(std::time::Instant::now() + super::media::retry_delay(self.clips.open_fails));
                     // Sans sortie, les sons en attente échouent ; le direct reste muet.
-                    for q in std::mem::take(&mut self.clips.queue) {
-                        self.clips.wanted.remove(&q.key);
-                        self.clips.ups.push(ClipUp::Failed { key: q.key, why: mf::play_failed(crate::i18n::language(), &why) });
-                    }
+                    self.fail_queued(&why);
+                    self.clips.open_why = Some(why);
                     return;
                 }
+                (self.clips.open_fails, self.clips.open_retry_at, self.clips.open_why) = (0, None, None);
                 *super::lock_player(&self.player) = Some(media.player());
                 self.clips.out = Some(media);
                 self.sync_output();
@@ -423,6 +453,46 @@ fn close_streams(s: Box<dyn AudioStreams>) {
 #[cfg(test)]
 mod fiable_tests {
     use super::*;
+    use crate::audio::io::{AudioError, PlaybackFn};
+    use crate::voice::{AudioBackend, Options};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// Sans aucune sortie : chaque tentative est comptée.
+    struct NoOutput(Arc<AtomicUsize>);
+
+    impl AudioBackend for NoOutput {
+        fn open(&self, _: Option<&str>, _: Option<&str>, _: crate::audio::io::CaptureFn, _: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
+            Err(AudioError::NoDevice { input: false })
+        }
+        fn open_output(&self, _: Option<&str>, _: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
+            self.0.fetch_add(1, SeqCst);
+            Err(AudioError::NoDevice { input: false })
+        }
+    }
+
+    /// Un direct regardé sans aucune sortie : une tentative d'ouverture, puis
+    /// plus rien avant le délai, même si l'interface relève 100 fois.
+    #[test]
+    fn no_output_is_not_reopened_every_frame() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let opts = Options { backend: Arc::new(NoOutput(tries.clone())), ..Options::real() };
+        let mut voice = Voice::new(rt.handle().clone(), opts, Arc::new(|| {}));
+        voice.clips.wanted.insert(ClipKey::Sound(1), 1);
+        voice.sync_output();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while (tries.load(SeqCst) == 0 || voice.clips.opening.is_some()) && std::time::Instant::now() < end {
+            voice.poll_clip_ups();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tries.load(SeqCst), 1);
+        assert!(voice.clips.open_retry_at.is_some(), "un délai est posé après l'échec");
+        for _ in 0..100 {
+            voice.poll_clip_ups();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(tries.load(SeqCst), 1, "aucune nouvelle tentative avant le délai");
+    }
 
     /// Les téléchargements de sons annoncent le même User-Agent que le reste
     /// de la session (avant : aucun).

@@ -95,11 +95,13 @@ fn error_text(lang: Lang, e: &AudioError, inputs: &[DeviceInfo], outputs: &[Devi
     match e {
         AudioError::NoDevice { input: true } => at::ERR_NO_INPUT.get(lang).to_string(),
         AudioError::NoDevice { input: false } => at::ERR_NO_OUTPUT.get(lang).to_string(),
+        AudioError::DeviceLost { input: true, name } if name.is_empty() => at::ERR_INPUT_GONE.get(lang).to_string(),
+        AudioError::DeviceLost { input: false, name } if name.is_empty() => at::ERR_OUTPUT_GONE.get(lang).to_string(),
         AudioError::DeviceLost { input: true, name } => af::lost_input(lang, display_name(name, inputs)),
         AudioError::DeviceLost { input: false, name } => af::lost_output(lang, display_name(name, outputs)),
         AudioError::Unsupported(m) => af::unsupported(lang, m),
         AudioError::Backend(m) if crate::audio::io::is_access_denied(m) => at::ERR_MIC_PRIVACY.get(lang).to_string(),
-        AudioError::Backend(m) => af::audio_error(lang, m),
+        AudioError::Backend(m) => crate::audio::io::backend_text(m, lang).map_or_else(|| af::audio_error(lang, m), str::to_string),
     }
 }
 

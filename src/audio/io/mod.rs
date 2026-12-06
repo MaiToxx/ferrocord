@@ -87,6 +87,21 @@ pub fn is_access_denied(msg: &str) -> bool {
     msg.contains("-2147024891") || msg.to_ascii_lowercase().contains("0x80070005")
 }
 
+/// Messages de [`AudioError::Backend`] posés par Ferrocord (pas par le système) :
+/// ils ont leur texte dans l'interface, voir [`backend_text`].
+const DRIVER_PANIC: &str = "driver panic";
+const OPEN_TIMEOUT: &str = "open timeout";
+
+/// Texte, dans la langue de l'interface, d'un de ces messages (`None` : message du système).
+pub fn backend_text(m: &str, lang: crate::i18n::Lang) -> Option<&'static str> {
+    use crate::i18n::table::audio::t;
+    match m {
+        DRIVER_PANIC => Some(t::ERR_DRIVER_PANIC.get(lang)),
+        OPEN_TIMEOUT => Some(t::ERR_OPEN_TIMEOUT.get(lang)),
+        _ => None,
+    }
+}
+
 /// Entrées (micros) disponibles.
 pub fn inputs() -> Vec<DeviceInfo> {
     #[cfg(any(windows, target_os = "android"))]
@@ -116,6 +131,15 @@ impl Streams {
         return self.inner.take_error();
         #[cfg(not(any(windows, target_os = "android")))]
         None
+    }
+
+    /// Un sens en erreur s'est rétabli depuis le dernier appel : l'erreur
+    /// montrée n'a plus lieu d'être. Une fois.
+    pub fn take_recovered(&self) -> bool {
+        #[cfg(any(windows, target_os = "android"))]
+        return self.inner.take_recovered();
+        #[cfg(not(any(windows, target_os = "android")))]
+        false
     }
 }
 

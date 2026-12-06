@@ -176,6 +176,10 @@ fn lire_wav(b: &[u8]) -> Result<(Vec<f32>, u32, usize, bool), Refus> {
     Err(Refus::Format)
 }
 
+/// Contenu qui fait paniquer le décodeur dans les essais.
+#[cfg(test)]
+pub(super) const PANIQUE_DE_TEST: &[u8] = b"panique-de-test";
+
 /// Décode un fichier personnel d'après son extension : 48 kHz, stéréo
 /// entrelacée, 16 bits, [`DUREE_MAX`] secondes au plus.
 pub fn decoder(octets: Vec<u8>, extension: &str) -> Result<Vec<i16>, Refus> {
@@ -186,10 +190,19 @@ pub fn decoder(octets: Vec<u8>, extension: &str) -> Result<Vec<i16>, Refus> {
         let (samples, rate, voies, coupe) = lire_wav(&octets)?;
         (crate::audio::clip::to_48k(&samples, rate, voies), voies, coupe)
     } else {
-        let pcm = crate::audio::clip::decode(octets).map_err(|e| match e {
-            crate::audio::clip::ClipError::Format => Refus::Format,
-            crate::audio::clip::ClipError::Unsupported => Refus::NonPrisEnCharge,
-        })?;
+        // Décodeur tiers (MP3, Ogg) : une panique sur un fichier hostile devient un format refusé.
+        let pcm = crate::panics::contain(|| {
+            #[cfg(test)]
+            if octets == PANIQUE_DE_TEST {
+                panic!("décodeur de test");
+            }
+            crate::audio::clip::decode(octets)
+        })
+            .ok_or(Refus::Format)?
+            .map_err(|e| match e {
+                crate::audio::clip::ClipError::Format => Refus::Format,
+                crate::audio::clip::ClipError::Unsupported => Refus::NonPrisEnCharge,
+            })?;
         (pcm.data.to_vec(), pcm.channels.clamp(1, 2), false)
     };
     let max = (synth::FREQ * DUREE_MAX) as usize;
