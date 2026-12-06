@@ -303,6 +303,8 @@ impl App {
         use crate::state::keys::Action;
         self.voice_ptt_key();
         let held = self.voice.ptt;
+        // Les touches lues par leur code (GetAsyncKeyState) ne le sont qu'en mode appui-pour-parler.
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
         // Les boutons de souris se suivent par leurs événements : egui ne
         // vide pas l'état du pointeur quand la fenêtre perd le focus, et un
         // bouton relâché dans le jeu resterait « tenu ».
@@ -312,7 +314,7 @@ impl App {
         let down = [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| {
             self.nav.bindings.get(a).is_some_and(|c| {
                 ui.input(|i| {
-                    let pressed = key_or_button_held(&c.key, mouse, i.focused, crate::voice::key_down, |k| i.key_down(k));
+                    let pressed = key_or_button_held(&c.key, mouse, i.focused && ptt_mode, crate::voice::key_down, |k| i.key_down(k));
                     chord_held(c, pressed, held, i.modifiers)
                 })
             })
@@ -506,6 +508,9 @@ mod ptt_tests {
         assert!(!key_or_button_held("Numpad2", [false; 3], false, |vk| vk == 0x62, |_| false), "fenêtre sans le clavier");
         // La rangée du haut garde son nom d'egui.
         assert!(key_or_button_held("2", [false; 3], true, |_| false, only_egui_num2));
+        // Opérateur du pavé : tenu par son code (0x6B), pas par le « Plus » d'egui.
+        assert!(key_or_button_held("NumpadAdd", [false; 3], true, |vk| vk == 0x6B, |_| false));
+        assert!(!key_or_button_held("NumpadAdd", [false; 3], true, |_| false, |k| k == egui::Key::Plus));
         assert!(key_or_button_held("Oem222", [false; 3], true, |vk| vk == 0xDE, |_| false));
         assert!(key_or_button_held("Mouse4", [false, true, false], false, |_| false, |_| false));
     }

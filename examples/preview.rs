@@ -63,7 +63,7 @@
 //! - `--audit` : modifie chaque jeton à tour de rôle et affiche ceux qui ne
 //!   changent aucun pixel de la vue choisie, puis quitte ; `--only` limite
 //!   l'audit à quelques jetons ;
-//! - `--ptt` : avec `--settings voix`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
+//! - `--ptt` : avec `--settings voix` ou `--settings raccourcis`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
 //! - `--set section.clé=valeur` (répétable) : change un jeton du préréglage,
 //!   par exemple `--set mise_en_page.avatar_shape=carres` ;
 //! - `--no-images` : avatars et icônes jamais chargés (remplaçants seuls) ;
@@ -5106,6 +5106,11 @@ fn main() -> eframe::Result {
                 }
                 app.set_local_prefs(p);
                 app.attach_audio(Box::new(PreviewAudio { sent: false }));
+            }
+            if args.settings_page.as_deref() == Some("raccourcis") && args.ptt {
+                // Lot L03 : page des raccourcis avec les deux raccourcis d'appui-pour-parler (le second sans code global : avertissement).
+                app.set_shortcut(ferrocord::state::keys::Action::PushToTalk, ferrocord::state::keys::Chord::parse("Mouse4"));
+                app.set_shortcut(ferrocord::state::keys::Action::PushToTalk2, ferrocord::state::keys::Chord::parse("NumLock"));
             }
             if args.avatar_image {
                 // Image synthétique (dégradé) dans le recadrage de la page Profils.

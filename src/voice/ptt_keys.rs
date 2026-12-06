@@ -95,6 +95,11 @@ pub fn vk_of_ptt(name: &str) -> Option<u32> {
         "AltLeft" => 0xA4,
         "AltRight" => 0xA5,
         "IntlBackslash" => 0xE2,
+        // Opérateurs du pavé numérique : retenus par leur code, egui les confond avec le bloc principal.
+        "NumpadAdd" => 0x6B,
+        "NumpadSubtract" => 0x6D,
+        "NumpadDivide" => 0x6F,
+        "NumpadDecimal" => 0x6E,
         // Touche de ponctuation dont le code a été relevé au choix (« Oem222 »).
         n if oem_code(n).is_some() => return oem_code(n),
         // Boutons de souris : milieu, premier et second bouton latéral.

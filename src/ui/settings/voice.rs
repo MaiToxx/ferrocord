@@ -646,6 +646,18 @@ fn digit_of(key: Key) -> Option<u8> {
     })
 }
 
+/// Opérateur du pavé numérique que egui rend comme une touche du bloc
+/// principal : son nom retenu et son code de touche virtuelle.
+fn numpad_operator(key: Key) -> Option<(&'static str, u32)> {
+    Some(match key {
+        Key::Plus => ("NumpadAdd", 0x6B),
+        Key::Minus => ("NumpadSubtract", 0x6D),
+        Key::Slash => ("NumpadDivide", 0x6F),
+        Key::Period => ("NumpadDecimal", 0x6E),
+        _ => return None,
+    })
+}
+
 /// Touche de modification seule : retenue au relâchement, pour ne pas
 /// avaler Ctrl ou Maj quand on veut une combinaison.
 fn is_modifier(key: Key) -> bool {
@@ -672,6 +684,9 @@ pub(in crate::ui) fn captured(events: &[egui::Event], pending: &mut Option<Key>,
                 // touche de ponctuation selon la disposition : l'état asynchrone le dit.
                 if let Some(n) = digit_of(*key).filter(|n| key_down(0x60 + u32::from(*n))) {
                     chord.key = format!("Numpad{n}");
+                } else if let Some((name, _)) = numpad_operator(*key).filter(|(_, vk)| key_down(*vk)) {
+                    // Opérateur du pavé : egui le confond avec « = », « : » ou « ; » du bloc principal.
+                    chord.key = name.to_string();
                 } else if let Some(name) = crate::voice::ptt_keys::oem_name(&chord.key, &key_down) {
                     chord.key = name;
                 }
@@ -784,6 +799,12 @@ mod tests {
         assert_eq!(got.key, "Numpad0");
         let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, |_| false).and_then(|c| c.chord).unwrap();
         assert_eq!(got.key, "0");
+        // Opérateurs du pavé : le code du pavé dit « Pavé + » ; sinon le nom d'egui reste.
+        let plus = |down: u32| captured(&[key_event(Key::Plus, true, egui::Modifiers::NONE)], &mut None, move |v| v == down).and_then(|c| c.chord).unwrap().key;
+        assert_eq!(plus(0x6B), "NumpadAdd");
+        assert_eq!(plus(0xBB), "Plus");
+        let minus = captured(&[key_event(Key::Minus, true, egui::Modifiers::NONE)], &mut None, |v| v == 0x6D).and_then(|c| c.chord).unwrap();
+        assert_eq!(minus.key, "NumpadSubtract");
         // Échap annule.
         assert_eq!(captured(&[key_event(Key::Escape, true, egui::Modifiers::NONE)], &mut None, |_| false).map(|c| c.chord), Some(None));
     }

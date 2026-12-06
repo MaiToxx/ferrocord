@@ -139,6 +139,17 @@ fn coded_key_label(lang: Lang, key: &str) -> Option<String> {
     if let Some(n) = key.strip_prefix("Numpad").filter(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit())) {
         return Some(format!("{}{n}", nt::KEY_NUMPAD.get(lang)));
     }
+    // Opérateurs du pavé : « Pavé + » et les autres.
+    let op = match key {
+        "NumpadAdd" => "+",
+        "NumpadSubtract" => "-",
+        "NumpadDivide" => "/",
+        "NumpadDecimal" => ".",
+        _ => "",
+    };
+    if !op.is_empty() {
+        return Some(format!("{}{op}", nt::KEY_NUMPAD.get(lang)));
+    }
     // Touche à gauche de W en AZERTY (« < ») : son caractère dans la disposition en cours.
     let code = if key == "IntlBackslash" { 0xE2 } else { crate::voice::ptt_keys::oem_code(key)? };
     Some(crate::voice::vk_char(code).map_or_else(|| format!("{}{code}", nt::KEY_OEM.get(lang)), String::from))
@@ -413,7 +424,7 @@ impl App {
         // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus (en
         // mode appui-pour-parler seulement), ni pendant qu'on le choisit.
         let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
-        let choosing = self.voice_cfg.capturing_key();
+        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2));
         let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5"));
         let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
@@ -763,10 +774,11 @@ impl App {
                 if let Some(other) = conflicts.first() {
                     ui.label(RichText::new(nf::conflict(lang, action_label(*other).get(lang))).small().color(t.colors.danger));
                 }
-                if matches!(a, Action::PushToTalk | Action::PushToTalk2) && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
-                    settings::note(ui, t, crate::i18n::table::audio::t::PTT_WINDOW_ONLY.get(lang));
-                }
             });
+            // Sous la ligne, pas dans sa colonne (qui se remplit de gauche à droite).
+            if matches!(a, Action::PushToTalk | Action::PushToTalk2) && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
+                settings::note(ui, t, crate::i18n::table::audio::t::PTT_WINDOW_ONLY.get(lang));
+            }
         }
         settings::section(ui, t, xt::FIXED_TITLE.get(lang));
         for (keys, what) in FIXED {
@@ -870,7 +882,54 @@ pub(super) mod tests {
         app.nav.capturing = Some(Action::PushToTalk);
         frame(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]);
         assert_eq!(app.nav.capturing, None);
+        assert!(app.params.open, "Échap n'a pas fermé la fenêtre");
         assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+    }
+
+    /// Un bouton latéral choisi pour l'appui-pour-parler ne fait pas naviguer :
+    /// ni pendant son choix (page des raccourcis), ni une fois choisi en mode
+    /// appui-pour-parler ; en détection de voix il recule toujours.
+    #[test]
+    fn side_button_chosen_for_push_to_talk_does_not_navigate() {
+        let side = || egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed: true, modifiers: Default::default() };
+        let prepared = || {
+            let mut app = app();
+            frame(&mut app, Vec::new());
+            app.open(Some(8), 20);
+            frame(&mut app, Vec::new());
+            assert_eq!(app.store.channel, Some(20));
+            app
+        };
+        // a) Pendant le choix, depuis la page des raccourcis.
+        let mut app = prepared();
+        app.show_settings(settings::Page::Keybinds);
+        frame(&mut app, Vec::new());
+        app.nav.capturing = Some(Action::PushToTalk);
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+        // b) Fenêtre fermée, mode appui-pour-parler, bouton déjà choisi.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::PushToTalk;
+        app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
+        // c) Détection de voix : le bouton recule, comme avant.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::Voice;
+        app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, vec![side()]);
+        assert_ne!(app.store.channel, Some(20));
+    }
+
+    #[test]
+    fn numpad_operators_have_readable_names_and_codes() {
+        assert_eq!(chord_label(Lang::Fr, &Chord::parse("NumpadAdd").unwrap()), "Pavé +");
+        assert_eq!(chord_label(Lang::En, &Chord::parse("NumpadDecimal").unwrap()), "Numpad .");
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadAdd"), Some(0x6B));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadSubtract"), Some(0x6D));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadDivide"), Some(0x6F));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadDecimal"), Some(0x6E));
     }
 
     #[test]
