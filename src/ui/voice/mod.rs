@@ -312,14 +312,7 @@ impl App {
         let down = [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| {
             self.nav.bindings.get(a).is_some_and(|c| {
                 ui.input(|i| {
-                    let pressed = match c.key.as_str() {
-                        "Mouse3" => mouse[0],
-                        "Mouse4" => mouse[1],
-                        "Mouse5" => mouse[2],
-                        // Touche de ponctuation retenue par son code : egui n'a pas son nom.
-                        name if crate::voice::ptt_keys::oem_code(name).is_some() => i.focused && crate::voice::ptt_keys::oem_code(name).is_some_and(crate::voice::key_down),
-                        name => egui::Key::from_name(name).is_some_and(|k| i.key_down(k)),
-                    };
+                    let pressed = key_or_button_held(&c.key, mouse, i.focused, crate::voice::key_down, |k| i.key_down(k));
                     chord_held(c, pressed, held, i.modifiers)
                 })
             })
@@ -376,6 +369,21 @@ impl App {
         if let Some(k) = sound {
             self.voice_sound(k);
         }
+    }
+}
+
+/// La touche ou le bouton d'un raccourci est tenu. Les boutons de souris
+/// viennent de leur suivi ; une touche de ponctuation (« Oem222 ») ou du pavé
+/// (« Numpad2 ») se lit par son code, fenêtre au premier plan : egui confond
+/// le pavé avec la rangée du haut, et donne aussi « Num2 » pour « é » en AZERTY.
+/// Les autres touches se lisent par l'état d'egui.
+fn key_or_button_held(name: &str, mouse: [bool; 3], focused: bool, key_down: impl Fn(u32) -> bool, egui_down: impl Fn(egui::Key) -> bool) -> bool {
+    match name {
+        "Mouse3" => mouse[0],
+        "Mouse4" => mouse[1],
+        "Mouse5" => mouse[2],
+        n if n.starts_with("Numpad") || crate::voice::ptt_keys::oem_code(n).is_some() => focused && crate::voice::ptt_keys::vk_of_ptt(n).is_some_and(key_down),
+        n => egui::Key::from_name(n).is_some_and(egui_down),
     }
 }
 
@@ -486,6 +494,20 @@ mod ptt_tests {
         // Les passes suivantes ne le rouvrent pas.
         frame(&mut app, Vec::new());
         assert!(!app.voice.ptt);
+    }
+
+    /// « Pavé 2 » n'est pas tenu quand seule la rangée du haut (ou « é » en
+    /// AZERTY, que egui voit comme Num2) est enfoncée ; il l'est quand le code 0x62 l'est.
+    #[test]
+    fn numpad_target_is_read_by_code_not_by_egui_digit() {
+        let only_egui_num2 = |k: egui::Key| k == egui::Key::Num2;
+        assert!(!key_or_button_held("Numpad2", [false; 3], true, |vk| vk == 0x32, only_egui_num2));
+        assert!(key_or_button_held("Numpad2", [false; 3], true, |vk| vk == 0x62, |_| false));
+        assert!(!key_or_button_held("Numpad2", [false; 3], false, |vk| vk == 0x62, |_| false), "fenêtre sans le clavier");
+        // La rangée du haut garde son nom d'egui.
+        assert!(key_or_button_held("2", [false; 3], true, |_| false, only_egui_num2));
+        assert!(key_or_button_held("Oem222", [false; 3], true, |vk| vk == 0xDE, |_| false));
+        assert!(key_or_button_held("Mouse4", [false, true, false], false, |_| false, |_| false));
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub(super) fn chord_label(lang: Lang, c: &Chord) -> String {
         "Mouse4" => nt::KEY_MOUSE4.get(lang),
         "Mouse5" => nt::KEY_MOUSE5.get(lang),
         "CapsLock" => nt::KEY_CAPS_LOCK.get(lang),
+        "NumLock" => nt::KEY_NUM_LOCK.get(lang),
+        "ScrollLock" => nt::KEY_SCROLL_LOCK.get(lang),
         "ShiftLeft" => nt::KEY_SHIFT_LEFT.get(lang),
         "ShiftRight" => nt::KEY_SHIFT_RIGHT.get(lang),
         "ControlLeft" => nt::KEY_CTRL_LEFT.get(lang),
@@ -137,7 +139,8 @@ fn coded_key_label(lang: Lang, key: &str) -> Option<String> {
     if let Some(n) = key.strip_prefix("Numpad").filter(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit())) {
         return Some(format!("{}{n}", nt::KEY_NUMPAD.get(lang)));
     }
-    let code = crate::voice::ptt_keys::oem_code(key)?;
+    // Touche à gauche de W en AZERTY (« < ») : son caractère dans la disposition en cours.
+    let code = if key == "IntlBackslash" { 0xE2 } else { crate::voice::ptt_keys::oem_code(key)? };
     Some(crate::voice::vk_char(code).map_or_else(|| format!("{}{code}", nt::KEY_OEM.get(lang)), String::from))
 }
 
@@ -690,7 +693,25 @@ impl App {
         settings::note(ui, t, nt::MOUSE_NOTE.get(lang));
         // Combinaison attendue : la première touche pressée (hors
         // modificateurs seuls) la donne ; Échap seul annule.
-        if let Some(a) = self.nav.capturing {
+        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2)) = self.nav.capturing {
+            // Appui-pour-parler : même choix que la page « Voix et vidéo »
+            // (ponctuation et pavé par leur code réel, boutons de souris,
+            // modificateur seul), pour que le crochet global lise la bonne touche.
+            let mut pending = self.voice_cfg.pending_mod;
+            let got = ui.input(|i| settings::voice::captured(&i.events, &mut pending, crate::voice::key_down));
+            self.voice_cfg.pending_mod = pending;
+            if let Some(c) = got {
+                self.nav.capturing = None;
+                self.voice_cfg.pending_mod = None;
+                if let Some(chord) = c.chord {
+                    self.nav.bindings.set(a, Some(chord));
+                    self.save_keys();
+                }
+                if let Some((key, mods)) = c.consume {
+                    ui.input_mut(|i| i.consume_key(mods, key));
+                }
+            }
+        } else if let Some(a) = self.nav.capturing {
             let got = ui.input_mut(|i| {
                 let mut got = None;
                 i.events.retain(|e| match e {
@@ -742,6 +763,9 @@ impl App {
                 if let Some(other) = conflicts.first() {
                     ui.label(RichText::new(nf::conflict(lang, action_label(*other).get(lang))).small().color(t.colors.danger));
                 }
+                if matches!(a, Action::PushToTalk | Action::PushToTalk2) && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
+                    settings::note(ui, t, crate::i18n::table::audio::t::PTT_WINDOW_ONLY.get(lang));
+                }
             });
         }
         settings::section(ui, t, xt::FIXED_TITLE.get(lang));
@@ -758,6 +782,7 @@ impl App {
         }
         if let Some(a) = change {
             self.nav.capturing = if self.nav.capturing == Some(a) { None } else { Some(a) };
+            self.voice_cfg.pending_mod = None;
         }
         if let Some(a) = remove {
             self.nav.bindings.set(a, None);
@@ -818,6 +843,34 @@ pub(super) mod tests {
 
     pub(in super::super) fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Les lignes d'appui-pour-parler de la page des raccourcis passent par le
+    /// choix partagé : bouton de souris possible, modificateur seul retenu au
+    /// relâchement, Échap annule sans fermer la fenêtre.
+    #[test]
+    fn push_to_talk_rows_use_the_shared_capture() {
+        let mut app = app();
+        app.show_settings(settings::Page::Keybinds);
+        frame(&mut app, Vec::new());
+        app.nav.capturing = Some(Action::PushToTalk);
+        let side = egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed: true, modifiers: Default::default() };
+        frame(&mut app, vec![side]);
+        assert_eq!(app.nav.capturing, None);
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+        // Modificateur seul : retenu au relâchement, sans « Shift+ShiftLeft ».
+        app.nav.capturing = Some(Action::PushToTalk2);
+        frame(&mut app, vec![key(Key::ShiftLeft, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.nav.capturing, Some(Action::PushToTalk2));
+        let up = egui::Event::Key { key: Key::ShiftLeft, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![up]);
+        assert_eq!(app.nav.capturing, None);
+        assert_eq!(app.shortcut(Action::PushToTalk2).map(|c| (c.shift, c.key.as_str())), Some((false, "ShiftLeft")));
+        // Échap : annulation, le raccourci reste.
+        app.nav.capturing = Some(Action::PushToTalk);
+        frame(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert_eq!(app.nav.capturing, None);
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
     }
 
     #[test]

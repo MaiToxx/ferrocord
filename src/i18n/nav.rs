@@ -71,6 +71,8 @@ pub mod t {
         KEY_MOUSE5 = "Bouton 5 de la souris", "Mouse button 5";
         KEY_NUMPAD = "Pavé ", "Numpad ";
         KEY_CAPS_LOCK = "Verr. Maj", "Caps Lock";
+        KEY_NUM_LOCK = "Verr. Num", "Num Lock";
+        KEY_SCROLL_LOCK = "Arrêt défil.", "Scroll Lock";
         KEY_SHIFT_LEFT = "Maj gauche", "Left Shift";
         KEY_SHIFT_RIGHT = "Maj droite", "Right Shift";
         KEY_CTRL_LEFT = "Ctrl gauche", "Left Ctrl";

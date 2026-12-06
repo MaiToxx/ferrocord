@@ -160,7 +160,8 @@ mod imp {
     fn release_stale() {
         for ((slot, pressed), at) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT) {
             if let Some(t) = unpack(slot.load(Ordering::Relaxed))
-                && stale(pressed.load(Ordering::Relaxed), down(t.vk as u16), now_ms().saturating_sub(at.load(Ordering::Relaxed)))
+                && pressed.load(Ordering::Relaxed)
+                && stale(true, down(t.vk as u16), now_ms().saturating_sub(at.load(Ordering::Relaxed)))
             {
                 pressed.store(false, Ordering::Relaxed);
             }
@@ -278,7 +279,6 @@ mod imp {
 }
 
 pub use imp::{key_down, vk_char, Hook};
-
 
 /// Cibles au clavier seulement (le crochet) et aux boutons de souris seulement
 /// (lus par état asynchrone, sans crochet).

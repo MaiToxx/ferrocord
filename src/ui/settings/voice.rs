@@ -37,7 +37,7 @@ pub(in crate::ui) struct VoiceUi {
     /// « Choisir la touche » : la prochaine touche devient le raccourci.
     capturing_key: Option<Action>,
     /// Touche de modification pressée pendant le choix : retenue au relâchement si rien d'autre ne vient (modificateur seul).
-    pending_mod: Option<Key>,
+    pub(in crate::ui) pending_mod: Option<Key>,
     error: Option<AudioError>,
     /// Réglages pendant le glissement d'un curseur : appliqués au test tout
     /// de suite, enregistrés au lâcher.
@@ -253,8 +253,10 @@ impl App {
             if self.voice_cfg.backend.testing() {
                 self.voice_cfg.backend.stop_test();
             }
-            self.voice_cfg.capturing_key = None;
-            self.voice_cfg.pending_mod = None;
+            // La page « Raccourcis clavier » se sert aussi de `pending_mod` pour son propre choix.
+            if self.voice_cfg.capturing_key.take().is_some() {
+                self.voice_cfg.pending_mod = None;
+            }
             if let Some(v) = self.voice_cfg.draft.take() {
                 self.commit_voice(v);
             }
@@ -615,20 +617,18 @@ impl App {
 }
 
 /// Une touche sans code de touche virtuelle ne marche que fenêtre au premier plan.
-fn window_only(c: &Chord) -> bool {
+pub(in crate::ui) fn window_only(c: &Chord) -> bool {
     crate::voice::ptt_keys::vk_of_ptt(&c.key).is_none()
 }
 
 /// Ce que le choix d'une touche a trouvé : la combinaison (`None` : Échap,
 /// annulation) et la touche à consommer pour qu'Échap ne ferme pas la fenêtre.
 #[derive(Debug, PartialEq)]
-struct Captured {
-    chord: Option<Chord>,
-    consume: Option<(Key, egui::Modifiers)>,
+pub(in crate::ui) struct Captured {
+    pub(in crate::ui) chord: Option<Chord>,
+    pub(in crate::ui) consume: Option<(Key, egui::Modifiers)>,
 }
 
-/// Touche de modification seule : retenue au relâchement, pour ne pas
-/// avaler Ctrl ou Maj quand on veut une combinaison.
 /// Chiffre d'une touche de la rangée du haut (ou du pavé, egui les confond).
 fn digit_of(key: Key) -> Option<u8> {
     Some(match key {
@@ -646,6 +646,8 @@ fn digit_of(key: Key) -> Option<u8> {
     })
 }
 
+/// Touche de modification seule : retenue au relâchement, pour ne pas
+/// avaler Ctrl ou Maj quand on veut une combinaison.
 fn is_modifier(key: Key) -> bool {
     matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight)
 }
@@ -654,7 +656,7 @@ fn is_modifier(key: Key) -> bool {
 /// relâchement), ou le bouton du milieu ou un bouton latéral de la souris
 /// (jamais le clic gauche ou droit, qui servent à cliquer). `key_down` dit si une
 /// touche de code virtuel donné est tenue à cet instant.
-fn captured(events: &[egui::Event], pending: &mut Option<Key>, key_down: impl Fn(u32) -> bool) -> Option<Captured> {
+pub(in crate::ui) fn captured(events: &[egui::Event], pending: &mut Option<Key>, key_down: impl Fn(u32) -> bool) -> Option<Captured> {
     for e in events {
         match e {
             egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
