@@ -63,6 +63,7 @@
 //! - `--audit` : modifie chaque jeton à tour de rôle et affiche ceux qui ne
 //!   changent aucun pixel de la vue choisie, puis quitte ; `--only` limite
 //!   l'audit à quelques jetons ;
+//! - `--ptt` : avec `--settings voix` ou `--settings raccourcis`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
 //! - `--set section.clé=valeur` (répétable) : change un jeton du préréglage,
 //!   par exemple `--set mise_en_page.avatar_shape=carres` ;
 //! - `--no-images` : avatars et icônes jamais chargés (remplaçants seuls) ;
@@ -3934,6 +3935,8 @@ struct Args {
     /// Fenêtre Paramètres ouverte sur cette page (`--settings`).
     settings_page: Option<String>,
     avatar_image: bool,
+    /// `--ptt` : page Voix en appui-pour-parler (lot L03).
+    ptt: bool,
     /// Disposition mobile imposée, sur cet écran (`--mobile`, phase 7).
     mobile: Option<String>,
     /// Fichier JSON du relevé de l'image stable (`--releve`).
@@ -3974,6 +3977,7 @@ fn args() -> Result<Args, String> {
         profile_full: false,
         settings_page: None,
         avatar_image: false,
+        ptt: false,
         mobile: None,
         releve: None,
         zone: None,
@@ -4019,6 +4023,7 @@ fn args() -> Result<Args, String> {
             "--panel" => a.panel = true,
             "--settings" => a.settings_page = Some(it.next().ok_or("--settings attend une page (compte, profil, statut, confidentialite, applications, appareils, comptes-lies, facturation, apparence, texte, notifications, langue, dossiers, ferrocord, accessibilite, streamer, avances, donnees, activite, a-propos, raccourcis, voix, plugins, plugins-reglages)")?),
             "--avatar-image" => a.avatar_image = true,
+            "--ptt" => a.ptt = true,
             "--mobile" => a.mobile = Some(it.next().ok_or("--mobile attend salons, discussion, membres, messages, notifications, vous ou appui-long")?),
             "--hover-none" => a.hover_none = true,
             "--screenshot" => a.screenshot = Some(it.next().ok_or("--screenshot attend un fichier .png")?.into()),
@@ -5091,8 +5096,21 @@ fn main() -> eframe::Result {
                 // Lot V5 : seuil réglé à la main (curseur et trait sur le vumètre).
                 let mut p = app.local_prefs();
                 (p.audio.auto_threshold, p.audio.threshold_db) = (false, -45);
+                if args.ptt {
+                    // Lot L03 : appui-pour-parler, bouton latéral et seconde touche sans code global (avertissement).
+                    p.audio.mode = ferrocord::state::audio_prefs::InputMode::PushToTalk;
+                    app.set_local_prefs(p);
+                    app.set_shortcut(ferrocord::state::keys::Action::PushToTalk, ferrocord::state::keys::Chord::parse("Mouse4"));
+                    app.set_shortcut(ferrocord::state::keys::Action::PushToTalk2, ferrocord::state::keys::Chord::parse("NumLock"));
+                    p = app.local_prefs();
+                }
                 app.set_local_prefs(p);
                 app.attach_audio(Box::new(PreviewAudio { sent: false }));
+            }
+            if args.settings_page.as_deref() == Some("raccourcis") && args.ptt {
+                // Lot L03 : page des raccourcis avec les deux raccourcis d'appui-pour-parler (le second sans code global : avertissement).
+                app.set_shortcut(ferrocord::state::keys::Action::PushToTalk, ferrocord::state::keys::Chord::parse("Mouse4"));
+                app.set_shortcut(ferrocord::state::keys::Action::PushToTalk2, ferrocord::state::keys::Chord::parse("NumLock"));
             }
             if args.avatar_image {
                 // Image synthétique (dégradé) dans le recadrage de la page Profils.

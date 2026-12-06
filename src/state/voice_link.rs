@@ -97,9 +97,10 @@ pub trait VoiceLink {
     fn stop_clip(&mut self, _k: super::voice_msg::ClipKey) {}
     /// Enregistrement d'un message vocal.
     fn record(&mut self, _c: super::voice_msg::RecordCmd) {}
-    /// Une fois par passe : touche de l'appui-pour-parler, pour le crochet
-    /// clavier global (actif seulement pendant un appel en appui-pour-parler).
-    fn set_ptt_key(&mut self, _k: Option<super::voice_msg::PttKey<'_>>) {}
+    /// Une fois par passe : les deux raccourcis de l'appui-pour-parler, pour
+    /// le crochet clavier global et la lecture des boutons de souris (actifs
+    /// seulement pendant un appel en appui-pour-parler).
+    fn set_ptt_keys(&mut self, _k: [Option<super::voice_msg::PttKey<'_>>; 2]) {}
     /// Sons et enregistrements depuis le dernier appel.
     fn poll_clips(&mut self) -> Vec<super::voice_msg::ClipUp> {
         Vec::new()

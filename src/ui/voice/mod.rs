@@ -46,6 +46,9 @@ pub(super) struct VoiceUi {
     confirm: Option<menu::Confirm>,
     /// Appui-pour-parler enfoncé à l'image précédente.
     ptt: bool,
+    /// Boutons de souris tenus d'après les événements (milieu, latéral 1, latéral 2) : jamais lus
+    /// dans l'état du pointeur d'egui, que la perte du focus ne vide pas.
+    mouse_held: [bool; 3],
     /// Ce qui a été vu à l'image précédente (sons d'arrivée, de départ, de muet).
     heard: Option<Heard>,
     /// Muet ou sourdine changés à la main : `local.toml` ne les remplace plus.
@@ -74,6 +77,7 @@ impl Default for VoiceUi {
             codes_asked: false,
             confirm: None,
             ptt: false,
+            mouse_held: [false; 3],
             heard: None,
             touched: false,
             volume_edit: None,
@@ -291,13 +295,29 @@ impl App {
         }
     }
 
-    /// Appui-pour-parler : touche tenue dans la fenêtre, modificateurs exacts ;
-    /// hors de la fenêtre, le crochet global de l'orchestrateur prend le relais.
+    /// Appui-pour-parler : touche ou bouton de souris tenu dans la fenêtre
+    /// (l'un des deux raccourcis) ; seuls les modificateurs du raccourci sont
+    /// exigés, et seulement à l'enfoncement. Hors de la fenêtre, le crochet
+    /// global de l'orchestrateur prend le relais.
     fn voice_ptt(&mut self, ui: &egui::Ui) {
+        use crate::state::keys::Action;
         self.voice_ptt_key();
-        let chord = self.nav.bindings.get(crate::state::keys::Action::PushToTalk);
-        let down = chord.and_then(|c| egui::Key::from_name(&c.key).map(|k| (c, k))).is_some_and(|(c, k)| {
-            ui.input(|i| i.key_down(k) && (i.modifiers.ctrl || i.modifiers.command) == c.ctrl && i.modifiers.alt == c.alt && i.modifiers.shift == c.shift)
+        let held = self.voice.ptt;
+        // Les touches lues par leur code (GetAsyncKeyState) ne le sont qu'en mode appui-pour-parler.
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        // Les boutons de souris se suivent par leurs événements : egui ne
+        // vide pas l'état du pointeur quand la fenêtre perd le focus, et un
+        // bouton relâché dans le jeu resterait « tenu ».
+        let mut mouse = self.voice.mouse_held;
+        ui.input(|i| track_mouse(&mut mouse, &i.events));
+        self.voice.mouse_held = mouse;
+        let down = [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| {
+            self.nav.bindings.get(a).is_some_and(|c| {
+                ui.input(|i| {
+                    let pressed = key_or_button_held(&c.key, mouse, i.focused && ptt_mode, crate::voice::key_down, |k| i.key_down(k));
+                    chord_held(c, pressed, held, i.modifiers)
+                })
+            })
         });
         // Touche du Stream Deck tenue (plugin « Stream Deck ») : même effet.
         let down = down || self.deck.talk;
@@ -307,6 +327,8 @@ impl App {
         }
     }
 
+    /// Arrivée dans un salon ou déplacement : le moteur reçoit les réglages
+    /// (volume, muet pour moi) des personnes déjà là, comme à `voice_join`.
     fn voice_sounds(&mut self) {
         let v = &self.store.voice;
         let my_id = self.store.me.as_ref().map(|m| m.id);
@@ -319,6 +341,10 @@ impl App {
         }
         let mut sound = None;
         if before.me != now.me {
+            // Appel privé accepté, salon où l'on me déplace : jamais passés par `voice_join`.
+            if now.me.is_some() {
+                self.voice_send_prefs(&now.people);
+            }
             sound = Some(if now.me.is_some() { Kind::VoiceConnect } else { Kind::VoiceDisconnect });
         } else if now.me.is_some() {
             let came: Vec<u64> = now.people.iter().filter(|u| !before.people.contains(u)).copied().collect();
@@ -345,6 +371,154 @@ impl App {
         if let Some(k) = sound {
             self.voice_sound(k);
         }
+    }
+}
+
+/// La touche ou le bouton d'un raccourci est tenu. Les boutons de souris
+/// viennent de leur suivi ; une touche de ponctuation (« Oem222 ») ou du pavé
+/// (« Numpad2 ») se lit par son code, fenêtre au premier plan : egui confond
+/// le pavé avec la rangée du haut, et donne aussi « Num2 » pour « é » en AZERTY.
+/// Les autres touches se lisent par l'état d'egui.
+fn key_or_button_held(name: &str, mouse: [bool; 3], focused: bool, key_down: impl Fn(u32) -> bool, egui_down: impl Fn(egui::Key) -> bool) -> bool {
+    match name {
+        "Mouse3" => mouse[0],
+        "Mouse4" => mouse[1],
+        "Mouse5" => mouse[2],
+        n if n.starts_with("Numpad") || crate::voice::ptt_keys::oem_code(n).is_some() => focused && crate::voice::ptt_keys::vk_of_ptt(n).is_some_and(key_down),
+        n => egui::Key::from_name(n).is_some_and(egui_down),
+    }
+}
+
+/// Met à jour les boutons de souris tenus (milieu, latéral 1, latéral 2) d'après
+/// les événements d'une image : vrai à l'enfoncement, faux au relâchement et
+/// quand la fenêtre perd le focus (le relâchement a lieu ailleurs).
+fn track_mouse(held: &mut [bool; 3], events: &[egui::Event]) {
+    for e in events {
+        match e {
+            egui::Event::PointerButton { button, pressed, .. } => {
+                let slot = match button {
+                    egui::PointerButton::Middle => 0,
+                    egui::PointerButton::Extra1 => 1,
+                    egui::PointerButton::Extra2 => 2,
+                    _ => continue,
+                };
+                held[slot] = *pressed;
+            }
+            egui::Event::WindowFocused(false) => *held = [false; 3],
+            _ => {}
+        }
+    }
+}
+
+/// Le raccourci est tenu : sa touche ou son bouton est enfoncé, avec les
+/// modificateurs qu'il demande à l'enfoncement (ceux en plus, courir ou
+/// s'accroupir, ne gênent pas) ; une fois l'appui commencé (`held`), seule la
+/// touche compte. Une touche de modification choisie ne se compare pas à elle-même.
+fn chord_held(c: &crate::state::keys::Chord, pressed: bool, held: bool, m: egui::Modifiers) -> bool {
+    let (ctrl, alt, shift) = crate::voice::ptt_keys::strip_own(&c.key, c.ctrl, c.alt, c.shift);
+    pressed && (held || ((!ctrl || m.ctrl || m.command) && (!alt || m.alt) && (!shift || m.shift)))
+}
+
+#[cfg(test)]
+mod ptt_tests {
+    use super::*;
+    use crate::state::keys::Chord;
+
+    fn chord(key: &str, shift: bool) -> Chord {
+        Chord { ctrl: false, alt: false, shift, key: key.into() }
+    }
+
+    #[test]
+    fn extra_modifiers_do_not_refuse_the_press_in_the_window() {
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        assert!(chord_held(&chord("V", false), true, false, shift));
+        assert!(!chord_held(&chord("V", false), false, false, shift));
+        // Maj voulue et absente : refus à l'enfoncement, mais l'appui commencé tient.
+        assert!(!chord_held(&chord("V", true), true, false, egui::Modifiers::NONE));
+        assert!(chord_held(&chord("V", true), true, true, egui::Modifiers::NONE));
+    }
+
+    /// Préférence enregistrée pour X, X déjà dans l'appel d'un MP : après
+    /// « Accepter » et une passe, le moteur reçoit son volume et son muet.
+    #[test]
+    fn saved_user_prefs_reach_the_engine_when_a_private_call_is_accepted() {
+        use crate::state::voice::{VoiceCmd, VoiceEvent, VoiceState};
+        use crate::state::{Cmd, Event};
+        const X: u64 = 77;
+        let mut app = crate::ui::keys::tests::app();
+        app.local.prefs.voice.users.insert(X, UserVoice { volume: 40, muted: true });
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: X, state: Some(VoiceState { user_id: X, guild_id: None, channel_id: 50, ..Default::default() }), session_id: None }));
+        // Première passe : l'état de départ est retenu, sans rien envoyer.
+        app.voice_sounds();
+        let _ = app.store.take_commands();
+        app.store.accept_call(50);
+        app.voice_sounds();
+        let cmds = app.store.take_commands();
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    fn side_button(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn mouse_buttons_are_tracked_by_events_and_cleared_when_the_window_loses_focus() {
+        let mut held = [false; 3];
+        track_mouse(&mut held, &[side_button(true)]);
+        assert_eq!(held, [false, true, false]);
+        track_mouse(&mut held, &[egui::Event::WindowFocused(false)]);
+        assert_eq!(held, [false; 3]);
+        track_mouse(&mut held, &[side_button(true), side_button(false)]);
+        assert_eq!(held, [false; 3]);
+    }
+
+    /// Bouton latéral tenu dans la fenêtre, Alt+Tab, bouton relâché dans le
+    /// jeu : le micro ne reste pas ouvert.
+    #[test]
+    fn a_side_button_released_elsewhere_does_not_leave_the_mic_open() {
+        use crate::state::keys::Action;
+        use crate::state::voice::VoiceCmd;
+        use crate::state::Cmd;
+        use crate::ui::keys::tests::{app, frame};
+        let mut app = app();
+        app.set_shortcut(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, Vec::new());
+        frame(&mut app, vec![side_button(true)]);
+        assert!(app.voice.ptt);
+        let _ = app.store.take_commands();
+        // Une seule passe du suivi, pour lire la file avant que l'image ne la vide.
+        let ctx = app.ctx.clone();
+        let raw = egui::RawInput { events: vec![egui::Event::WindowFocused(false)], ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| app.voice_ptt(ui));
+        assert!(!app.voice.ptt);
+        assert!(app.store.take_commands().contains(&Cmd::Voice(VoiceCmd::SetPtt(false))));
+        // Les passes suivantes ne le rouvrent pas.
+        frame(&mut app, Vec::new());
+        assert!(!app.voice.ptt);
+    }
+
+    /// « Pavé 2 » n'est pas tenu quand seule la rangée du haut (ou « é » en
+    /// AZERTY, que egui voit comme Num2) est enfoncée ; il l'est quand le code 0x62 l'est.
+    #[test]
+    fn numpad_target_is_read_by_code_not_by_egui_digit() {
+        let only_egui_num2 = |k: egui::Key| k == egui::Key::Num2;
+        assert!(!key_or_button_held("Numpad2", [false; 3], true, |vk| vk == 0x32, only_egui_num2));
+        assert!(key_or_button_held("Numpad2", [false; 3], true, |vk| vk == 0x62, |_| false));
+        assert!(!key_or_button_held("Numpad2", [false; 3], false, |vk| vk == 0x62, |_| false), "fenêtre sans le clavier");
+        // La rangée du haut garde son nom d'egui.
+        assert!(key_or_button_held("2", [false; 3], true, |_| false, only_egui_num2));
+        // Opérateur du pavé : tenu par son code (0x6B), pas par le « Plus » d'egui.
+        assert!(key_or_button_held("NumpadAdd", [false; 3], true, |vk| vk == 0x6B, |_| false));
+        assert!(!key_or_button_held("NumpadAdd", [false; 3], true, |_| false, |k| k == egui::Key::Plus));
+        assert!(key_or_button_held("Oem222", [false; 3], true, |vk| vk == 0xDE, |_| false));
+        assert!(key_or_button_held("Mouse4", [false, true, false], false, |_| false, |_| false));
+    }
+
+    #[test]
+    fn a_modifier_key_target_ignores_itself() {
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        assert!(chord_held(&chord("ShiftLeft", true), true, false, shift));
     }
 }
 

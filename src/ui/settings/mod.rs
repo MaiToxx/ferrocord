@@ -198,6 +198,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Voice, crate::i18n::table::audio::t::OUTPUT_DEVICE),
     (Page::Voice, crate::i18n::table::audio::t::SEC_TEST),
     (Page::Voice, crate::i18n::table::audio::t::MODE_PTT),
+    (Page::Voice, crate::i18n::table::audio::t::PTT_KEY2),
     (Page::Voice, crate::i18n::table::audio::t::MODE_VOICE),
     (Page::Voice, crate::i18n::table::audio::t::NOISE),
     (Page::Voice, crate::i18n::table::audio::t::ECHO),

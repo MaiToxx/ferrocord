@@ -64,6 +64,7 @@ pub(super) fn action_label(a: Action) -> Text {
         Action::ToggleMute => crate::i18n::table::voice::t::ACT_MUTE,
         Action::ToggleDeafen => crate::i18n::table::voice::t::ACT_DEAFEN,
         Action::PushToTalk => crate::i18n::table::voice::t::ACT_PTT,
+        Action::PushToTalk2 => crate::i18n::table::voice::t::ACT_PTT2,
         Action::MsgReply => crate::i18n::table::a11y::t::ACT_MSG_REPLY,
         Action::MsgEdit => crate::i18n::table::a11y::t::ACT_MSG_EDIT,
         Action::MsgReact => crate::i18n::table::a11y::t::ACT_MSG_REACT,
@@ -94,7 +95,23 @@ pub(super) fn chord_label(lang: Lang, c: &Chord) -> String {
             s.push('+');
         }
     }
+    if let Some(label) = coded_key_label(lang, &c.key) {
+        s.push_str(&label);
+        return s;
+    }
     let key = match c.key.as_str() {
+        "Mouse3" => nt::KEY_MOUSE3.get(lang),
+        "Mouse4" => nt::KEY_MOUSE4.get(lang),
+        "Mouse5" => nt::KEY_MOUSE5.get(lang),
+        "CapsLock" => nt::KEY_CAPS_LOCK.get(lang),
+        "NumLock" => nt::KEY_NUM_LOCK.get(lang),
+        "ScrollLock" => nt::KEY_SCROLL_LOCK.get(lang),
+        "ShiftLeft" => nt::KEY_SHIFT_LEFT.get(lang),
+        "ShiftRight" => nt::KEY_SHIFT_RIGHT.get(lang),
+        "ControlLeft" => nt::KEY_CTRL_LEFT.get(lang),
+        "ControlRight" => nt::KEY_CTRL_RIGHT.get(lang),
+        "AltLeft" => nt::KEY_ALT_LEFT.get(lang),
+        "AltRight" => nt::KEY_ALT_RIGHT.get(lang),
         "Escape" => nt::KEY_ESCAPE.get(lang),
         "PageUp" => nt::KEY_PAGE_UP.get(lang),
         "PageDown" => nt::KEY_PAGE_DOWN.get(lang),
@@ -113,6 +130,29 @@ pub(super) fn chord_label(lang: Lang, c: &Chord) -> String {
     };
     s.push_str(key);
     s
+}
+
+/// Nom lisible d'une touche retenue par son numéro : « Pavé 0 » pour
+/// `Numpad0`, le caractère de la disposition en cours pour une touche de
+/// ponctuation (`Oem222`, « ² » en AZERTY).
+fn coded_key_label(lang: Lang, key: &str) -> Option<String> {
+    if let Some(n) = key.strip_prefix("Numpad").filter(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(format!("{}{n}", nt::KEY_NUMPAD.get(lang)));
+    }
+    // Opérateurs du pavé : « Pavé + » et les autres.
+    let op = match key {
+        "NumpadAdd" => "+",
+        "NumpadSubtract" => "-",
+        "NumpadDivide" => "/",
+        "NumpadDecimal" => ".",
+        _ => "",
+    };
+    if !op.is_empty() {
+        return Some(format!("{}{op}", nt::KEY_NUMPAD.get(lang)));
+    }
+    // Touche à gauche de W en AZERTY (« < ») : son caractère dans la disposition en cours.
+    let code = if key == "IntlBackslash" { 0xE2 } else { crate::voice::ptt_keys::oem_code(key)? };
+    Some(crate::voice::vk_char(code).map_or_else(|| format!("{}{code}", nt::KEY_OEM.get(lang)), String::from))
 }
 
 /// Libellé d'une action, avec sa combinaison s'il y en a une (infobulles).
@@ -381,7 +421,12 @@ impl App {
         // Onglets (lot E2) : Ctrl+Tab, Ctrl+W, et Ctrl+chiffre quand la barre est affichée.
         self.tabs_keys(ui);
         self.guild_number_keys(ui);
-        let (back, forward) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+        // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus (en
+        // mode appui-pour-parler seulement), ni pendant qu'on le choisit.
+        let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2));
+        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5"));
+        let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
             self.step_history(false);
         }
@@ -514,7 +559,7 @@ impl App {
             // Vocal (phase 4) ; l'appui-pour-parler se lit touche tenue (`ui::voice`).
             Action::ToggleMute => self.voice_toggle_mute(),
             Action::ToggleDeafen => self.voice_toggle_deaf(),
-            Action::PushToTalk => {}
+            Action::PushToTalk | Action::PushToTalk2 => {}
             // Message sélectionné (`msg_select`).
             Action::MsgReply | Action::MsgEdit | Action::MsgReact | Action::MsgPin | Action::MsgCopy | Action::MsgDelete => {}
             Action::Search => {
@@ -659,7 +704,25 @@ impl App {
         settings::note(ui, t, nt::MOUSE_NOTE.get(lang));
         // Combinaison attendue : la première touche pressée (hors
         // modificateurs seuls) la donne ; Échap seul annule.
-        if let Some(a) = self.nav.capturing {
+        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2)) = self.nav.capturing {
+            // Appui-pour-parler : même choix que la page « Voix et vidéo »
+            // (ponctuation et pavé par leur code réel, boutons de souris,
+            // modificateur seul), pour que le crochet global lise la bonne touche.
+            let mut pending = self.voice_cfg.pending_mod;
+            let got = ui.input(|i| settings::voice::captured(&i.events, &mut pending, crate::voice::key_down));
+            self.voice_cfg.pending_mod = pending;
+            if let Some(c) = got {
+                self.nav.capturing = None;
+                self.voice_cfg.pending_mod = None;
+                if let Some(chord) = c.chord {
+                    self.nav.bindings.set(a, Some(chord));
+                    self.save_keys();
+                }
+                if let Some((key, mods)) = c.consume {
+                    ui.input_mut(|i| i.consume_key(mods, key));
+                }
+            }
+        } else if let Some(a) = self.nav.capturing {
             let got = ui.input_mut(|i| {
                 let mut got = None;
                 i.events.retain(|e| match e {
@@ -712,6 +775,10 @@ impl App {
                     ui.label(RichText::new(nf::conflict(lang, action_label(*other).get(lang))).small().color(t.colors.danger));
                 }
             });
+            // Sous la ligne, pas dans sa colonne (qui se remplit de gauche à droite).
+            if matches!(a, Action::PushToTalk | Action::PushToTalk2) && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
+                settings::note(ui, t, crate::i18n::table::audio::t::PTT_WINDOW_ONLY.get(lang));
+            }
         }
         settings::section(ui, t, xt::FIXED_TITLE.get(lang));
         for (keys, what) in FIXED {
@@ -727,6 +794,7 @@ impl App {
         }
         if let Some(a) = change {
             self.nav.capturing = if self.nav.capturing == Some(a) { None } else { Some(a) };
+            self.voice_cfg.pending_mod = None;
         }
         if let Some(a) = remove {
             self.nav.bindings.set(a, None);
@@ -787,6 +855,96 @@ pub(super) mod tests {
 
     pub(in super::super) fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Les lignes d'appui-pour-parler de la page des raccourcis passent par le
+    /// choix partagé : bouton de souris possible, modificateur seul retenu au
+    /// relâchement, Échap annule sans fermer la fenêtre.
+    #[test]
+    fn push_to_talk_rows_use_the_shared_capture() {
+        let mut app = app();
+        app.show_settings(settings::Page::Keybinds);
+        frame(&mut app, Vec::new());
+        app.nav.capturing = Some(Action::PushToTalk);
+        let side = egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed: true, modifiers: Default::default() };
+        frame(&mut app, vec![side]);
+        assert_eq!(app.nav.capturing, None);
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+        // Modificateur seul : retenu au relâchement, sans « Shift+ShiftLeft ».
+        app.nav.capturing = Some(Action::PushToTalk2);
+        frame(&mut app, vec![key(Key::ShiftLeft, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.nav.capturing, Some(Action::PushToTalk2));
+        let up = egui::Event::Key { key: Key::ShiftLeft, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![up]);
+        assert_eq!(app.nav.capturing, None);
+        assert_eq!(app.shortcut(Action::PushToTalk2).map(|c| (c.shift, c.key.as_str())), Some((false, "ShiftLeft")));
+        // Échap : annulation, le raccourci reste.
+        app.nav.capturing = Some(Action::PushToTalk);
+        frame(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert_eq!(app.nav.capturing, None);
+        assert!(app.params.open, "Échap n'a pas fermé la fenêtre");
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+    }
+
+    /// Un bouton latéral choisi pour l'appui-pour-parler ne fait pas naviguer :
+    /// ni pendant son choix (page des raccourcis), ni une fois choisi en mode
+    /// appui-pour-parler ; en détection de voix il recule toujours.
+    #[test]
+    fn side_button_chosen_for_push_to_talk_does_not_navigate() {
+        let side = || egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed: true, modifiers: Default::default() };
+        let prepared = || {
+            let mut app = app();
+            frame(&mut app, Vec::new());
+            app.open(Some(8), 20);
+            frame(&mut app, Vec::new());
+            assert_eq!(app.store.channel, Some(20));
+            app
+        };
+        // a) Pendant le choix, depuis la page des raccourcis.
+        let mut app = prepared();
+        app.show_settings(settings::Page::Keybinds);
+        frame(&mut app, Vec::new());
+        app.nav.capturing = Some(Action::PushToTalk);
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
+        assert_eq!(app.shortcut(Action::PushToTalk).map(|c| c.key.as_str()), Some("Mouse4"));
+        // b) Fenêtre fermée, mode appui-pour-parler, bouton déjà choisi.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::PushToTalk;
+        app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
+        // c) Détection de voix : le bouton recule, comme avant.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::Voice;
+        app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
+        frame(&mut app, vec![side()]);
+        assert_ne!(app.store.channel, Some(20));
+    }
+
+    #[test]
+    fn numpad_operators_have_readable_names_and_codes() {
+        assert_eq!(chord_label(Lang::Fr, &Chord::parse("NumpadAdd").unwrap()), "Pavé +");
+        assert_eq!(chord_label(Lang::En, &Chord::parse("NumpadDecimal").unwrap()), "Numpad .");
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadAdd"), Some(0x6B));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadSubtract"), Some(0x6D));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadDivide"), Some(0x6F));
+        assert_eq!(crate::voice::ptt_keys::vk_of_ptt("NumpadDecimal"), Some(0x6E));
+    }
+
+    #[test]
+    fn mouse_buttons_numpad_and_modifier_keys_have_readable_names() {
+        let label = |lang, k: &str| chord_label(lang, &Chord::parse(k).unwrap());
+        assert_eq!(label(Lang::Fr, "Mouse4"), "Bouton 4 de la souris");
+        assert_eq!(label(Lang::En, "Mouse4"), "Mouse button 4");
+        assert_eq!(label(Lang::Fr, "Mouse3"), "Bouton du milieu");
+        assert_eq!(label(Lang::Fr, "Numpad0"), "Pavé 0");
+        assert_eq!(label(Lang::En, "Numpad7"), "Numpad 7");
+        assert_eq!(label(Lang::Fr, "Shift+V"), "Maj+V");
+        assert_eq!(label(Lang::Fr, "ShiftLeft"), "Maj gauche");
+        assert_eq!(label(Lang::Fr, "CapsLock"), "Verr. Maj");
+        // Une touche de ponctuation retenue par son code garde un nom lisible.
+        assert!(!label(Lang::Fr, "Oem222").is_empty());
     }
 
     const ALT: egui::Modifiers = egui::Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: false };

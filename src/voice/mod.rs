@@ -23,6 +23,16 @@ mod media;
 mod player;
 mod ptt_hook;
 pub(crate) mod ptt_keys;
+
+/// La touche de code virtuel `vk` est tenue à cet instant (choix du raccourci d'appui-pour-parler).
+pub(crate) fn key_down(vk: u32) -> bool {
+    ptt_hook::key_down(vk)
+}
+
+/// Caractère que donne la touche de code `vk` dans la disposition en cours.
+pub(crate) fn vk_char(vk: u32) -> Option<char> {
+    ptt_hook::vk_char(vk)
+}
 mod recorder;
 mod stream;
 pub mod video;
@@ -246,8 +256,8 @@ pub struct Voice {
     /// Fichier joint en lecture (lot M).
     files: player::Files,
     /// Touche de l'appui-pour-parler et crochet global posé (pendant un appel).
-    ptt_target: Option<ptt_keys::Target>,
-    hook: Option<(ptt_keys::Target, Option<ptt_hook::Hook>)>,
+    ptt_targets: ptt_keys::Targets,
+    hook: Option<(ptt_keys::Targets, Option<ptt_hook::Hook>)>,
     /// Enregistrement local en cours (plugin, lot E4) : son fil d'écriture.
     /// `None` hors enregistrement : ni fil, ni file.
     rec: Option<recorder::RecTx>,
@@ -281,7 +291,7 @@ impl Voice {
             video_out: Vec::new(),
             clips: clips::Clips::new(),
             files: player::Files::default(),
-            ptt_target: None,
+            ptt_targets: [None, None],
             hook: None,
             rec: None,
             rec_out: Vec::new(),
@@ -523,7 +533,8 @@ impl Voice {
     /// Crochet clavier global : seulement pendant un appel en appui-pour-parler.
     fn sync_hook(&mut self) {
         let ptt = self.settings.as_ref().is_some_and(|s| s.prefs.mode == crate::state::audio_prefs::InputMode::PushToTalk);
-        let want = self.ptt_target.filter(|_| ptt && self.running.is_some());
+        let on = ptt && self.running.is_some();
+        let want = self.ptt_targets.map(|t| t.filter(|_| on));
         ptt_hook::sync(&mut self.hook, want);
     }
 }
@@ -662,10 +673,10 @@ impl VoiceLink for Voice {
         Voice::record(self, c);
     }
 
-    fn set_ptt_key(&mut self, k: Option<PttKey<'_>>) {
-        let t = k.and_then(|k| ptt_keys::target(&k));
-        if t != self.ptt_target {
-            self.ptt_target = t;
+    fn set_ptt_keys(&mut self, k: [Option<PttKey<'_>>; 2]) {
+        let t = k.map(|k| k.and_then(|k| ptt_keys::target(&k)));
+        if t != self.ptt_targets {
+            self.ptt_targets = t;
             self.sync_hook();
         }
     }

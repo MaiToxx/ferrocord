@@ -39,6 +39,7 @@ pub enum Action {
     ToggleMute,
     ToggleDeafen,
     PushToTalk,
+    PushToTalk2,
     // Message sélectionné au clavier (lot C5).
     MsgReply,
     MsgEdit,
@@ -64,7 +65,7 @@ pub enum Action {
 
 impl Action {
     /// Toutes les actions, dans l'ordre de la page des réglages.
-    pub const ALL: [Action; 41] = [
+    pub const ALL: [Action; 42] = [
         Action::QuickSwitcher,
         Action::Inbox,
         Action::Shortcuts,
@@ -88,6 +89,7 @@ impl Action {
         Action::ToggleMute,
         Action::ToggleDeafen,
         Action::PushToTalk,
+        Action::PushToTalk2,
         Action::MsgReply,
         Action::MsgEdit,
         Action::MsgReact,
@@ -134,6 +136,7 @@ impl Action {
             Action::ToggleMute => "vocal_muet",
             Action::ToggleDeafen => "vocal_sourdine",
             Action::PushToTalk => "vocal_appui_pour_parler",
+            Action::PushToTalk2 => "vocal_appui_pour_parler_2",
             Action::MsgReply => "message_repondre",
             Action::MsgEdit => "message_modifier",
             Action::MsgReact => "message_reagir",
@@ -199,7 +202,7 @@ impl Action {
             Action::Members => c(true, false, false, "U"),
             Action::ToggleMute => c(true, false, true, "M"),
             Action::ToggleDeafen => c(true, false, true, "D"),
-            Action::PushToTalk => return None,
+            Action::PushToTalk | Action::PushToTalk2 => return None,
             // Comme Discord, message choisi au clavier.
             Action::MsgReply => c(false, false, false, "R"),
             Action::MsgEdit => c(false, false, false, "E"),
@@ -307,6 +310,11 @@ impl Bindings {
 
     pub fn reset(&mut self, a: Action) {
         self.set(a, a.default_chord());
+    }
+
+    /// Un des raccourcis d'appui-pour-parler est cette touche (ou ce bouton de souris).
+    pub fn ptt_uses(&self, key: &str) -> bool {
+        [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| self.get(a).is_some_and(|c| c.key == key))
     }
 
     pub fn is_default(&self, a: Action) -> bool {

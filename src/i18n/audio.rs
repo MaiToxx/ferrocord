@@ -35,10 +35,13 @@ pub mod t {
         THRESHOLD = "Sensibilité", "Input sensitivity";
         THRESHOLD_TIP = "Niveau au-dessus duquel le micro s'ouvre. La barre montre le niveau du micro pendant le test.", "Level above which the mic opens. The bar shows the mic level during the test.";
         PTT_KEY = "Raccourci", "Shortcut";
-        PTT_KEY_TIP = "Touche à maintenir enfoncée pour parler.", "Key to hold down to talk.";
+        PTT_KEY_TIP = "Touche ou bouton de souris (milieu, latéraux) à maintenir pour parler. Les autres touches de modification tenues en même temps ne gênent pas. Un jeu lancé en administrateur peut cacher la touche à Ferrocord.", "Key or mouse button (middle, side) to hold down to talk. Other modifier keys held at the same time do not matter. A game running as administrator may hide the key from Ferrocord.";
+        PTT_KEY2 = "Second raccourci", "Second shortcut";
+        PTT_KEY2_TIP = "Une seconde touche ou un second bouton pour parler, l'un ou l'autre suffit.", "A second key or button to talk with, either one works.";
+        PTT_WINDOW_ONLY = "Ne marche que quand Ferrocord a le clavier.", "Only works while Ferrocord has the keyboard.";
         PTT_NONE = "Aucune touche", "No key";
         PTT_SET = "Choisir la touche", "Record key";
-        PTT_WAITING = "Appuyez sur une touche… (Échap\u{a0}: annuler)", "Press a key… (Esc: cancel)";
+        PTT_WAITING = "Appuyez sur une touche ou un bouton de souris… (Échap\u{a0}: annuler)", "Press a key or a mouse button… (Esc: cancel)";
         PTT_CLEAR = "Retirer", "Remove";
         PTT_RELEASE = "Délai de relâchement", "Release delay";
         GLOBAL_KEYS = "Micro, casque et appels depuis toute application", "Mute, deafen and calls from any application";

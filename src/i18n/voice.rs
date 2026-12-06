@@ -9,6 +9,7 @@ pub mod t {
         ACT_MUTE = "Couper ou réactiver le micro", "Toggle mute";
         ACT_DEAFEN = "Mettre ou retirer la sourdine", "Toggle deafen";
         ACT_PTT = "Appui pour parler (touche tenue)", "Push to talk (hold)";
+        ACT_PTT2 = "Appui pour parler (second raccourci)", "Push to talk (second shortcut)";
         MUTE = "Couper le micro", "Mute";
         UNMUTE = "Réactiver le micro", "Unmute";
         DEAFEN = "Mettre en sourdine", "Deafen";

@@ -29,6 +29,11 @@ pub struct FakeVideo {
     pub decoders_now: AtomicUsize,
     /// Images rendues par les décodeurs.
     pub decoded: AtomicUsize,
+    /// Encodeurs ouverts depuis le début : le numéro de chacun marque ses images.
+    /// Le numéro inscrit dans les images plafonne à `CORRUPT - 1` (237) : au-delà,
+    /// un essai qui attend `g > old_encoders` n'aboutirait jamais (il irait jusqu'au
+    /// délai de `within`). Au plus deux encodeurs par essai aujourd'hui (deux captures dans `camera_aller_retour_et_image_cle_sur_pli`, une dans le partage).
+    pub encoders_made: AtomicUsize,
     /// Dernière source ouverte.
     pub last_source: Mutex<Option<String>>,
     pub audio: Arc<FakeAudio>,
@@ -43,6 +48,7 @@ impl FakeVideo {
             opened: AtomicUsize::new(0),
             decoders_now: AtomicUsize::new(0),
             decoded: AtomicUsize::new(0),
+            encoders_made: AtomicUsize::new(0),
             last_source: Mutex::new(None),
             audio,
         })
@@ -59,6 +65,14 @@ pub fn access_unit(key: bool, width: u32, height: u32, extra: u8) -> Vec<u8> {
     d.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, (width / 8) as u8, (height / 8) as u8, extra]);
     d.extend(std::iter::repeat_n(0x55, 300));
     d
+}
+
+/// Numéro de l'encodeur (donc de la capture) qui a produit cette image :
+/// l'octet témoin de sa dernière NAL. Une image encore en route après la
+/// coupure d'une capture se reconnaît ainsi de celles de la suivante.
+pub fn generation(data: &[u8]) -> Option<u8> {
+    let p = data.windows(3).rposition(|w| w == [0, 0, 1])?;
+    data.get(p + 6).copied()
 }
 
 /// Image clé dans ces données (IDR).
@@ -90,12 +104,14 @@ impl Drop for Running {
 
 struct FakeEnc {
     first: bool,
+    /// Numéro de cet encodeur (à partir de 1), repris dans chaque image.
+    generation: u8,
 }
 
 impl Encoder for FakeEnc {
     fn encode(&mut self, f: &Frame, force_keyframe: bool) -> Result<Vec<EncodedFrame>, CodecError> {
         let key = std::mem::take(&mut self.first) || force_keyframe;
-        Ok(vec![EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: us_to_90k(f.pts_us), data: access_unit(key, f.width, f.height, 1) }])
+        Ok(vec![EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: us_to_90k(f.pts_us), data: access_unit(key, f.width, f.height, self.generation) }])
     }
     fn set_bitrate(&mut self, _bps: u32) {}
 }
@@ -157,7 +173,10 @@ impl VideoBackend for Video {
 
     fn encoder(&self, codec: Codec, width: u32, height: u32, _fps: u32, _bps: u32) -> Option<Box<dyn Encoder>> {
         let (mw, mh) = *self.0.max_encode.lock().unwrap_or_else(|e| e.into_inner());
-        (codec == Codec::H264 && width <= mw && height <= mh).then(|| Box::new(FakeEnc { first: true }) as Box<dyn Encoder>)
+        (codec == Codec::H264 && width <= mw && height <= mh).then(|| {
+            let generation = u8::try_from(self.0.encoders_made.fetch_add(1, SeqCst) + 1).unwrap_or(u8::MAX).min(CORRUPT - 1);
+            Box::new(FakeEnc { first: true, generation }) as Box<dyn Encoder>
+        })
     }
 
     fn decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>> {
