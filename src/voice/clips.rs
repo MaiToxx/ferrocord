@@ -64,6 +64,8 @@ pub(super) struct Clips {
     /// Ouvertures de la sortie ratées de suite, et pas de nouvelle tentative avant.
     open_fails: u32,
     open_retry_at: Option<std::time::Instant>,
+    /// Raison du dernier échec : dite tout de suite aux sons mis en file pendant l'attente.
+    open_why: Option<String>,
     generation: u64,
     recording: Option<Recording>,
     ups: Vec<ClipUp>,
@@ -83,6 +85,7 @@ impl Clips {
             opening: None,
             open_fails: 0,
             open_retry_at: None,
+            open_why: None,
             generation: 0,
             recording: None,
             ups: Vec::new(),
@@ -241,6 +244,13 @@ impl Voice {
             // Sans sortie du tout, on ne retente qu'à 2, 5, puis 10 s d'écart
             // (sinon chaque image rouvrirait un hôte audio pour rien).
             let waiting = self.clips.open_retry_at.is_some_and(|t| std::time::Instant::now() < t);
+            if waiting && self.clips.out.is_none() {
+                // Les sons mis en file pendant l'attente échouent tout de suite, avec la
+                // dernière raison, au lieu de partir bien après le clic.
+                if let Some(why) = self.clips.open_why.clone() {
+                    self.fail_queued(&why);
+                }
+            }
             if self.clips.out.is_none() && self.clips.opening.is_none() && !waiting {
                 self.clips.generation += 1;
                 let generation = self.clips.generation;
@@ -256,7 +266,7 @@ impl Voice {
             return;
         }
         self.clips.opening = None;
-        (self.clips.open_fails, self.clips.open_retry_at) = (0, None);
+        (self.clips.open_fails, self.clips.open_retry_at, self.clips.open_why) = (0, None, None);
         if let Some(m) = self.clips.out.take() {
             // Un appel a pu prendre la place entre-temps : sa file reste.
             if self.running.is_none() {
@@ -265,6 +275,14 @@ impl Voice {
             super::call::close_media(m);
         }
         self.clip_flush();
+    }
+
+    /// Les sons en file échouent, faute de sortie.
+    fn fail_queued(&mut self, why: &str) {
+        for q in std::mem::take(&mut self.clips.queue) {
+            self.clips.wanted.remove(&q.key);
+            self.clips.ups.push(ClipUp::Failed { key: q.key, why: mf::play_failed(crate::i18n::language(), why) });
+        }
     }
 
     pub(super) fn on_clip(&mut self, m: ClipMsg) {
@@ -305,13 +323,11 @@ impl Voice {
                     self.clips.open_fails += 1;
                     self.clips.open_retry_at = Some(std::time::Instant::now() + super::media::retry_delay(self.clips.open_fails));
                     // Sans sortie, les sons en attente échouent ; le direct reste muet.
-                    for q in std::mem::take(&mut self.clips.queue) {
-                        self.clips.wanted.remove(&q.key);
-                        self.clips.ups.push(ClipUp::Failed { key: q.key, why: mf::play_failed(crate::i18n::language(), &why) });
-                    }
+                    self.fail_queued(&why);
+                    self.clips.open_why = Some(why);
                     return;
                 }
-                (self.clips.open_fails, self.clips.open_retry_at) = (0, None);
+                (self.clips.open_fails, self.clips.open_retry_at, self.clips.open_why) = (0, None, None);
                 *super::lock_player(&self.player) = Some(media.player());
                 self.clips.out = Some(media);
                 self.sync_output();

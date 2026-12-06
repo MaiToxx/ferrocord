@@ -7,6 +7,7 @@ use crate::support::audio::{Backend, FakeAudio};
 use crate::support::voice::*;
 use crate::support::within;
 use ferrocord::audio::engine::{Engine, Gate, FRAME};
+use ferrocord::audio::io::AudioError;
 use ferrocord::net::voice::Secret;
 use ferrocord::state::audio_prefs::AudioPrefs;
 use ferrocord::state::voice::VoiceEvent;
@@ -256,4 +257,60 @@ async fn a_withdrawn_server_waits_four_times_longer() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::Failed(_))), "la minuterie courte est remplacée");
     until(&mut v, "échec à l'échéance longue", |e| matches!(e, VoiceEvent::Failed(_))).await;
+}
+
+/// Appel connecté sur le faux périphérique, prêt à relever les événements.
+async fn connected(dev: &Arc<FakeAudio>) -> (FakeVoice, Voice, VoiceConn) {
+    let mut server = FakeVoice::start().await;
+    let mut v = Voice::new(tokio::runtime::Handle::current(), opts(dev), Arc::new(|| {}));
+    let want = Want::new(&server);
+    want.sync(&mut v);
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 0).await;
+    (server, v, c)
+}
+
+/// Première ouverture ratée : le bandeau s'affiche, puis la relance (2 s plus
+/// tard) ouvre les périphériques et l'efface.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_open_is_retried_and_clears_the_banner() {
+    let dev = FakeAudio::new();
+    dev.fail_next_opens(1);
+    let (_server, mut v, _c) = connected(&dev).await;
+    until(&mut v, "bandeau d'erreur audio", |e| matches!(e, VoiceEvent::AudioProblem(Some(_)))).await;
+    assert_eq!(dev.open_now.load(SeqCst), 0, "rien d'ouvert après l'échec");
+    let t = std::time::Instant::now();
+    until(&mut v, "bandeau effacé par la relance", |e| matches!(e, VoiceEvent::AudioProblem(None))).await;
+    assert!(t.elapsed() > Duration::from_millis(1_200), "relance à environ 2 s : {:?}", t.elapsed());
+    assert_eq!(dev.open_now.load(SeqCst), 1);
+    assert_eq!(dev.attempts.load(SeqCst), 2, "une seule relance");
+}
+
+/// Une erreur du flux affiche le bandeau, son rétablissement l'efface.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_then_a_recovery_show_then_clear_the_banner() {
+    let dev = FakeAudio::new();
+    let (_server, mut v, _c) = connected(&dev).await;
+    wait_for("périphériques ouverts", || dev.open_now.load(SeqCst) == 1).await;
+    dev.signal(Some(AudioError::NoDevice { input: true }), false);
+    until(&mut v, "bandeau d'erreur audio", |e| matches!(e, VoiceEvent::AudioProblem(Some(_)))).await;
+    dev.signal(None, true);
+    until(&mut v, "bandeau effacé au rétablissement", |e| matches!(e, VoiceEvent::AudioProblem(None))).await;
+}
+
+/// Rétablissement puis nouvelle erreur dans le même intervalle : le bandeau
+/// reste (le drapeau de rétablissement est consommé avec l'erreur).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_error_after_a_recovery_keeps_the_banner() {
+    let dev = FakeAudio::new();
+    let (_server, mut v, _c) = connected(&dev).await;
+    wait_for("périphériques ouverts", || dev.open_now.load(SeqCst) == 1).await;
+    dev.signal(Some(AudioError::NoDevice { input: true }), true);
+    until(&mut v, "bandeau d'erreur audio", |e| matches!(e, VoiceEvent::AudioProblem(Some(_)))).await;
+    // Plusieurs relevés plus tard, rien n'a effacé le bandeau.
+    let end = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < end {
+        assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::AudioProblem(None))), "le bandeau ne doit pas s'effacer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

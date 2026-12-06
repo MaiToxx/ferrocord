@@ -230,28 +230,23 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
             o = joined(&mut opening) => {
                 // Panique à l'ouverture (pilote) : l'appel continue, sans son.
                 let (m, err) = o.unwrap_or_else(|| (Media::closed(), Some(crate::i18n::tr(vt::AUDIO_FAILED).to_string())));
-                if devices(&settings) != asked {
-                    // Périphériques changés pendant l'ouverture : rouverts avec les nouveaux.
-                    close_media(m);
-                    asked = devices(&settings);
-                    opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
+                // Un changement de périphérique remplace l'ouverture en cours (voir
+                // `Msg::Settings`) : ce résultat est toujours celui des périphériques demandés.
+                media = m;
+                *lock_player(&video.player) = Some(media.player());
+                video.in_call.store(true, std::sync::atomic::Ordering::Relaxed);
+                if media.is_open() {
+                    retries = 0;
+                    retry_at = None;
                 } else {
-                    media = m;
-                    *lock_player(&video.player) = Some(media.player());
-                    video.in_call.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if media.is_open() {
-                        retries = 0;
-                        retry_at = None;
-                    } else {
-                        retries += 1;
-                        retry_at = Some(tokio::time::Instant::now() + retry_delay(retries));
-                    }
-                    // Les reprises qui échouent encore de la même façon ne redisent rien.
-                    if !(retries > 1 && err == shown) {
-                        out.event(VoiceEvent::AudioProblem(err.clone()));
-                    }
-                    shown = err;
+                    retries += 1;
+                    retry_at = Some(tokio::time::Instant::now() + retry_delay(retries));
                 }
+                // Les reprises qui échouent encore de la même façon ne redisent rien.
+                if !(retries > 1 && err == shown) {
+                    out.event(VoiceEvent::AudioProblem(err.clone()));
+                }
+                shown = err;
             }
             _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() && opening.is_none() => {
                 retry_at = None;
@@ -399,11 +394,15 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 }
             },
             _ = check.tick(), if media.is_open() => {
+                // Les deux sont relevés à chaque fois : une erreur survenue après un
+                // rétablissement, dans le même intervalle, l'emporte (le drapeau
+                // resté levé effacerait sinon le bandeau au relevé suivant).
+                let recovered = media.take_recovered();
                 if let Some(e) = media.take_error() {
                     let text = error_text(&e);
                     shown = Some(text.clone());
                     out.event(VoiceEvent::AudioProblem(Some(text)));
-                } else if media.take_recovered() {
+                } else if recovered {
                     // Rétabli : le bandeau d'erreur s'efface.
                     shown = None;
                     out.event(VoiceEvent::AudioProblem(None));

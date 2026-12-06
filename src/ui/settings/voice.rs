@@ -99,7 +99,7 @@ fn error_text(lang: Lang, e: &AudioError, inputs: &[DeviceInfo], outputs: &[Devi
         AudioError::DeviceLost { input: false, name } => af::lost_output(lang, display_name(name, outputs)),
         AudioError::Unsupported(m) => af::unsupported(lang, m),
         AudioError::Backend(m) if crate::audio::io::is_access_denied(m) => at::ERR_MIC_PRIVACY.get(lang).to_string(),
-        AudioError::Backend(m) => af::audio_error(lang, m),
+        AudioError::Backend(m) => crate::audio::io::backend_text(m, lang).map_or_else(|| af::audio_error(lang, m), str::to_string),
     }
 }
 

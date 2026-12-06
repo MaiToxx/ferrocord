@@ -99,7 +99,7 @@ pub(super) fn error_text(e: &AudioError) -> String {
         AudioError::DeviceLost { input: false, name } => af::lost_output(lang, name),
         AudioError::Unsupported(m) => af::unsupported(lang, m),
         AudioError::Backend(m) if crate::audio::io::is_access_denied(m) => at::ERR_MIC_PRIVACY.get(lang).to_string(),
-        AudioError::Backend(m) => af::audio_error(lang, m),
+        AudioError::Backend(m) => crate::audio::io::backend_text(m, lang).map_or_else(|| af::audio_error(lang, m), str::to_string),
     }
 }
 

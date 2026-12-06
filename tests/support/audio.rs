@@ -8,7 +8,7 @@
 use ferrocord::audio::io::{AudioError, CaptureFn, PlaybackFn};
 use ferrocord::voice::{AudioBackend, AudioStreams};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CHUNK: usize = 480;
@@ -22,6 +22,12 @@ pub struct FakeAudio {
     /// Flux ouverts en ce moment, et ouverts depuis le début.
     pub open_now: AtomicUsize,
     pub opened: AtomicUsize,
+    /// Nombre de prochaines ouvertures qui échouent (sans périphérique de sortie).
+    fail_opens: AtomicUsize,
+    /// Ouvertures tentées, réussies ou non.
+    pub attempts: AtomicUsize,
+    /// Erreur et rétablissement que les flux ouverts rendent au prochain relevé.
+    pending: Mutex<(Option<AudioError>, bool)>,
 }
 
 impl FakeAudio {
@@ -31,6 +37,17 @@ impl FakeAudio {
 
     pub fn set_mic(&self, amp: f32) {
         self.mic.store(amp.to_bits(), SeqCst);
+    }
+
+    /// Les `n` prochaines ouvertures échouent.
+    pub fn fail_next_opens(&self, n: usize) {
+        self.fail_opens.store(n, SeqCst);
+    }
+
+    /// Programme, d'un coup, ce que le prochain relevé des flux rendra : une
+    /// erreur éventuelle et/ou un rétablissement.
+    pub fn signal(&self, error: Option<AudioError>, recovered: bool) {
+        *self.pending.lock().unwrap() = (error, recovered);
     }
 
     /// Crête jouée depuis le dernier appel (remise à zéro).
@@ -47,7 +64,11 @@ struct Running {
 
 impl AudioStreams for Running {
     fn take_error(&self) -> Option<AudioError> {
-        None
+        self.dev.pending.lock().unwrap().0.take()
+    }
+
+    fn take_recovered(&self) -> bool {
+        std::mem::take(&mut self.dev.pending.lock().unwrap().1)
     }
 }
 
@@ -67,6 +88,10 @@ pub struct Backend(pub Arc<FakeAudio>);
 impl AudioBackend for Backend {
     fn open(&self, _input: Option<&str>, _output: Option<&str>, mut capture: CaptureFn, mut playback: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
         let dev = self.0.clone();
+        dev.attempts.fetch_add(1, SeqCst);
+        if dev.fail_opens.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(AudioError::NoDevice { input: false });
+        }
         dev.open_now.fetch_add(1, SeqCst);
         dev.opened.fetch_add(1, SeqCst);
         let stop = Arc::new(AtomicBool::new(false));

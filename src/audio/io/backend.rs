@@ -13,6 +13,7 @@ use super::{downmix, resample::Resampler, spread, AudioError, CaptureFn, DeviceI
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,6 +30,14 @@ const RETRY: Duration = Duration::from_secs(2);
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// Attente de l'arrêt du fil à la fermeture, avant de le laisser.
 const JOIN_WAIT: Duration = Duration::from_secs(3);
+/// Ouvertures abandonnées (pilote figé) dont le fil n'est pas revenu, et le
+/// plafond au-delà duquel on n'en lance plus : chaque fil figé garde un hôte
+/// `cpal` et les rappels de l'appel.
+static ABANDONED: AtomicUsize = AtomicUsize::new(0);
+const MAX_ABANDONED: usize = 2;
+/// Le périphérique voulu est là mais ne se construit pas : pas de nouvel essai
+/// de retour avant ce délai (le flux de repli est coupé à chaque essai).
+const RETURN_SPACING: Duration = Duration::from_secs(30);
 /// Après une perte, on attend ce délai pour regrouper celles de l'autre sens
 /// et laisser Windows élire le nouveau périphérique par défaut.
 const GROUP: Duration = Duration::from_millis(200);
@@ -50,7 +59,7 @@ fn backend(e: impl std::fmt::Display) -> AudioError {
 /// l'application. Rien de ce qui est passé ici ne tient un verrou de Ferrocord
 /// pendant l'appel au pilote.
 fn guarded<T>(f: impl FnOnce() -> Result<T, AudioError>) -> Result<T, AudioError> {
-    crate::panics::contain(f).unwrap_or_else(|| Err(AudioError::Backend("pilote audio : panique".into())))
+    crate::panics::contain(f).unwrap_or_else(|| Err(AudioError::Backend(super::DRIVER_PANIC.into())))
 }
 
 fn name_of(d: &cpal::Device) -> Option<String> {
@@ -249,12 +258,105 @@ impl Backoff {
     }
 }
 
-/// Le sens auquel se rapporte une erreur publiée (`None` : aucun en particulier).
-fn error_side(e: &AudioError) -> Option<bool> {
-    match e {
-        AudioError::NoDevice { input } | AudioError::DeviceLost { input, .. } => Some(*input),
-        _ => None,
+/// Sens sur lequel s'attend le recul d'une rafale : regroupe, pendant `wait`,
+/// les pertes qui arrivent encore (l'autre sens d'un casque qui bascule) et les
+/// ajoute à `reopen` (entrée, sortie). `None` : arrêt demandé ou file fermée.
+fn settle(rx: &mpsc::Receiver<Ctl>, wait: Duration, reopen: (bool, bool), current: impl Fn(bool) -> Option<u64>) -> Option<(bool, bool)> {
+    let end = Instant::now() + wait;
+    let mut msgs = Vec::new();
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(m) => msgs.push(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
     }
+    match fold(msgs, current) {
+        Verdict::Stop => None,
+        Verdict::Reopen { input, output } => Some((reopen.0 || input, reopen.1 || output)),
+    }
+}
+
+/// Règle d'une ouverture à un ou deux sens : réussie dès qu'un sens s'ouvre
+/// (l'autre est réessayé par le fil), ratée seulement si tous les sens
+/// demandés échouent, avec l'erreur du premier.
+fn start_verdict(results: impl IntoIterator<Item = Result<(), AudioError>>) -> Result<(), AudioError> {
+    let (mut any_ok, mut first_err) = (false, None);
+    for r in results {
+        match r {
+            Ok(()) => any_ok = true,
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match (any_ok, first_err) {
+        (false, Some(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Ce qui est dit de l'erreur d'un sens dans le journal : le genre seulement,
+/// jamais le nom du périphérique.
+fn kind_of(e: &AudioError) -> String {
+    match e {
+        AudioError::NoDevice { .. } => "aucun périphérique".into(),
+        AudioError::DeviceLost { .. } => "remplacé par le défaut".into(),
+        AudioError::Unsupported(_) => "format non pris en charge".into(),
+        AudioError::Backend(m) => format!("erreur : {m}"),
+    }
+}
+
+/// L'ouverture est attendue par `Running::start` (`AWAITED`), terminée à temps
+/// (`DONE`), ou abandonnée au délai (`GIVEN_UP`) : le fil qui revient ensuite
+/// rend sa place dans [`ABANDONED`] et s'arrête.
+const AWAITED: u8 = 0;
+const DONE: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+/// Côté appelant, au délai : `true` si l'ouverture est abandonnée (et comptée).
+fn give_up(state: &AtomicU8, count: &AtomicUsize) -> bool {
+    count.fetch_add(1, SeqCst);
+    let given = state.compare_exchange(AWAITED, GIVEN_UP, SeqCst, SeqCst).is_ok();
+    if !given {
+        count.fetch_sub(1, SeqCst);
+    }
+    given
+}
+
+/// Côté fil, quand l'ouverture se termine : `true` si l'appelant attend encore ;
+/// sinon l'ouverture avait été abandonnée, elle n'est plus comptée.
+fn still_awaited(state: &AtomicU8, count: &AtomicUsize) -> bool {
+    let awaited = state.compare_exchange(AWAITED, DONE, SeqCst, SeqCst).is_ok();
+    if !awaited {
+        count.fetch_sub(1, SeqCst);
+    }
+    awaited
+}
+
+/// Publie l'état des sens : l'erreur du premier sens qui en a une (le micro
+/// d'abord), ou le rétablissement quand plus aucun n'en a. `shown` : ce qui
+/// est déjà publié, rien n'est republié à l'identique.
+fn publish(sides: &[Side], shown: &mut Option<AudioError>, shared: &Shared) {
+    let now = sides.iter().find_map(|s| s.reported.clone());
+    if *shown == now {
+        return;
+    }
+    {
+        let mut slot = locked(&shared.error);
+        match &now {
+            Some(e) => {
+                *slot = Some(e.clone());
+                // Une erreur plus récente l'emporte sur un rétablissement non relevé.
+                shared.recovered.store(false, SeqCst);
+            }
+            None => {
+                *slot = None;
+                shared.recovered.store(true, SeqCst);
+            }
+        }
+    }
+    *shown = now;
 }
 
 /// Un sens (capture ou lecture) : ce qui est voulu, ce qui est ouvert.
@@ -270,7 +372,10 @@ struct Side {
     /// Le périphérique voulu manquait : le défaut de Windows a pris la place.
     /// Tant que c'est le cas, on guette le retour du voulu.
     fallback: bool,
-    /// Dernière erreur publiée pour ce sens (rien n'est republié à l'identique).
+    /// Le périphérique voulu est présent mais ne s'est pas construit (le défaut
+    /// a pris le relais) : quand, pour ne pas le retenter à chaque tour.
+    chosen_failed: Option<Instant>,
+    /// Erreur de ce sens, tant qu'il en a une (voir [`publish`]).
     reported: Option<AudioError>,
 }
 
@@ -278,67 +383,83 @@ struct Shared {
     capture: Mutex<Capture>,
     playback: Mutex<Playback>,
     error: Mutex<Option<AudioError>>,
-    /// Un sens en erreur s'est rétabli : l'erreur affichée n'a plus lieu d'être.
-    recovered: std::sync::atomic::AtomicBool,
+    /// Plus aucun sens n'est en erreur : l'erreur affichée n'a plus lieu d'être.
+    recovered: AtomicBool,
 }
 
 impl Side {
     fn new(input: bool, wanted: Option<String>) -> Self {
-        Side { input, wanted, stream: None, name: None, numero: 0, fallback: false, reported: None }
+        Side { input, wanted, stream: None, name: None, numero: 0, fallback: false, chosen_failed: None, reported: None }
     }
 
-    /// Ouvre le périphérique voulu, ou celui par défaut s'il manque ; le
-    /// résultat est publié (erreur, repli, ou rétablissement).
+    /// Ouvre le périphérique voulu, ou celui par défaut s'il manque ou ne se
+    /// construit pas ; l'erreur ou le repli sont retenus (publiés par [`publish`]).
     fn open(&mut self, host: &cpal::Host, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>) -> Result<(), AudioError> {
-        let res = guarded(|| self.open_stream(host, shared, ctl));
+        let res = self.open_stream(host, shared, ctl);
         match &res {
-            Err(e) => self.report(shared, e.clone()),
+            Err(e) => self.report(e.clone()),
             Ok(()) if self.fallback => {
                 let name = self.name.clone().or_else(|| self.wanted.clone()).unwrap_or_default();
-                self.report(shared, AudioError::DeviceLost { input: self.input, name });
+                self.report(AudioError::DeviceLost { input: self.input, name });
             }
-            Ok(()) => self.recover(shared),
+            Ok(()) => self.reported = None,
         }
         res
     }
 
+    /// Chaque appel au pilote est sous [`guarded`] ; `configure` (qui prend un
+    /// verrou de Ferrocord) reste hors de la protection.
     fn open_stream(&mut self, host: &cpal::Host, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>) -> Result<(), AudioError> {
         self.stream = None;
         self.numero += 1;
-        let chosen = self.wanted.as_deref().and_then(|w| cpal::DeviceId::from_str(w).ok()).and_then(|id| host.device_by_id(&id));
-        let lost = self.wanted.is_some() && chosen.is_none();
-        let device = chosen.or_else(|| default_device(host, self.input)).ok_or(AudioError::NoDevice { input: self.input })?;
-        let stream = if self.input { build_input(&device, shared, ctl, self.numero)? } else { build_output(&device, shared, ctl, self.numero)? };
-        stream.play().map_err(backend)?;
-        self.fallback = lost;
-        if !lost {
-            self.name = name_of(&device);
+        let (input, numero) = (self.input, self.numero);
+        let chosen = guarded(|| Ok(self.wanted.as_deref().and_then(|w| cpal::DeviceId::from_str(w).ok()).and_then(|id| host.device_by_id(&id))))?;
+        let build = |d: &cpal::Device| if input { build_input(d, shared, ctl, numero) } else { build_output(d, shared, ctl, numero) };
+        let mut first_err = None;
+        let mut stream = None;
+        if let Some(d) = &chosen {
+            if let Some(n) = name_of(d) {
+                self.name = Some(n);
+            }
+            match build(d) {
+                Ok(s) => stream = Some(s),
+                Err(e) => {
+                    self.chosen_failed = Some(Instant::now());
+                    first_err = Some(e);
+                }
+            }
+        }
+        // Voulu absent, ou présent mais pas construit : le défaut de Windows.
+        let fell_back = stream.is_none() && self.wanted.is_some();
+        let stream = match stream {
+            Some(s) => s,
+            None => {
+                let device = guarded(|| Ok(default_device(host, input)))?.ok_or_else(|| first_err.clone().unwrap_or(AudioError::NoDevice { input }))?;
+                build(&device).map_err(|e| first_err.unwrap_or(e))?
+            }
+        };
+        guarded(|| stream.play().map_err(backend))?;
+        self.fallback = fell_back;
+        if !fell_back {
+            self.chosen_failed = None;
         }
         self.stream = Some(stream);
         Ok(())
     }
 
-    /// Publie une erreur de ce sens, une seule fois tant qu'elle ne change pas.
-    fn report(&mut self, shared: &Arc<Shared>, e: AudioError) {
+    /// Retient l'erreur de ce sens (une ligne au journal par changement, sans
+    /// le nom du périphérique : seulement le sens et le genre d'erreur).
+    fn report(&mut self, e: AudioError) {
         if self.reported.as_ref() == Some(&e) {
             return;
         }
-        crate::sharelog::line(format_args!("son : {} : {e:?}", if self.input { "le micro" } else { "la sortie" }));
-        *locked(&shared.error) = Some(e.clone());
+        crate::sharelog::line(format_args!("son : {} : {}", if self.input { "le micro" } else { "la sortie" }, kind_of(&e)));
         self.reported = Some(e);
     }
 
-    /// Ce sens fonctionne, sur le périphérique voulu : l'erreur qu'il avait
-    /// publiée est effacée.
-    fn recover(&mut self, shared: &Arc<Shared>) {
-        if self.reported.take().is_none() {
-            return;
-        }
-        let mut slot = locked(&shared.error);
-        if slot.as_ref().is_some_and(|e| error_side(e).is_none_or(|i| i == self.input)) {
-            *slot = None;
-        }
-        shared.recovered.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Peut-on tenter de revenir au périphérique voulu ?
+    fn may_return(&self) -> bool {
+        self.chosen_failed.is_none_or(|t| t.elapsed() >= RETURN_SPACING)
     }
 
     /// Le périphérique voulu, absent à l'ouverture, répond-il de nouveau ?
@@ -356,7 +477,7 @@ fn on_error(input: bool, numero: u64, ctl: mpsc::Sender<Ctl>) -> impl FnMut(cpal
 }
 
 fn build_input(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, numero: u64) -> Result<cpal::Stream, AudioError> {
-    let supported = device.default_input_config().map_err(backend)?;
+    let supported = guarded(|| device.default_input_config().map_err(backend))?;
     let config = supported.config();
     locked(&shared.capture).configure(usize::from(config.channels), config.sample_rate);
     fn typed<T: SizedSample>(device: &cpal::Device, config: cpal::StreamConfig, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, numero: u64) -> Result<cpal::Stream, AudioError>
@@ -379,18 +500,19 @@ fn build_input(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<C
             )
             .map_err(backend)
     }
-    match supported.sample_format() {
+    let format = supported.sample_format();
+    guarded(|| match format {
         SampleFormat::F32 => typed::<f32>(device, config, shared, ctl, numero),
         SampleFormat::I16 => typed::<i16>(device, config, shared, ctl, numero),
         SampleFormat::I32 => typed::<i32>(device, config, shared, ctl, numero),
         SampleFormat::U16 => typed::<u16>(device, config, shared, ctl, numero),
         SampleFormat::U8 => typed::<u8>(device, config, shared, ctl, numero),
         other => Err(AudioError::Unsupported(other.to_string())),
-    }
+    })
 }
 
 fn build_output(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, numero: u64) -> Result<cpal::Stream, AudioError> {
-    let supported = device.default_output_config().map_err(backend)?;
+    let supported = guarded(|| device.default_output_config().map_err(backend))?;
     let config = supported.config();
     locked(&shared.playback).configure(usize::from(config.channels), config.sample_rate);
     fn typed<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, numero: u64) -> Result<cpal::Stream, AudioError> {
@@ -407,14 +529,15 @@ fn build_output(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<
             )
             .map_err(backend)
     }
-    match supported.sample_format() {
+    let format = supported.sample_format();
+    guarded(|| match format {
         SampleFormat::F32 => typed::<f32>(device, config, shared, ctl, numero),
         SampleFormat::I16 => typed::<i16>(device, config, shared, ctl, numero),
         SampleFormat::I32 => typed::<i32>(device, config, shared, ctl, numero),
         SampleFormat::U16 => typed::<u16>(device, config, shared, ctl, numero),
         SampleFormat::U8 => typed::<u8>(device, config, shared, ctl, numero),
         other => Err(AudioError::Unsupported(other.to_string())),
-    }
+    })
 }
 
 /// Le fil « ferrocord-audio » et ce qu'il partage avec [`super::Streams`].
@@ -436,35 +559,38 @@ impl Running {
             capture: Mutex::new(Capture::new(on_capture)),
             playback: Mutex::new(Playback::new(on_playback)),
             error: Mutex::new(None),
-            recovered: std::sync::atomic::AtomicBool::new(false),
+            recovered: AtomicBool::new(false),
         });
+        // Des ouvertures figées déjà abandonnées gardent chacune un fil : pas un de plus.
+        if ABANDONED.load(SeqCst) >= MAX_ABANDONED {
+            return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
+        }
         let (ctl, rx) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();
         let (done_tx, done) = mpsc::channel::<()>();
         let (s, tx) = (shared.clone(), ctl.clone());
+        let state = Arc::new(AtomicU8::new(AWAITED));
+        let st = state.clone();
         let thread = std::thread::Builder::new()
             .name("ferrocord-audio".into())
             .spawn(move || {
                 let _done = done_tx;
                 let host = cpal::default_host();
                 let mut sides: Vec<Side> = [Side::new(true, input), Side::new(false, output)].into_iter().filter(|s| if s.input { open.0 } else { open.1 }).collect();
-                let mut first_err = None;
-                let mut any_ok = false;
-                for side in &mut sides {
-                    match side.open(&host, &s, &tx) {
-                        Ok(()) => any_ok = true,
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                if let (false, Some(e)) = (any_ok, first_err) {
-                    let _ = ready_tx.send(Err(e));
+                let results: Vec<Result<(), AudioError>> = sides.iter_mut().map(|side| side.open(&host, &s, &tx)).collect();
+                let mut shown = None;
+                publish(&sides, &mut shown, &s);
+                let verdict = start_verdict(results);
+                // Ouverture abandonnée entre-temps : plus personne n'attend, on s'arrête.
+                if !still_awaited(&st, &ABANDONED) {
                     return;
                 }
-                let _ = ready_tx.send(Ok(()));
+                let failed = verdict.is_err();
+                let _ = ready_tx.send(verdict);
                 drop(ready_tx);
-                run(&host, &mut sides, &s, &tx, &rx);
+                if !failed {
+                    run(&host, &mut sides, &s, &tx, &rx, &mut shown);
+                }
             })
             .map_err(backend)?;
         match ready.recv_timeout(OPEN_WAIT) {
@@ -474,10 +600,21 @@ impl Running {
                 Err(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Pilote figé : le fil est laissé (il s'arrête seul s'il finit un jour).
-                let _ = ctl.send(Ctl::Stop);
-                crate::sharelog::line(format_args!("son : ouverture sans réponse après {} s, abandonnée", OPEN_WAIT.as_secs()));
-                Err(AudioError::Backend("audio device open timed out".into()))
+                if give_up(&state, &ABANDONED) {
+                    // Pilote figé : le fil est laissé (il rend sa place et s'arrête s'il finit un jour).
+                    let _ = ctl.send(Ctl::Stop);
+                    crate::sharelog::line(format_args!("son : ouverture sans réponse après {} s, abandonnée", OPEN_WAIT.as_secs()));
+                    return Err(AudioError::Backend(super::OPEN_TIMEOUT.into()));
+                }
+                // Le fil a fini au dernier instant : son résultat est en route.
+                match ready.recv() {
+                    Ok(Ok(())) => Ok(Running { ctl, thread: Some(thread), done, shared }),
+                    Ok(Err(e)) => {
+                        let _ = thread.join();
+                        Err(e)
+                    }
+                    Err(_) => Err(AudioError::Backend("audio thread stopped".into())),
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
@@ -496,22 +633,10 @@ impl Running {
     }
 }
 
-/// Attend `wait` sur la file ; `true` si l'arrêt a été demandé (ou la file fermée).
-fn stopped_within(rx: &mpsc::Receiver<Ctl>, wait: Duration) -> bool {
-    let end = Instant::now() + wait;
-    loop {
-        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            Ok(Ctl::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
-            Ok(Ctl::Lost { .. }) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => return false,
-        }
-    }
-}
-
 /// Boucle du fil : attend les pertes et les rouvre. Pendant qu'un sens est
 /// sans périphérique ou en repli sur le défaut, on réessaie toutes les
 /// [`RETRY`] (le périphérique voulu est repris à son retour) ; sinon aucun réveil.
-fn run(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, rx: &mpsc::Receiver<Ctl>) {
+fn run(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, rx: &mpsc::Receiver<Ctl>, shown: &mut Option<AudioError>) {
     let mut backoff = Backoff::default();
     loop {
         let waiting = sides.iter().any(|s| s.stream.is_none() || s.fallback);
@@ -539,7 +664,8 @@ fn run(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                     }
                 }
-                let Verdict::Reopen { input, output } = fold(batch, |i| sides.iter().find(|s| s.input == i).map(|s| s.numero)) else { return };
+                let current = |sides: &[Side], i: bool| sides.iter().find(|s| s.input == i).map(|s| s.numero);
+                let Verdict::Reopen { input, output } = fold(batch, |i| current(sides, i)) else { return };
                 if !input && !output {
                     continue;
                 }
@@ -550,21 +676,26 @@ fn run(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::
                 };
                 crate::sharelog::line(format_args!("son : {what} perdu, rouvert"));
                 let wait = backoff.delay(Instant::now());
-                if !wait.is_zero() && stopped_within(rx, wait) {
-                    return;
-                }
+                // Pendant l'attente, les pertes de l'autre sens sont gardées, pas jetées.
+                let (input, output) = if wait.is_zero() {
+                    (input, output)
+                } else {
+                    let Some(both) = settle(rx, wait, (input, output), |i| current(sides, i)) else { return };
+                    both
+                };
                 for side in sides.iter_mut().filter(|s| if s.input { input } else { output }) {
-                    // Le résultat est publié par `Side::open` ; un échec laisse le
-                    // flux à `None` et la boucle réessaie à chaque [`RETRY`].
+                    // Un échec laisse le flux à `None` : la boucle réessaie à chaque [`RETRY`].
                     let _ = side.open(host, shared, ctl);
                 }
+                publish(sides, shown, shared);
             }
             None => {
                 for side in sides.iter_mut() {
-                    if side.stream.is_none() || (side.fallback && side.wanted_is_back(host)) {
+                    if side.stream.is_none() || (side.fallback && side.may_return() && side.wanted_is_back(host)) {
                         let _ = side.open(host, shared, ctl);
                     }
                 }
+                publish(sides, shown, shared);
             }
         }
     }
@@ -634,9 +765,96 @@ mod tests {
     }
 
     #[test]
-    fn errors_name_their_side() {
-        assert_eq!(error_side(&AudioError::NoDevice { input: true }), Some(true));
-        assert_eq!(error_side(&AudioError::DeviceLost { input: false, name: "x".into() }), Some(false));
-        assert_eq!(error_side(&AudioError::Backend("x".into())), None);
+    fn a_loss_of_the_other_side_during_the_wait_reopens_both() {
+        let (tx, rx) = mpsc::channel();
+        let late = tx.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            late.send(Ctl::Lost { input: false, numero: 5 }).unwrap();
+            // Flux déjà remplacé : sans effet.
+            late.send(Ctl::Lost { input: true, numero: 1 }).unwrap();
+        });
+        assert_eq!(settle(&rx, Duration::from_millis(300), (true, false), gens), Some((true, true)));
+        t.join().unwrap();
+        // Rien de nouveau : seul ce qui était déjà perdu est rouvert.
+        assert_eq!(settle(&rx, Duration::from_millis(20), (false, true), gens), Some((false, true)));
+        // L'arrêt pendant l'attente l'emporte.
+        tx.send(Ctl::Lost { input: true, numero: 3 }).unwrap();
+        tx.send(Ctl::Stop).unwrap();
+        assert_eq!(settle(&rx, Duration::from_millis(20), (false, true), gens), None);
+        // File fermée.
+        drop(tx);
+        assert_eq!(settle(&rx, Duration::from_millis(20), (true, true), gens), None);
+    }
+
+    #[test]
+    fn a_partial_open_is_a_success_only_if_a_side_opens() {
+        let no_mic = || AudioError::NoDevice { input: true };
+        assert_eq!(start_verdict([Err(no_mic()), Ok(())]), Ok(()), "l'entrée échoue, la sortie tourne");
+        assert_eq!(start_verdict([Ok(()), Err(AudioError::NoDevice { input: false })]), Ok(()));
+        assert_eq!(start_verdict([Err(no_mic())]), Err(no_mic()), "seul sens demandé qui échoue");
+        assert_eq!(start_verdict([Err(no_mic()), Err(AudioError::Backend("x".into()))]), Err(no_mic()), "l'erreur du premier");
+        assert_eq!(start_verdict([Ok(()), Ok(())]), Ok(()));
+    }
+
+    #[test]
+    fn abandoned_opens_are_counted_until_their_thread_returns() {
+        let count = AtomicUsize::new(0);
+        // Abandonnée au délai, puis le fil revient : compte rendu, fil arrêté.
+        let state = AtomicU8::new(AWAITED);
+        assert!(give_up(&state, &count));
+        assert_eq!(count.load(SeqCst), 1);
+        assert!(!still_awaited(&state, &count));
+        assert_eq!(count.load(SeqCst), 0);
+        // Terminée juste avant le délai : rien n'est abandonné ni compté.
+        let state = AtomicU8::new(AWAITED);
+        assert!(still_awaited(&state, &count));
+        assert!(!give_up(&state, &count));
+        assert_eq!(count.load(SeqCst), 0);
+    }
+
+    fn shared() -> Shared {
+        Shared { capture: Mutex::new(Capture::new(Box::new(|_| {}))), playback: Mutex::new(Playback::new(Box::new(|_| {}))), error: Mutex::new(None), recovered: AtomicBool::new(false) }
+    }
+
+    #[test]
+    fn the_published_state_keeps_an_error_while_any_side_has_one() {
+        let sh = shared();
+        let (mic, out) = (AudioError::Backend("accès refusé".into()), AudioError::DeviceLost { input: false, name: "x".into() });
+        let mut sides = [Side::new(true, None), Side::new(false, None)];
+        let mut shown = None;
+        sides[0].reported = Some(mic.clone());
+        sides[1].reported = Some(out.clone());
+        publish(&sides, &mut shown, &sh);
+        assert_eq!(locked(&sh.error).take(), Some(mic.clone()), "le micro d'abord");
+        // La sortie se rétablit : l'erreur du micro reste, rien n'est republié ni effacé.
+        sides[1].reported = None;
+        publish(&sides, &mut shown, &sh);
+        assert_eq!(*locked(&sh.error), None);
+        assert!(!sh.recovered.load(SeqCst));
+        assert_eq!(shown, Some(mic.clone()));
+        // Le micro se rétablit à son tour, la sortie retombe en repli : c'est elle qu'on publie.
+        sides[0].reported = None;
+        sides[1].reported = Some(out.clone());
+        publish(&sides, &mut shown, &sh);
+        assert_eq!(locked(&sh.error).take(), Some(out));
+        // Plus aucune erreur : rétabli, une fois.
+        sides[1].reported = None;
+        publish(&sides, &mut shown, &sh);
+        assert!(sh.recovered.swap(false, SeqCst));
+        assert_eq!(*locked(&sh.error), None);
+        // Une erreur qui revient l'emporte sur un rétablissement non relevé.
+        sides[0].reported = Some(mic.clone());
+        publish(&sides, &mut shown, &sh);
+        assert!(!sh.recovered.load(SeqCst));
+        assert_eq!(locked(&sh.error).take(), Some(mic));
+    }
+
+    #[test]
+    fn the_log_names_the_kind_of_error_never_the_device() {
+        let lost = AudioError::DeviceLost { input: true, name: "AirPods de quelqu'un".into() };
+        assert!(!kind_of(&lost).contains("AirPods"));
+        assert_eq!(kind_of(&lost), "remplacé par le défaut");
     }
 }
+
