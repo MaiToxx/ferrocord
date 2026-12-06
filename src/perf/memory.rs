@@ -9,7 +9,8 @@
 //! - [`map`] : à qui appartient la mémoire privée engagée. L'espace d'adressage
 //!   est parcouru région par région : pages modifiables des modules (par DLL :
 //!   le pilote OpenGL y pèse lourd), piles des fils, tas (engagé contre
-//!   réellement alloué : l'écart est la fragmentation), et le reste
+//!   réellement alloué : l'écart est la fragmentation, tant que les tas restent
+//!   dans la mémoire privée parcourue, voir `split_private`), et le reste
 //!   (`VirtualAlloc` directs, surtout le pilote graphique).
 //!
 //! Seuls des tailles et des noms de fichiers de modules (sans dossier) en
@@ -62,7 +63,9 @@ pub struct Map {
     /// Piles des fils (partie engagée) et leur nombre.
     pub stacks: u64,
     pub stack_count: usize,
-    /// Tas de Windows : engagé, et réellement alloué (blocs vivants).
+    /// Tas de Windows : engagé, et réellement alloué (blocs vivants). Les deux
+    /// sont bornés par la mémoire privée parcourue hors piles (`split_private`) :
+    /// quand la borne joue, l'engagé et l'alloué peuvent être rognés tous les deux.
     pub heaps: u64,
     pub heaps_allocated: u64,
     pub heap_count: usize,
@@ -84,10 +87,11 @@ impl Map {
 
 /// Répartit la mémoire privée parcourue hors piles entre tas et reste :
 /// `(tas, tas alloué, autre)`. Les tas sont lus par `HeapSummary` après le
-/// parcours ; quand d'autres fils allouent pendant ce temps, leur engagé peut
-/// dépasser tout ce que le parcours a trouvé. Un tas ne dépasse donc jamais
-/// la mémoire privée parcourue : sinon `other` tombe à 0 et le total compte
-/// ce que ni le parcours ni le compteur du processus ne voient.
+/// parcours. Constat, vu en suite entière : l'engagé rendu par `HeapSummary`
+/// a dépassé la mémoire privée parcourue et le compteur du processus (48 à
+/// 85 Mo contre 27 à 48 Mo). Un tas ne dépasse donc jamais la mémoire privée
+/// parcourue : sinon `other` tombe à 0 et le total compte ce que ni le
+/// parcours ni le compteur du processus ne voient.
 fn split_private(all_private: u64, stacks: u64, committed: u64, allocated: u64) -> (u64, u64, u64) {
     let room = all_private.saturating_sub(stacks);
     let heaps = committed.min(room);
@@ -256,12 +260,12 @@ mod tests {
     #[test]
     fn split_never_lets_the_heaps_exceed_the_walked_private_memory() {
         const MO: u64 = 1 << 20;
-        // Chiffres d'une chute : tas engagés 70,9 Mo contre 33,6 Mo pour tout
-        // le processus (14,7 Mo réellement alloués), piles de 2 Mo.
+        // Forme d'une chute (valeurs choisies, non relevées) : des tas engagés
+        // bien au-dessus de la mémoire privée parcourue, peu d'alloué.
         let (stacks, walked) = (2 * MO, 20 * MO);
-        let (heaps, allocated, other) = split_private(walked, stacks, 709 * MO / 10, 147 * MO / 10);
+        let (heaps, allocated, other) = split_private(walked, stacks, 70 * MO, 15 * MO);
         assert_eq!(heaps, walked - stacks);
-        assert_eq!(allocated, 147 * MO / 10);
+        assert_eq!(allocated, 15 * MO);
         assert_eq!(other, 0);
         assert_eq!(stacks + heaps + other, walked);
         // Cas ordinaire : le reste va à `other`, l'alloué ne dépasse pas l'engagé.
@@ -276,13 +280,16 @@ mod tests {
         // du seuil des grands blocs, dans une réservation du tas comptée de même).
         // `black_box` : compilé avec optimisation, un bloc jamais lu n'est pas alloué du tout.
         let block = std::hint::black_box(vec![1u8; 8 << 20]);
-        // Les autres essais du même processus allouent et libèrent des dizaines
-        // de Mo pendant le parcours (carte à 85 Mo contre compteur à 48 Mo,
-        // relevé pendant une suite entière) : le compteur est lu avant et après
-        // la carte, qui doit tomber dans l'intervalle ainsi encadré. Si un pic
-        // passe entre les deux lectures, on recommence (dix tentatives) : une
-        // carte qui omettrait une part de la mémoire privée serait hors de
-        // l'intervalle à chaque tentative.
+        // Une chute passée (carte à 85 Mo contre compteur à 48 Mo, vue en suite
+        // entière) venait du produit : l'engagé de `HeapSummary` dépassait toute
+        // la mémoire privée parcourue, alors que le compteur lu juste après la
+        // carte était stable. `split_private` borne désormais les tas, ce que
+        // prouve l'essai du même nom. Reste le vrai mouvement du compteur dû aux
+        // autres essais du processus, qui allouent et libèrent des dizaines de
+        // Mo : le compteur est lu avant et après la carte, qui doit tomber dans
+        // l'intervalle ainsi encadré. Si un pic passe entre les deux lectures,
+        // on recommence (dix tentatives espacées) : une carte qui omettrait une
+        // part de la mémoire privée serait hors de l'intervalle à chaque tentative.
         let mut last = String::new();
         for attempt in 0..10 {
             if attempt > 0 {
@@ -295,7 +302,9 @@ mod tests {
             let after = usage().expect("compteurs du processus");
             std::hint::black_box(&block);
             // Ces propriétés-là ne dépendent pas des autres fils.
-            assert!(m.heaps_allocated <= m.heaps, "{m:?}");
+            // Cohérence de `HeapSummary` lui-même (sortie brute, avant `split_private`).
+            let (committed, allocated, count) = heaps();
+            assert!(allocated <= committed && count >= 1, "tas bruts : engagé {committed}, alloué {allocated}, {count} tas");
             assert!(m.heaps + m.other >= block.len() as u64, "{m:?}");
             assert!(m.stack_count >= 1 && m.stacks > 0, "{m:?}");
             assert!(m.by_module.iter().all(|(name, _)| !name.contains('\\') && !name.contains('/')), "{m:?}");
