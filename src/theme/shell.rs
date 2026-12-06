@@ -347,6 +347,7 @@ impl Tokens {
         if !self.shell() {
             return None;
         }
+        // Verts positifs : valeurs relevées sur le client (#3d9e60, et #269153 dans Clair).
         let green = if self.base == Preset::Clair { Color32::from_rgb(0x26, 0x91, 0x53) } else { Color32::from_rgb(0x3d, 0x9e, 0x60) };
         Some((if connected { green } else { Color32::BLACK }, Color32::WHITE))
     }

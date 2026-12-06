@@ -1040,10 +1040,9 @@ impl Tokens {
             s.spacing.menu_margin = self.menu_margin();
             // Boutons, champs et lignes de menu : même hauteur minimale.
             s.spacing.interact_size.y = self.spacing.control_height;
-            // Rail de 4 des curseurs du client (celui d'egui, 8, ailleurs).
-            if self.calque() {
-                s.spacing.slider_rail_height = 4.0;
-            }
+            // Rail de 4 des curseurs du client ; celui d'egui, 8, ailleurs (remis à chaque
+            // application, car le style déjà en place est modifié et non recréé).
+            s.spacing.slider_rail_height = if self.calque() { 4.0 } else { egui::Spacing::default().slider_rail_height };
             // Pas de fondu d'egui au bord des zones de défilement : il prend le fond du
             // cadre le plus proche, pas celui qui est réellement dessous (dégradé d'un
             // profil, colonne des paramètres, image de fond) et posait une bande d'une
@@ -1650,10 +1649,10 @@ mod tests {
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             assert_eq!(p.tokens().danger_fill(), rgb(0xd22d39), "{}", p.key());
         }
-        // Clair : blanc sur l'aplat critique tient 4,5:1, et 4,5:1 encore sur le rail (`#f3f3f4`)
-        // pour le texte qui le borde.
+        // Clair : blanc sur l'aplat critique tient 4,5:1, et le rouge du texte aussi sur le rail (`#f3f3f4`, 4,53).
         let clair = Preset::Clair.tokens();
         assert!(contrast_ratio(clair.colors.on_accent, clair.danger_fill()) >= MIN_TEXT);
+        assert!(contrast_ratio(clair.colors.danger, rgb(0xf3f3f4)) >= MIN_TEXT);
         // Jeton transparent : fond moyen de `bg0` et `bg1`, rouge foncé depuis `danger`.
         let mut t = Preset::Rouille.tokens();
         assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT);
@@ -1844,6 +1843,17 @@ mod tests {
             t.apply(&ctx);
             let rail = ctx.global_style().spacing.slider_rail_height;
             assert_eq!(rail, if p.calque() { 4.0 } else { egui::Spacing::default().slider_rail_height }, "{}", p.key());
+        }
+        // Un changement de thème rappelle `apply` sur le même contexte : le rail suit dans les deux sens.
+        let ctx = egui::Context::default();
+        let rail = |ctx: &egui::Context| ctx.global_style().spacing.slider_rail_height;
+        for autre in Preset::ALL.into_iter().filter(|p| !p.calque()) {
+            Preset::Sombre.tokens().apply(&ctx);
+            assert_eq!(rail(&ctx), 4.0, "sombre avant {}", autre.key());
+            autre.tokens().apply(&ctx);
+            assert_eq!(rail(&ctx), 8.0, "{} après sombre", autre.key());
+            Preset::Clair.tokens().apply(&ctx);
+            assert_eq!(rail(&ctx), 4.0, "clair après {}", autre.key());
         }
     }
 

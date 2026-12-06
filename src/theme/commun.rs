@@ -106,7 +106,7 @@ impl Tokens {
 
     /// `want` s'il atteint `min` sur chacun des fonds `grounds`, sinon la couleur la plus proche,
     /// sur la route vers le texte fort (au pas de 1/64), qui l'atteint ; le texte fort en dernier recours.
-    fn reach(&self, want: Color32, grounds: &[Color32], min: f64) -> Color32 {
+    pub(super) fn reach(&self, want: Color32, grounds: &[Color32], min: f64) -> Color32 {
         let ok = |c: Color32| grounds.iter().all(|g| contrast_ratio(c, *g) >= min);
         let strong = self.colors.text_strong;
         (0..=64).map(|i| lerp_color(want, strong, i as f32 / 64.0)).find(|c| ok(*c)).unwrap_or(strong)
@@ -197,31 +197,83 @@ impl Tokens {
         })
     }
 
+    /// Accent du préréglage : `#5865f2`, `#5966f2` dans Cendre (valeurs relevées sur le client).
+    /// Constante, pour ne pas reconstruire le préréglage à chaque image.
+    fn preset_accent(&self) -> Color32 {
+        if self.base == Preset::Cendre { rgb(0x5966f2) } else { rgb(0x5865f2) }
+    }
+
+    /// L'accent est celui du préréglage (et non un accent réglé dans Apparence ou le fichier).
+    pub(super) fn accent_is_preset(&self) -> bool {
+        self.colors.accent == self.preset_accent()
+    }
+
+    /// Le vert `online` est celui du préréglage.
+    fn online_is_preset(&self) -> bool {
+        let want = match self.base {
+            Preset::Onyx => 0x45a366,
+            Preset::Clair => 0x01783e,
+            Preset::Cendre => 0x23a55a,
+            _ => 0x3d9e60,
+        };
+        self.colors.online == rgb(want)
+    }
+
+    /// Survol et appui d'un repos réglé à la main : le repos assombri (facteurs 0,78 et 0,67 comme
+    /// l'accent du client), davantage s'il le faut pour garder `on_accent` à `MIN_TEXT` ; `None` si
+    /// le texte ne l'atteint pas en assombrissant (texte `on_accent` sombre).
+    fn derived_states(&self, rest: Color32) -> Option<(Color32, Color32)> {
+        let on = self.colors.on_accent;
+        let dark = |mut k: f32| {
+            let mul = |f: f32| Color32::from_rgb((f32::from(rest.r()) * f) as u8, (f32::from(rest.g()) * f) as u8, (f32::from(rest.b()) * f) as u8);
+            while contrast_ratio(on, mul(k)) < super::MIN_TEXT {
+                k *= 0.95;
+                if k < 0.1 {
+                    return None;
+                }
+            }
+            Some((k, mul(k)))
+        };
+        let (k, hover) = dark(0.78)?;
+        let (_, active) = dark(k * 0.86)?;
+        Some((hover, active))
+    }
+
     /// Survol, appui et contour d'un bouton du gabarit ; `None` hors calque (les mélanges de `widgets` restent).
     /// Les boutons secondaires posent le gris du client en couches sur le fond de repos `button_bg`
     /// (opacités (survol, appui) : Sombre et Cendre 11 et 23, Onyx 23 et 34, Clair 11 et 34).
+    /// Les tons pleins rendent la paire du client si le repos est celui du préréglage (accent,
+    /// `danger_fill()` ou `online` non réglés) ; sinon une paire dérivée du repos réel, ou `None`
+    /// si `on_accent` n'y tient pas à 4,5:1 (`widgets` garde alors ses mélanges).
     pub fn button_states(&self, tone: ButtonTone) -> Option<ButtonStates> {
         if !self.calque() {
             return None;
         }
         let edge = Stroke::new(1.0, Color32::from_white_alpha(20));
-        Some(match tone {
-            ButtonTone::Primary => ButtonStates { hover: rgb(0x4452bb), active: rgb(0x3a48a3), edge },
-            ButtonTone::Danger => ButtonStates { hover: rgb(0xa9232e), active: rgb(0x971d28), edge },
-            ButtonTone::Success => ButtonStates { hover: rgb(0x006c37), active: rgb(0x005f30), edge },
+        let full = |client: bool, pair: (u32, u32), rest: Color32| {
+            if client {
+                Some(ButtonStates { hover: rgb(pair.0), active: rgb(pair.1), edge })
+            } else {
+                self.derived_states(rest).map(|(hover, active)| ButtonStates { hover, active, edge })
+            }
+        };
+        match tone {
+            ButtonTone::Primary => full(self.accent_is_preset(), (0x4452bb, 0x3a48a3), self.colors.accent),
+            ButtonTone::Danger => full(self.danger_fill() == rgb(0xd22d39), (0xa9232e, 0x971d28), self.danger_fill()),
+            ButtonTone::Success => full(self.online_is_preset(), (0x006c37, 0x005f30), self.success_fill()),
             ButtonTone::Secondary => {
                 let (hover, active) = match self.base {
                     Preset::Onyx => (23, 34),
                     Preset::Clair => (11, 34),
                     _ => (11, 23),
                 };
-                ButtonStates {
+                Some(ButtonStates {
                     hover: over(client_grey(hover), self.colors.button_bg),
                     active: over(client_grey(active), self.colors.button_bg),
                     edge: Stroke::new(1.0, self.edge_muted()),
-                }
+                })
             }
-        })
+        }
     }
 
     // --- Cadres communs ---
@@ -413,6 +465,12 @@ mod tests {
         }
         // Les aides ne dépendent que du préréglage : le fond du thème ne les déplace pas.
         assert_eq!(Preset::Sombre.tokens().edge_normal().a(), 51);
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let mut t = p.tokens();
+            let before = (t.tint_muted(), t.tint_strong(), t.edge_muted(), t.edge_normal(), t.edge_strong());
+            (t.colors.bg0, t.colors.bg1, t.colors.bg2, t.colors.bg3) = (Color32::WHITE, Color32::from_rgb(9, 9, 9), Color32::from_rgb(200, 30, 30), Color32::BLACK);
+            assert_eq!(before, (t.tint_muted(), t.tint_strong(), t.edge_muted(), t.edge_normal(), t.edge_strong()), "{}", p.key());
+        }
     }
 
     #[test]
@@ -510,7 +568,7 @@ mod tests {
         // Les couches du gris du client sur le repos de Sombre redonnent ses valeurs à une unité près.
         let sombre = Preset::Sombre.tokens();
         let sec = sombre.button_states(ButtonTone::Secondary).expect("sombre");
-        let near = |a: Color32, b: Color32| a.r().abs_diff(b.r()) <= 2 && a.g().abs_diff(b.g()) <= 2 && a.b().abs_diff(b.b()) <= 2;
+        let near = |a: Color32, b: Color32| a.r().abs_diff(b.r()) <= 1 && a.g().abs_diff(b.g()) <= 1 && a.b().abs_diff(b.b()) <= 1;
         assert!(near(sec.hover, hex(0x36363c)));
         assert!(near(sec.active, hex(0x3b3b41)));
         for p in AUTRES {
@@ -518,6 +576,46 @@ mod tests {
                 assert_eq!(p.tokens().button_states(tone), None, "{}", p.key());
             }
         }
+    }
+
+    /// Un accent, un rouge ou un vert réglé change le repos : les états ne sont plus ceux du client
+    /// mais dérivés du repos réel, avec `on_accent` à 4,5:1 ; le contour du sondage suit l'accent.
+    #[test]
+    fn button_states_follow_a_tuned_rest() {
+        let orange = rgb(0xe67e22);
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let mut t = p.tokens();
+            t.colors.accent = orange;
+            let s = t.button_states(ButtonTone::Primary).unwrap_or_else(|| panic!("{}", p.key()));
+            assert_ne!(s.hover, rgb(0x4452bb), "{}", p.key());
+            assert_ne!(s.active, rgb(0x3a48a3), "{}", p.key());
+            assert_ne!(s.hover, s.active, "{}", p.key());
+            for fill in [s.hover, s.active] {
+                assert!(contrast_ratio(t.colors.on_accent, fill) >= super::super::MIN_TEXT, "{} {fill:?}", p.key());
+                // Dérivé de l'orange : le rouge domine encore le bleu.
+                assert!(fill.r() > fill.b(), "{} {fill:?}", p.key());
+            }
+            assert!(luma(s.active) < luma(s.hover), "{}", p.key());
+            // Les autres tons gardent la paire du client tant que leur repos est celui du préréglage.
+            assert_eq!(t.button_states(ButtonTone::Danger).map(|d| d.hover), Some(rgb(0xa9232e)), "{}", p.key());
+            // Le contour de « ma réponse » suit l'accent réglé, ramené à MIN_MUTED sur la carte.
+            let look = t.poll_look().unwrap_or_else(|| panic!("{}", p.key()));
+            assert!(look.stroke_mine.b() < 0xc0 && look.stroke_mine.r() > look.stroke_mine.b(), "{} {:?}", p.key(), look.stroke_mine);
+            assert!(contrast_ratio(look.stroke_mine, t.content_card_fill()) >= MIN_MUTED, "{}", p.key());
+            // Rouge et vert réglés.
+            let mut d = p.tokens();
+            d.colors.danger_bg = rgb(0x228822);
+            let s = d.button_states(ButtonTone::Danger).map(|d| d.hover);
+            assert_ne!(s, Some(rgb(0xa9232e)), "{}", p.key());
+            let mut g = p.tokens();
+            g.colors.online = rgb(0x2255cc);
+            assert_ne!(g.button_states(ButtonTone::Success).map(|d| d.hover), Some(rgb(0x006c37)), "{}", p.key());
+        }
+        // Un texte `on_accent` sombre sur un accent clair : pas de paire (`widgets` garde ses mélanges).
+        let mut t = Preset::Sombre.tokens();
+        t.colors.accent = rgb(0xf1c40f);
+        t.colors.on_accent = rgb(0x707070);
+        assert_eq!(t.button_states(ButtonTone::Primary), None);
     }
 
     #[test]

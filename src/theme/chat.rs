@@ -382,12 +382,10 @@ impl Tokens {
             return None;
         }
         let (c, card) = (&self.colors, self.content_card_fill());
-        let mine = if self.base == Preset::Clair { c.accent } else { Color32::from_rgb(0x8c, 0xa0, 0xfd) };
+        // Valeur relevée sur le client ; l'accent lui-même dans Clair ou dès qu'il est réglé.
+        let mine = if self.base == Preset::Clair || !self.accent_is_preset() { c.accent } else { Color32::from_rgb(0x8c, 0xa0, 0xfd) };
         let tint = |k: Color32| Color32::from_rgba_unmultiplied(k.r(), k.g(), k.b(), 51);
-        let reach = |want: Color32| {
-            let ok = |x: Color32| contrast_ratio(x, card) >= MIN_MUTED;
-            (0..=64).map(|i| lerp_color(want, c.text_strong, i as f32 / 64.0)).find(|x| ok(*x)).unwrap_or(c.text_strong)
-        };
+        let reach = |want: Color32| self.reach(want, &[card], MIN_MUTED);
         Some(PollLook {
             answer_fill: self.tint_muted(),
             bar: client_grey_pct(20),

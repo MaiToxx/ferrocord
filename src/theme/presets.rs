@@ -113,7 +113,7 @@ impl Preset {
 
     /// Ce que valait ce préréglage dans un fichier de version 13 : celui d'aujourd'hui, avec les
     /// valeurs d'avant le gabarit commun des préréglages calqués (lot L00) : aplat critique de
-    /// Clair calculé, texte des boutons secondaires et barre des citations d'Onyx de `discord()`,
+    /// Clair calculé, texte des boutons secondaires d'Onyx à `#fbfbfb` (posé par `paint`) et barre de ses citations (de `discord()`),
     /// surface la plus haute absente (transparente) de Sombre, Onyx et Clair.
     pub(super) fn tokens_v13(self) -> Tokens {
         let mut t = self.tokens();

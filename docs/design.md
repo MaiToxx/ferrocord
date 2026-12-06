@@ -241,9 +241,9 @@ calqués, le menu a l'ombre 0 × 12, flou 24 (Sombre, Onyx) ou 36 (Clair), et
 les ombres sont plus légères (jeton `shadow`, valeurs relevées sur le client).
 Les fenêtres, infobulles et la carte de profil prennent le fond `window_bg`
 quand il est posé (surface haute). Les notifications, bulles et encarts posés
-sur une fenêtre prennent le fond `highest_bg` (surface la plus haute : Sombre,
+sur une fenêtre pourront prendre le fond `highest_bg` (surface la plus haute : Sombre,
 Onyx et Clair ; transparent ailleurs, chaque usage garde alors son fond), par
-`Tokens::highest_fill`.
+`Tokens::highest_fill`, que les lots d'interface raccordent à leurs usages.
 
 Gabarit commun des préréglages calqués (`theme/commun.rs`, `theme/appel.rs`) :
 gris du client en aides pures (`tint_*` pour les fonds à 8, 12 et 20 ou 24 %,
@@ -253,7 +253,11 @@ gris du client en aides pures (`tint_*` pour les fonds à 8, 12 et 20 ou 24 %,
 d'expressions, états des boutons, barres de défilement, barre des non-lus et
 curseur. Chaque aide rend la valeur du client dans les préréglages calqués et
 `None`, `Shadow::NONE` ou le rendu d'avant ailleurs : Rouille, Minuit, Contraste
-élevé, Compact et Aéré ne changent pas d'un pixel. Une valeur qui n'atteint pas
+élevé, Compact et Aéré ne changent pas d'un pixel (le rail de 4 des curseurs d'egui est
+remis à 8 à chaque application d'un de ces préréglages). Les états des boutons pleins (survol,
+appui) ne sont ceux du client que si l'accent, le rouge ou le vert sont ceux du préréglage ;
+réglés, ils se dérivent du repos réel (`on_accent` à 4,5:1), et le contour de « ma réponse »
+d'un sondage suit l'accent réglé. Une valeur qui n'atteint pas
 `MIN_TEXT` ou `MIN_MUTED` est ramenée à la couleur la plus proche qui l'atteint.
 
 ## 6. États
@@ -349,7 +353,7 @@ en `text_strong` demi-gras et pilule au bord gauche. Mention : pastille rouge.
 
 Dans les préréglages calqués : pas de 34 entre deux lignes, icône de 20, nom en
 graisse moyenne (500) quand la ligne est ouverte ou non lue (icône `muted`
-si non lue), `text_strong` au survol, `faint` à 50 % pour un salon muet. Nom
+si non lue), `text_strong` au survol, `faint` à 50 % pour un salon muet au repos. Nom
 d'une catégorie à 16 du bord de la colonne en `channel_idle`, `text_strong`
 (nom et chevron de 12) au survol. Fils : lignes en retrait de 28, sans icône,
 le texte à 36 du bord de la liste ; un trait vertical de 2 (couleur de la barre
@@ -722,7 +726,7 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
 | `couleurs.menu_bg`, `menu_hover` | fond des menus et infobulles, ligne survolée | `#28282d`, `#36363b` |
 | `couleurs.channel_idle` | nom d'un salon lu, au repos | `#82838b` |
 | `couleurs.panel_bg` | fond du panneau utilisateur et du panneau vocal (transparent : milieu de `bg0` et `bg1`) | Sombre `#202024`, Onyx `#000000`, Clair `#fbfbfb` |
-| `couleurs.danger_bg` | aplat rouge (pastille de mentions, bouton destructeur) ; transparent : `danger` foncé | Sombre et Onyx `#d22d39` |
+| `couleurs.danger_bg` | aplat rouge (pastille de mentions, bouton destructeur) ; transparent : `danger` foncé | Sombre, Cendre, Onyx et Clair `#d22d39` |
 | `typographie.line_height` | interligne du texte courant (0 : celui de la police) | 22 |
 | `typographie.family` | police du texte : `figtree` (embarquée) ou `systeme` | `figtree` |
 | `espacements.header_height` | hauteur des en-têtes (0 : d'après les marges) | 48 |
