@@ -178,24 +178,27 @@ impl Reads {
         *f = (*f).max(id);
     }
 
-    /// La connexion est revenue : les accusés perdus repartent (tout de suite,
-    /// regroupés avec ce qui attend déjà). Un accusé plus récent, passé ou
-    /// déjà attendu, rend le renvoi inutile. Renvoie `true` si quelque chose
-    /// est remis en attente. Non soumis au mode discret ni au salon retenu :
+    /// La connexion est revenue : les accusés perdus sont rendus pour être
+    /// renvoyés tout de suite, par le magasin, en un seul groupe. Un accusé
+    /// plus récent, passé ou déjà attendu, rend le renvoi inutile. Chaque
+    /// accusé rendu est tenu pour fait, et l'attente plus ancienne du même
+    /// salon est retirée. Non soumis au mode discret ni au salon retenu :
     /// l'accusé avait été demandé, par un geste ou par la lecture.
-    pub(super) fn retry_failed(&mut self, now: Instant) -> bool {
-        let mut any = false;
+    pub(super) fn retry_failed(&mut self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
         for (channel, id) in std::mem::take(&mut self.failed) {
             if self.acked.get(&channel).is_some_and(|a| *a > id) || self.pending.get(&channel).is_some_and(|p| *p >= id) {
                 continue;
             }
-            self.pending.insert(channel, id);
-            any = true;
+            self.pending.remove(&channel);
+            self.acked.insert(channel, id);
+            out.push((channel, id));
         }
-        if any {
-            self.due = Some(self.due.map_or(now, |d| d.min(now)));
+        if self.pending.is_empty() {
+            self.due = None;
         }
-        any
+        out.sort_unstable();
+        out
     }
 
     /// « Marquer comme lu » : accusé immédiat jusqu'au dernier message

@@ -1316,7 +1316,18 @@ impl App {
         player::tick(ui.ctx(), self.media_link());
         self.flush_commands();
         // Ce qui a été lu à cette image devient « affiché » (réveils des présences).
-        self.store.people.lock().end_frame();
+        // La purge de secours des présences (15 s) demande son propre réveil : sans
+        // autre événement, l'ancien statut resterait affiché jusqu'à l'image suivante.
+        {
+            let mut people = self.store.people.lock();
+            let was_stale = people.stale_wake().is_some();
+            people.end_frame();
+            match people.stale_wake() {
+                Some(due) => ui.ctx().request_repaint_after(due),
+                None if was_stale => ui.ctx().request_repaint(),
+                None => {}
+            }
+        }
         // Contour de l'élément qui a le clavier, avec les jetons du thème (lot C5).
         a11y::focus_ring(ui.ctx(), &self.theme);
         // Emojis et autocollants demandés pendant l'image (lot T4).

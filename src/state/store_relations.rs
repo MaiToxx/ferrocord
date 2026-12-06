@@ -185,10 +185,18 @@ impl Store {
         self.reads.next_due()
     }
 
-    /// La connexion est revenue : les accusés perdus repartent au prochain
-    /// `flush_acks`.
-    pub(super) fn retry_lost_acks(&mut self, now: Instant) {
-        self.reads.retry_failed(now);
+    /// La connexion est revenue : les accusés perdus repartent tout de suite,
+    /// groupés (un seul `Ack`, sinon des `AckBulk` par lots de `ACK_BULK_MAX`),
+    /// jamais une requête par salon.
+    pub(super) fn retry_lost_acks(&mut self) {
+        let acks = self.reads.retry_failed();
+        if let [(channel_id, message_id)] = acks[..] {
+            self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id, message_id }));
+            return;
+        }
+        for chunk in acks.chunks(ACK_BULK_MAX) {
+            self.outbox.push(Cmd::Relations(RelationsCmd::AckBulk(chunk.to_vec())));
+        }
     }
 
     /// « Marquer comme lu » sur un salon ou un MP.
@@ -581,6 +589,36 @@ mod tests {
         s.apply(Event::Status(Status::Connected));
         s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
         assert!(acks(&mut s).is_empty());
+    }
+
+    /// Un « Tout marquer comme lu » perdu sur une coupure (un `AckFailed` par
+    /// salon) repart au retour de la connexion en un seul `AckBulk`, jamais en
+    /// une requête par salon.
+    #[test]
+    fn lost_acks_are_sent_again_grouped() {
+        use crate::state::notice::Status;
+        let mut s = ready(Some(vec![
+            ReadState { channel_id: A, last_acked: 10, mentions: 0 },
+            ReadState { channel_id: B, last_acked: 10, mentions: 0 },
+            ReadState { channel_id: DM, last_acked: 10, mentions: 0 },
+        ]));
+        s.take_commands();
+        for (c, m) in [(A, 20), (B, 30), (DM, 50)] {
+            s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: c, message_id: m }));
+        }
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        let sent = acks(&mut s);
+        assert_eq!(sent.len(), 1, "un seul envoi groupé : {sent:?}");
+        match &sent[0] {
+            RelationsCmd::AckBulk(list) => {
+                let mut list = list.clone();
+                list.sort_unstable();
+                assert_eq!(list, vec![(A, 20), (B, 30), (DM, 50)]);
+            }
+            other => panic!("AckBulk attendu : {other:?}"),
+        }
     }
 
     /// L'accusé perdu survit au READY d'une session neuve : renvoyé si le

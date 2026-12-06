@@ -110,8 +110,6 @@ fn stalled(mono: Duration, wall: Option<Duration>, period: Duration) -> bool {
 /// réseau absent (rien à reprocher à la session) et une reprise refusée.
 #[derive(Default)]
 struct Progress {
-    /// WebSocket ouvert.
-    connected: bool,
     /// READY ou RESUMED reçu.
     established: bool,
     /// Le serveur a répondu : trame de fermeture reçue, ou op 9. Une coupure
@@ -399,16 +397,23 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         // Le retour du réseau (ou la sortie de veille) écourte l'attente : un
         // court délai au hasard (la rafale de signaux d'une carte qui se
         // reconnecte, mille tâches qui repartent ensemble), puis l'essai.
-        // L'espacement des Identify reste tenu par `identifies`. L'attente
-        // minimale (fenêtre de débit entière après 4008 ou 4015) reste un
-        // plancher : le signal ne change rien à la fenêtre de Discord.
+        // L'espacement des Identify reste tenu par `identifies`. Pendant l'attente
+        // minimale (fenêtre de débit entière après 4008 ou 4015), le signal n'est
+        // pas écouté : il ne change rien à la fenêtre de Discord, et ne doit pas
+        // non plus l'allonger.
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = subs.net_wake.notified() => {
+            () = subs.net_wake.notified(), if min_wait.is_zero() => {
+                // Un essai raté juste après le signal (adresse encore provisoire,
+                // route ou DNS pas prêts) ne reprend pas le recul accumulé : il
+                // repart en 1 à 2 s. Les Identify restent espacés par `identifies`.
+                failures = 0;
                 let jitter = Duration::from_millis((super::backoff::unit() * NET_WAKE_JITTER_MS as f64) as u64);
-                tokio::time::sleep(jitter.max(min_wait).min(wait)).await;
+                tokio::time::sleep(jitter.min(wait)).await;
             }
         }
+        // Un signal arrivé pendant une attente minimale ne doit pas écourter la suivante.
+        let _ = subs.net_wake.notified().now_or_never();
     }
 }
 
@@ -687,7 +692,6 @@ async fn session(
         return Err(Lost(Cause::Transport("connexion : délai dépassé".into())).into());
     };
     let (ws, _) = opened?;
-    prog.connected = true;
     // Contexte de décompression neuf à chaque connexion.
     let mut work = Some(Work { inflater: compress.then(|| Inflater::new(ep.max_payload)), st: std::mem::take(st) });
     let mut job: Option<Job> = None;
@@ -821,8 +825,10 @@ where
             // tout de suite et son accusé est exigé sous `WAKE_PROBE`. Une
             // connexion saine mais lente répond ; une morte est reprise sans
             // attendre le prochain battement (jusqu'à 41 s).
+            // Au plus un sondage par `WAKE_PROBE` : une carte qui clignote ne
+            // produit pas une rafale de battements.
             () = net_wake.notified(), if *established && job.is_none() => {
-                if acked {
+                if acked && probe_by.is_none() {
                     acked = false;
                     gw.heartbeat(last_seq).await?;
                 }

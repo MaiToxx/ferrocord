@@ -51,19 +51,66 @@ async fn close_4008_waits_a_full_window_then_resumes() {
     assert_eq!(conn.hello_resume(QUIET).await["seq"], 1);
 }
 
-/// Le retour du réseau n'écourte pas la fenêtre entière d'une fermeture 4008 :
-/// le signal ne change rien à ce que Discord impose.
+/// Session établie avec un délai de base choisi (`ep.reconnect_base`), pour
+/// les essais qui mesurent des attentes plus longues que `BASE`.
+async fn established_with_base(base: Duration) -> (FakeGateway, Client, GwConn) {
+    let mut gw = FakeGateway::start().await;
+    let http = FakeHttp::start().await;
+    let mut ep = endpoints(&gw, &http);
+    ep.reconnect_base = base;
+    let mut client = Client::start(USER_TOKEN, ep);
+    let mut conn = gw.accept().await;
+    conn.hello_identify(QUIET).await;
+    conn.send(ready_with_resume(&gw, "ready_user_classic")).await;
+    client.until("READY", |e| matches!(e, Event::Ready { .. })).await;
+    (gw, client, conn)
+}
+
+/// Le retour du réseau n'écourte ni n'allonge la fenêtre entière d'une
+/// fermeture 4008 (60 × base = 3 s ici, plus longue que la gigue maximale du
+/// signal) : un signal à 300 ms ne ramène pas le client avant 3 s, et un
+/// signal à 2,5 s ne le fait pas attendre au-delà de 4 s (le plancher part du
+/// début de l'attente, pas du signal).
 #[tokio::test]
 async fn the_network_coming_back_does_not_shorten_a_4008_window() {
-    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
-    let at = Instant::now();
-    s.conn.close(4008).await;
+    for signal_at in [Duration::from_millis(300), Duration::from_millis(2500)] {
+        let (mut gw, client, mut conn) = established_with_base(Duration::from_millis(50)).await;
+        let at = Instant::now();
+        conn.close(4008).await;
+        tokio::time::sleep(signal_at).await;
+        client.network_changed();
+        let mut again = gw.accept().await;
+        let waited = at.elapsed();
+        assert!(waited >= Duration::from_millis(2950), "revenu trop tôt après 4008 et signal à {signal_at:?} : {waited:?}");
+        assert!(waited < Duration::from_secs(4), "le signal à {signal_at:?} a allongé la fenêtre : {waited:?}");
+        assert_eq!(again.hello_resume(QUIET).await["seq"], 1);
+    }
+}
+
+/// Un essai lancé par le signal qui échoue (adresse encore provisoire, route
+/// pas prête) ne reprend pas le recul accumulé : le suivant repart en 1 à 2
+/// délais de base, au lieu de 16 après plusieurs coupures.
+#[tokio::test]
+async fn a_failed_attempt_right_after_the_network_signal_retries_soon() {
+    let base = Duration::from_millis(400);
+    let (mut gw, client, mut conn) = established_with_base(base).await;
+    // Plusieurs coupures : le recul monte (3 échecs, attente de 1,6 s au moins ; deux refus seulement, la session est gardée).
+    conn.close(4000).await;
+    for _ in 0..2 {
+        let mut c = gw.accept().await;
+        c.hello_resume(QUIET).await;
+        c.close(4000).await;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    s.client.network_changed();
-    let mut conn = s.gw.accept().await;
+    client.network_changed();
+    // L'essai du signal (gigue de 1 s au plus), coupé aussitôt.
+    let mut tried = gw.accept().await;
+    tried.hello_resume(QUIET).await;
+    tried.drop_abruptly();
+    let at = Instant::now();
+    let _next = gw.accept().await;
     let waited = at.elapsed();
-    assert!(waited >= BASE * 60, "revenu trop tôt après 4008 et signal : {waited:?}");
-    assert_eq!(conn.hello_resume(QUIET).await["seq"], 1);
+    assert!(waited < base * 2 + Duration::from_millis(300), "recul accumulé repris après le signal : {waited:?}");
 }
 
 /// Reprise que le serveur ferme sans RESUMED ni op 9, trois fois : la session

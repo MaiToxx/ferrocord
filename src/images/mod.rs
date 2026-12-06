@@ -326,14 +326,19 @@ impl Images {
         if let Some(tx) = images.tx.clone() {
             let (flag, ctx) = (images.net_back.clone(), images.ctx.clone());
             images._net = Some(crate::platform::netwatch::listen(move || {
-                // D'abord l'oubli des attentes, ensuite le drapeau : une image qui
-                // commence entre les deux ne doit pas retomber sur l'ancienne échéance.
-                let _ = tx.send(ToWorker::NetworkBack);
-                flag.store(true, Ordering::Release);
+                Self::network_back(&tx, &flag);
                 ctx.request_repaint();
             }));
         }
         images
+    }
+
+    /// Le réseau est revenu : d'abord l'oubli des attentes de l'ordonnanceur,
+    /// ensuite le drapeau de l'interface : une image qui commence entre les
+    /// deux ne doit pas retomber sur l'ancienne échéance.
+    fn network_back(tx: &tmpsc::UnboundedSender<ToWorker>, flag: &AtomicBool) {
+        let _ = tx.send(ToWorker::NetworkBack);
+        flag.store(true, Ordering::Release);
     }
 
     /// Télécharge `url` tel quel (les octets du fichier, sans cache ni
@@ -1419,9 +1424,8 @@ mod tests {
         assert_eq!(b.source.fetches(), 1);
         assert_eq!(frame(&b.images, &[(avatar(1), 32.0)]), vec![Image::Failed], "en attente");
         // Le signal du système, sans réveiller les autres bancs d'essai (il est global).
-        b.images.net_back.store(true, Ordering::Release);
         if let Some(tx) = &b.images.tx {
-            let _ = tx.send(ToWorker::NetworkBack);
+            Images::network_back(tx, &b.images.net_back);
         }
         b.source.answer(Ok(()));
         frames(&b.images, &[(avatar(1), 32.0)], all_ready);

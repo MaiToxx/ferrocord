@@ -610,7 +610,7 @@ impl Store {
                 let back = s == Status::Connected && self.status != Status::Connected;
                 self.status = s;
                 if back {
-                    self.retry_lost_acks(Instant::now());
+                    self.retry_lost_acks();
                     self.retry_failed_history();
                 }
             }

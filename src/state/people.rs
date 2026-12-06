@@ -571,6 +571,12 @@ impl People {
         self.dm_peer.get(&channel_id).copied()
     }
 
+    /// Temps restant avant la purge de secours des présences de l'ancienne
+    /// session (`None` : aucune en attente), pour programmer un réveil.
+    pub fn stale_wake(&self) -> Option<std::time::Duration> {
+        self.stale_since.map(|t| STALE_PRESENCE_GRACE.saturating_sub(t.elapsed()))
+    }
+
     /// Fin d'une image : ce qui a été lu devient ce qui est affiché.
     pub fn end_frame(&mut self) {
         // Purge de secours : l'annonce des présences n'est jamais venue.
