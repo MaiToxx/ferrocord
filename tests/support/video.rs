@@ -30,6 +30,9 @@ pub struct FakeVideo {
     /// Images rendues par les décodeurs.
     pub decoded: AtomicUsize,
     /// Encodeurs ouverts depuis le début : le numéro de chacun marque ses images.
+    /// Le numéro inscrit dans les images plafonne à `CORRUPT - 1` (237) : au-delà,
+    /// un essai qui attend `g > old_encoders` n'aboutirait jamais (il irait jusqu'au
+    /// délai de `within`). Trois encodeurs par essai aujourd'hui.
     pub encoders_made: AtomicUsize,
     /// Dernière source ouverte.
     pub last_source: Mutex<Option<String>>,

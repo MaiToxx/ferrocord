@@ -69,6 +69,8 @@ pub struct Map {
     /// Reste de la mémoire privée (ni module, ni pile, ni tas) : réservations
     /// directes, surtout celles du pilote graphique.
     pub other: u64,
+    /// Mémoire privée engagée parcourue (piles et tas compris), hors modules.
+    pub private: u64,
     /// Sections partagées engagées (hors mémoire privée ; pour mémoire).
     pub mapped: u64,
 }
@@ -78,6 +80,18 @@ impl Map {
     pub fn total(&self) -> u64 {
         self.images + self.stacks + self.heaps + self.other
     }
+}
+
+/// Répartit la mémoire privée parcourue hors piles entre tas et reste :
+/// `(tas, tas alloué, autre)`. Les tas sont lus par `HeapSummary` après le
+/// parcours ; quand d'autres fils allouent pendant ce temps, leur engagé peut
+/// dépasser tout ce que le parcours a trouvé. Un tas ne dépasse donc jamais
+/// la mémoire privée parcourue : sinon `other` tombe à 0 et le total compte
+/// ce que ni le parcours ni le compteur du processus ne voient.
+fn split_private(all_private: u64, stacks: u64, committed: u64, allocated: u64) -> (u64, u64, u64) {
+    let room = all_private.saturating_sub(stacks);
+    let heaps = committed.min(room);
+    (heaps, allocated.min(heaps), room - heaps)
 }
 
 /// Parcourt l'espace d'adressage du processus. Coûteux (quelques
@@ -131,10 +145,9 @@ pub fn map() -> Map {
         }
     }
     let (committed, allocated, count) = heaps();
-    m.heaps = committed;
-    m.heaps_allocated = allocated;
+    m.private = all_private;
+    (m.heaps, m.heaps_allocated, m.other) = split_private(all_private, m.stacks, committed, allocated);
     m.heap_count = count;
-    m.other = all_private.saturating_sub(m.stacks).saturating_sub(m.heaps);
     m.by_module = modules.into_iter().map(|(base, bytes)| (module_name(base), bytes)).collect();
     m.by_module.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     m
@@ -241,6 +254,23 @@ mod tests {
     }
 
     #[test]
+    fn split_never_lets_the_heaps_exceed_the_walked_private_memory() {
+        const MO: u64 = 1 << 20;
+        // Chiffres d'une chute : tas engagés 70,9 Mo contre 33,6 Mo pour tout
+        // le processus (14,7 Mo réellement alloués), piles de 2 Mo.
+        let (stacks, walked) = (2 * MO, 20 * MO);
+        let (heaps, allocated, other) = split_private(walked, stacks, 709 * MO / 10, 147 * MO / 10);
+        assert_eq!(heaps, walked - stacks);
+        assert_eq!(allocated, 147 * MO / 10);
+        assert_eq!(other, 0);
+        assert_eq!(stacks + heaps + other, walked);
+        // Cas ordinaire : le reste va à `other`, l'alloué ne dépasse pas l'engagé.
+        assert_eq!(split_private(walked, stacks, 10 * MO, 12 * MO), (10 * MO, 10 * MO, 8 * MO));
+        // Piles plus grandes que le parcouru : rien ne déborde.
+        assert_eq!(split_private(MO, 2 * MO, 5 * MO, MO), (0, 0, 0));
+    }
+
+    #[test]
     fn map_accounts_for_the_private_memory() {
         // Un gros bloc vivant : il doit se retrouver dans les tas (ou, au-delà
         // du seuil des grands blocs, dans une réservation du tas comptée de même).
@@ -254,7 +284,12 @@ mod tests {
         // carte qui omettrait une part de la mémoire privée serait hors de
         // l'intervalle à chaque tentative.
         let mut last = String::new();
-        for _ in 0..10 {
+        for attempt in 0..10 {
+            if attempt > 0 {
+                // Espacer les relevés : dix tentatives enchaînées en quelques
+                // millisecondes tomberaient dans la même rafale d'un autre essai.
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let before = usage().expect("compteurs du processus");
             let m = map();
             let after = usage().expect("compteurs du processus");
@@ -270,7 +305,7 @@ mod tests {
             if a > lo - lo * 0.25 - (4 << 20) as f64 && a < hi + hi * 0.25 + (4 << 20) as f64 {
                 return;
             }
-            last = format!("carte {a} hors de l'intervalle du compteur [{lo}, {hi}] : {m:?}");
+            last = format!("carte {a} hors de l'intervalle du compteur [{lo}, {hi}], mémoire privée parcourue {} : {m:?}", m.private);
         }
         panic!("{last}");
     }

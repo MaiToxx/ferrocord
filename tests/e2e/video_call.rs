@@ -208,6 +208,9 @@ async fn camera_aller_retour_et_image_cle_sur_pli() {
     let old_encoders = r.vid.encoders_made.load(SeqCst);
     video(&mut r.v, &r.sink, |w| w.camera = Some(None));
     assert_ne!(next_op(&mut c, 12).await["d"]["video_ssrc"], 0);
+    // Suppose un encodeur neuf par capture (src/voice/video.rs l'ouvre dans le
+    // fil d'encodage de chaque capture) : un encodeur gardé ferait échouer
+    // l'attente ci-dessous par délai, non sur l'assertion.
     // Des images de l'ancienne capture peuvent être encore en route (UDP) :
     // la première image de la nouvelle se reconnaît à son numéro d'encodeur.
     let renewed = within("première image de la nouvelle capture", async {

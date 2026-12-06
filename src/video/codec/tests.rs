@@ -83,8 +83,12 @@ pub(super) fn psnr(a: &Frame, b: &Frame) -> f64 {
 }
 
 /// Temps laissé à un encodeur asynchrone pour rendre l'image d'un appel.
-/// Borne, pas durée : l'attente s'arrête dès que l'image sort ; sur une machine
-/// saturée (jeu, OBS, compilations), 3 s ne suffisaient pas toujours.
+/// Borne, pas durée : l'attente s'arrête dès que l'image sort. Les anciennes
+/// chutes (« une image encodée attendue », novembre) venaient de ce que
+/// l'essai ne disposait que des 33 ms d'`encode` ; `frames_of` attend la sortie
+/// tardive depuis ce temps-là. 15 s ne sont qu'une marge pour une machine
+/// saturée. Revers : un encodeur matériel muet fait durer l'essai tout ce
+/// temps à chaque appel avant l'échec.
 const LATE: Duration = Duration::from_secs(15);
 
 /// Un seul essai à la fois ouvre des encodeurs et des décodeurs : plusieurs
