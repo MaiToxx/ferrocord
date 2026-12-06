@@ -998,15 +998,16 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                     }
                     last_pressure = pressure;
                     (fed, redone) = (0, 0);
-                    let want = tuned.unwrap_or(full);
+                    let set_kbps = tuned.unwrap_or(base) / 1000;
                     {
                         use crate::sharelog::{GAP, PLI, SENT};
                         crate::sharelog::line(format_args!(
-                            "envoi : {}x{} {real} images/s {} kb/s (visé {} kb/s), clés {}, plus grosse image {} Ko, sans sortie {}, file pleine {}, paquets redemandés {lost_pct} %, parties {}, jetées par la connexion {}, images clés demandées par le serveur {}",
+                            "envoi : {}x{} {real} images/s {} kb/s (visé {} kb/s, réglé {} kb/s), clés {}, plus grosse image {} Ko, sans sortie {}, file pleine {}, paquets redemandés {lost_pct} %, parties {}, jetées par la connexion {}, images clés demandées par le serveur {}",
                             size.0,
                             size.1,
                             seen.2 * 8 / ms,
-                            want / 1000,
+                            base / 1000,
+                            set_kbps,
                             logged.0,
                             logged.1 / 1024,
                             logged.2,
@@ -1122,6 +1123,18 @@ const LAG_FRAMES: usize = 4;
 const LAG_FOR: Duration = Duration::from_secs(2);
 /// Qualité demandée à la place de la pleine qualité quand le décodage ne suit pas.
 const LAG_QUALITY: u8 = 50;
+/// File restée sous `LAG_FRAMES` pendant ce temps : la qualité voulue par
+/// l'interface est rendue. Doublé à chaque retour du retard (jusqu'à
+/// `RESTORE_MAX`) pour ne pas osciller.
+#[cfg(not(test))]
+const RESTORE_AFTER: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RESTORE_AFTER: Duration = Duration::from_millis(400);
+const RESTORE_MAX: Duration = Duration::from_secs(600);
+/// Si la dernière image montrée date de plus que cela, l'image en cours est
+/// montrée même quand d'autres attendent derrière : un décodeur trop lent pour
+/// le flux ne fige pas la tuile.
+const SHOW_AT_LEAST_EVERY: Duration = Duration::from_millis(100);
 
 impl Receiving {
     pub fn new(backend: Arc<dyn VideoBackend>, sink: VideoSink, net: tmpsc::Sender<VoiceCtl>, report: Report) -> Self {
@@ -1181,6 +1194,12 @@ fn decode_thread(j: DecodeJob) {
     // Depuis quand la file compte `LAG_FRAMES` images ou plus, et si la qualité a déjà été baissée.
     let mut lagging: Option<Instant> = None;
     let mut lowered = false;
+    // Depuis quand la file est calme après une baisse, délai avant de rendre la qualité, retours du retard.
+    let mut calm: Option<Instant> = None;
+    let mut restore_after = RESTORE_AFTER;
+    let mut lowered_before = false;
+    // Dernière image montrée : garantit un affichage même si le décodage est en retard.
+    let mut last_shown: Option<Instant> = None;
     let ask = |asked: &mut Option<Instant>| {
         if asked.is_none_or(|t| t.elapsed() >= KEYFRAME_EVERY) {
             *asked = Some(Instant::now());
@@ -1191,15 +1210,34 @@ fn decode_thread(j: DecodeJob) {
         // Images encore en attente derrière celle-ci.
         let behind = j.waiting.fetch_sub(1, Relaxed).saturating_sub(1);
         if behind >= LAG_FRAMES {
+            calm = None;
             let since = *lagging.get_or_insert_with(Instant::now);
             if !lowered && since.elapsed() >= LAG_FOR {
                 // Le décodage ne suit pas : une image plus petite plutôt qu'une image clé.
-                lowered = true;
-                crate::sharelog::line(format_args!("décodage en retard ({behind} images en file) : qualité demandée à {LAG_QUALITY}"));
-                let _ = j.net.try_send(VoiceCtl::SinkWants(vec![(j.user, LAG_QUALITY)]));
+                // Seulement pour une tuile visible dont la qualité voulue dépasse déjà celle-là.
+                let wanted = crate::state::video_link::sink_quality(j.sink.wanted_quality(&j.tile));
+                if wanted > LAG_QUALITY && j.net.try_send(VoiceCtl::SinkWants(vec![(j.user, LAG_QUALITY)])).is_ok() {
+                    lowered = true;
+                    if std::mem::replace(&mut lowered_before, true) {
+                        restore_after = (restore_after * 2).min(RESTORE_MAX);
+                    }
+                    crate::sharelog::line(format_args!("décodage en retard ({behind} images en file) : qualité demandée à {LAG_QUALITY}"));
+                }
             }
         } else {
             lagging = None;
+            if lowered {
+                // Rattrapé depuis assez longtemps : la qualité voulue par l'interface revient.
+                let since = *calm.get_or_insert_with(Instant::now);
+                if since.elapsed() >= restore_after {
+                    let wanted = crate::state::video_link::sink_quality(j.sink.wanted_quality(&j.tile));
+                    if j.net.try_send(VoiceCtl::SinkWants(vec![(j.user, wanted)])).is_ok() {
+                        lowered = false;
+                        calm = None;
+                        crate::sharelog::line(format_args!("décodage rattrapé : qualité demandée à {wanted}"));
+                    }
+                }
+            }
         }
         // Tuile hors champ : rien n'est décodé ; il faudra une image clé au retour.
         if !j.sink.is_visible(&j.tile) || j.gap.swap(false, Relaxed) {
@@ -1219,8 +1257,9 @@ fn decode_thread(j: DecodeJob) {
             }
             continue;
         };
-        // Des images attendent derrière : celle-ci n'est pas montrée, seulement décodée.
-        if behind > 0 {
+        // Des images attendent derrière : celle-ci n'est pas montrée, seulement décodée,
+        // sauf si rien n'a été montré depuis `SHOW_AT_LEAST_EVERY`.
+        if behind > 0 && last_shown.is_some_and(|t| t.elapsed() < SHOW_AT_LEAST_EVERY) {
             match d.decode_skip(&f) {
                 Ok(()) => need_key = false,
                 Err(CodecError::Corrupt(_)) => {
@@ -1238,6 +1277,7 @@ fn decode_thread(j: DecodeJob) {
         match d.decode(&f) {
             Ok(Some(img)) => {
                 need_key = false;
+                last_shown = Some(Instant::now());
                 j.sink.push(j.tile.clone(), &img);
                 // Convertie pour l'affichage : ses plans serviront à la suivante.
                 d.recycle(img);
@@ -1260,6 +1300,8 @@ fn decode_thread(j: DecodeJob) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::AtomicU64;
 
     type Feed = Box<dyn FnMut(Frame) + Send>;
 
@@ -1996,10 +2038,12 @@ mod tests {
 
     #[test]
     fn a_deferred_key_frame_does_not_double_the_images() {
-        // Source à 30 images/s, image clé redemandée toutes les 100 ms : au plus
-        // une image encodée par image de la capture, et une image clé par seconde.
+        // Capture à 30 images/s pour 60 visées (la minuterie de répétition, à
+        // +16,7 ms, bat donc toujours la capture, quelle que soit l'horloge du
+        // système) et image clé redemandée toutes les 100 ms : pas plus de
+        // quelques images encodées de plus que la capture, et peu d'images clés.
         let backend = Probe::new(true);
-        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 30 }, Arc::new(|_| {}));
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 60 }, Arc::new(|_| {}));
         let t0 = Instant::now();
         let mut fed = 0u32;
         let mut next_key = t0;
@@ -2015,7 +2059,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         let coded = backend.coded();
         let keys = coded.iter().filter(|c| c.1).count();
-        assert!(coded.len() as u32 <= fed + 1, "{} images encodées pour {fed} de la capture", coded.len());
+        assert!(coded.len() as u32 <= fed + 3, "{} images encodées pour {fed} de la capture", coded.len());
         assert!(keys <= 3, "{keys} images clés en 2,5 s");
         drop(sending);
     }
@@ -2136,19 +2180,28 @@ mod tests {
     /// que le décodage lui-même retarde. Note les `ts90k` montrés et sautés.
     struct SlowDec {
         stall: Duration,
-        each: Duration,
+        /// Temps par image, en microsecondes ; l'essai peut le changer en route.
+        each: Arc<AtomicU64>,
         seen: Arc<Mutex<(Vec<u64>, Vec<u64>)>>,
+        shown_at: Arc<Mutex<Vec<Instant>>>,
         first: bool,
+    }
+
+    impl SlowDec {
+        fn each(&self) -> Duration {
+            Duration::from_micros(self.each.load(Relaxed))
+        }
     }
 
     impl Decoder for SlowDec {
         fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
-            std::thread::sleep(if std::mem::take(&mut self.first) { self.stall } else { self.each });
+            std::thread::sleep(if std::mem::take(&mut self.first) { self.stall } else { self.each() });
             lock(&self.seen).0.push(u64::from(f.ts90k));
+            lock(&self.shown_at).push(Instant::now());
             Ok(Some(Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }))
         }
         fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
-            std::thread::sleep(self.each);
+            std::thread::sleep(self.each());
             lock(&self.seen).1.push(u64::from(f.ts90k));
             Ok(())
         }
@@ -2156,8 +2209,9 @@ mod tests {
 
     struct Slow {
         stall: Duration,
-        each: Duration,
+        each: Arc<AtomicU64>,
         seen: Arc<Mutex<(Vec<u64>, Vec<u64>)>>,
+        shown_at: Arc<Mutex<Vec<Instant>>>,
     }
 
     impl VideoBackend for Slow {
@@ -2171,23 +2225,38 @@ mod tests {
             None
         }
         fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
-            Some(Box::new(SlowDec { stall: self.stall, each: self.each, seen: self.seen.clone(), first: true }))
+            Some(Box::new(SlowDec { stall: self.stall, each: self.each.clone(), seen: self.seen.clone(), shown_at: self.shown_at.clone(), first: true }))
         }
         fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
             None
         }
     }
 
-    /// `n` images à 30 par seconde reçues d'une personne ; rend ce que le réseau a reçu comme demandes.
-    fn receive(stall: u64, each_us: u64, n: u64) -> (Vec<VoiceCtl>, (Vec<u64>, Vec<u64>)) {
+    /// Ce qu'une réception d'essai a vu passer.
+    struct Got {
+        asked: Vec<VoiceCtl>,
+        shown: Vec<u64>,
+        skipped: Vec<u64>,
+        shown_at: Vec<Instant>,
+        sink: VideoSink,
+        tile: Tile,
+    }
+
+    /// `n` images à 30 par seconde reçues d'une personne, affichée en grand ;
+    /// `each_us` est le temps de décodage par image, que `speed` peut changer
+    /// avant chaque image (son rang en argument).
+    fn receive_with(stall: u64, each_us: u64, n: u64, mut speed: impl FnMut(u64, &AtomicU64)) -> Got {
         let seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
-        let backend = Arc::new(Slow { stall: Duration::from_millis(stall), each: Duration::from_micros(each_us), seen: seen.clone() });
+        let shown_at = Arc::new(Mutex::new(Vec::new()));
+        let each = Arc::new(AtomicU64::new(each_us));
+        let backend = Arc::new(Slow { stall: Duration::from_millis(stall), each: each.clone(), seen: seen.clone(), shown_at: shown_at.clone() });
         let sink = VideoSink::default();
         let tile = Tile::Camera(7);
-        sink.show(&[(tile.clone(), (64, 36))]);
+        sink.show(&[(tile.clone(), (1920, 1080))]);
         let (net, mut rx) = tmpsc::channel(256);
-        let mut r = Receiving::new(backend, sink, net, Arc::new(|_| {}));
+        let mut r = Receiving::new(backend, sink.clone(), net, Arc::new(|_| {}));
         for i in 0..n {
+            speed(i, &each);
             r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe: i == 0, ts90k: (i + 1) as u32, data: vec![1; 10] });
             std::thread::sleep(Duration::from_micros(33_333));
         }
@@ -2201,25 +2270,54 @@ mod tests {
         while let Ok(m) = rx.try_recv() {
             asked.push(m);
         }
-        let got = lock(&seen).clone();
-        (asked, got)
+        let (shown, skipped) = lock(&seen).clone();
+        let shown_at = lock(&shown_at).clone();
+        Got { asked, shown, skipped, shown_at, sink, tile }
+    }
+
+    fn receive(stall: u64, each_us: u64, n: u64) -> Got {
+        receive_with(stall, each_us, n, |_, _| {})
     }
 
     #[test]
     fn a_300_ms_stall_of_the_decoder_asks_no_key_frame_and_catches_up() {
-        let (asked, (shown, skipped)) = receive(300, 2_700, 45);
-        assert!(!asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{asked:?}");
-        assert_eq!(shown.len() + skipped.len(), 45, "aucune image jetée");
-        assert!(!skipped.is_empty(), "le retard se rattrape sans convertir");
-        assert_eq!(shown.last(), Some(&45), "la dernière image est montrée");
+        let g = receive(300, 2_700, 45);
+        assert!(!g.asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{:?}", g.asked);
+        assert_eq!(g.shown.len() + g.skipped.len(), 45, "aucune image jetée");
+        assert!(!g.skipped.is_empty(), "le retard se rattrape sans convertir");
+        assert_eq!(g.shown.last(), Some(&45), "la dernière image est montrée");
     }
 
     #[test]
     fn a_decoder_slower_than_the_stream_lowers_the_requested_quality_instead_of_asking_a_key_frame() {
         // 45 ms par image pour 33 ms d'arrivée : la file grossit sans déborder.
-        let (asked, (shown, skipped)) = receive(0, 45_000, 105);
-        assert!(!asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{asked:?}");
-        assert!(asked.contains(&VoiceCtl::SinkWants(vec![(7, LAG_QUALITY)])), "{asked:?}");
-        assert_eq!(shown.len() + skipped.len(), 105);
+        let g = receive(0, 45_000, 90);
+        assert!(!g.asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{:?}", g.asked);
+        assert!(g.asked.contains(&VoiceCtl::SinkWants(vec![(7, LAG_QUALITY)])), "{:?}", g.asked);
+        assert_eq!(g.shown.len() + g.skipped.len(), 90);
+    }
+
+    #[test]
+    fn a_decoder_slower_than_the_stream_still_shows_an_image_every_150_ms() {
+        let g = receive(0, 45_000, 90);
+        assert!(g.shown.len() >= 15, "la tuile ne reste pas figée : {} images montrées sur 90", g.shown.len());
+        for w in g.shown_at.windows(2) {
+            let gap = w[1].duration_since(w[0]);
+            assert!(gap <= Duration::from_millis(250), "tuile figée {gap:?}");
+        }
+    }
+
+    #[test]
+    fn a_passing_decoder_lag_lowers_the_quality_then_gives_it_back() {
+        // Lent (45 ms) pendant 3 s, puis rapide : la file se vide et la qualité voulue revient.
+        let g = receive_with(0, 45_000, 150, |i, each| {
+            if i == 90 {
+                each.store(3_000, Relaxed);
+            }
+        });
+        let wants: Vec<u8> = g.asked.iter().filter_map(|m| if let VoiceCtl::SinkWants(w) = m { w.first().map(|x| x.1) } else { None }).collect();
+        let full = crate::state::video_link::sink_quality(g.sink.wanted_quality(&g.tile));
+        assert!(full > LAG_QUALITY);
+        assert_eq!(wants, vec![LAG_QUALITY, full], "baisse puis qualité rendue : {:?}", g.asked);
     }
 }

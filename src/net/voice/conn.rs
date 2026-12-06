@@ -1094,12 +1094,17 @@ impl Ctx<'_> {
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Une seule demande par trou : l'encodeur la garde, les suivantes
             // ne feraient que lui faire produire des images clés jetées aussi.
-            if std::mem::replace(&mut self.st.key_asked, true) {
+            if self.st.key_asked {
                 return Ok(());
             }
+            // Posée seulement si la demande est partie : file d'événements pleine, la suivante réessaie.
             return match self.ev.try_send(VoiceEvent::KeyframeRequested) {
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(End::Stop(CloseReason::Requested)),
-                _ => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Ok(()) => {
+                    self.st.key_asked = true;
+                    Ok(())
+                }
             };
         }
         // DAVE pas encore prêt : l'image ne part pas (jamais en clair).
@@ -1115,8 +1120,9 @@ impl Ctx<'_> {
             }
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.st.video_gap = true;
-            // L'encodeur cesse de produire des images que rien ne peut emporter.
-            if !std::mem::replace(&mut self.st.video_held, true) {
+            // L'encodeur cesse de produire des images que rien ne peut emporter,
+            // mais seulement faute de clé : tout autre échec garde l'ancien trou.
+            if self.e2ee.end_to_end() == EndToEnd::Pending && !std::mem::replace(&mut self.st.video_held, true) {
                 return self.emit(VoiceEvent::VideoHeld(true)).await;
             }
             return Ok(());
