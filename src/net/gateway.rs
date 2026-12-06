@@ -394,6 +394,7 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         }
         // Gigue : jamais de nouvel essai à heure fixe (1 s, 2 s, 4 s pile).
         let wait = super::backoff::equal_jitter(reconnect_delay(ep.reconnect_base, failures), super::backoff::unit()).max(min_wait);
+        let waiting_since = Instant::now();
         // Le retour du réseau (ou la sortie de veille) écourte l'attente : un
         // court délai au hasard (la rafale de signaux d'une carte qui se
         // reconnecte, mille tâches qui repartent ensemble), puis l'essai.
@@ -409,7 +410,8 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
                 // repart en 1 à 2 s. Les Identify restent espacés par `identifies`.
                 failures = 0;
                 let jitter = Duration::from_millis((super::backoff::unit() * NET_WAKE_JITTER_MS as f64) as u64);
-                tokio::time::sleep(jitter.min(wait)).await;
+                // Jamais au-delà de l'échéance prévue : la gigue se borne par ce qui reste.
+                tokio::time::sleep_until((Instant::now() + jitter).min(waiting_since + wait)).await;
             }
         }
         // Un signal arrivé pendant une attente minimale ne doit pas écourter la suivante.
@@ -825,8 +827,8 @@ where
             // tout de suite et son accusé est exigé sous `WAKE_PROBE`. Une
             // connexion saine mais lente répond ; une morte est reprise sans
             // attendre le prochain battement (jusqu'à 41 s).
-            // Au plus un sondage par `WAKE_PROBE` : une carte qui clignote ne
-            // produit pas une rafale de battements.
+            // Au plus un sondage en cours : tant que l'accusé n'est pas revenu,
+            // un nouveau signal ne relance pas de battement.
             () = net_wake.notified(), if *established && job.is_none() => {
                 if acked && probe_by.is_none() {
                     acked = false;

@@ -13,7 +13,8 @@
 //! Choix du signal d'adresse plutôt que du changement de connectivité
 //! (`NotifyNetworkConnectivityHintChange`) ou d'interface
 //! (`NotifyIpInterfaceChange`, présente depuis Vista) : seule la première est
-//! une API de Windows 10 2004 au moins. Le signal d'adresse, importé
+//! une API de Windows 10 2004 au moins, et l'apparition d'une adresse est le
+//! signal le plus proche d'un réseau utilisable. Le signal d'adresse, importé
 //! statiquement (raw-dylib), couvre une carte réseau ou le Wi-Fi
 //! qui revient. Une panne de box ou de fournisseur qui se termine sans
 //! changement d'adresse n'est pas signalée : l'attente de reconnexion suit

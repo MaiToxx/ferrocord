@@ -169,9 +169,10 @@ impl Reads {
 
     /// L'accusé jusqu'à `id` n'est pas arrivé (connexion impossible, issue
     /// inconnue) : à renvoyer au retour de la connexion. Sans effet si un
-    /// accusé plus récent est passé entre-temps.
+    /// accusé plus récent est passé entre-temps, ou si le salon est retenu par
+    /// un « Marquer comme non lu » (le geste le plus récent prime).
     pub(super) fn on_ack_failed(&mut self, channel: u64, id: u64) {
-        if !self.synced || self.acked.get(&channel).is_some_and(|a| *a > id) {
+        if !self.synced || self.held == Some(channel) || self.acked.get(&channel).is_some_and(|a| *a > id) {
             return;
         }
         let f = self.failed.entry(channel).or_insert(0);

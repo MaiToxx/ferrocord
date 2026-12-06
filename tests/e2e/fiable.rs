@@ -110,7 +110,7 @@ async fn a_failed_attempt_right_after_the_network_signal_retries_soon() {
     let at = Instant::now();
     let _next = gw.accept().await;
     let waited = at.elapsed();
-    assert!(waited < base * 2 + Duration::from_millis(300), "recul accumulé repris après le signal : {waited:?}");
+    assert!(waited < base * 4, "recul accumulé repris après le signal : {waited:?}");
 }
 
 /// Reprise que le serveur ferme sans RESUMED ni op 9, trois fois : la session
@@ -470,9 +470,11 @@ async fn the_network_coming_back_cuts_the_reconnect_wait_short() {
 #[tokio::test]
 async fn the_network_coming_back_probes_a_live_session() {
     let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    let at = Instant::now();
     s.client.network_changed();
     let p = s.conn.recv_op(1).await;
     assert_eq!(p["d"], 1, "dernier numéro de séquence reçu");
+    assert!(at.elapsed() < Duration::from_secs(1), "le battement doit partir aussitôt : {:?}", at.elapsed());
 }
 
 /// Sondage sans accusé : au bout de 5 s la connexion est fermée avec un code

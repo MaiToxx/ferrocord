@@ -1319,10 +1319,13 @@ impl App {
         // La purge de secours des présences (15 s) demande son propre réveil : sans
         // autre événement, l'ancien statut resterait affiché jusqu'à l'image suivante.
         {
-            let mut people = self.store.people.lock();
-            let was_stale = people.stale_wake().is_some();
-            people.end_frame();
-            match people.stale_wake() {
+            let (was_stale, due) = {
+                let mut people = self.store.people.lock();
+                let was_stale = people.stale_wake().is_some();
+                people.end_frame();
+                (was_stale, people.stale_wake())
+            };
+            match due {
                 Some(due) => ui.ctx().request_repaint_after(due),
                 None if was_stale => ui.ctx().request_repaint(),
                 None => {}

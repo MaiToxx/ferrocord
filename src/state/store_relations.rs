@@ -675,6 +675,27 @@ mod tests {
         assert!(acks(&mut s).is_empty());
     }
 
+    /// Dans l'autre ordre : l'accusé échoue après le « Marquer comme non lu ».
+    #[test]
+    fn a_lost_ack_arriving_after_a_mark_unread_is_not_resent() {
+        use crate::state::notice::Status;
+        let t0 = Instant::now();
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(18, A, FRIEND), msg(20, A, FRIEND)] });
+        s.take_commands();
+        s.note_reading(A, t0);
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s).len(), 1);
+        assert!(s.mark_message_unread(A, 18));
+        s.take_commands();
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+    }
+
     /// Mode discret (lot E3) : aucun accusé ne part tout seul, le salon
     /// ouvert reste non lu, « Marquer comme lu » accuse d'un clic ; coupé,
     /// le comportement d'origine revient.
