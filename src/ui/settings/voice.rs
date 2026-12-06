@@ -21,6 +21,8 @@ use std::time::Duration;
 
 /// Rafraîchissement du vumètre pendant le test (et seulement pendant le test).
 const METER_REFRESH: Duration = Duration::from_millis(33);
+/// Âge à partir duquel la liste des périphériques est redemandée à l'ouverture d'un menu ou de la page.
+const DEVICES_TTL: Duration = Duration::from_secs(3);
 /// Rafraîchissement du vumètre quand les animations sont réduites.
 const METER_REFRESH_REDUCED: Duration = Duration::from_millis(250);
 
@@ -29,8 +31,13 @@ pub(in crate::ui) struct VoiceUi {
     inputs: Option<Vec<DeviceInfo>>,
     outputs: Option<Vec<DeviceInfo>>,
     listing: bool,
+    /// Quand la liste des périphériques est arrivée (`None` : à redemander) :
+    /// elle est redemandée, hors du fil d'interface, quand elle date.
+    listed_at: Option<std::time::Instant>,
     /// « Choisir la touche » : la prochaine touche devient le raccourci.
-    capturing_key: bool,
+    capturing_key: Option<Action>,
+    /// Touche de modification pressée pendant le choix : retenue au relâchement si rien d'autre ne vient (modificateur seul).
+    pending_mod: Option<Key>,
     error: Option<AudioError>,
     /// Réglages pendant le glissement d'un curseur : appliqués au test tout
     /// de suite, enregistrés au lâcher.
@@ -56,7 +63,9 @@ impl Default for VoiceUi {
             inputs: None,
             outputs: None,
             listing: false,
-            capturing_key: false,
+            listed_at: None,
+            capturing_key: None,
+            pending_mod: None,
             error: None,
             draft: None,
             extras: Default::default(),
@@ -74,7 +83,24 @@ impl Default for VoiceUi {
 impl VoiceUi {
     /// Une touche est attendue : Échap l'annule au lieu de fermer la fenêtre.
     pub(in crate::ui) fn capturing_key(&self) -> bool {
-        self.capturing_key
+        self.capturing_key.is_some()
+    }
+
+    /// Redemande la liste des micros et des sorties si elle manque ou date
+    /// (casque branché depuis) ; l'énumération se fait hors du fil d'interface
+    /// et l'ancienne liste reste affichée en attendant.
+    pub(in crate::ui) fn want_devices(&mut self) {
+        let old = self.listed_at.is_none_or(|t| t.elapsed() > DEVICES_TTL);
+        if (self.inputs.is_none() || old) && !self.listing {
+            self.listing = true;
+            self.backend.list_devices();
+        }
+    }
+
+    /// La liste connue n'est plus sûre : à redemander à la prochaine occasion.
+    #[cfg(test)]
+    pub(in crate::ui) fn invalidate_devices(&mut self) {
+        self.listed_at = None;
     }
 
     /// Arrête le test de la caméra et lâche son image.
@@ -171,6 +197,7 @@ impl App {
         self.voice_cfg.inputs = None;
         self.voice_cfg.outputs = None;
         self.voice_cfg.listing = false;
+        self.voice_cfg.listed_at = None;
     }
 
     /// Branche la vraie caméra de la section « Vidéo » (liste et test).
@@ -212,6 +239,7 @@ impl App {
                     self.voice_cfg.inputs = Some(inputs);
                     self.voice_cfg.outputs = Some(outputs);
                     self.voice_cfg.listing = false;
+                    self.voice_cfg.listed_at = Some(std::time::Instant::now());
                 }
                 AudioEvent::TestError(e) => self.voice_cfg.error = Some(e),
             }
@@ -225,7 +253,8 @@ impl App {
             if self.voice_cfg.backend.testing() {
                 self.voice_cfg.backend.stop_test();
             }
-            self.voice_cfg.capturing_key = false;
+            self.voice_cfg.capturing_key = None;
+            self.voice_cfg.pending_mod = None;
             if let Some(v) = self.voice_cfg.draft.take() {
                 self.commit_voice(v);
             }
@@ -236,10 +265,7 @@ impl App {
     /// pour les menus du panneau utilisateur (lot profil) ; la liste est
     /// demandée une fois si elle manque (`None` tant qu'elle n'est pas là).
     pub(in crate::ui) fn audio_devices(&mut self, input: bool) -> Option<Vec<DeviceInfo>> {
-        if self.voice_cfg.inputs.is_none() && !self.voice_cfg.listing {
-            self.voice_cfg.listing = true;
-            self.voice_cfg.backend.list_devices();
-        }
+        self.voice_cfg.want_devices();
         if input { self.voice_cfg.inputs.clone() } else { self.voice_cfg.outputs.clone() }
     }
 
@@ -273,10 +299,7 @@ impl App {
 
     pub(super) fn page_voice(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
-        if self.voice_cfg.inputs.is_none() && !self.voice_cfg.listing {
-            self.voice_cfg.listing = true;
-            self.voice_cfg.backend.list_devices();
-        }
+        self.voice_cfg.want_devices();
         note(ui, t, at::LOCAL_TIP.get(lang));
         let base = self.voice_cfg.draft.clone().unwrap_or_else(|| self.local.prefs.audio.clone());
         let mut v = base.clone();
@@ -340,7 +363,8 @@ impl App {
                 }
             }
             InputMode::PushToTalk => {
-                self.ptt_key_row(ui);
+                self.ptt_key_row(ui, Action::PushToTalk, (at::PTT_KEY, at::PTT_KEY_TIP));
+                self.ptt_key_row(ui, Action::PushToTalk2, (at::PTT_KEY2, at::PTT_KEY2_TIP));
                 super::super::appearance::row(ui, at::PTT_RELEASE.get(lang), at::PTT_RELEASE_TIP.get(lang), |ui| {
                     let r = ui.add(egui::Slider::new(&mut v.ptt_release_ms, 0..=RELEASE_MAX_MS).custom_formatter(|n, _| af::ms(lang, n as u32)));
                     super::super::a11y::name(ui.ctx(), r.id, at::PTT_RELEASE.get(lang));
@@ -542,43 +566,110 @@ impl App {
     }
 
     /// Raccourci de l'appui pour parler : touche actuelle, « Choisir la
-    /// touche » (la prochaine touche pressée, avec ses modificateurs),
-    /// « Retirer ». Une seule source : l'action `vocal_appui_pour_parler` de
-    /// `keys.toml`, la même que la page « Raccourcis clavier ».
-    fn ptt_key_row(&mut self, ui: &mut egui::Ui) {
+    /// touche » (la prochaine touche ou le prochain bouton de souris pressé),
+    /// « Retirer ». Une seule source : l'action `vocal_appui_pour_parler` (ou
+    /// son second raccourci) de `keys.toml`, la même que la page « Raccourcis
+    /// clavier ».
+    fn ptt_key_row(&mut self, ui: &mut egui::Ui, action: Action, (label, tip): (crate::i18n::Text, crate::i18n::Text)) {
         let lang = self.lang;
-        if self.voice_cfg.capturing_key {
-            let pressed = ui.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            if let Some((key, mods)) = pressed {
-                if key != Key::Escape {
-                    self.set_shortcut(Action::PushToTalk, Some(crate::ui::keys::chord_of(key, mods)));
+        if self.voice_cfg.capturing_key == Some(action) {
+            let mut pending = self.voice_cfg.pending_mod;
+            let got = ui.input(|i| captured(&i.events, &mut pending, crate::voice::numpad_down));
+            self.voice_cfg.pending_mod = pending;
+            if let Some(c) = got {
+                if let Some(chord) = c.chord {
+                    self.set_shortcut(action, Some(chord));
                 }
-                self.voice_cfg.capturing_key = false;
-                ui.input_mut(|i| i.consume_key(mods, key));
+                self.voice_cfg.capturing_key = None;
+                self.voice_cfg.pending_mod = None;
+                if let Some((key, mods)) = c.consume {
+                    ui.input_mut(|i| i.consume_key(mods, key));
+                }
             }
         }
-        let capturing = self.voice_cfg.capturing_key;
-        let current = self.shortcut(Action::PushToTalk).map(Chord::to_text);
+        let capturing = self.voice_cfg.capturing_key == Some(action);
+        let busy = self.voice_cfg.capturing_key.is_some();
+        let current = self.shortcut(action).map(Chord::to_text);
+        // Une touche sans code de touche virtuelle ne marche que fenêtre au premier plan.
+        let window_only = !capturing && self.shortcut(action).is_some_and(|c| crate::voice::ptt_keys::vk_of_ptt(&c.key).is_none());
         let mut start = false;
         let mut clear = false;
-        super::super::appearance::row(ui, at::PTT_KEY.get(lang), at::PTT_KEY_TIP.get(lang), |ui| {
+        super::super::appearance::row(ui, label.get(lang), tip.get(lang), |ui| {
             let shown = if capturing { at::PTT_WAITING.get(lang).to_string() } else { current.clone().unwrap_or_else(|| at::PTT_NONE.get(lang).to_string()) };
             ui.label(RichText::new(shown).family(crate::ui::fonts::demi()).strong());
-            start = ui.add_enabled(!capturing, egui::Button::new(at::PTT_SET.get(lang))).clicked();
-            clear = current.is_some() && !capturing && ui.button(at::PTT_CLEAR.get(lang)).clicked();
+            start = ui.add_enabled(!busy, egui::Button::new(at::PTT_SET.get(lang))).clicked();
+            clear = current.is_some() && !busy && ui.button(at::PTT_CLEAR.get(lang)).clicked();
         });
+        if window_only {
+            super::super::appearance::row(ui, "", "", |ui| {
+                ui.label(RichText::new(at::PTT_WINDOW_ONLY.get(lang)).small());
+            });
+        }
         if start {
-            self.voice_cfg.capturing_key = true;
+            self.voice_cfg.capturing_key = Some(action);
+            self.voice_cfg.pending_mod = None;
         }
         if clear {
-            self.set_shortcut(Action::PushToTalk, None);
+            self.set_shortcut(action, None);
         }
     }
+}
+
+/// Ce que le choix d'une touche a trouvé : la combinaison (`None` : Échap,
+/// annulation) et la touche à consommer pour qu'Échap ne ferme pas la fenêtre.
+#[derive(Debug, PartialEq)]
+struct Captured {
+    chord: Option<Chord>,
+    consume: Option<(Key, egui::Modifiers)>,
+}
+
+/// Touche de modification seule : retenue au relâchement, pour ne pas
+/// avaler Ctrl ou Maj quand on veut une combinaison.
+fn is_modifier(key: Key) -> bool {
+    matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight)
+}
+
+/// Premier événement utile du choix : une touche (les modificateurs seuls au
+/// relâchement), ou le bouton du milieu ou un bouton latéral de la souris
+/// (jamais le clic gauche ou droit, qui servent à cliquer). `numpad` dit quel
+/// chiffre du pavé est tenu, egui ne distinguant pas le pavé de la rangée du haut.
+fn captured(events: &[egui::Event], pending: &mut Option<Key>, numpad: impl Fn() -> Option<u8>) -> Option<Captured> {
+    for e in events {
+        match e {
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                if *key == Key::Escape {
+                    return Some(Captured { chord: None, consume: Some((Key::Escape, *modifiers)) });
+                }
+                if is_modifier(*key) {
+                    *pending = Some(*key);
+                    continue;
+                }
+                let mut chord = crate::ui::keys::chord_of(*key, *modifiers);
+                if let Some(n) = numpad().filter(|_| matches!(key, Key::Num0 | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9)) {
+                    chord.key = format!("Numpad{n}");
+                }
+                return Some(Captured { chord: Some(chord), consume: Some((*key, *modifiers)) });
+            }
+            egui::Event::Key { key, pressed: false, modifiers, .. } if *pending == Some(*key) => {
+                // Modificateur seul : il ne se compare pas à lui-même.
+                let mut chord = crate::ui::keys::chord_of(*key, *modifiers);
+                (chord.ctrl, chord.alt, chord.shift) = crate::voice::ptt_keys::strip_own(key.name(), chord.ctrl, chord.alt, chord.shift);
+                return Some(Captured { chord: Some(chord), consume: None });
+            }
+            egui::Event::PointerButton { button, pressed: true, modifiers, .. } => {
+                let name = match button {
+                    egui::PointerButton::Middle => "Mouse3",
+                    egui::PointerButton::Extra1 => "Mouse4",
+                    egui::PointerButton::Extra2 => "Mouse5",
+                    _ => continue,
+                };
+                let chord = Chord { ctrl: modifiers.ctrl || modifiers.command, alt: modifiers.alt, shift: modifiers.shift, key: name.to_string() };
+                return Some(Captured { chord: Some(chord), consume: None });
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -587,6 +678,94 @@ mod tests {
 
     fn dev(id: &str, name: &str, default: bool) -> DeviceInfo {
         DeviceInfo { id: id.into(), name: name.into(), is_default: default }
+    }
+
+    /// Service audio qui compte les demandes de liste.
+    struct CountingAudio(std::sync::Arc<std::sync::atomic::AtomicU32>);
+    impl AudioService for CountingAudio {
+        fn list_devices(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn start_test(&mut self, _: &AudioPrefs) {}
+        fn update_test(&mut self, _: &AudioPrefs) {}
+        fn stop_test(&mut self) {}
+        fn testing(&self) -> bool {
+            false
+        }
+        fn meter(&self) -> Option<Meter> {
+            None
+        }
+        fn poll(&mut self) -> Vec<AudioEvent> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn device_list_is_asked_again_after_invalidation() {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = || asked.load(std::sync::atomic::Ordering::Relaxed);
+        let mut u = VoiceUi { backend: Box::new(CountingAudio(asked.clone())), ..VoiceUi::default() };
+        u.want_devices();
+        u.want_devices();
+        assert_eq!(count(), 1, "une demande à la fois");
+        // La réponse arrive : la liste fraîche n'est pas redemandée.
+        u.inputs = Some(Vec::new());
+        u.outputs = Some(Vec::new());
+        u.listing = false;
+        u.listed_at = Some(std::time::Instant::now());
+        u.want_devices();
+        assert_eq!(count(), 1);
+        // Un casque branché depuis : liste périmée, redemandée, l'ancienne reste affichée en attendant.
+        u.invalidate_devices();
+        u.want_devices();
+        assert_eq!(count(), 2);
+        assert!(u.inputs.is_some());
+    }
+
+    fn pointer(button: egui::PointerButton) -> egui::Event {
+        egui::Event::PointerButton { pos: egui::Pos2::ZERO, button, pressed: true, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn key_event(key: Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn side_and_middle_buttons_can_be_chosen_but_not_the_click_buttons() {
+        let name = |b| captured(&[pointer(b)], &mut None, || None).and_then(|c| c.chord).map(|c| c.key);
+        assert_eq!(name(egui::PointerButton::Extra1).as_deref(), Some("Mouse4"));
+        assert_eq!(name(egui::PointerButton::Extra2).as_deref(), Some("Mouse5"));
+        assert_eq!(name(egui::PointerButton::Middle).as_deref(), Some("Mouse3"));
+        assert_eq!(name(egui::PointerButton::Primary), None);
+        assert_eq!(name(egui::PointerButton::Secondary), None);
+    }
+
+    #[test]
+    fn a_modifier_alone_is_kept_on_release_and_numpad_keeps_its_place() {
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let mut pending = None;
+        // Pressée seule : rien encore (elle pourrait ouvrir une combinaison).
+        assert_eq!(captured(&[key_event(Key::ShiftLeft, true, shift)], &mut pending, || None), None);
+        let got = captured(&[key_event(Key::ShiftLeft, false, egui::Modifiers::NONE)], &mut pending, || None).and_then(|c| c.chord).unwrap();
+        assert_eq!((got.key.as_str(), got.shift), ("ShiftLeft", false));
+        // Maj puis V : la combinaison, pas la touche Maj.
+        let mut pending = None;
+        let got = captured(&[key_event(Key::ShiftLeft, true, shift), key_event(Key::V, true, shift)], &mut pending, || None).and_then(|c| c.chord).unwrap();
+        assert_eq!((got.key.as_str(), got.shift), ("V", true));
+        // 0 du pavé : egui dit « 0 », l'état asynchrone dit le pavé.
+        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, || Some(0)).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "Numpad0");
+        let got = captured(&[key_event(Key::Num0, true, egui::Modifiers::NONE)], &mut None, || None).and_then(|c| c.chord).unwrap();
+        assert_eq!(got.key, "0");
+        // Échap annule.
+        assert_eq!(captured(&[key_event(Key::Escape, true, egui::Modifiers::NONE)], &mut None, || None).map(|c| c.chord), Some(None));
+    }
+
+    #[test]
+    fn a_key_without_a_virtual_code_is_flagged_window_only() {
+        use crate::voice::ptt_keys::vk_of_ptt;
+        assert!(vk_of_ptt("CapsLock").is_some() && vk_of_ptt("Mouse4").is_some());
+        assert!(vk_of_ptt("Copy").is_none());
     }
 
     #[test]

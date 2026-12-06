@@ -291,13 +291,26 @@ impl App {
         }
     }
 
-    /// Appui-pour-parler : touche tenue dans la fenêtre, modificateurs exacts ;
-    /// hors de la fenêtre, le crochet global de l'orchestrateur prend le relais.
+    /// Appui-pour-parler : touche ou bouton de souris tenu dans la fenêtre
+    /// (l'un des deux raccourcis) ; seuls les modificateurs du raccourci sont
+    /// exigés, et seulement à l'enfoncement. Hors de la fenêtre, le crochet
+    /// global de l'orchestrateur prend le relais.
     fn voice_ptt(&mut self, ui: &egui::Ui) {
+        use crate::state::keys::Action;
         self.voice_ptt_key();
-        let chord = self.nav.bindings.get(crate::state::keys::Action::PushToTalk);
-        let down = chord.and_then(|c| egui::Key::from_name(&c.key).map(|k| (c, k))).is_some_and(|(c, k)| {
-            ui.input(|i| i.key_down(k) && (i.modifiers.ctrl || i.modifiers.command) == c.ctrl && i.modifiers.alt == c.alt && i.modifiers.shift == c.shift)
+        let held = self.voice.ptt;
+        let down = [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| {
+            self.nav.bindings.get(a).is_some_and(|c| {
+                ui.input(|i| {
+                    let pressed = match c.key.as_str() {
+                        "Mouse3" => i.pointer.button_down(egui::PointerButton::Middle),
+                        "Mouse4" => i.pointer.button_down(egui::PointerButton::Extra1),
+                        "Mouse5" => i.pointer.button_down(egui::PointerButton::Extra2),
+                        name => egui::Key::from_name(name).is_some_and(|k| i.key_down(k)),
+                    };
+                    chord_held(c, pressed, held, i.modifiers)
+                })
+            })
         });
         // Touche du Stream Deck tenue (plugin « Stream Deck ») : même effet.
         let down = down || self.deck.talk;
@@ -307,6 +320,8 @@ impl App {
         }
     }
 
+    /// Arrivée dans un salon ou déplacement : le moteur reçoit les réglages
+    /// (volume, muet pour moi) des personnes déjà là, comme à `voice_join`.
     fn voice_sounds(&mut self) {
         let v = &self.store.voice;
         let my_id = self.store.me.as_ref().map(|m| m.id);
@@ -319,6 +334,10 @@ impl App {
         }
         let mut sound = None;
         if before.me != now.me {
+            // Appel privé accepté, salon où l'on me déplace : jamais passés par `voice_join`.
+            if now.me.is_some() {
+                self.voice_send_prefs(&now.people);
+            }
             sound = Some(if now.me.is_some() { Kind::VoiceConnect } else { Kind::VoiceDisconnect });
         } else if now.me.is_some() {
             let came: Vec<u64> = now.people.iter().filter(|u| !before.people.contains(u)).copied().collect();
@@ -345,6 +364,61 @@ impl App {
         if let Some(k) = sound {
             self.voice_sound(k);
         }
+    }
+}
+
+/// Le raccourci est tenu : sa touche ou son bouton est enfoncé, avec les
+/// modificateurs qu'il demande à l'enfoncement (ceux en plus, courir ou
+/// s'accroupir, ne gênent pas) ; une fois l'appui commencé (`held`), seule la
+/// touche compte. Une touche de modification choisie ne se compare pas à elle-même.
+fn chord_held(c: &crate::state::keys::Chord, pressed: bool, held: bool, m: egui::Modifiers) -> bool {
+    let (ctrl, alt, shift) = crate::voice::ptt_keys::strip_own(&c.key, c.ctrl, c.alt, c.shift);
+    pressed && (held || ((!ctrl || m.ctrl || m.command) && (!alt || m.alt) && (!shift || m.shift)))
+}
+
+#[cfg(test)]
+mod ptt_tests {
+    use super::*;
+    use crate::state::keys::Chord;
+
+    fn chord(key: &str, shift: bool) -> Chord {
+        Chord { ctrl: false, alt: false, shift, key: key.into() }
+    }
+
+    #[test]
+    fn extra_modifiers_do_not_refuse_the_press_in_the_window() {
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        assert!(chord_held(&chord("V", false), true, false, shift));
+        assert!(!chord_held(&chord("V", false), false, false, shift));
+        // Maj voulue et absente : refus à l'enfoncement, mais l'appui commencé tient.
+        assert!(!chord_held(&chord("V", true), true, false, egui::Modifiers::NONE));
+        assert!(chord_held(&chord("V", true), true, true, egui::Modifiers::NONE));
+    }
+
+    /// Préférence enregistrée pour X, X déjà dans l'appel d'un MP : après
+    /// « Accepter » et une passe, le moteur reçoit son volume et son muet.
+    #[test]
+    fn saved_user_prefs_reach_the_engine_when_a_private_call_is_accepted() {
+        use crate::state::voice::{VoiceCmd, VoiceEvent, VoiceState};
+        use crate::state::{Cmd, Event};
+        const X: u64 = 77;
+        let mut app = crate::ui::keys::tests::app();
+        app.local.prefs.voice.users.insert(X, UserVoice { volume: 40, muted: true });
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: X, state: Some(VoiceState { user_id: X, guild_id: None, channel_id: 50, ..Default::default() }), session_id: None }));
+        // Première passe : l'état de départ est retenu, sans rien envoyer.
+        app.voice_sounds();
+        let _ = app.store.take_commands();
+        app.store.accept_call(50);
+        app.voice_sounds();
+        let cmds = app.store.take_commands();
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    #[test]
+    fn a_modifier_key_target_ignores_itself() {
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        assert!(chord_held(&chord("ShiftLeft", true), true, false, shift));
     }
 }
 

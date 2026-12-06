@@ -140,11 +140,12 @@ impl App {
         }
     }
 
-    /// Touche de l'appui-pour-parler pour le crochet global (orchestrateur).
+    /// Touches de l'appui-pour-parler pour le crochet global (orchestrateur).
     pub(super) fn voice_ptt_key(&mut self) {
-        let chord = self.nav.bindings.get(crate::state::keys::Action::PushToTalk);
-        let key = chord.as_ref().map(|c| PttKey { key: &c.key, ctrl: c.ctrl, alt: c.alt, shift: c.shift });
-        self.voice.link.set_ptt_key(key);
+        use crate::state::keys::Action;
+        let key = |a: Action| self.nav.bindings.get(a).map(|c| PttKey { key: &c.key, ctrl: c.ctrl, alt: c.alt, shift: c.shift });
+        let keys = [key(Action::PushToTalk), key(Action::PushToTalk2)];
+        self.voice.link.set_ptt_keys(keys);
     }
 
     /// Un message vocal peut-il commencer ici (aucun en cours, permission) ?

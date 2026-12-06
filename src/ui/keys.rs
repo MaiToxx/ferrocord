@@ -64,6 +64,7 @@ pub(super) fn action_label(a: Action) -> Text {
         Action::ToggleMute => crate::i18n::table::voice::t::ACT_MUTE,
         Action::ToggleDeafen => crate::i18n::table::voice::t::ACT_DEAFEN,
         Action::PushToTalk => crate::i18n::table::voice::t::ACT_PTT,
+        Action::PushToTalk2 => crate::i18n::table::voice::t::ACT_PTT2,
         Action::MsgReply => crate::i18n::table::a11y::t::ACT_MSG_REPLY,
         Action::MsgEdit => crate::i18n::table::a11y::t::ACT_MSG_EDIT,
         Action::MsgReact => crate::i18n::table::a11y::t::ACT_MSG_REACT,
@@ -381,7 +382,9 @@ impl App {
         // Onglets (lot E2) : Ctrl+Tab, Ctrl+W, et Ctrl+chiffre quand la barre est affichée.
         self.tabs_keys(ui);
         self.guild_number_keys(ui);
-        let (back, forward) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+        // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus.
+        let (ptt_back, ptt_forward) = (self.nav.bindings.ptt_uses("Mouse4"), self.nav.bindings.ptt_uses("Mouse5"));
+        let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
             self.step_history(false);
         }
@@ -514,7 +517,7 @@ impl App {
             // Vocal (phase 4) ; l'appui-pour-parler se lit touche tenue (`ui::voice`).
             Action::ToggleMute => self.voice_toggle_mute(),
             Action::ToggleDeafen => self.voice_toggle_deaf(),
-            Action::PushToTalk => {}
+            Action::PushToTalk | Action::PushToTalk2 => {}
             // Message sélectionné (`msg_select`).
             Action::MsgReply | Action::MsgEdit | Action::MsgReact | Action::MsgPin | Action::MsgCopy | Action::MsgDelete => {}
             Action::Search => {
