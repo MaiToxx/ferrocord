@@ -127,6 +127,28 @@ async fn a_stream_gesture_made_during_a_cut_is_sent_on_resumed() {
     assert_eq!(p["d"], json!({ "stream_key": eve }));
 }
 
+/// Reprise : arrêter mon direct pendant la coupure n'est pas jeté ; l'op 19
+/// part dès le RESUMED, avec la clé de mon partage (gardée jusque-là).
+#[tokio::test]
+async fn stopping_my_share_during_a_cut_is_sent_on_resumed() {
+    let mut s = in_voice().await;
+    let q = Quality { width: 1920, height: 1080, fps: 30 };
+    assert!(s.client.store.video_start_share("ecran-1", "Écran 1", q, false));
+    s.client.flush();
+    s.conn.recv_op(18).await;
+    s.conn.recv_op(22).await;
+    let mine = stream_key(Some(VOCAL), SALON, ME);
+    s.conn.close(4000).await;
+    s.client.until("reprise en cours", |e| matches!(e, Event::Status(ferrocord::state::Status::Resuming))).await;
+    s.client.store.video_stop_share();
+    s.client.flush();
+    let mut conn = s.gw.accept().await;
+    assert_eq!(conn.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+    conn.dispatch("RESUMED", 4, json!({})).await;
+    let p = conn.recv_op(19).await;
+    assert_eq!(p["d"], json!({ "stream_key": mine }));
+}
+
 /// Session neuve : Discord et le magasin ont tout oublié, le geste de la
 /// coupure n'a plus d'objet et ne part pas.
 #[tokio::test]

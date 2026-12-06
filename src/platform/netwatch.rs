@@ -66,9 +66,22 @@ pub fn listen(f: impl Fn() + Send + Sync + 'static) -> Listener {
     l
 }
 
+/// Coupe les vrais signaux du système pour le processus : les essais de bout
+/// en bout (`tests/support`) l'appellent, un changement d'adresse réel (VPN,
+/// carte virtuelle, adresse IPv6 temporaire) ne devant ni remettre le recul à
+/// zéro ni ajouter un battement dans des essais qui comptent les envois.
+pub fn silence_system() {
+    SILENCED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+static SILENCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Signal venu du système, sans les rafales.
 #[cfg(windows)]
 fn from_system() {
+    if SILENCED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     /// Une adresse IPv4 et plusieurs IPv6 arrivent ensemble : au plus un
     /// signal par `BURST`.
     const BURST: std::time::Duration = std::time::Duration::from_millis(300);
@@ -89,6 +102,11 @@ fn subscribe_once() {}
 
 #[cfg(windows)]
 fn subscribe_once() {
+    // Sous les essais de la bibliothèque (bancs d'images, interface), aucun
+    // abonnement réel : le processus d'essai ne doit pas suivre le réseau.
+    if cfg!(test) {
+        return;
+    }
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
         // Un échec d'abonnement n'est pas une erreur : les attentes d'avant restent.

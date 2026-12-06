@@ -147,18 +147,21 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
         },
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
         // Accusé perdu ou refusé : voir `ack_failure`.
-        Err(e) if ack_failure(&cmd, &e).is_some() => {
-            for event in ack_failure(&cmd, &e).unwrap_or_default() {
-                ctx.out.send(event);
+        Err(e) => match ack_failure(&cmd, &e) {
+            Some(events) => {
+                for event in events {
+                    ctx.out.send(event);
+                }
             }
-        }
-        Err(e) => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
+            None => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
+        },
     }
 }
 
 /// Sort d'un accusé de lecture qui échoue : `Some(événements)` quand l'échec
 /// reste muet (aucune notification), `None` pour les autres commandes et
-/// erreurs. Perdu en route (connexion impossible, issue inconnue, pare-feu) :
+/// erreurs. Perdu en route (toute erreur sauf 401, 403, 404 et annulation :
+/// connexion impossible, issue inconnue, pare-feu, 429, 5xx) :
 /// `Ack` et `AckBulk` signalent chaque salon au magasin, qui renverra l'accusé
 /// au retour de la connexion (sans cela, salons lus ici et non lus sur
 /// Discord) ; `Unack` se tait, le geste se refait à la main. Refusé pour de

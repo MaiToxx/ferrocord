@@ -69,6 +69,9 @@ pub fn fixture(name: &str) -> Value {
 /// Délais courts pour que la suite soit rapide (les valeurs de production
 /// restent celles d'`Endpoints::default()`).
 pub fn endpoints(gw: &FakeGateway, http: &FakeHttp) -> Endpoints {
+    // Pas de vrais signaux de Windows pendant la suite (changement d'adresse,
+    // veille) : ils fausseraient le recul et les décomptes d'envois.
+    ferrocord::platform::netwatch::silence_system();
     Endpoints {
         gateway: gw.url("/gw"),
         api: http.api(),

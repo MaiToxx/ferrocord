@@ -2478,8 +2478,8 @@ nouveau n'est envoyé à Discord par ce lot.
 | Op 9 (Invalid Session) | attente aléatoire de **1 à 5 s**, puis fermeture 4000 et RESUME si `d: true`, fermeture **1000** et Identify neuf sinon |
 | Codes 4008 (trop de commandes) et 4015 | session gardée, attente d'une fenêtre entière (60 s) avant de revenir |
 | Codes 4004, 4010 à 4014 | arrêt définitif, aucune reconnexion (inchangé) |
-| Reconnexion | recul exponentiel (1 s, 2 s, 4 s… plafond 60 s) avec gigue (entre la moitié et la totalité du délai) ; le compteur ne revient à zéro qu'après 30 s de session établie, ou au signal de retour du réseau hors fenêtre 4008/4015 (voir ci-dessous) ; plus à chaque READY |
-| RESUME refusé 3 fois de suite (le serveur répond au RESUME par une trame de fermeture ou une op 9) | Identify neuf (plus de reprise en boucle) |
+| Reconnexion | recul exponentiel (1 s, 2 s, 4 s… plafond 60 s) avec gigue (entre la moitié et la totalité du délai) ; le compteur ne revient à zéro qu'après 30 s de session établie, ou au signal de retour du réseau hors fenêtre 4008/4015 (voir ci-dessous) (et non plus à chaque READY) |
+| RESUME refusé 3 fois de suite (le serveur répond par une trame de fermeture ou une op 9 après l'ouverture de la connexion, y compris pendant l'attente du Hello) | Identify neuf (plus de reprise en boucle) |
 | Adresse de reprise injoignable 3 fois de suite (coupure du transport, Hello absent, fin de flux, connexion zombie) | retour à l'adresse de passerelle par défaut, session gardée |
 | Retour du réseau et sortie de veille (signal de Windows) | attente de reconnexion écourtée (gigue de 1 s au plus) et recul remis à zéro : un essai raté juste après le signal (adresse encore provisoire, route ou DNS pas prêts) repart en 1 à 2 s au lieu de reprendre le recul accumulé ; l'attente d'une fenêtre entière après 4008 ou 4015 n'écoute pas le signal et n'est ni écourtée ni allongée ; en session, un battement hors rythme part aussitôt (un envoi de plus vers Discord) et son accusé est exigé sous 5 s, sinon fermeture 4000 et RESUME |
 | Connexion, attente du Hello, envoi d'une trame | 20 s au plus chacun |
