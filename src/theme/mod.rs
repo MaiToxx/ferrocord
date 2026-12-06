@@ -38,7 +38,7 @@ pub use chat::{BannerLook, EmbedText, Pill, COMPOSER_FADE, MENTION_FADE, MENTION
 pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
 pub use amis::ActiveCard;
 pub use salon::ComposerPlus;
-pub use shell::{over, RowInk, RowState, ThreadTree, Weight};
+pub use shell::{over, RowInk, RowState, ThreadTree, VoiceRowLook, VoiceStatus, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 
 use crate::i18n::{tokens::Tok, Text};

@@ -108,7 +108,7 @@ impl App {
             }
             E2ee::Pending => {}
             E2ee::Off => {
-                let r = ui.add(egui::Label::new(RichText::new(vt::E2EE_OFF.get(self.lang)).small().color(t.colors.idle)).truncate().sense(egui::Sense::hover()).selectable(false));
+                let r = ui.add(egui::Label::new(RichText::new(vt::E2EE_OFF.get(self.lang)).small().color(t.voice_status_ink(crate::theme::VoiceStatus::EncryptionOff))).truncate().sense(egui::Sense::hover()).selectable(false));
                 r.on_hover_text(vt::E2EE_OFF_TIP.get(self.lang));
             }
         }
@@ -251,6 +251,62 @@ mod tests {
         frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
         frame(app, vec![button(false)]);
         frame(app, Vec::new());
+    }
+
+    /// Nœud d'accessibilité de ce rôle et de ce nom : son rectangle.
+    fn node_rect(app: &mut App, role: egui::accesskit::Role, name: &str) -> Option<egui::Rect> {
+        frame(app, Vec::new());
+        let out = frame(app, Vec::new());
+        out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter()).find(|(_, n)| n.role() == role && n.label() == Some(name)).and_then(|(_, n)| n.bounds()).map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+    }
+
+    fn click_at(app: &mut App, at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(app, vec![button(false)]);
+        frame(app, Vec::new());
+    }
+
+    /// Le bouton « Se déconnecter du vocal » du panneau câble le bouton du thème : 32 de côté
+    /// dans un préréglage calqué, 27 dans Rouille.
+    #[test]
+    fn the_leave_button_follows_the_theme() {
+        use crate::theme::Preset;
+        for (preset, side) in [(Preset::Sombre, 32.0), (Preset::Rouille, 27.0)] {
+            let (mut app, _) = in_call();
+            app.look.edited = preset.tokens();
+            let r = node_rect(&mut app, egui::accesskit::Role::Button, vt::LEAVE.get(crate::i18n::Lang::Fr)).unwrap_or_else(|| panic!("bouton introuvable ({preset:?})"));
+            assert_eq!((r.width(), r.height()), (side, side), "{preset:?}");
+        }
+    }
+
+    /// Les deux rangées de boutons du panneau sont à 12 l'une de l'autre dans un préréglage
+    /// calqué, même si l'écart vertical de la disposition est réglé autrement.
+    #[test]
+    fn the_two_button_rows_are_12_apart() {
+        use crate::theme::Preset;
+        for item_y in [4.0, 8.0] {
+            let (mut app, _) = in_call();
+            let mut t = Preset::Sombre.tokens();
+            t.spacing.item_y = item_y;
+            app.look.edited = t;
+            let leave = node_rect(&mut app, egui::accesskit::Role::Button, vt::LEAVE.get(crate::i18n::Lang::Fr)).expect("raccrocher");
+            let tools = node_rect(&mut app, egui::accesskit::Role::Button, "Tableau de sons").expect("rangée du bas");
+            // Bas de la rangée du haut : le plus bas de ses textes (état, lieu, chiffrement) ou de son bouton.
+            let top_row = texts(&mut app).into_iter().map(|(_, r)| r).filter(|r| r.is_positive() && r.top() >= leave.top() && r.bottom() <= tools.top() && r.left() < leave.right()).map(|r| r.bottom()).fold(leave.bottom(), f32::max);
+            assert_eq!(tools.top() - top_row, 12.0, "item_y = {item_y}");
+        }
+    }
+
+    /// La ligne du lieu est un lien nommé d'après le MP ; un clic ouvre l'appel : le MP, hors
+    /// du serveur où l'on regardait.
+    #[test]
+    fn the_place_is_a_link_that_opens_the_call() {
+        let (mut app, _) = in_call();
+        assert_eq!((app.store.guild, app.store.channel), (Some(9), Some(10)), "départ : un salon de serveur");
+        let r = node_rect(&mut app, egui::accesskit::Role::Link, "Alice").expect("le lieu est un lien nommé « Alice »");
+        click_at(&mut app, r.center());
+        assert_eq!((app.store.guild, app.store.channel), (None, Some(DM)));
     }
 
     const CODES: &str = "Codes de vérification";

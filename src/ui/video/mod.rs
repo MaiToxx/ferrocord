@@ -140,7 +140,7 @@ impl App {
             deafened: person && st.is_some_and(|s| s.deafened()),
             viewers: conn.map_or(0, |c| c.viewers.len()),
             paused: conn.is_some_and(|c| c.paused),
-            connecting: conn.is_some_and(|c| !matches!(c.state, StreamConnState::Connected)),
+            connecting: conn.is_some_and(|c| matches!(c.state, StreamConnState::Requested | StreamConnState::Connecting { .. })),
             tile: i.tile,
             kind: i.kind,
         }
@@ -651,5 +651,83 @@ mod stats_tests {
         assert_eq!(share_stats_text(Lang::Fr, &st), "Envoyé\u{a0}: 3840×2160, 58 images/s, 17,2 Mb/s, H264, encodeur de la carte graphique (NVIDIA H.264 Encoder MFT)");
         let st = SendStats { width: 1280, height: 720, fps: 30, kbps: 950, software: true, codec: "VP8", encoder: "", lost: 4, network_loss: 12, reduced: true };
         assert_eq!(share_stats_text(Lang::En, &st), "Sending: 1280×720, 30 fps, 0.9 Mbps, VP8, software encoder (slow), 12% of packets lost on the viewers' side, bitrate reduced (network), 4 frames dropped (sending is behind)");
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use crate::state::stream::{stream_key, StreamEvent};
+    use crate::state::voice::{Secret, VoiceEvent, VoiceState};
+    use crate::state::Event;
+    use crate::ui::tests::frame;
+
+    const ME: u64 = 1;
+    const ALICE: u64 = 77;
+    const DM: u64 = 50;
+
+    /// Moi et Alice, qui est en direct, dans l'appel du MP ; je regarde son direct.
+    fn watching() -> (App, String) {
+        let mut app = crate::ui::keys::tests::app();
+        let st = |user_id, stream| VoiceState { user_id, guild_id: None, channel_id: DM, self_stream: stream, ..Default::default() };
+        app.store.apply(Event::Voice(VoiceEvent::States(vec![st(ALICE, true)])));
+        app.store.voice_join_call(DM);
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(st(ME, false)), session_id: Some("session".into()) }));
+        app.store.take_commands();
+        let key = stream_key(None, DM, ALICE);
+        assert!(app.store.video_watch(&key));
+        (app, key)
+    }
+
+    /// Une image peinte contient-elle ce texte ? (message d'état de la tuile)
+    fn painted(app: &mut App, text: &str) -> bool {
+        fn has(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == text,
+                egui::Shape::Vec(v) => v.iter().any(|s| has(s, text)),
+                _ => false,
+            }
+        }
+        frame(app, Vec::new()).shapes.iter().any(|s| has(&s.shape, text))
+    }
+
+    /// Une image reçue pour le direct, téléversée (deux envois : le tampon tourne).
+    fn with_image(app: &mut App, key: &str) {
+        app.show_call(None, DM);
+        frame(app, Vec::new());
+        let sink = app.video_sink();
+        sink.push(Tile::Stream(key.to_string()), &crate::state::video::test_pattern(64, 36, 1, 7));
+        frame(app, Vec::new());
+        sink.push(Tile::Stream(key.to_string()), &crate::state::video::test_pattern(64, 36, 2, 7));
+        frame(app, Vec::new());
+        assert_eq!(app.video_textures(), 1, "l'image est téléversée");
+    }
+
+    fn create(app: &mut App, key: &str, paused: bool) {
+        app.store.apply(Event::Stream(StreamEvent::Create { key: key.into(), rtc_server_id: Some(77), rtc_channel_id: Some(78), region: None, viewers: vec![], paused }));
+    }
+
+    #[test]
+    fn a_watched_stream_with_an_image_still_says_paused_or_connecting() {
+        let lang = crate::i18n::language();
+        let (paused, connecting) = (vt::PAUSED.get(lang), vt::CONNECTING.get(lang));
+        // En pause, avec une image : le message est peint par-dessus.
+        let (mut app, key) = watching();
+        create(&mut app, &key, true);
+        with_image(&mut app, &key);
+        assert!(painted(&mut app, paused), "« en pause » par-dessus l'image");
+        // Connexion en cours, avec une image.
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        app.store.apply(Event::Stream(StreamEvent::Server { key: key.clone(), endpoint: Some("d.example.invalid".into()), token: Secret::new("jeton-direct".into()) }));
+        with_image(&mut app, &key);
+        assert!(painted(&mut app, connecting), "« connexion » par-dessus l'image");
+        assert!(!painted(&mut app, paused));
+        // Connecté et sans pause : ni l'un ni l'autre.
+        app.store.apply(Event::Stream(StreamEvent::Connected { key: key.clone() }));
+        assert!(!painted(&mut app, connecting) && !painted(&mut app, paused));
+        // Échec rangé : ce n'est plus une connexion en cours.
+        app.store.apply(Event::Stream(StreamEvent::Failed { key, why: "refusé".into() }));
+        assert!(!painted(&mut app, connecting));
     }
 }

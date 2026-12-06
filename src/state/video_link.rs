@@ -151,6 +151,20 @@ impl Store {
     /// Applique ce que la vidéo a donné ; rend le message à afficher.
     pub fn apply_video_up(&mut self, u: VideoUp) -> Option<String> {
         match u {
+            // Échec de la connexion d'un direct : la tâche s'est arrêtée, rien ne la
+            // relancera. Le direct est retiré (op 19 dans les deux cas : mon partage, direct regardé) et le texte
+            // rendu ; sinon il restait annoncé sans rien qui le dise.
+            VideoUp::Stream(StreamEvent::Failed { key, why }) => {
+                if self.video.share.as_ref().is_some_and(|s| s.key == key) {
+                    self.video_stop_share();
+                    Some(why)
+                } else if self.video.watching(&key) {
+                    self.video_stop_watching(&key);
+                    Some(why)
+                } else {
+                    None
+                }
+            }
             VideoUp::Stream(e) => {
                 self.apply_stream(e);
                 None
@@ -196,6 +210,45 @@ mod tests {
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(st(ME, false, false)), session_id: Some("sess".into()) }));
         s.take_commands();
         s
+    }
+
+    fn video_cmds(s: &mut Store) -> Vec<crate::state::video::VideoCmd> {
+        s.take_commands().into_iter().filter_map(|c| if let crate::state::Cmd::Video(v) = c { Some(v) } else { None }).collect()
+    }
+
+    fn server_and_create(s: &mut Store, key: &str) {
+        s.apply(Event::Stream(StreamEvent::Create { key: key.into(), rtc_server_id: Some(77), rtc_channel_id: Some(78), region: None, viewers: vec![], paused: false }));
+        s.apply(Event::Stream(StreamEvent::Server { key: key.into(), endpoint: Some("d.example.invalid".into()), token: Secret::new("jeton-direct".into()) }));
+    }
+
+    #[test]
+    fn failed_share_is_stopped_and_reported() {
+        let mut s = store();
+        assert!(s.video_start_share("src", "Écran", Quality { width: 1280, height: 720, fps: 30 }, false));
+        let key = s.video.share.as_ref().map(|x| x.key.clone()).unwrap_or_default();
+        s.take_commands();
+        server_and_create(&mut s, &key);
+        let msg = s.apply_video_up(VideoUp::Stream(StreamEvent::Failed { key: key.clone(), why: "refusé".into() }));
+        assert_eq!(msg.as_deref(), Some("refusé"));
+        assert!(s.video.share.is_none());
+        assert!(s.stream.get(&key).is_none());
+        assert_eq!(video_cmds(&mut s), vec![crate::state::video::VideoCmd::StopShare]);
+    }
+
+    #[test]
+    fn failed_watched_stream_is_dropped_and_reported() {
+        let mut s = store();
+        let key = stream_key(Some(G), VOC, BOB);
+        assert!(s.video_watch(&key));
+        s.take_commands();
+        server_and_create(&mut s, &key);
+        let msg = s.apply_video_up(VideoUp::Stream(StreamEvent::Failed { key: key.clone(), why: "refusé".into() }));
+        assert_eq!(msg.as_deref(), Some("refusé"));
+        assert!(!s.video.watching(&key));
+        assert_eq!(video_cmds(&mut s), vec![crate::state::video::VideoCmd::StopWatching(key.clone())]);
+        // Un échec tardif d'un direct qui n'est plus suivi : rien.
+        assert_eq!(s.apply_video_up(VideoUp::Stream(StreamEvent::Failed { key, why: "x".into() })), None);
+        assert!(video_cmds(&mut s).is_empty());
     }
 
     #[test]

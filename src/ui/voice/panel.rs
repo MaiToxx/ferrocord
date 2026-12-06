@@ -10,34 +10,51 @@ use crate::i18n::table::lotv::t as lt;
 use crate::i18n::table::video::t as xt;
 use crate::i18n::table::voice::{f as vf, t as vt};
 use crate::state::voice::VoiceConnState;
-use crate::theme::Tokens;
+use crate::theme::{Tokens, VoiceStatus};
 use crate::theme::icons::Icon;
-use eframe::egui::{self, Align, Layout, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Layout, Rect, RichText, Sense, Vec2};
 
 /// Bouton-icône du jeu plein ; `ink` : couleur forcée (état actif).
 fn tool(ui: &mut egui::Ui, t: &Tokens, icon: Icon, tip: &str, ink: Option<egui::Color32>) -> egui::Response {
     let pad = ui.spacing().button_padding.y;
-    let side = Tokens::icon_button_side(t.typography.button, pad);
+    let side = t.voice_button_side(pad);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    if hot {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+    // Fonction active (calqués) : fond vert translucide et icône verte, comme les boutons larges.
+    let active = if t.calque() { ink.map(|_| t.voice_tool_active(hot)) } else { None };
+    if let Some((fill, stroke, _)) = active {
+        ui.painter().rect(rect, t.r_row(), fill, stroke, egui::StrokeKind::Inside);
+    } else if hot {
+        ui.painter().rect_filled(rect, t.r_row(), t.voice_button_hover());
     }
-    crate::theme::icons::paint(icon, ui.painter(), rect.shrink(pad), ink.unwrap_or(if hot { t.colors.text_strong } else { t.colors.muted }));
+    let ink = active.map(|a| a.2).or(ink).unwrap_or(if hot { t.colors.text_strong } else { t.colors.muted });
+    crate::theme::icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(t.voice_button_icon(pad))), ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     crate::ui::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip)
+}
+
+/// Ligne « salon / serveur » du panneau : un lien, main au survol, soulignée au survol dans
+/// les préréglages calqués. Rend sa réponse ; le clic ouvre l'appel (`voice_open_place`).
+fn place_link(ui: &mut egui::Ui, t: &Tokens, place: &str) -> egui::Response {
+    let r = ui.add(egui::Label::new(RichText::new(place).small().color(t.colors.muted)).truncate().sense(Sense::click()).selectable(false));
+    if t.calque() && r.hovered() {
+        let y = r.rect.bottom() - 1.0;
+        ui.painter().hline(r.rect.x_range(), y, egui::Stroke::new(1.0, t.colors.muted));
+    }
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, place));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Bouton d'enregistrement : un disque, rouge plein pendant l'enregistrement.
 fn record_tool(ui: &mut egui::Ui, t: &Tokens, tip: &str, recording: bool) -> egui::Response {
     let pad = ui.spacing().button_padding.y;
-    let side = Tokens::icon_button_side(t.typography.button, pad);
+    let side = t.voice_button_side(pad);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     if hot {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+        ui.painter().rect_filled(rect, t.r_row(), t.voice_button_hover());
     }
-    let r = (rect.shrink(pad).width() / 2.0).max(2.0);
+    let r = (t.voice_button_icon(pad) / 2.0).max(2.0);
     if recording {
         ui.painter().circle_filled(rect.center(), r * 0.8, t.colors.danger);
     } else {
@@ -92,18 +109,18 @@ pub(in crate::ui) fn tool_width(width: f32, n: usize, gap: f32) -> f32 {
 /// Bouton-icône du vocal ; `on` : état actif (micro coupé, sourdine), en rouge.
 fn button(ui: &mut egui::Ui, t: &Tokens, icon: VIcon, tip: &str, on: bool) -> egui::Response {
     let pad = ui.spacing().button_padding.y;
-    let side = Tokens::icon_button_side(t.typography.button, pad);
+    let side = t.voice_button_side(pad);
     // Disposition mobile : la cible a la taille du doigt, l'icône garde la sienne.
     let hit = if crate::ui::mobile::is_active(ui.ctx()) { side.max(crate::ui::mobile::TOUCH) } else { side };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     if hot {
-        ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
+        ui.painter().rect_filled(rect, t.r_row(), t.voice_button_hover());
     }
     let color = if on { t.colors.danger } else if hot { t.colors.text_strong } else { t.colors.muted };
-    icons::paint(icon, ui.painter(), if hit > side { egui::Rect::from_center_size(rect.center(), Vec2::splat(side)) } else { rect }.shrink(pad), color);
+    icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(t.voice_button_icon(pad))), color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-    resp.on_hover_text(tip)
+    if t.calque() { crate::ui::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip) } else { resp.on_hover_text(tip) }
 }
 
 impl App {
@@ -121,6 +138,17 @@ impl App {
         if button(ui, &t, if mute { VIcon::MicOff } else { VIcon::Mic }, &mute_tip, mute).clicked() {
             self.voice_toggle_mute();
         }
+    }
+
+    /// Clic sur la ligne « salon / serveur » : ouvre la vue de l'appel, le salon vocal dans
+    /// son serveur ou la conversation privée de l'appel.
+    fn voice_open_place(&mut self, my: crate::state::voice::MyVoice) {
+        // Le serveur de l'appel (aucun pour un MP), puis son salon.
+        self.store.guild = my.guild_id;
+        self.store.select_channel(my.channel_id);
+        // La vue d'appel, pas la discussion du salon vocal si elle était ouverte.
+        self.video_ui.chat_open.remove(&my.channel_id);
+        self.scroll_to_bottom = true;
     }
 
     /// Ce que la rangée du bas du panneau propose.
@@ -141,10 +169,10 @@ impl App {
         let v = &self.store.voice;
         let (status, color, ping) = match &v.conn {
             // Coupure en cours de reprise : « Connexion au vocal… », sans la dernière latence.
-            VoiceConnState::Connected { .. } if v.link_down => (vt::JOINING.get(lang).to_string(), t.colors.idle, None),
-            VoiceConnState::Connected { ping_ms } => (vt::CONNECTED.get(lang).to_string(), t.colors.online, ping_ms.map(|p| vf::ping(lang, p))),
-            VoiceConnState::Failed(why) => (vf::failed(lang, why), t.colors.danger, None),
-            VoiceConnState::Idle | VoiceConnState::Joining | VoiceConnState::Connecting { .. } => (vt::JOINING.get(lang).to_string(), t.colors.idle, None),
+            VoiceConnState::Connected { .. } if v.link_down => (vt::JOINING.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connecting), None),
+            VoiceConnState::Connected { ping_ms } => (vt::CONNECTED.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connected), ping_ms.map(|p| vf::ping(lang, p))),
+            VoiceConnState::Failed(why) => (vf::failed(lang, why), t.voice_status_ink(VoiceStatus::Failed), None),
+            VoiceConnState::Idle | VoiceConnState::Joining | VoiceConnState::Connecting { .. } => (vt::JOINING.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connecting), None),
         };
         let channel = v.channel(my.channel_id).map(|c| c.name.clone()).unwrap_or_default();
         let guild = my.guild_id.and_then(|g| self.store.guilds.iter().find(|x| x.id == g)).map(|g| crate::ui::words::guild_name(lang, &g.name).to_string()).unwrap_or_default();
@@ -163,6 +191,7 @@ impl App {
         #[derive(Clone, Copy)]
         enum Act {
             Leave,
+            Place,
             Noise,
             Record,
             Camera,
@@ -198,7 +227,7 @@ impl App {
                     self.voice_rec_banner(ui);
                     ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = t.spacing.item_y / 2.0;
+                        ui.spacing_mut().item_spacing.x = t.voice_button_gap();
                         if button(ui, &t, VIcon::Hangup, vt::LEAVE.get(lang), false).clicked() {
                             act = Some(Act::Leave);
                         }
@@ -221,7 +250,9 @@ impl App {
                                     ui.label(RichText::new(p).small().color(t.colors.muted));
                                 }
                             });
-                            ui.add(egui::Label::new(RichText::new(place).small().color(t.colors.muted)).truncate().selectable(false));
+                            if place_link(ui, &t, &place).clicked() {
+                                act = Some(Act::Place);
+                            }
                             if mute_forced {
                                 ui.add(egui::Label::new(RichText::new(vt::CANT_SPEAK.get(lang)).small().color(t.colors.danger)).truncate().selectable(false));
                             }
@@ -237,7 +268,7 @@ impl App {
                     // Rangée du bas : caméra, partage, tableau de sons, à largeurs égales.
                     let n = tools.count();
                     if n > 0 {
-                        ui.add_space(t.spacing.item_y);
+                        ui.add_space(t.voice_rows_space(ui.spacing().item_spacing.y));
                         let w = tool_width(ui.available_width(), n, gap);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -264,6 +295,7 @@ impl App {
             });
         match act {
             Some(Act::Leave) => self.store.voice_leave(),
+            Some(Act::Place) => self.voice_open_place(my),
             Some(Act::Record) => self.voice_rec_request(),
             Some(Act::Noise) => {
                 let mut p = self.local.prefs.clone();

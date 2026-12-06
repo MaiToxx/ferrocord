@@ -448,6 +448,28 @@ mod tests {
         }));
         assert_eq!(gray.layout, t.layout, "seules les couleurs changent");
     }
+
+    /// Saturation à 0 % : les textes d'état du panneau vocal ne restent pas colorés dans une
+    /// interface grise, et tiennent 4,5:1 sur la carte ; un thème réglé à la main garde ses jetons.
+    #[test]
+    fn saturation_greys_the_voice_status_inks() {
+        use crate::theme::{contrast_ratio, Preset, VoiceStatus, MIN_TEXT};
+        for p in [Preset::Sombre, Preset::Clair] {
+            let t = saturated(p.tokens(), 0);
+            for s in [VoiceStatus::Connected, VoiceStatus::Connecting, VoiceStatus::EncryptionOff, VoiceStatus::Failed] {
+                let ink = t.voice_status_ink(s);
+                let [r, g, b, _] = ink.to_srgba_unmultiplied();
+                assert!(r.abs_diff(g) <= 2 && g.abs_diff(b) <= 2, "{} {s:?} : {r} {g} {b}", p.key());
+                assert!(contrast_ratio(ink, t.panel_bg()) >= MIN_TEXT, "{} {s:?}", p.key());
+            }
+        }
+        // Clair dont online et idle sont réglés à la main : ses jetons, pas la valeur du client.
+        let mut tuned = Preset::Clair.tokens();
+        tuned.colors.online = egui::Color32::from_rgb(0x00, 0x50, 0x20);
+        tuned.colors.idle = egui::Color32::from_rgb(0x70, 0x40, 0x00);
+        let t = saturated(tuned.clone(), 100);
+        assert_eq!((t.voice_status_ink(VoiceStatus::Connected), t.voice_status_ink(VoiceStatus::Connecting)), (tuned.colors.online, tuned.colors.idle));
+    }
 }
 
 #[cfg(test)]

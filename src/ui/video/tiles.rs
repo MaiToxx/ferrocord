@@ -50,6 +50,15 @@ impl TileView {
     fn has_video(&self) -> bool {
         matches!(self.kind, TileKind::Person { camera: true } | TileKind::Stream { watching: true, .. })
     }
+
+    /// État d'un direct regardé à dire sur la tuile, avec ou sans image reçue.
+    fn state_note(&self) -> Option<crate::i18n::Text> {
+        match self.kind {
+            TileKind::Stream { watching: true, .. } if self.paused => Some(vt::PAUSED),
+            TileKind::Stream { watching: true, .. } if self.connecting => Some(vt::CONNECTING),
+            _ => None,
+        }
+    }
 }
 
 /// Geste fait sur une tuile, appliqué après le dessin.
@@ -225,18 +234,21 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             // L'image épouse les coins de la tuile au lieu de les recouvrir.
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             painter.add(egui::epaint::RectShape::filled(contain(rect, size), t.r_media(), Color32::WHITE).with_texture(tid, uv));
+            // « En pause » et « Connexion… » se voient aussi par-dessus la dernière image.
+            if let Some(n) = v.state_note() {
+                painter.rect_filled(rect, t.r_media(), t.media_veil());
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, n.get(lang), small.clone(), t.on_media());
+            }
         }
         None => {
             let side = (rect.height() * 0.38).min(rect.width() * 0.3);
             let a = Rect::from_center_size(rect.center() - vec2(0.0, side * 0.15), Vec2::splat(side));
             paint_avatar(ui, cx.images, t, a, &v.avatar, &v.who);
             voice_spot = Some(a);
-            let note = match v.kind {
-                TileKind::Stream { watching: true, .. } if v.paused => Some(vt::PAUSED),
-                TileKind::Stream { watching: true, .. } if v.connecting => Some(vt::CONNECTING),
+            let note = v.state_note().or(match v.kind {
                 TileKind::Stream { watching: true, .. } | TileKind::Person { camera: true } => Some(vt::WAITING),
                 _ => None,
-            };
+            });
             if let Some(n) = note {
                 painter.text(pos2(rect.center().x, a.bottom() + t.spacing.media_gap), egui::Align2::CENTER_TOP, n.get(lang), small.clone(), t.colors.muted);
             }
@@ -430,6 +442,34 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(paused: bool, connecting: bool, kind: TileKind) -> TileView {
+        TileView {
+            tile: Tile::Stream("call:1:2".into()),
+            kind,
+            name: String::new(),
+            who: String::new(),
+            avatar: Avatar::default_for(2),
+            speaking: false,
+            muted: false,
+            deafened: false,
+            viewers: 0,
+            paused,
+            connecting,
+            sound: None,
+            voice: None,
+        }
+    }
+
+    #[test]
+    fn state_note_covers_pause_and_connection_for_watched_streams_only() {
+        let watched = TileKind::Stream { watching: true, mine: false };
+        assert_eq!(view(true, false, watched).state_note().map(|n| n.get(Lang::Fr)), Some(vt::PAUSED.get(Lang::Fr)));
+        assert_eq!(view(false, true, watched).state_note().map(|n| n.get(Lang::Fr)), Some(vt::CONNECTING.get(Lang::Fr)));
+        assert!(view(false, false, watched).state_note().is_none(), "direct qui tourne : rien à dire");
+        assert!(view(true, true, TileKind::Stream { watching: false, mine: false }).state_note().is_none());
+        assert!(view(true, true, TileKind::Person { camera: true }).state_note().is_none());
+    }
 
     #[test]
     fn grid_picks_the_biggest_tiles_and_centers_them() {

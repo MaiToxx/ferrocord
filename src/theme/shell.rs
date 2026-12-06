@@ -29,6 +29,24 @@ pub struct RowState {
     pub dm: bool,
 }
 
+/// État annoncé par le panneau vocal (voir `voice_status_ink`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceStatus {
+    Connected,
+    Connecting,
+    EncryptionOff,
+    Failed,
+}
+
+/// Ce que peint une ligne de salon vocal : fond (s'il y en a un), encre du nom, de l'icône, graisse du nom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoiceRowLook {
+    pub fill: Option<Color32>,
+    pub text: Color32,
+    pub icon: Color32,
+    pub weight: Weight,
+}
+
 /// Ce qu'une ligne de la colonne des salons peint : texte, icône, graisse du nom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowInk {
@@ -413,6 +431,136 @@ impl Tokens {
             }
         }
         (c.accent, Stroke::NONE, c.on_accent)
+    }
+
+    /// Côté d'un bouton-icône du panneau vocal : 32 dans le client (même bouton que le panneau
+    /// utilisateur), le bouton-icône d'avant ailleurs. `padding` : marge intérieure du bouton.
+    pub fn voice_button_side(&self, padding: f32) -> f32 {
+        if self.shell() { self.panel_button(padding) } else { Self::icon_button_side(self.typography.button, padding) }
+    }
+
+    /// Côté de l'icône d'un bouton-icône du panneau vocal : 20 dans le client, le bouton moins ses marges ailleurs.
+    pub fn voice_button_icon(&self, padding: f32) -> f32 {
+        if self.shell() { self.panel_icon() } else { Self::icon_button_side(self.typography.button, padding) - 2.0 * padding }
+    }
+
+    /// Fond d'un bouton-icône du panneau vocal survolé : le survol des boutons du panneau utilisateur (client), le fond de ligne ailleurs.
+    pub fn voice_button_hover(&self) -> Color32 {
+        self.panel_hover_fill()
+    }
+
+    /// Écart entre deux boutons d'une rangée du panneau vocal : 4 dans le client, la moitié de `item_y` ailleurs.
+    pub fn voice_button_gap(&self) -> f32 {
+        if self.shell() { 4.0 } else { self.spacing.item_y / 2.0 }
+    }
+
+    /// Espace ajouté entre la rangée du haut du panneau vocal et celle du bas, avant l'écart
+    /// vertical de la disposition (`item_y`, celui de l'`Ui` à l'appel) : de quoi faire 12 entre
+    /// les rangées dans le client, quel que soit cet écart.
+    pub fn voice_rows_space(&self, item_y: f32) -> f32 {
+        if self.shell() { (12.0 - item_y).max(0.0) } else { self.spacing.item_y }
+    }
+
+    /// Ce que peint une ligne de salon vocal de la colonne des salons.
+    /// `mine` : j'y suis connecté ; `open` : c'est le salon de la vue principale ;
+    /// `occupied` : au moins une personne y est. Calqués : encre, icône et graisse des
+    /// salons, fond « sélectionné » seulement si le salon est ouvert, survol des salons.
+    /// Ailleurs : le rendu d'avant.
+    pub fn voice_row_look(&self, mine: bool, open: bool, hovered: bool, occupied: bool) -> VoiceRowLook {
+        let c = &self.colors;
+        if self.shell() {
+            let ink = self.channel_row_ink(RowState { selected: mine || open, hovered, ..RowState::default() });
+            let fill = if open { Some(c.selected) } else if hovered { Some(c.row_hover) } else { None };
+            // Salon occupé où je ne suis pas et qui n'est pas ouvert : le haut-parleur garde sa teinte
+            // verte, faute de relevé d'une autre (le client donne l'icône forte au salon connecté ou ouvert).
+            return VoiceRowLook { fill, text: ink.text, icon: if occupied && !(mine || open) { c.online } else { ink.icon }, weight: ink.weight };
+        }
+        let fill = if mine { Some(c.selected) } else if hovered { Some(c.row_hover) } else { None };
+        let text = if mine { c.text_strong } else if hovered { c.text } else { c.muted };
+        let icon = if occupied { c.online } else if mine { c.text_strong } else { c.faint };
+        VoiceRowLook { fill, text, icon, weight: Weight::Regular }
+    }
+
+    /// Nom d'une personne connectée sous un salon vocal : couleur des salons au repos, texte
+    /// fort au survol et pendant qu'elle parle (client) ; atténué, fort si elle parle, ailleurs.
+    pub fn voice_user_ink(&self, speaking: bool, hovered: bool) -> Color32 {
+        let c = &self.colors;
+        match (self.shell(), speaking || hovered) {
+            (true, true) => c.text_strong,
+            (true, false) => c.channel_idle,
+            (false, true) => if speaking { c.text_strong } else { c.muted },
+            (false, false) => c.muted,
+        }
+    }
+
+    /// Icône d'état (caméra, sourdine ou micro coupé choisis par la personne) d'une ligne
+    /// vocale : couleur des salons dans le client, atténuée ailleurs.
+    pub fn voice_user_icon_ink(&self) -> Color32 {
+        if self.shell() { self.colors.channel_idle } else { self.colors.muted }
+    }
+
+    /// Marge droite d'une ligne de personne connectée : 8 dans le client, la moitié ailleurs.
+    pub fn voice_user_edge(&self) -> f32 {
+        if self.shell() { self.spacing.item_x } else { self.spacing.item_x / 2.0 }
+    }
+
+    /// Texte d'état du panneau vocal : connecté, connexion en cours, chiffrement de bout en
+    /// bout absent, échec. Calqués : couleurs de retour du client (positif, avertissement),
+    /// à condition que `online` et `idle` soient ceux du préréglage (un thème réglé à la main
+    /// ou désaturé garde ses jetons) et que la valeur tienne 4,5:1 sur `panel_bg` ; sinon le
+    /// jeton, ramené à 4,5:1 par la recherche de `readable_on`. Critique : `danger`, de même.
+    /// Ailleurs : en ligne, absent et danger comme avant. `idle` reste celui des pastilles.
+    pub fn voice_status_ink(&self, s: VoiceStatus) -> Color32 {
+        let c = &self.colors;
+        let before = match s {
+            VoiceStatus::Connected => c.online,
+            VoiceStatus::Connecting | VoiceStatus::EncryptionOff => c.idle,
+            VoiceStatus::Failed => c.danger,
+        };
+        if !self.shell() {
+            return before;
+        }
+        let ground = self.panel_bg();
+        if let Some((online, idle, positive, warning)) = Self::voice_client_inks(self.base)
+            && c.online == online
+            && c.idle == idle
+        {
+            // Valeurs relevées sur le client : retour positif et avertissement du préréglage.
+            let want = match s {
+                VoiceStatus::Connected => Some(positive),
+                VoiceStatus::Connecting | VoiceStatus::EncryptionOff => Some(warning),
+                VoiceStatus::Failed => None,
+            };
+            if let Some(want) = want.filter(|w| contrast_ratio(*w, ground) >= super::MIN_TEXT) {
+                return want;
+            }
+        }
+        self.readable_on(before, ground)
+    }
+
+    /// Par préréglage calqué : `online` et `idle` d'origine, puis le retour positif et
+    /// l'avertissement du client (valeurs relevées sur le client).
+    fn voice_client_inks(base: Preset) -> Option<(Color32, Color32, Color32, Color32)> {
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let (online, idle, positive, warning) = match base {
+            Preset::Sombre => (0x3d9e60, 0xffcb6e, 0x5eb479, 0xea9800),
+            Preset::Cendre => (0x23a55a, 0xf0b232, 0x7ecb94, 0xfcb529),
+            Preset::Onyx => (0x45a366, 0xffc04e, 0x41a063, 0xce8100),
+            Preset::Clair => (0x01783e, 0xa87708, 0x01713a, 0x945300),
+            _ => return None,
+        };
+        Some((rgb(online), rgb(idle), rgb(positive), rgb(warning)))
+    }
+
+    /// `want` s'il tient 4,5:1 sur `ground`, sinon la couleur la plus proche, sur la route vers
+    /// le texte fort, qui le tient (le texte fort lui-même en dernier recours).
+    fn readable_on(&self, want: Color32, ground: Color32) -> Color32 {
+        let ok = |c: Color32| contrast_ratio(c, ground) >= super::MIN_TEXT;
+        if ok(want) {
+            return want;
+        }
+        let strong = self.colors.text_strong;
+        (1..=16).map(|i| lerp_color(want, strong, i as f32 / 16.0)).find(|c| ok(*c)).unwrap_or(strong)
     }
 
     // --- En-tête de salon ---
@@ -822,6 +970,100 @@ mod tests {
         let r = Preset::Rouille.tokens();
         assert_eq!(r.voice_tool_active(false).0, r.colors.accent);
         assert_eq!(r.voice_tool_icon(24.0), 24.0);
+    }
+
+    const QUATRE: [Preset; 4] = [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair];
+
+    /// Salon vocal : encre, icône et graisse des salons ; fond « sélectionné » seulement ouvert.
+    #[test]
+    fn voice_row_look() {
+        for p in QUATRE {
+            let t = p.tokens();
+            let c = &t.colors;
+            let idle = t.voice_row_look(false, false, false, false);
+            assert_eq!((idle.fill, idle.text, idle.icon, idle.weight), (None, c.channel_idle, c.channel_idle, Weight::Medium), "{}", p.key());
+            let hot = t.voice_row_look(false, false, true, false);
+            assert_eq!((hot.fill, hot.text), (Some(c.row_hover), c.text_strong), "{}", p.key());
+            let mine = t.voice_row_look(true, false, false, true);
+            assert_eq!((mine.fill, mine.text, mine.weight, mine.icon), (None, c.text_strong, Weight::Medium, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon), "{} : connecté, le haut-parleur prend l'icône forte", p.key());
+            let away = t.voice_row_look(false, false, false, true);
+            assert_eq!(away.icon, c.online, "{} : occupé sans moi, il garde le vert", p.key());
+            assert_eq!(t.voice_row_look(false, true, false, true).icon, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon, "{} : ouvert", p.key());
+            assert_eq!(t.voice_row_look(true, true, false, false).fill, Some(c.selected), "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        let c = &r.colors;
+        let mine = r.voice_row_look(true, false, false, false);
+        assert_eq!((mine.fill, mine.text, mine.icon, mine.weight), (Some(c.selected), c.text_strong, c.text_strong, Weight::Regular));
+        let idle = r.voice_row_look(false, false, false, false);
+        assert_eq!((idle.fill, idle.text, idle.icon), (None, c.muted, c.faint));
+        assert_eq!(r.voice_row_look(false, false, true, true).text, c.text);
+    }
+
+    /// Occupants : nom en couleur des salons au repos, fort au survol et en parlant ; icônes
+    /// d'état au moins 3:1 sur le survol ; marge droite de 8. Rouille : muted, 4.
+    #[test]
+    fn voice_user_ink() {
+        for p in QUATRE {
+            let t = p.tokens();
+            let c = &t.colors;
+            assert_eq!((t.voice_user_ink(false, false), t.voice_user_ink(false, true), t.voice_user_ink(true, false)), (c.channel_idle, c.text_strong, c.text_strong), "{}", p.key());
+            assert!(contrast_ratio(t.voice_user_icon_ink(), c.row_hover) >= super::super::MIN_MUTED, "{}", p.key());
+            assert_eq!(t.voice_user_edge(), 8.0, "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.voice_user_ink(false, false), r.voice_user_ink(false, true), r.voice_user_ink(true, false)), (r.colors.muted, r.colors.muted, r.colors.text_strong));
+        assert_eq!((r.voice_user_icon_ink(), r.voice_user_edge()), (r.colors.muted, r.spacing.item_x / 2.0));
+    }
+
+    /// États du panneau vocal : lisibles (4,5:1) sur le fond de la carte, couleurs de retour du client.
+    #[test]
+    fn voice_status_ink() {
+        for p in Preset::ALL {
+            let t = p.tokens();
+            for s in [VoiceStatus::Connected, VoiceStatus::Connecting, VoiceStatus::EncryptionOff, VoiceStatus::Failed] {
+                let r = contrast_ratio(t.voice_status_ink(s), t.panel_bg());
+                assert!(r >= super::super::MIN_TEXT, "{} {s:?} : {r:.2}", p.key());
+            }
+        }
+        let ink = |p: Preset, s| p.tokens().voice_status_ink(s);
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        // Table entière : positif, avertissement ; critique = danger.
+        for (p, positive, warning) in [(Preset::Sombre, 0x5eb479, 0xea9800), (Preset::Cendre, 0x7ecb94, 0xfcb529), (Preset::Onyx, 0x41a063, 0xce8100), (Preset::Clair, 0x01713a, 0x945300)] {
+            assert_eq!((ink(p, VoiceStatus::Connected), ink(p, VoiceStatus::Connecting), ink(p, VoiceStatus::EncryptionOff)), (rgb(positive), rgb(warning), rgb(warning)), "{}", p.key());
+            assert_eq!(ink(p, VoiceStatus::Failed), p.tokens().colors.danger, "{}", p.key());
+            // La table des pastilles d'origine suit le préréglage.
+            let c = p.tokens().colors;
+            assert_eq!(Tokens::voice_client_inks(p).map(|v| (v.0, v.1)), Some((c.online, c.idle)), "{}", p.key());
+        }
+        // Un thème dont online ou idle sont réglés à la main garde ses jetons (ramenés à 4,5:1).
+        let mut tuned = Preset::Clair.tokens();
+        tuned.colors.online = rgb(0x00aa00);
+        tuned.colors.idle = rgb(0xaa00aa);
+        for s in [VoiceStatus::Connected, VoiceStatus::Connecting] {
+            assert!(contrast_ratio(tuned.voice_status_ink(s), tuned.panel_bg()) >= super::super::MIN_TEXT, "{s:?}");
+        }
+        let mut keep = Preset::Clair.tokens();
+        keep.colors.online = rgb(0x005a2a);
+        assert_eq!(keep.voice_status_ink(VoiceStatus::Connected), rgb(0x005a2a), "un jeton déjà lisible reste tel quel");
+        let r = Preset::Rouille.tokens();
+        assert_eq!((r.voice_status_ink(VoiceStatus::Connected), r.voice_status_ink(VoiceStatus::EncryptionOff), r.voice_status_ink(VoiceStatus::Failed)), (r.colors.online, r.colors.idle, r.colors.danger));
+    }
+
+    /// Boutons-icônes du panneau vocal : 32 de côté et icône de 20 dans le client, écart de 4,
+    /// 12 entre les rangées ; Rouille garde ses 27 et son écart de 2.
+    #[test]
+    fn voice_buttons_follow_the_client() {
+        for p in QUATRE {
+            let t = p.tokens();
+            assert_eq!((t.voice_button_side(6.0), t.voice_button_icon(6.0), t.voice_button_gap(), t.voice_rows_space(4.0)), (32.0, 20.0, 4.0, 8.0), "{}", p.key());
+            assert_eq!((t.voice_rows_space(4.0), t.voice_rows_space(6.0), t.voice_rows_space(14.0)), (8.0, 6.0, 0.0), "{} : 12 entre les rangées, quel que soit item_y", p.key());
+            assert_eq!(t.voice_button_hover(), t.press_fill(), "{}", p.key());
+        }
+        let r = Preset::Rouille.tokens();
+        assert_eq!(r.voice_button_side(6.0), Tokens::icon_button_side(r.typography.button, 6.0));
+        assert_eq!(r.voice_button_side(6.0), 27.0);
+        assert_eq!((r.voice_button_gap(), r.voice_rows_space(4.0), r.voice_button_hover()), (r.spacing.item_y / 2.0, r.spacing.item_y, r.colors.row_hover));
     }
 
     /// En-tête de salon : icône de 20, titre et sujet en 500, filet de `panel_border` suivi de 4,
