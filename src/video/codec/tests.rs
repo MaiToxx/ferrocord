@@ -83,7 +83,9 @@ pub(super) fn psnr(a: &Frame, b: &Frame) -> f64 {
 }
 
 /// Temps laissé à un encodeur asynchrone pour rendre l'image d'un appel.
-const LATE: Duration = Duration::from_secs(3);
+/// Borne, pas durée : l'attente s'arrête dès que l'image sort ; sur une machine
+/// saturée (jeu, OBS, compilations), 3 s ne suffisaient pas toujours.
+const LATE: Duration = Duration::from_secs(15);
 
 /// Un seul essai à la fois ouvre des encodeurs et des décodeurs : plusieurs
 /// sessions matérielles de front se ralentissent, et certaines cartes en

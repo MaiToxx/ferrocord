@@ -1960,12 +1960,28 @@ mod tests {
         Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
     }
 
-    /// Clic sur l'élément nommé `label` (introuvable : échec du test).
+    /// Clic sur l'élément nommé `label` (introuvable au bout de 5 s : échec du test).
+    ///
+    /// Certains boutons dépendent du travail d'un autre fil (la question de
+    /// retrait d'un compte attend la réponse du coffre) : sur une machine
+    /// chargée, il arrive après les quatre images d'attente d'autrefois. On
+    /// attend donc l'élément, image après image, plutôt qu'un nombre fixe.
     pub(super) fn click(app: &mut super::App, label: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
         let mut out = frame(app, Vec::new());
-        // Mise en page stable (la carte est centrée d'après l'image d'avant).
-        for _ in 0..3 {
+        // Mise en page stable (la carte est centrée d'après l'image d'avant) :
+        // trois images de suite avec l'élément présent.
+        let mut stable = 0;
+        while stable < 3 {
+            assert!(Instant::now() < end, "« {label} » introuvable");
             out = frame(app, Vec::new());
+            if find(&out, label).is_some() {
+                stable += 1;
+            } else {
+                stable = 0;
+                // Pas encore là : on laisse la main aux autres fils.
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         let at = find(&out, label).unwrap_or_else(|| panic!("« {label} » introuvable")).center();
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };

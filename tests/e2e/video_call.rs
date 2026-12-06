@@ -6,7 +6,7 @@
 //! direct regardé (image et son), et plus rien ne tourne à la fin.
 
 use crate::support::audio::{Backend, FakeAudio};
-use crate::support::video::{access_unit, is_key, FakeVideo, Video, CORRUPT};
+use crate::support::video::{access_unit, generation, is_key, FakeVideo, Video, CORRUPT};
 use crate::support::voice::*;
 use crate::support::within;
 use ferrocord::audio::engine::{Engine, Gate, FRAME};
@@ -205,9 +205,21 @@ async fn camera_aller_retour_et_image_cle_sur_pli() {
     wait_for("capture fermée", || r.vid.open_now.load(SeqCst) == 0).await;
 
     // Rallumée : nouvelle capture, image clé.
+    let old_encoders = r.vid.encoders_made.load(SeqCst);
     video(&mut r.v, &r.sink, |w| w.camera = Some(None));
     assert_ne!(next_op(&mut c, 12).await["d"]["video_ssrc"], 0);
-    assert!(is_key(&next_image(&server, &h).await.1));
+    // Des images de l'ancienne capture peuvent être encore en route (UDP) :
+    // la première image de la nouvelle se reconnaît à son numéro d'encodeur.
+    let renewed = within("première image de la nouvelle capture", async {
+        loop {
+            let (_, data) = next_image(&server, &h).await;
+            if generation(&data).is_some_and(|g| usize::from(g) > old_encoders) {
+                return data;
+            }
+        }
+    })
+    .await;
+    assert!(is_key(&renewed), "image clé à la nouvelle capture");
 
     // Départ : tout s'arrête.
     r.call(None, &token);

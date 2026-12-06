@@ -246,15 +246,32 @@ mod tests {
         // du seuil des grands blocs, dans une réservation du tas comptée de même).
         // `black_box` : compilé avec optimisation, un bloc jamais lu n'est pas alloué du tout.
         let block = std::hint::black_box(vec![1u8; 8 << 20]);
-        let (m, u) = (map(), usage().expect("compteurs du processus"));
-        std::hint::black_box(&block);
-        assert!(m.heaps_allocated <= m.heaps, "{m:?}");
-        assert!(m.heaps + m.other >= block.len() as u64, "{m:?}");
-        assert!(m.stack_count >= 1 && m.stacks > 0, "{m:?}");
-        assert!(m.by_module.iter().all(|(name, _)| !name.contains('\\') && !name.contains('/')), "{m:?}");
-        // La carte et le compteur de Windows disent la même chose, à peu près
-        // (d'autres fils allouent entre les deux relevés).
-        let (a, b) = (m.total() as f64, u.private as f64);
-        assert!((a - b).abs() < b * 0.25 + (4 << 20) as f64, "carte {a} contre compteur {b} : {m:?}");
+        // Les autres essais du même processus allouent et libèrent des dizaines
+        // de Mo pendant le parcours (carte à 85 Mo contre compteur à 48 Mo,
+        // relevé pendant une suite entière) : le compteur est lu avant et après
+        // la carte, qui doit tomber dans l'intervalle ainsi encadré. Si un pic
+        // passe entre les deux lectures, on recommence (dix tentatives) : une
+        // carte qui omettrait une part de la mémoire privée serait hors de
+        // l'intervalle à chaque tentative.
+        let mut last = String::new();
+        for _ in 0..10 {
+            let before = usage().expect("compteurs du processus");
+            let m = map();
+            let after = usage().expect("compteurs du processus");
+            std::hint::black_box(&block);
+            // Ces propriétés-là ne dépendent pas des autres fils.
+            assert!(m.heaps_allocated <= m.heaps, "{m:?}");
+            assert!(m.heaps + m.other >= block.len() as u64, "{m:?}");
+            assert!(m.stack_count >= 1 && m.stacks > 0, "{m:?}");
+            assert!(m.by_module.iter().all(|(name, _)| !name.contains('\\') && !name.contains('/')), "{m:?}");
+            // La carte et le compteur de Windows disent la même chose, à peu près.
+            let a = m.total() as f64;
+            let (lo, hi) = (before.private.min(after.private) as f64, before.private.max(after.private) as f64);
+            if a > lo - lo * 0.25 - (4 << 20) as f64 && a < hi + hi * 0.25 + (4 << 20) as f64 {
+                return;
+            }
+            last = format!("carte {a} hors de l'intervalle du compteur [{lo}, {hi}] : {m:?}");
+        }
+        panic!("{last}");
     }
 }
