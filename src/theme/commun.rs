@@ -107,9 +107,14 @@ impl Tokens {
     /// `want` s'il atteint `min` sur chacun des fonds `grounds`, sinon la couleur la plus proche,
     /// sur la route vers le texte fort (au pas de 1/64), qui l'atteint ; le texte fort en dernier recours.
     pub(super) fn reach(&self, want: Color32, grounds: &[Color32], min: f64) -> Color32 {
+        Self::reach_toward(want, self.colors.text_strong, grounds, min)
+    }
+
+    /// Comme [`Tokens::reach`], sur la route vers `toward` (éclaircir vers le blanc des médias,
+    /// foncer vers le noir) au lieu du texte fort.
+    pub(super) fn reach_toward(want: Color32, toward: Color32, grounds: &[Color32], min: f64) -> Color32 {
         let ok = |c: Color32| grounds.iter().all(|g| contrast_ratio(c, *g) >= min);
-        let strong = self.colors.text_strong;
-        (0..=64).map(|i| lerp_color(want, strong, i as f32 / 64.0)).find(|c| ok(*c)).unwrap_or(strong)
+        (0..=64).map(|i| lerp_color(want, toward, i as f32 / 64.0)).find(|c| ok(*c)).unwrap_or(toward)
     }
 
     // --- Surface la plus haute ---
@@ -208,15 +213,10 @@ impl Tokens {
         self.colors.accent == self.preset_accent()
     }
 
-    /// Le vert `online` est celui du préréglage.
-    fn online_is_preset(&self) -> bool {
-        let want = match self.base {
-            Preset::Onyx => 0x45a366,
-            Preset::Clair => 0x01783e,
-            Preset::Cendre => 0x23a55a,
-            _ => 0x3d9e60,
-        };
-        self.colors.online == rgb(want)
+    /// Le vert `online` est celui du préréglage (table de `voice_client_inks`, la seule) ; faux
+    /// hors calque.
+    pub(super) fn online_is_preset(&self) -> bool {
+        Self::voice_client_inks(self.base).is_some_and(|(online, ..)| self.colors.online == online)
     }
 
     /// Survol et appui d'un repos réglé à la main : le repos assombri (facteurs 0,78 et 0,67 comme
@@ -250,17 +250,21 @@ impl Tokens {
             return None;
         }
         let edge = Stroke::new(1.0, Color32::from_white_alpha(20));
-        let full = |client: bool, pair: (u32, u32), rest: Color32| {
+        // Le repos n'est calculé (recherche de `success_fill`) que si la paire du client n'est pas rendue.
+        let full = |client: bool, pair: (u32, u32), rest: &dyn Fn() -> Color32| {
             if client {
                 Some(ButtonStates { hover: rgb(pair.0), active: rgb(pair.1), edge })
             } else {
-                self.derived_states(rest).map(|(hover, active)| ButtonStates { hover, active, edge })
+                self.derived_states(rest()).map(|(hover, active)| ButtonStates { hover, active, edge })
             }
         };
         match tone {
-            ButtonTone::Primary => full(self.accent_is_preset(), (0x4452bb, 0x3a48a3), self.colors.accent),
-            ButtonTone::Danger => full(self.danger_fill() == rgb(0xd22d39), (0xa9232e, 0x971d28), self.danger_fill()),
-            ButtonTone::Success => full(self.online_is_preset(), (0x006c37, 0x005f30), self.success_fill()),
+            ButtonTone::Primary => full(self.accent_is_preset(), (0x4452bb, 0x3a48a3), &|| self.colors.accent),
+            ButtonTone::Danger => {
+                let rest = self.danger_fill();
+                full(rest == rgb(0xd22d39), (0xa9232e, 0x971d28), &|| rest)
+            }
+            ButtonTone::Success => full(self.online_is_preset(), (0x006c37, 0x005f30), &|| self.success_fill()),
             ButtonTone::Secondary => {
                 let (hover, active) = match self.base {
                     Preset::Onyx => (23, 34),

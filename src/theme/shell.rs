@@ -347,9 +347,20 @@ impl Tokens {
         if !self.shell() {
             return None;
         }
-        // Verts positifs : valeurs relevées sur le client (#3d9e60, et #269153 dans Clair).
-        let green = if self.base == Preset::Clair { Color32::from_rgb(0x26, 0x91, 0x53) } else { Color32::from_rgb(0x3d, 0x9e, 0x60) };
-        Some((if connected { green } else { Color32::BLACK }, Color32::WHITE))
+        if !connected {
+            return Some((Color32::BLACK, Color32::WHITE));
+        }
+        // Verts positifs : valeurs relevées sur le client (#3d9e60, et #269153 dans Clair), tant que
+        // `online` est celui du préréglage ; réglé à la main ou désaturé, le fond se dérive de
+        // `online`, foncé jusqu'à ce que l'icône blanche y tienne `MIN_MUTED`.
+        let green = if !self.online_is_preset() {
+            Self::reach_toward(self.colors.online, Color32::BLACK, &[Color32::WHITE], super::MIN_MUTED)
+        } else if self.base == Preset::Clair {
+            Color32::from_rgb(0x26, 0x91, 0x53)
+        } else {
+            Color32::from_rgb(0x3d, 0x9e, 0x60)
+        };
+        Some((green, Color32::WHITE))
     }
 
     /// Côté du chevron d'une catégorie : 12 dans le client.
@@ -575,7 +586,7 @@ impl Tokens {
 
     /// Par préréglage calqué : `online` et `idle` d'origine, puis le retour positif et
     /// l'avertissement du client (valeurs relevées sur le client).
-    fn voice_client_inks(base: Preset) -> Option<(Color32, Color32, Color32, Color32)> {
+    pub(super) fn voice_client_inks(base: Preset) -> Option<(Color32, Color32, Color32, Color32)> {
         let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let (online, idle, positive, warning) = match base {
             Preset::Sombre => (0x3d9e60, 0xffcb6e, 0x5eb479, 0xea9800),
@@ -1042,6 +1053,22 @@ mod tests {
         }
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
             assert_eq!(p.tokens().rail_voice_disc(true), None, "{}", p.key());
+        }
+        // `online` désaturé (gris) ou réglé : le fond se dérive de `online` et l'icône blanche y tient.
+        for online in [Color32::from_rgb(0x85, 0x85, 0x85), Color32::from_rgb(0x22, 0x55, 0xcc)] {
+            for p in QUATRE {
+                let mut t = p.tokens();
+                t.colors.online = online;
+                let (fill, icon) = t.rail_voice_disc(true).expect("pastille");
+                assert!(![rgb(0x3d9e60), rgb(0x269153)].contains(&fill), "{} {online:?}", p.key());
+                assert!(contrast_ratio(icon, fill) >= super::super::MIN_MUTED, "{} {online:?}", p.key());
+                if online.r() == online.b() {
+                    assert!(fill.r() == fill.b() && fill.g() == fill.b(), "{} gris", p.key());
+                } else {
+                    assert!(fill.b() > fill.r(), "{} bleu", p.key());
+                }
+                assert_eq!(t.rail_voice_disc(false), Some((Color32::BLACK, Color32::WHITE)));
+            }
         }
     }
 

@@ -46,9 +46,21 @@ impl Tokens {
     }
 
     /// Anneau d'une tuile dont la personne parle : un trait vert de 2 puis un trait noir de 1,
-    /// tracés en dedans dans cet ordre ; `None` hors calque (le rendu d'avant).
+    /// tracés en dedans dans cet ordre ; `None` hors calque (le rendu d'avant). Le vert du client
+    /// n'est rendu que si `online` est celui du préréglage ; désaturé ou réglé à la main, l'anneau
+    /// se dérive de `online`, éclairci vers `on_media()` jusqu'à `MIN_MUTED` sur le fond des
+    /// tuiles et sur le noir de la scène (les tuiles sont sombres aussi en Clair).
     pub fn speaking_tile_ring(&self) -> Option<(Stroke, Stroke)> {
-        self.calque().then(|| (Stroke::new(2.0, Color32::from_rgb((SPEAKING_GREEN >> 16) as u8, (SPEAKING_GREEN >> 8) as u8, SPEAKING_GREEN as u8)), Stroke::new(1.0, Color32::BLACK)))
+        if !self.calque() {
+            return None;
+        }
+        let green = if self.online_is_preset() {
+            Color32::from_rgb((SPEAKING_GREEN >> 16) as u8, (SPEAKING_GREEN >> 8) as u8, SPEAKING_GREEN as u8)
+        } else {
+            let tile = Color32::from_rgb((TILE_FILL >> 16) as u8, (TILE_FILL >> 8) as u8, TILE_FILL as u8);
+            Self::reach_toward(self.colors.online, self.on_media(), &[tile, Color32::BLACK], super::MIN_MUTED)
+        };
+        Some((Stroke::new(2.0, green), Stroke::new(1.0, Color32::BLACK)))
     }
 
     /// Filet sous le bandeau de l'appel d'un message privé : seul Onyx en porte un (le gris du client
@@ -99,6 +111,24 @@ mod tests {
             assert_eq!((look.margin, look.pad, look.radius, look.veil, look.ink, look.disc, look.disc_gap), (12.0, vec2(12.0, 6.0), 8, t.overlay_fill(), t.on_media(), 32.0, 8.0), "{}", p.key());
             assert_eq!(t.tile_label_look(true).map(|l| l.margin), Some(4.0), "{}", p.key());
             assert!(contrast_ratio(look.ink, over(look.veil, Color32::WHITE)) >= MIN_TEXT, "{}", p.key());
+        }
+        // `online` désaturé (gris) ou réglé : l'anneau se dérive de `online` et garde son contraste.
+        for online in [Color32::from_rgb(0x85, 0x85, 0x85), Color32::from_rgb(0x22, 0x55, 0xcc)] {
+            for p in CALQUES {
+                let mut t = p.tokens();
+                t.colors.online = online;
+                let (ring, _) = t.speaking_tile_ring().unwrap_or_else(|| panic!("{}", p.key()));
+                assert_ne!(ring.color, Color32::from_rgb(0x3d, 0x9e, 0x60), "{} {online:?}", p.key());
+                for ground in [tile, Color32::BLACK] {
+                    assert!(contrast_ratio(ring.color, ground) >= MIN_MUTED, "{} {online:?} anneau sur {ground:?}", p.key());
+                }
+                // Dérivé de `online` : un gris reste gris, un bleu reste plus bleu que rouge.
+                if online.r() == online.b() {
+                    assert!(ring.color.r() == ring.color.b() && ring.color.g() == ring.color.b(), "{} gris", p.key());
+                } else {
+                    assert!(ring.color.b() > ring.color.r(), "{} bleu", p.key());
+                }
+            }
         }
         // Le filet du bandeau : Onyx seul parmi les calqués.
         assert_eq!(Preset::Onyx.tokens().band_rule(), Some(Stroke::new(1.0, client_grey_pct(20))));

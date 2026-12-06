@@ -113,7 +113,7 @@ impl Preset {
 
     /// Ce que valait ce préréglage dans un fichier de version 13 : celui d'aujourd'hui, avec les
     /// valeurs d'avant le gabarit commun des préréglages calqués (lot L00) : aplat critique de
-    /// Clair calculé, texte des boutons secondaires d'Onyx à `#fbfbfb` (posé par `paint`) et barre de ses citations (de `discord()`),
+    /// Clair calculé, texte des boutons secondaires d'Onyx à `#fbfbfb` et barre de ses citations (de `discord()`),
     /// surface la plus haute absente (transparente) de Sombre, Onyx et Clair.
     pub(super) fn tokens_v13(self) -> Tokens {
         let mut t = self.tokens();
@@ -402,7 +402,8 @@ impl Preset {
                 c.hover = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.widget_text = rgb(0xaaaab1);
                 c.button_bg = rgb(0x222226);
-                c.button_text = rgb(0xfbfbfb);
+                // Texte des boutons secondaires (valeur relevée sur le client).
+                c.button_text = rgb(0xdcdcdf);
                 c.control_bg = rgb(0x2e2e33);
                 c.separator = rgb(0x1e1e1f);
                 c.scrim = Color32::from_black_alpha(217);
@@ -414,9 +415,8 @@ impl Preset {
                 c.panel_bg = rgb(0x000000);
                 c.danger_bg = rgb(0xd22d39);
                 c.window_bg = rgb(0x0a0a0c);
-                // Surface la plus haute, et texte des boutons secondaires (valeurs relevées sur le client).
+                // Surface la plus haute (valeur relevée sur le client).
                 c.highest_bg = rgb(0x17181b);
-                c.button_text = rgb(0xdcdcdf);
                 // Pastilles de statut relevées sur le client (Onyx n'avait que celles de Rouille).
                 (c.online, c.idle, c.dnd, c.offline) = (rgb(0x45a366), rgb(0xffc04e), rgb(0xda3e44), rgb(0x84858d));
                 let m = &mut t.markdown;

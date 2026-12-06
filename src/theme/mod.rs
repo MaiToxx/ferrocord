@@ -1649,10 +1649,10 @@ mod tests {
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             assert_eq!(p.tokens().danger_fill(), rgb(0xd22d39), "{}", p.key());
         }
-        // Clair : blanc sur l'aplat critique tient 4,5:1, et le rouge du texte aussi sur le rail (`#f3f3f4`, 4,53).
+        // Clair : blanc sur l'aplat critique tient 4,5:1, et l'aplat critique tient aussi 4,5:1 sur le rail (`#f3f3f4`, 4,54).
         let clair = Preset::Clair.tokens();
         assert!(contrast_ratio(clair.colors.on_accent, clair.danger_fill()) >= MIN_TEXT);
-        assert!(contrast_ratio(clair.colors.danger, rgb(0xf3f3f4)) >= MIN_TEXT);
+        assert!(contrast_ratio(clair.danger_fill(), rgb(0xf3f3f4)) >= MIN_TEXT);
         // Jeton transparent : fond moyen de `bg0` et `bg1`, rouge foncé depuis `danger`.
         let mut t = Preset::Rouille.tokens();
         assert_eq!(t.colors.panel_bg, Color32::TRANSPARENT);

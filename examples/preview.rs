@@ -142,6 +142,8 @@
 //!   (Paramètres en plein écran) et `--scene appel` (vue d'appel) ;
 //! - `--scene apparence-editeur` (éditeur de thème de la page Apparence), `theme-degrade`,
 //!   `fond-image`, `densites`, `densites-spacieuse`, `sans-rail` (lot PERSO) ;
+//! - `--scene profil-sans-banniere` (avec `--profile`, vue `guild`) : la carte d'Alice sans
+//!   bannière ni thème, pour voir la bande sans image ;
 //! - `--scene quetes` et `boutique` (lot ND, vue `amis`) : page des quêtes, boutique
 //!   en consultation ; `--scene effet` et
 //!   `effet-fixe` (avec `--profile` ou `--profile-full`) : effet de profil d'Alice,
@@ -1755,6 +1757,9 @@ enum Scene {
     MonCompteJeu,
     /// MP dont le correspondant, sans bannière, joue (carte d'activité et ses boutons).
     MpActivite,
+    /// Carte de profil d'Alice sans bannière ni thème (avec `--profile`, vue `guild` : la bande
+    /// de la carte n'a pas d'image).
+    ProfilSansBanniere,
     /// Carte de mon compte, profil sans couleurs de thème.
     MonCompteSobre,
     /// Carte de mon compte, profil à thème clair.
@@ -4260,6 +4265,7 @@ fn args() -> Result<Args, String> {
                     Some("mon-compte") => Scene::MonCompte,
                     Some("mon-compte-jeu") => Scene::MonCompteJeu,
                     Some("mp-activite") => Scene::MpActivite,
+                    Some("profil-sans-banniere") => Scene::ProfilSansBanniere,
                     Some("mon-compte-sobre") => Scene::MonCompteSobre,
                     Some("mon-compte-clair") => Scene::MonCompteClair,
                     Some("mon-compte-statut") => Scene::MonCompteStatut,
@@ -4284,7 +4290,7 @@ fn args() -> Result<Args, String> {
                     AMIS.store(true, std::sync::atomic::Ordering::Relaxed);
                     a.view = View::Friends;
                 }
-                if a.scene == Some(Scene::MpActivite) {
+                if matches!(a.scene, Some(Scene::MpActivite | Scene::ProfilSansBanniere)) {
                     SANS_BANNIERE.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if matches!(a.scene, Some(Scene::MpChat | Scene::MpActivite | Scene::MpSysteme | Scene::Transfert)) {
