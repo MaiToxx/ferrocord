@@ -132,7 +132,8 @@ impl CaptureHandle {
         self
     }
 
-    /// La source a disparu (fenêtre fermée, caméra débranchée) : plus aucune image ne viendra.
+    /// Plus aucune image ne viendra : source disparue (fenêtre fermée, caméra
+    /// débranchée) ou capture arrêtée sur une erreur.
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed) || self.halt.as_ref().is_some_and(|h| h.load(Ordering::Relaxed))
     }
@@ -393,6 +394,19 @@ mod tests {
 
     fn win(handle: usize, title: &str, pid: u32, exe: Option<&str>, rect: (i32, i32, i32, i32)) -> WindowInfo {
         WindowInfo { handle, title: title.into(), pid, exe: exe.map(str::to_string), rect }
+    }
+
+    #[test]
+    fn ended_reads_the_halt_flag_of_the_capture_library() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (ended, failed, halt) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let handle = CaptureHandle::new(Box::new(|| {}), ended).with_failure(failed.clone(), halt.clone());
+        assert!(!handle.ended() && !handle.failed());
+        // Le fil de la bibliothèque s'arrête sans appeler `on_closed`.
+        halt.store(true, Relaxed);
+        assert!(handle.ended() && !handle.failed());
+        failed.store(true, Relaxed);
+        assert!(handle.failed());
     }
 
     #[test]

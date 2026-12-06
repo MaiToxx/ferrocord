@@ -152,7 +152,7 @@ impl Store {
     pub fn apply_video_up(&mut self, u: VideoUp) -> Option<String> {
         match u {
             // Échec de la connexion d'un direct : la tâche s'est arrêtée, rien ne la
-            // relancera. Le direct est retiré (op 19 ou op 20 de sortie) et le texte
+            // relancera. Le direct est retiré (op 19 dans les deux cas : mon partage, direct regardé) et le texte
             // rendu ; sinon il restait annoncé sans rien qui le dise.
             VideoUp::Stream(StreamEvent::Failed { key, why }) => {
                 if self.video.share.as_ref().is_some_and(|s| s.key == key) {

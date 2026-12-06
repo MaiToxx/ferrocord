@@ -27,7 +27,7 @@ use tokio::sync::mpsc as tmpsc;
 
 /// Capture en cours ; elle s'arrête quand on la lâche.
 pub trait Capturing: Send {
-    /// La source a disparu : plus aucune image ne viendra.
+    /// Plus aucune image ne viendra : source disparue, ou capture arrêtée sur une erreur.
     fn ended(&self) -> bool;
     /// La capture s'est arrêtée sur une erreur graphique : une réouverture peut la relancer.
     fn failed(&self) -> bool {
@@ -583,6 +583,8 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
     let period = Duration::from_micros(1_000_000 / u64::from(fps));
     // La capture a déjà été rouverte une fois après une erreur graphique.
     let mut reopened = false;
+    // Décalage des horodatages de la capture rouverte : son horloge repart de zéro.
+    let mut pts_shift = 0u64;
     // Dernière image donnée à l'encodeur, redonnée tant que la source ne bouge pas.
     let mut still: Option<Frame> = None;
     // Images redonnées depuis la dernière image de la capture.
@@ -619,6 +621,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                         // Erreur graphique : une seule réouverture, sur un périphérique neuf.
                         if capture.failed() && !reopened {
                             reopened = true;
+                            pts_shift = last.0.saturating_add(last.1.elapsed().as_micros() as u64);
                             crate::sharelog::line(format_args!("capture : réouverture après une erreur graphique"));
                             drop(capture);
                             match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
@@ -646,7 +649,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
             }
         };
         // Horodatages toujours croissants, images redonnées comprises.
-        frame.pts_us = if repeat { last.0 + (last.1.elapsed().as_micros() as u64).max(1) } else { frame.pts_us.max(last.0 + 1) };
+        frame.pts_us = if repeat { last.0 + (last.1.elapsed().as_micros() as u64).max(1) } else { frame.pts_us.saturating_add(pts_shift).max(last.0 + 1) };
         last = (frame.pts_us, Instant::now());
         repeats = if repeat { repeats + 1 } else { 0 };
         let mut size = level_size(frame.width, frame.height, enc.level);
@@ -1161,6 +1164,111 @@ mod tests {
         drop(sending);
         let msg = lock(&said).clone().unwrap_or_default();
         (opens.load(Relaxed), msg)
+    }
+
+    /// Fond dont chaque capture a un drapeau d'arrêt et horodate ses images
+    /// depuis son ouverture, comme la vraie ; l'encodeur note les `pts_us`.
+    struct Reopening {
+        feeds: Mutex<Vec<Feed>>,
+        flags: Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        pts: Arc<Mutex<Vec<u64>>>,
+    }
+
+    struct Flagged(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Capturing for Flagged {
+        fn ended(&self) -> bool {
+            self.0.load(Relaxed)
+        }
+        fn failed(&self) -> bool {
+            self.0.load(Relaxed)
+        }
+    }
+
+    struct PtsEnc(Arc<Mutex<Vec<u64>>>);
+
+    impl Encoder for PtsEnc {
+        fn encode(&mut self, f: &Frame, key: bool) -> Result<Vec<EncodedFrame>, CodecError> {
+            lock(&self.0).push(f.pts_us);
+            Ok(vec![EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: 0, data: vec![0; 100] }])
+        }
+        fn set_bitrate(&mut self, _: u32) {}
+    }
+
+    impl VideoBackend for Reopening {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            lock(&self.flags).push(flag.clone());
+            lock(&self.feeds).push(on_frame);
+            Ok(Box::new(Flagged(flag)))
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            Some(Box::new(PtsEnc(self.pts.clone())))
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    #[test]
+    fn timestamps_keep_growing_after_the_capture_is_reopened() {
+        let backend = Arc::new(Reopening { feeds: Mutex::new(Vec::new()), flags: Mutex::new(Vec::new()), pts: Arc::new(Mutex::new(Vec::new())) });
+        let report: Report = Arc::new(|_| {});
+        let (net, _rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 60 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let wait = |ok: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le fil d'envoi ne suit pas");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Image I420 minuscule, horodatée depuis l'ouverture de sa capture.
+        let feed = |index: usize, since: Instant| {
+            let frame = Frame { width: 8, height: 4, pts_us: since.elapsed().as_micros() as u64, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } };
+            if let Some(f) = lock(&backend.feeds).get_mut(index) {
+                f(frame);
+            }
+        };
+        wait(&|| lock(&backend.feeds).len() == 1);
+        let opened = Instant::now();
+        for n in 1..=8 {
+            feed(0, opened);
+            wait(&|| lock(&backend.pts).len() >= n);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Panne de la première capture : le fil la rouvre au bout d'un moment.
+        lock(&backend.flags)[0].store(true, Relaxed);
+        wait(&|| lock(&backend.feeds).len() == 2);
+        let before = lock(&backend.pts).len();
+        let reopened = Instant::now();
+        for n in 1..=8 {
+            std::thread::sleep(Duration::from_millis(5));
+            feed(1, reopened);
+            wait(&|| lock(&backend.pts).len() > before + n - 1);
+        }
+        drop(sending);
+        let pts = lock(&backend.pts).clone();
+        for pair in pts[before - 1..].windows(2) {
+            assert!(pair[1] >= pair[0] + 1_000, "images collées à quelques microsecondes : {:?}", &pts[before - 1..]);
+        }
     }
 
     #[test]
