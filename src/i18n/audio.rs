@@ -71,6 +71,8 @@ pub mod t {
         SHARE_SOUND_TIP = "«\u{a0}Partager le son\u{a0}» est coché d'avance dans la fenêtre de partage (écrans et fenêtres).", "“Share sound” is ticked in advance in the share window (screens and windows).";
         ERR_NO_INPUT = "Aucun micro disponible.", "No microphone available.";
         ERR_MIC_PRIVACY = "Windows bloque l'accès au micro. Ouvrez Paramètres > Confidentialité et sécurité > Microphone, activez «\u{a0}Accès au microphone\u{a0}» et «\u{a0}Autoriser les applications de bureau à accéder à votre microphone\u{a0}», puis rejoignez de nouveau.", "Windows is blocking microphone access. Open Settings > Privacy & security > Microphone, turn on “Microphone access” and “Let desktop apps access your microphone”, then join again.";
+        ERR_INPUT_GONE = "Le micro choisi est absent\u{a0}: celui par défaut de Windows le remplace.", "The chosen microphone is unavailable: the Windows default replaces it.";
+        ERR_OUTPUT_GONE = "La sortie choisie est absente\u{a0}: celle par défaut de Windows la remplace.", "The chosen output is unavailable: the Windows default replaces it.";
         ERR_NO_OUTPUT = "Aucune sortie audio disponible.", "No audio output available.";
         ERR_DRIVER_PANIC = "Le pilote audio a rencontré une erreur\u{a0}: ce périphérique n'a pas pu être ouvert.", "The audio driver hit an error: this device couldn't be opened.";
         ERR_OPEN_TIMEOUT = "Les périphériques audio ne répondent pas.", "The audio devices aren't responding.";

@@ -276,10 +276,11 @@ async fn connected(dev: &Arc<FakeAudio>) -> (FakeVoice, Voice, VoiceConn) {
 async fn a_failed_open_is_retried_and_clears_the_banner() {
     let dev = FakeAudio::new();
     dev.fail_next_opens(1);
+    // Mesuré depuis avant l'échec : un relevé tardif du bandeau (PC chargé) ne fausse pas la borne.
+    let t = std::time::Instant::now();
     let (_server, mut v, _c) = connected(&dev).await;
     until(&mut v, "bandeau d'erreur audio", |e| matches!(e, VoiceEvent::AudioProblem(Some(_)))).await;
     assert_eq!(dev.open_now.load(SeqCst), 0, "rien d'ouvert après l'échec");
-    let t = std::time::Instant::now();
     until(&mut v, "bandeau effacé par la relance", |e| matches!(e, VoiceEvent::AudioProblem(None))).await;
     assert!(t.elapsed() > Duration::from_millis(1_200), "relance à environ 2 s : {:?}", t.elapsed());
     assert_eq!(dev.open_now.load(SeqCst), 1);

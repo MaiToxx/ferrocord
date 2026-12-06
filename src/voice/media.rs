@@ -95,6 +95,8 @@ pub(super) fn error_text(e: &AudioError) -> String {
     match e {
         AudioError::NoDevice { input: true } => at::ERR_NO_INPUT.get(lang).to_string(),
         AudioError::NoDevice { input: false } => at::ERR_NO_OUTPUT.get(lang).to_string(),
+        AudioError::DeviceLost { input: true, name } if name.is_empty() => at::ERR_INPUT_GONE.get(lang).to_string(),
+        AudioError::DeviceLost { input: false, name } if name.is_empty() => at::ERR_OUTPUT_GONE.get(lang).to_string(),
         AudioError::DeviceLost { input: true, name } => af::lost_input(lang, name),
         AudioError::DeviceLost { input: false, name } => af::lost_output(lang, name),
         AudioError::Unsupported(m) => af::unsupported(lang, m),
@@ -483,6 +485,15 @@ mod tests {
     fn open_retries_are_spaced_2_5_10() {
         let secs: Vec<u64> = (0..6).map(|n| retry_delay(n).as_secs()).collect();
         assert_eq!(secs, [2, 2, 5, 10, 10, 10]);
+    }
+
+    #[test]
+    fn a_lost_device_without_a_name_gets_a_text_without_any_identifier() {
+        for input in [true, false] {
+            let text = error_text(&AudioError::DeviceLost { input, name: String::new() });
+            assert!(!text.is_empty() && !text.contains('{') && !text.contains("()"), "{text}");
+        }
+        assert!(error_text(&AudioError::DeviceLost { input: true, name: "Micro X".into() }).contains("Micro X"));
     }
 
     /// Faux flux qui a une erreur, puis un rétablissement.
