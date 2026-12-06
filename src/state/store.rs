@@ -604,7 +604,16 @@ impl Store {
 
     pub fn apply(&mut self, ev: Event) -> Option<Effect> {
         match ev {
-            Event::Status(s) => self.status = s,
+            Event::Status(s) => {
+                // Retour de la connexion (reprise ou session neuve) : ce que la
+                // coupure a fait échouer repart, une fois.
+                let back = s == Status::Connected && self.status != Status::Connected;
+                self.status = s;
+                if back {
+                    self.retry_lost_acks(Instant::now());
+                    self.retry_failed_history();
+                }
+            }
             Event::PeopleHub(hub) => {
                 self.people = hub;
                 self.keep_friend_presences();
@@ -1554,6 +1563,36 @@ impl Store {
         }
     }
 
+    /// Retour de la connexion : les pages d'historique que la coupure a fait
+    /// échouer (erreur de transport, pas un refus du serveur) sont redemandées
+    /// une fois, sans attendre un clic sur « Réessayer ». Le salon affiché
+    /// d'abord, puis quelques autres au plus (une ou deux commandes chacun).
+    fn retry_failed_history(&mut self) {
+        /// Salons redemandés au plus par reconnexion.
+        const MAX_RETRIED: usize = 8;
+        let transport = |p: &Option<Problem>| p.as_ref().is_some_and(|p| matches!(p, Problem::Network(_) | Problem::TooManyRequests | Problem::Http(500..)));
+        let mut ids: Vec<u64> = self.chans.iter().filter(|(_, cs)| transport(&cs.error) || transport(&cs.error_newer)).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        if let Some(i) = ids.iter().position(|id| Some(*id) == self.channel) {
+            ids.swap(0, i);
+        }
+        ids.truncate(MAX_RETRIED);
+        for id in ids {
+            let Some(cs) = self.chans.get(&id) else { continue };
+            let (top, bottom, loaded) = (transport(&cs.error), transport(&cs.error_newer), cs.loaded);
+            if top {
+                if loaded {
+                    self.load_older(id);
+                } else {
+                    self.ensure_history(id);
+                }
+            }
+            if bottom && !self.load_newer(id) {
+                self.return_to_present(id);
+            }
+        }
+    }
+
     /// Demande l'historique s'il n'est ni chargé ni en cours ; sans
     /// READ_MESSAGE_HISTORY, rien n'est demandé et le salon n'affichera que
     /// les nouveaux messages.
@@ -2092,6 +2131,31 @@ mod tests {
         assert!(!s.chans[&CHAN].more);
         // Début du salon atteint : plus aucune demande.
         assert!(!s.load_older(CHAN));
+        assert!(s.take_commands().is_empty());
+    }
+
+    /// Page d'historique ratée pendant une coupure : redemandée une fois au
+    /// retour de la connexion ; un refus du serveur, lui, n'est pas retenté.
+    #[test]
+    fn a_page_lost_to_a_cut_is_asked_again_when_the_connection_returns() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        s.apply(Event::HistoryError { channel_id: CHAN, before: None, after: None, error: Problem::Network("coupé".into()) });
+        assert!(s.chans[&CHAN].error.is_some());
+        s.apply(Event::Status(Status::Resuming));
+        assert!(s.take_commands().is_empty());
+        s.apply(Event::Status(Status::Connected));
+        assert_eq!(s.take_commands(), vec![Cmd::History { channel_id: CHAN, before: None }]);
+        assert!(s.chans[&CHAN].error.is_none() && s.chans[&CHAN].loading);
+        // Encore ratée : pas de boucle, il faut une nouvelle coupure.
+        s.apply(Event::HistoryError { channel_id: CHAN, before: None, after: None, error: Problem::Network("coupé".into()) });
+        s.apply(Event::Status(Status::Connected));
+        assert!(s.take_commands().is_empty());
+        // Refus du serveur : jamais redemandé.
+        s.chans.entry(CHAN).or_default().error = Some(Problem::Forbidden);
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
         assert!(s.take_commands().is_empty());
     }
 

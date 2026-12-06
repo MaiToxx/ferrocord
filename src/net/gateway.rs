@@ -16,7 +16,7 @@ use super::{wall_clock_ms, BoxError, Endpoints, Out, ResumeHosts};
 use crate::state::members::Subscription;
 use crate::state::model::{Avatar, Dm, Guild, User};
 use crate::state::{Cause, Event, Problem, Status};
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use serde_json::json;
 use std::{collections::HashMap, collections::VecDeque, time::Duration};
 use tokio::{task::JoinHandle, time::Instant};
@@ -71,12 +71,20 @@ const STABLE_FACTOR: u32 = 30;
 /// Après un code 4008 (débit) ou 4015 (trop de sessions) : attente d'au moins
 /// `reconnect_base` × ce facteur (60 s en production, la fenêtre de débit).
 const SLOW_FACTOR: u32 = 60;
-/// Reprises de suite refusées (connexion ouverte, ni RESUMED ni op 9) avant
-/// d'abandonner la session pour un Identify neuf.
+/// Reprises de suite refusées par le serveur (trame de fermeture ou op 9
+/// non reprenable après l'envoi du RESUME) avant d'abandonner la session
+/// pour un Identify neuf.
 const RESUMES_REFUSED_MAX: u32 = 3;
-/// Reprises de suite dont l'adresse (`resume_gateway_url`) ne répond pas
-/// avant de repasser par la passerelle par défaut.
+/// Reprises de suite qui meurent sans réponse du serveur (réseau coupé,
+/// Hello absent, fin de flux, zombie) avant de repasser par la passerelle
+/// par défaut ; la session, elle, est gardée.
 const RESUMES_UNREACHABLE_MAX: u32 = 3;
+/// Gigue maximale (ms) entre le signal de retour du réseau et la nouvelle tentative.
+const NET_WAKE_JITTER_MS: u64 = 1000;
+/// Au signal de retour du réseau, en session : un heartbeat part tout de
+/// suite et son accusé est exigé sous ce délai, sinon la connexion est
+/// tenue pour morte (fermeture reprenable puis reprise).
+const WAKE_PROBE: Duration = Duration::from_secs(5);
 /// Marge au-delà de l'intervalle de heartbeat avant de conclure que
 /// l'horloge a sauté (veille de l'ordinateur) : au moins 10 s.
 const STALL_SLACK: Duration = Duration::from_secs(10);
@@ -106,6 +114,10 @@ struct Progress {
     connected: bool,
     /// READY ou RESUMED reçu.
     established: bool,
+    /// Le serveur a répondu : trame de fermeture reçue, ou op 9. Une coupure
+    /// du transport, un Hello qui n'arrive pas ou une connexion zombie ne
+    /// disent rien de la session : ce n'est pas un refus.
+    answered: bool,
 }
 
 /// Cause de déconnexion typée, transportée dans un `BoxError` jusqu'au statut.
@@ -175,6 +187,36 @@ impl HeldCalls {
     }
 }
 
+/// Paquets des directs (ops 18, 19, 20 et 22) produits avant que la session
+/// soit établie : gardés dans l'ordre, pour partir au RESUMED (la session
+/// continue, le magasin aussi) et jetés au READY (session neuve : le magasin
+/// est remis à zéro, ces gestes n'ont plus d'objet). Une passerelle qui se
+/// reconnecte pendant un clic ne perd donc plus l'arrêt ou la demande.
+#[derive(Default)]
+struct HeldVideo(VecDeque<String>);
+
+impl HeldVideo {
+    /// Au-delà, le plus ancien cède sa place (une reconnexion dure quelques secondes).
+    const MAX: usize = 16;
+
+    fn hold(&mut self, packets: Vec<String>) {
+        for p in packets {
+            if self.0.len() >= Self::MAX {
+                self.0.pop_front();
+            }
+            self.0.push_back(p);
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        self.0.drain(..).collect()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Souscriptions demandées par l'interface, et leur rythme (`members::Pacer`).
 /// Survit aux reconnexions : après un nouvel Identify, tout est renvoyé.
 pub(super) struct Subs {
@@ -191,6 +233,8 @@ pub(super) struct Subs {
     /// Vidéo (phase 5) : caméra (dans l'op 4) et directs (ops 18, 19, 20).
     video: Option<tokio::sync::mpsc::UnboundedReceiver<crate::state::video::VideoCmd>>,
     gw_video: super::streamgw::GwVideo,
+    /// Paquets des directs posés avant READY/RESUMED (voir `HeldVideo`).
+    video_held: HeldVideo,
     /// Appels déjà en cours (op 13) : conversations privées à interroger.
     /// Jamais pour un bot (pas d'appels privés, opcode inconnu pour lui).
     calls: Option<tokio::sync::mpsc::UnboundedReceiver<u64>>,
@@ -204,17 +248,26 @@ pub(super) struct Subs {
     ws_headers: Vec<(&'static str, String)>,
     /// Compteurs de la connexion (sessions ouvertes, Identify).
     health: std::sync::Arc<super::health::Health>,
+    /// Réveillé par le système au retour du réseau et à la sortie de veille
+    /// (`platform::netwatch`) : la tâche ne dort plus jusqu'au bout de son attente.
+    net_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Subs {
     pub(super) fn new(rx: tokio::sync::mpsc::UnboundedReceiver<Subscription>, token: &str) -> Self {
-        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), calls: None, calls_held: Default::default(), presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default() }
+        Subs { rx, open: true, pacer: Pacer::default(), bot: token.starts_with("Bot "), voice: None, op4: Default::default(), op4_pending: None, video: None, gw_video: Default::default(), video_held: Default::default(), calls: None, calls_held: Default::default(), presence_rx: None, presence: Default::default(), identity: std::sync::Arc::new(super::identity::Identity::ferrocord()), ws_headers: Vec::new(), health: Default::default(), net_wake: Default::default() }
     }
 
     /// Identité de la connexion et en-têtes d'ouverture du WebSocket (`net::identity`).
     pub(super) fn with_identity(mut self, identity: std::sync::Arc<super::identity::Identity>, ws_headers: Vec<(&'static str, String)>) -> Self {
         self.identity = identity;
         self.ws_headers = ws_headers;
+        self
+    }
+
+    /// Signal de retour du réseau, levé hors de la tâche (`Connection`).
+    pub(super) fn with_net_wake(mut self, wake: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        self.net_wake = wake;
         self
     }
 
@@ -292,11 +345,11 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         // Reprise qui n'aboutit pas : ne pas la retenter sans fin.
         if prog.established {
             (refused, unreachable) = (0, 0);
-        } else if resuming && prog.connected {
+        } else if resuming && prog.answered {
             refused += 1;
             if refused >= RESUMES_REFUSED_MAX {
-                // Ni RESUMED ni op 9, plusieurs fois : session neuve (l'Identify
-                // reste espacé par `identifies`).
+                // Fermeture ou op 9 de la part du serveur, plusieurs fois :
+                // session neuve (l'Identify reste espacé par `identifies`).
                 st.resume = None;
                 st.seq = None;
                 (refused, unreachable) = (0, 0);
@@ -343,7 +396,17 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         }
         // Gigue : jamais de nouvel essai à heure fixe (1 s, 2 s, 4 s pile).
         let wait = super::backoff::equal_jitter(reconnect_delay(ep.reconnect_base, failures), super::backoff::unit()).max(min_wait);
-        tokio::time::sleep(wait).await;
+        // Le retour du réseau (ou la sortie de veille) écourte l'attente : un
+        // court délai au hasard (la rafale de signaux d'une carte qui se
+        // reconnecte, mille tâches qui repartent ensemble), puis l'essai.
+        // L'espacement des Identify reste tenu par `identifies`.
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = subs.net_wake.notified() => {
+                let jitter = Duration::from_millis((super::backoff::unit() * NET_WAKE_JITTER_MS as f64) as u64);
+                tokio::time::sleep(jitter.min(wait)).await;
+            }
+        }
     }
 }
 
@@ -483,6 +546,16 @@ enum Control {
     InvalidSession { resumable: bool },
     /// Paquet complet mais volumineux, resté dans le décompresseur : à décoder hors de la boucle.
     Offload,
+    /// Le décodage pur (décompression, enveloppe JSON) a paniqué : le paquet
+    /// est perdu, la session repart de son numéro de séquence d'avant.
+    Interrupted,
+}
+
+/// Décodage pur sous `panics::contain` (décompression, analyse JSON : aucun
+/// verrou, aucune écriture). L'application des paquets (PeopleHub, envoi des
+/// événements) reste hors de `contain`, règle de `panics.rs`.
+fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, Control> {
+    crate::panics::contain(f).ok_or(Control::Interrupted)
 }
 
 /// État que le décodage modifie, déplacé tel quel vers un fil bloquant.
@@ -504,7 +577,11 @@ fn process(w: &mut Work, input: Input, inline: bool, hosts: ResumeHosts, out: &O
         Input::Compressed(b) => {
             // Binaire sans compression demandée : rien à en faire.
             let Some(inf) = w.inflater.as_mut() else { return Ok(Control::Nothing) };
-            match inf.feed(&b)? {
+            let fed = match guarded(|| inf.feed(&b)) {
+                Ok(r) => r?,
+                Err(c) => return Ok(c),
+            };
+            match fed {
                 None => Ok(Control::Nothing),
                 Some(p) if inline && p.len() > OFFLOAD_PACKET => Ok(Control::Offload),
                 Some(p) => Ok(handle_packet(p, &mut w.st, hosts, out)),
@@ -517,7 +594,11 @@ fn process(w: &mut Work, input: Input, inline: bool, hosts: ResumeHosts, out: &O
 /// Lit l'enveloppe sans construire d'arbre JSON, puis traite le paquet.
 fn handle_packet(data: &[u8], st: &mut SessionState, hosts: ResumeHosts, out: &Out) -> Control {
     let Ok(text) = std::str::from_utf8(data) else { return Control::Nothing };
-    let Ok(p) = serde_json::from_str::<Payload>(text) else { return Control::Nothing };
+    let p = match guarded(|| serde_json::from_str::<Payload>(text).ok()) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Control::Nothing,
+        Err(c) => return c,
+    };
     match p.op {
         0 => {
             if p.s.is_some() {
@@ -557,16 +638,18 @@ fn frame(msg: WsMsg) -> Frame {
     }
 }
 
-/// Décodage déporté, et copie de l'état de session d'avant le paquet : si le
-/// décodage panique, la session reprend depuis cette copie (numéro de
-/// séquence d'avant : le paquet sera renvoyé par la reprise).
+/// Décodage déporté, et copie de l'état de session d'avant le paquet : si la
+/// tâche est interrompue avant la fin (arrêt du runtime), la session reprend
+/// depuis cette copie (numéro de séquence d'avant : le paquet sera renvoyé
+/// par la reprise). Une panique du décodage pur, elle, est interceptée plus
+/// haut (`guarded`) et rendue en `Control::Interrupted`.
 struct Job {
     handle: JoinHandle<(Work, Result<Control, InflateError>)>,
     backup: SessionState,
 }
 
 impl Job {
-    /// Attend la fin ; en cas de panique, l'état d'avant (sans décompresseur :
+    /// Attend la fin ; en cas d'interruption, l'état d'avant (sans décompresseur :
     /// la connexion n'est plus utilisable) et l'erreur.
     async fn finish(self) -> JobOutcome {
         let joined = self.handle.await;
@@ -606,7 +689,7 @@ async fn session(
     // Contexte de décompression neuf à chaque connexion.
     let mut work = Some(Work { inflater: compress.then(|| Inflater::new(ep.max_payload)), st: std::mem::take(st) });
     let mut job: Option<Job> = None;
-    let result = run(ws, token, ep, &mut work, &mut job, identifies, out, &mut prog.established, subs).await;
+    let result = run(ws, token, ep, &mut work, &mut job, identifies, out, &mut prog.established, &mut prog.answered, subs).await;
     // Un décodage en cours détient l'état de la session : on le récupère.
     if let Some(j) = job.take() {
         work = Some(match j.finish().await {
@@ -630,6 +713,7 @@ async fn run<W>(
     identifies: &mut IdentifyLimiter,
     out: &Out,
     established: &mut bool,
+    answered: &mut bool,
     subs: &mut Subs,
 ) -> Result<End, BoxError>
 where
@@ -651,12 +735,16 @@ where
         };
         let input = match frame(msg) {
             Frame::Input(i) => i,
-            Frame::Close(code) => return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq)),
+            Frame::Close(code) => {
+                *answered = true;
+                return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq));
+            }
             Frame::Ignore => continue,
         };
         match process(w, input, false, hosts, out) {
             Ok(Control::Hello(iv)) => break iv,
             Ok(Control::BadHello) => return Err(Lost(Cause::BadHello).into()),
+            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("décodage interrompu".into())).into()),
             Ok(_) => {}
             Err(e) => return Ok(End::BadCompression(e)),
         }
@@ -692,6 +780,9 @@ where
     let mut last_beat = (Instant::now(), std::time::SystemTime::now());
     let mut acked = true;
     let mut last_seq = w.st.seq;
+    // Retour du réseau en session : échéance de l'accusé du battement de sondage.
+    let mut probe_by: Option<Instant> = None;
+    let net_wake = subs.net_wake.clone();
     loop {
         let retry = gw.retry_at;
         let control = tokio::select! {
@@ -719,6 +810,30 @@ where
             }
             _ = tokio::time::sleep_until(Instant::from_std(retry.unwrap_or_else(std::time::Instant::now))), if retry.is_some() => {
                 gw.flush().await?;
+                continue;
+            }
+            // Le réseau revient (ou l'ordinateur se réveille) : un battement part
+            // tout de suite et son accusé est exigé sous `WAKE_PROBE`. Une
+            // connexion saine mais lente répond ; une morte est reprise sans
+            // attendre le prochain battement (jusqu'à 41 s).
+            () = net_wake.notified(), if *established && job.is_none() => {
+                if acked {
+                    acked = false;
+                    gw.heartbeat(last_seq).await?;
+                }
+                probe_by.get_or_insert(Instant::now() + WAKE_PROBE);
+                continue;
+            }
+            _ = tokio::time::sleep_until(probe_by.unwrap_or_else(Instant::now)), if probe_by.is_some() => {
+                if acked {
+                    probe_by = None;
+                } else if job.is_some() {
+                    // Accusé peut-être pas encore lu pendant un décodage : on attend la fin.
+                    probe_by = Some(Instant::now() + WAKE_PROBE);
+                } else {
+                    gw.close(CLOSE_RESUMABLE).await;
+                    return Ok(End::Reconnect);
+                }
                 continue;
             }
             s = subs.rx.recv(), if subs.open => {
@@ -756,8 +871,8 @@ where
                 continue;
             }
             // Vidéo (phase 5) : caméra et directs après un geste. Avant
-            // READY/RESUMED, l'op 4 est gardée ; les directs, abandonnés
-            // (la session neuve n'en a aucun, le magasin non plus).
+            // READY/RESUMED, l'op 4 est gardée ; les directs aussi, envoyés
+            // au RESUMED et jetés au READY (session neuve, magasin remis à zéro).
             v = async {
                 match subs.video.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -779,6 +894,8 @@ where
                             }
                         } else if camera {
                             subs.op4_pending = packets.into_iter().last();
+                        } else {
+                            subs.video_held.hold(packets);
                         }
                     }
                     None => subs.video = None,
@@ -866,7 +983,10 @@ where
                 let Some(w) = work.as_mut() else { return Err(Lost(Cause::NoSessionState).into()) };
                 let input = match frame(msg) {
                     Frame::Input(i) => i,
-                    Frame::Close(code) => return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq)),
+                    Frame::Close(code) => {
+                        *answered = true;
+                        return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq));
+                    }
                     Frame::Ignore => continue,
                 };
                 if input.heavy() {
@@ -895,11 +1015,17 @@ where
                     subs.op4_pending = None;
                     // Vidéo (phase 5) : caméra et directs oubliés aussi.
                     subs.gw_video.forget();
+                    subs.video_held.clear();
                     // Présence (lot C3) : la session neuve ne la connaît pas.
                     subs.presence.new_session();
                 }
                 if !*established {
+                    // Signal de réseau reçu pendant la connexion : sans objet en session.
+                    let _ = net_wake.notified().now_or_never();
                     let mut queued = subs.op4_pending.take().is_some_and(|p| gw.queue(p));
+                    for p in subs.video_held.take() {
+                        queued |= gw.queue(p);
+                    }
                     for channel_id in subs.calls_held.take() {
                         queued |= gw.queue(super::calls::op13(channel_id));
                     }
@@ -909,13 +1035,18 @@ where
                 }
                 *established = true;
             }
+            Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("décodage interrompu".into())).into()),
             Ok(Control::HeartbeatRequest) => gw.heartbeat(last_seq).await?,
-            Ok(Control::Ack) => acked = true,
+            Ok(Control::Ack) => {
+                acked = true;
+                probe_by = None;
+            }
             Ok(Control::Reconnect) => {
                 gw.close(CLOSE_RESUMABLE).await;
                 return Ok(End::Reconnect);
             }
             Ok(Control::InvalidSession { resumable }) => {
+                *answered = true;
                 if !resumable {
                     w.st.resume = None;
                     w.st.seq = None;
@@ -1309,16 +1440,48 @@ mod tests {
 
     // ------------------------------------------------------------ décodage déporté
 
+    /// Tâche de décodage interrompue (arrêt du runtime) : la session repart
+    /// de l'état d'avant le paquet, reprise possible au numéro d'avant.
     #[tokio::test]
-    async fn panicking_decode_restores_the_previous_session() {
+    async fn an_interrupted_decode_restores_the_previous_session() {
         let backup = SessionState { resume: Some(Resume { session_id: "s".into(), url: None }), seq: Some(41), me: Some(1) };
-        let handle = tokio::task::spawn_blocking(|| -> (Work, Result<Control, InflateError>) { panic!("décodeur fictif") });
+        let handle = tokio::spawn(async { std::future::pending::<(Work, Result<Control, InflateError>)>().await });
+        handle.abort();
         let Err(b) = (Job { handle, backup }).finish().await else { panic!("échec attendu") };
         let (w, e) = *b;
         // Reprise possible au numéro d'avant : Discord renverra le paquet.
         assert!(w.st.resumable() && w.st.seq == Some(41) && w.st.me == Some(1));
         assert!(w.inflater.is_none());
-        assert!(matches!(&e, Cause::DecodeInterrupted(d) if d.contains("panic")), "{e:?}");
+        assert!(matches!(&e, Cause::DecodeInterrupted(_)), "{e:?}");
+    }
+
+    /// Une panique du décodage pur (décompression, enveloppe JSON) est
+    /// interceptée par `panics::contain` : `Interrupted`, jamais un arrêt.
+    #[test]
+    fn a_panicking_pure_decode_becomes_interrupted() {
+        assert_eq!(guarded(|| 3), Ok(3));
+        assert_eq!(guarded(|| -> u8 { panic!("décodeur fictif") }), Err(Control::Interrupted));
+        assert!(!crate::panics::is_contained(), "drapeau rétabli");
+        // Un paquet ordinaire ne passe pas par là.
+        let (out, _rx, _wakes) = out();
+        let mut st = SessionState::default();
+        assert_eq!(handle_packet(br#"{"op":11}"#, &mut st, ResumeHosts::Loopback, &out), Control::Ack);
+    }
+
+    /// Paquets des directs posés avant la session : dans l'ordre, au plus
+    /// `MAX`, pris une seule fois ; jetés d'un coup au READY.
+    #[test]
+    fn stream_packets_asked_before_the_session_are_held() {
+        let mut h = HeldVideo::default();
+        h.hold(vec!["a".into(), "b".into()]);
+        h.hold(vec!["c".into()]);
+        assert_eq!(h.take(), ["a", "b", "c"]);
+        assert!(h.take().is_empty());
+        h.hold((0..HeldVideo::MAX + 2).map(|i| i.to_string()).collect());
+        assert_eq!(h.0.len(), HeldVideo::MAX);
+        assert_eq!(h.0.front().map(String::as_str), Some("2"));
+        h.clear();
+        assert!(h.take().is_empty());
     }
 
     #[test]

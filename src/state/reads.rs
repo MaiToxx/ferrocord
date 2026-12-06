@@ -31,6 +31,10 @@ pub struct Reads {
     heads: HashMap<u64, u64>,
     /// Accusés à envoyer : salon -> message.
     pending: HashMap<u64, u64>,
+    /// Accusés partis puis perdus (connexion impossible) : renvoyés au
+    /// retour de la connexion (`retry_failed`). Accuser deux fois le même
+    /// identifiant est sans effet : le nouvel essai est sans risque.
+    failed: HashMap<u64, u64>,
     /// Échéance du prochain envoi groupé.
     due: Option<Instant>,
     /// Salon marqué non lu à la main (lot M) : plus aucun accusé automatique
@@ -45,6 +49,7 @@ pub struct Reads {
 impl Reads {
     pub(super) fn reset(&mut self, states: Option<Vec<ReadState>>, heads: Vec<(u64, u64)>) {
         self.pending.clear();
+        self.failed.clear();
         self.due = None;
         self.heads = heads.into_iter().collect();
         self.synced = states.is_some();
@@ -60,6 +65,7 @@ impl Reads {
         if on {
             self.pending.clear();
             self.due = None;
+            self.failed.clear();
         }
         self.manual = on;
     }
@@ -102,6 +108,7 @@ impl Reads {
         self.heads.remove(&channel);
         self.acked.remove(&channel);
         self.pending.remove(&channel);
+        self.failed.remove(&channel);
     }
 
     /// Nouveau message ; le mien vaut lecture (Discord ne marque pas ses
@@ -122,6 +129,9 @@ impl Reads {
     /// lu » ailleurs peut la faire reculer).
     pub(super) fn on_ack(&mut self, channel: u64, id: u64) {
         self.acked.insert(channel, id);
+        if self.failed.get(&channel).is_some_and(|f| *f <= id) {
+            self.failed.remove(&channel);
+        }
         if self.pending.get(&channel).is_some_and(|p| *p <= id) {
             self.pending.remove(&channel);
         }
@@ -153,6 +163,37 @@ impl Reads {
             self.acked.insert(*c, *id);
         }
         out
+    }
+
+    /// L'accusé jusqu'à `id` n'est pas arrivé (connexion impossible, issue
+    /// inconnue) : à renvoyer au retour de la connexion. Sans effet si un
+    /// accusé plus récent est passé entre-temps.
+    pub(super) fn on_ack_failed(&mut self, channel: u64, id: u64) {
+        if !self.synced || self.acked.get(&channel).is_some_and(|a| *a > id) {
+            return;
+        }
+        let f = self.failed.entry(channel).or_insert(0);
+        *f = (*f).max(id);
+    }
+
+    /// La connexion est revenue : les accusés perdus repartent (tout de suite,
+    /// regroupés avec ce qui attend déjà). Un accusé plus récent, passé ou
+    /// déjà attendu, rend le renvoi inutile. Renvoie `true` si quelque chose
+    /// est remis en attente. Non soumis au mode discret ni au salon retenu :
+    /// l'accusé avait été demandé, par un geste ou par la lecture.
+    pub(super) fn retry_failed(&mut self, now: Instant) -> bool {
+        let mut any = false;
+        for (channel, id) in std::mem::take(&mut self.failed) {
+            if self.acked.get(&channel).is_some_and(|a| *a > id) || self.pending.get(&channel).is_some_and(|p| *p >= id) {
+                continue;
+            }
+            self.pending.insert(channel, id);
+            any = true;
+        }
+        if any {
+            self.due = Some(self.due.map_or(now, |d| d.min(now)));
+        }
+        any
     }
 
     /// « Marquer comme lu » : accusé immédiat jusqu'au dernier message

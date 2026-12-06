@@ -783,6 +783,11 @@ impl Client {
         nonce
     }
 
+    /// Le réseau vient de revenir (signal du système, simulé).
+    pub fn network_changed(&self) {
+        self.conn.network_changed();
+    }
+
     /// Compteurs de la connexion (lot « fiable »).
     pub fn health(&self) -> net::health::Snapshot {
         self.conn.health.snapshot()

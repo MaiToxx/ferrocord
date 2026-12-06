@@ -219,7 +219,7 @@ fn extra_support() -> (bool, bool) {
     #[cfg(windows)]
     {
         static SUPPORT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-        *SUPPORT.get_or_init(|| std::thread::Builder::new().name("ferrocord-codecs".into()).spawn(mf::extra_support).ok().and_then(|t| t.join().ok()).unwrap_or_default())
+        *SUPPORT.get_or_init(|| std::thread::Builder::new().name("ferrocord-codecs".into()).spawn(|| crate::panics::contain(mf::extra_support).unwrap_or_default()).ok().and_then(|t| t.join().ok()).unwrap_or_default())
     }
     #[cfg(not(windows))]
     (false, false)
@@ -242,7 +242,7 @@ fn vp8_support() -> (bool, bool) {
     #[cfg(windows)]
     {
         static SUPPORT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-        *SUPPORT.get_or_init(|| std::thread::Builder::new().name("ferrocord-codecs".into()).spawn(mf::vp8_support).ok().and_then(|t| t.join().ok()).unwrap_or_default())
+        *SUPPORT.get_or_init(|| std::thread::Builder::new().name("ferrocord-codecs".into()).spawn(|| crate::panics::contain(mf::vp8_support).unwrap_or_default()).ok().and_then(|t| t.join().ok()).unwrap_or_default())
     }
     #[cfg(not(windows))]
     (false, false)

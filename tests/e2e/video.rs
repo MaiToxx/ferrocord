@@ -109,3 +109,45 @@ async fn watching_a_stream_follows_stream_events() {
     assert!(!s.client.store.video.watching(&eve));
     assert_eq!(s.client.store.stream.take_ended(), Some((eve, EndReason::Full)));
 }
+
+/// Reprise : le geste fait pendant la coupure (regarder un direct) n'est plus
+/// jeté ; l'op 20 part dès le RESUMED, la session continuant.
+#[tokio::test]
+async fn a_stream_gesture_made_during_a_cut_is_sent_on_resumed() {
+    let mut s = in_voice().await;
+    let eve = stream_key(Some(VOCAL), SALON, EVE);
+    s.conn.close(4000).await;
+    s.client.until("reprise en cours", |e| matches!(e, Event::Status(ferrocord::state::Status::Resuming))).await;
+    assert!(s.client.store.video_watch(&eve));
+    s.client.flush();
+    let mut conn = s.gw.accept().await;
+    assert_eq!(conn.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+    conn.dispatch("RESUMED", 4, json!({})).await;
+    let p = conn.recv_op(20).await;
+    assert_eq!(p["d"], json!({ "stream_key": eve }));
+}
+
+/// Session neuve : Discord et le magasin ont tout oublié, le geste de la
+/// coupure n'a plus d'objet et ne part pas.
+#[tokio::test]
+async fn a_stream_gesture_made_during_a_cut_is_dropped_on_ready() {
+    use ferrocord::state::video::VideoCmd;
+    let mut s = in_voice().await;
+    let eve = stream_key(Some(VOCAL), SALON, EVE);
+    s.conn.close(4000).await;
+    s.client.until("reprise en cours", |e| matches!(e, Event::Status(ferrocord::state::Status::Resuming))).await;
+    assert!(s.client.store.video_watch(&eve));
+    s.client.flush();
+    let mut conn = s.gw.accept().await;
+    conn.hello_resume(QUIET).await;
+    conn.invalid_session(false).await;
+    let mut fresh = s.gw.accept().await;
+    fresh.hello_identify(QUIET).await;
+    fresh.send(ready_with_resume(&s.gw, "ready_user_classic")).await;
+    s.client.until("READY", |e| matches!(e, Event::Ready { .. })).await;
+    s.client.until("statut Connecté", |e| matches!(e, Event::Status(ferrocord::state::Status::Connected))).await;
+    // Un geste posé après le READY part, et c'est le premier : l'op 20 d'avant a été jetée.
+    s.client.send(ferrocord::state::Cmd::Video(VideoCmd::StopWatching("call:1:2".into())));
+    let p = fresh.recv_op(19).await;
+    assert_eq!(p["d"], json!({ "stream_key": "call:1:2" }));
+}

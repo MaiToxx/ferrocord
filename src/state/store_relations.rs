@@ -107,6 +107,7 @@ impl Store {
                     }
                 }
             }
+            RelationsEvent::AckFailed { channel_id, message_id } => self.reads.on_ack_failed(channel_id, message_id),
             RelationsEvent::DmOpened { channel_id, user_id } => {
                 // Seul le MP que l'utilisateur vient de demander est ouvert.
                 if user_id.is_none() || self.relations.opening == user_id {
@@ -182,6 +183,12 @@ impl Store {
             self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id, message_id }));
         }
         self.reads.next_due()
+    }
+
+    /// La connexion est revenue : les accusés perdus repartent au prochain
+    /// `flush_acks`.
+    pub(super) fn retry_lost_acks(&mut self, now: Instant) {
+        self.reads.retry_failed(now);
     }
 
     /// « Marquer comme lu » sur un salon ou un MP.
@@ -538,6 +545,41 @@ mod tests {
         // Rien de nouveau : rien n'est renvoyé.
         s.note_reading(A, t0 + crate::state::reads::ACK_DELAY * 2);
         assert_eq!(s.flush_acks(t0 + crate::state::reads::ACK_DELAY * 4), None);
+        assert!(acks(&mut s).is_empty());
+    }
+
+    /// Accusé perdu (connexion impossible) : renvoyé au retour de la
+    /// connexion, une fois, sans reculer un accusé plus récent.
+    #[test]
+    fn a_lost_ack_is_sent_again_when_the_connection_returns() {
+        use crate::state::notice::Status;
+        let t0 = Instant::now();
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(20, A, FRIEND)] });
+        s.take_commands();
+        s.note_reading(A, t0);
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        // Perdu : rien ne repart tant que la connexion n'est pas revenue.
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Status(Status::Resuming));
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY * 4);
+        assert!(acks(&mut s).is_empty());
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        // Une seule fois : une nouvelle transition ne le renvoie pas.
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+        // Accusé plus récent passé entre-temps (autre appareil) : rien à renvoyer.
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Relations(RelationsEvent::Ack { channel_id: A, message_id: 25, mentions: None }));
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
         assert!(acks(&mut s).is_empty());
     }
 

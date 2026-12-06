@@ -336,3 +336,93 @@ async fn selected_messages_are_not_deleted_back_to_back() {
         last = Instant::now();
     }
 }
+
+// ====================================================================== coupures de transport pendant une reprise
+
+/// Une reprise qui meurt sans réponse du serveur (TCP coupé après l'op 6) n'est
+/// pas un refus : quatre fois de suite, la session reprenable est gardée et la
+/// connexion suivante reprend encore, sans Identify.
+#[tokio::test]
+async fn transport_cuts_during_a_resume_do_not_drop_the_session() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    s.conn.close(4000).await;
+    for _ in 0..4 {
+        let mut conn = s.gw.accept().await;
+        let d = conn.hello_resume(QUIET).await;
+        assert_eq!(d["session_id"], "session-fictive-0001");
+        conn.drop_abruptly();
+    }
+    let mut conn = s.gw.accept().await;
+    assert!(conn.path.starts_with("/gw/"), "adresse de reprise abandonnée après trois coupures : {}", conn.path);
+    let d = conn.hello_resume(QUIET).await;
+    assert_eq!((d["session_id"].as_str(), d["seq"].as_u64()), (Some("session-fictive-0001"), Some(1)), "même session, pas d'Identify");
+}
+
+// ====================================================================== déconnexion
+
+/// Déconnexion pendant un envoi lent : la requête n'est pas menée à terme et le
+/// message en file derrière ne part jamais avec l'ancien jeton.
+#[tokio::test]
+async fn disconnecting_stops_requests_and_queued_sends() {
+    let s = connected(USER_TOKEN, "ready_user_classic").await;
+    let created = fixture("message_create_simple")["d"].clone();
+    s.http.on("POST", &messages_path(GENERAL), [Response::ok(created.clone()).delayed(Duration::from_millis(700)), Response::ok(created)]);
+    s.client.post(GENERAL, "lent");
+    s.client.post(GENERAL, "derrière");
+    let Setup { gw: _gw, mut http, client, conn: _conn, .. } = s;
+    http.next_request().await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let posts = http.requests().iter().filter(|r| r.method == "POST").count();
+    assert_eq!(posts, 1, "le second message de la file ne doit jamais partir");
+}
+
+// ====================================================================== retour du réseau
+
+/// Longue attente après plusieurs échecs : le signal de retour du réseau
+/// écourte l'attente (gigue de 1 s au plus), sans attendre la fin du recul.
+#[tokio::test]
+async fn the_network_coming_back_cuts_the_reconnect_wait_short() {
+    let mut gw = FakeGateway::start().await;
+    let http = FakeHttp::start().await;
+    let mut ep = endpoints(&gw, &http);
+    // Recul de 30 s au premier échec (jusqu'à 60 s) : sans signal, le test échouerait.
+    ep.reconnect_base = Duration::from_secs(30);
+    let mut client = Client::start(USER_TOKEN, ep);
+    let mut conn = gw.accept().await;
+    conn.hello_identify(QUIET).await;
+    conn.send(ready_with_resume(&gw, "ready_user_classic")).await;
+    client.until("READY", |e| matches!(e, Event::Ready { .. })).await;
+    conn.close(4000).await;
+    // Le temps que le client voie la fermeture et se mette à dormir.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at = Instant::now();
+    client.network_changed();
+    let mut again = gw.accept().await;
+    assert!(at.elapsed() < Duration::from_secs(3), "reconnexion trop lente après le signal : {:?}", at.elapsed());
+    assert_eq!(again.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+}
+
+/// En session, le signal de retour du réseau fait partir un battement tout
+/// de suite ; accusé, la connexion reste ouverte.
+#[tokio::test]
+async fn the_network_coming_back_probes_a_live_session() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    s.client.network_changed();
+    let p = s.conn.recv_op(1).await;
+    assert_eq!(p["d"], 1, "dernier numéro de séquence reçu");
+}
+
+/// Sondage sans accusé : au bout de 5 s la connexion est fermée avec un code
+/// qui garde la session, puis reprise.
+#[tokio::test]
+async fn an_unanswered_probe_closes_the_connection_and_resumes() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    s.conn.auto_ack = false;
+    let at = Instant::now();
+    s.client.network_changed();
+    s.conn.recv_op(1).await;
+    assert_eq!(s.conn.closed_with().await, Some(4000));
+    assert!(at.elapsed() >= Duration::from_secs(4), "{:?}", at.elapsed());
+    assert_eq!(s.gw.accept().await.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+}

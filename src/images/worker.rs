@@ -67,6 +67,8 @@ pub(super) enum ToWorker {
     Want(Job),
     /// Clés en attente encore affichées : le reste de la file est abandonné.
     Visible(HashSet<Key>),
+    /// Le réseau est revenu : les attentes après erreur réseau sont oubliées.
+    NetworkBack,
 }
 
 /// Échec rapporté à l'interface.
@@ -329,6 +331,12 @@ impl Memo {
         wait
     }
 
+    /// Le réseau est revenu : plus aucune attente après erreur réseau
+    /// (les 404 restent des 404).
+    pub(super) fn network_back(&mut self) {
+        self.backoff.clear();
+    }
+
     pub(super) fn succeeded(&mut self, url: &str) {
         self.backoff.remove(url);
     }
@@ -397,6 +405,7 @@ pub(super) async fn run(
                             queue.push(job);
                         }
                     }
+                    ToWorker::NetworkBack => memo.network_back(),
                     ToWorker::Visible(visible) => {
                         queue.retain(|j| {
                             let keep = visible.contains(&j.key);

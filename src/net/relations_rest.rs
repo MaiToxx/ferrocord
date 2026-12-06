@@ -111,6 +111,10 @@ fn request(cmd: &RelationsCmd, now_ms: i64) -> Request {
 
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
     let action = cmd.action();
+    let cmd_ack = match &cmd {
+        RelationsCmd::Ack { channel_id, message_id } => Some((*channel_id, *message_id)),
+        _ => None,
+    };
     let req = request(&cmd, chrono::Utc::now().timestamp_millis());
     let url = format!("{}{}", ctx.api_root, req.path);
     match api(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending()).await {
@@ -146,8 +150,15 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
             _ => {}
         },
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
-        // Accusé refusé : rien à montrer (il sera refait à la prochaine lecture).
-        Err(ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Unknown(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Forbidden) if action == RelationsAction::Ack => {}
+        // Accusé perdu (connexion impossible, issue inconnue, pare-feu) : rien à
+        // montrer, mais le magasin le renverra au retour de la connexion.
+        Err(ApiError::Blocked(_) | ApiError::Unknown(_) | ApiError::Other(_)) if cmd_ack.is_some() => {
+            if let Some((channel_id, message_id)) = cmd_ack {
+                ctx.out.send(Event::Relations(RelationsEvent::AckFailed { channel_id, message_id }));
+            }
+        }
+        // Accusé refusé pour de bon (salon disparu, accès retiré) : rien à montrer.
+        Err(ApiError::Cancelled | ApiError::NotFound(_) | ApiError::Forbidden) if action == RelationsAction::Ack => {}
         Err(e) => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
     }
 }

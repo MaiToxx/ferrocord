@@ -379,6 +379,19 @@ pub struct Connection {
     /// Compteurs de cette connexion (4xx, 429, nouveaux essais, reconnexions).
     pub health: Arc<health::Health>,
     tasks: Vec<JoinHandle<()>>,
+    /// Abonnement au retour du réseau et à la sortie de veille : lâché avec la connexion.
+    _net: Arc<dyn Fn() + Send + Sync>,
+    net_wake: Arc<tokio::sync::Notify>,
+}
+
+impl Connection {
+    /// Le réseau vient de revenir (ou l'ordinateur de se réveiller) : la
+    /// passerelle réessaie sans attendre la fin de son attente. Le système le
+    /// dit tout seul (`platform::netwatch`) ; ceci sert aux essais et à un
+    /// éventuel geste « reconnecter maintenant ».
+    pub fn network_changed(&self) {
+        self.net_wake.notify_one();
+    }
 }
 
 impl Drop for Connection {
@@ -426,8 +439,14 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     let health = health::Health::start();
     // Une identité par connexion, la même pour la passerelle et l'API.
     let who = Arc::new(identity::Identity::new(&endpoints.identity, bot));
+    // Retour du réseau, sortie de veille : réveille la passerelle (`Subs::with_net_wake`).
+    let net_wake = Arc::new(tokio::sync::Notify::new());
+    let net_listener = {
+        let n = net_wake.clone();
+        crate::platform::netwatch::listen(move || n.notify_one())
+    };
     let ws_headers = if who.is_desktop() { endpoints.identity.ws_headers() } else { Vec::new() };
-    let subs = gateway::Subs::new(sub_rx, &token).with_voice(voice_rx).with_video(video_rx).with_calls(call_rx).with_presence(presence_rx).with_identity(who.clone(), ws_headers).with_health(health.clone());
+    let subs = gateway::Subs::new(sub_rx, &token).with_voice(voice_rx).with_video(video_rx).with_calls(call_rx).with_presence(presence_rx).with_identity(who.clone(), ws_headers).with_health(health.clone()).with_net_wake(net_wake.clone());
     let out = Out { tx, wake, people: PeopleHub::default(), watch, interest };
     // Premier événement : le magasin adopte les tables de cette connexion.
     out.send(Event::PeopleHub(out.people.clone()));
@@ -492,7 +511,7 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     if let Some(r) = refresh {
         tasks.push(rt.spawn(r));
     }
-    Connection { cmd, events, health, tasks }
+    Connection { cmd, events, health, tasks, _net: net_listener, net_wake }
 }
 
 /// Décode un paquet de passerelle (`t`, `d`) en événements, sans connexion

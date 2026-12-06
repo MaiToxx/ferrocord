@@ -937,7 +937,9 @@ de direct). Jeux d'essai : `stream_create.json`, `stream_update.json`,
 Tout part après un geste (bouton Caméra, sélecteur de partage, « Regarder »,
 « Arrêter »), par le limiteur de la passerelle (`GwSink`), sans champ propre
 au client officiel. Avant READY/RESUMED, l'op 4 de la caméra est gardée ; les
-ops 18 à 20 sont abandonnées (une session neuve n'a aucun direct).
+ops 18, 19, 20 et 22 sont gardées aussi (seize au plus, dans l'ordre), envoyées
+au RESUMED (la session continue, le magasin aussi) et jetées au READY (une
+session neuve n'a aucun direct, le magasin est remis à zéro).
 
 | Opcode | Quand | Champs de `d` |
 |---|---|---|
@@ -945,6 +947,7 @@ ops 18 à 20 sont abandonnées (une session neuve n'a aucun direct).
 | 18 Create Stream (**non documenté**) | partage choisi dans le sélecteur ; un partage en cours est d'abord supprimé (op 19) | `type` (`guild` ou `call`), `guild_id` (nul pour un appel), `channel_id`, `preferred_region`: `null` |
 | 19 Delete Stream (**non documenté**) | « Arrêter » le partage (ma clé), « Arrêter de regarder » (clé du direct) | `stream_key` |
 | 20 Watch Stream (**non documenté**) | « Regarder » sur la tuile d'un direct de mon salon | `stream_key` |
+| 22 Pause du direct (**non documenté**) | juste après l'op 18, à chaque partage : le direct est annoncé « en cours » (sans elle, il peut rester en pause pour ceux qui le regardent) | `stream_key`, `paused`: `false` |
 
 Clé de direct : `guild:<serveur>:<salon>:<propriétaire>` ou
 `call:<salon>:<propriétaire>`. Reçu : STREAM_CREATE et STREAM_UPDATE
@@ -953,7 +956,7 @@ Clé de direct : `guild:<serveur>:<salon>:<propriétaire>` ou
 réattribution, `token` : secret, jamais journalisé ni affiché), STREAM_DELETE
 (`stream_key`, `reason` : `user_requested`, `stream_ended`, `stream_full`,
 `unauthorized`, `safety_guild_rate_limited`… ; `unavailable`). Les fins
-anormales sont annoncées une fois. Pas envoyé : op 22 (pause du direct), op 21.
+anormales sont annoncées une fois. Pas envoyé : op 21.
 
 La connexion vidéo elle-même (passerelle vocale du direct, `rtc_server_id`
 et jeton) est l'affaire du câblage M5 : `state::stream::StreamConnState::Connecting`.
