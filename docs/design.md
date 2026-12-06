@@ -373,13 +373,17 @@ même en 200 ms ; coupé : rouge à 12 % (24 % au survol) ; l'icône et son
 chevron sont séparés d'un point, coins intérieurs droits. Panneau vocal : les
 boutons larges portent une icône de 20 ; actifs, ils sont en vert (`online`)
 à 12 % (24 % au survol), bord vert à 12 %, icône verte (l'aplat d'accent si
-le vert n'atteint pas 3:1). Les boutons-icônes du panneau vocal font 32 avec une icône de 20, 
-séparés de 4, à 12 de la rangée du bas ; la suppression de bruit active suit le même vert. 
-Les états (connecté, connexion, chiffrement absent) prennent les couleurs de retour du client 
-(`voice_status_ink`), lisibles sur le fond de la carte ; la ligne « salon / serveur » est un lien 
-qui ouvre l'appel. Dans la liste des salons, un salon vocal prend l'encre, l'icône et la graisse 
-des salons (fond « sélectionné » seulement ouvert) et ses occupants la couleur des salons, 
-forte au survol et en parlant. Colonne étroite : le nom et le statut se
+le vert n'atteint pas 3:1). Les boutons-icônes du panneau vocal font 32 avec
+une icône de 20, séparés de 4, à 12 de la rangée du bas ; la suppression de
+bruit active suit le même vert. Les états (connecté, connexion, chiffrement
+absent) prennent les couleurs de retour du client (`voice_status_ink`), si
+`online` et `idle` sont ceux du préréglage et que la valeur tient 4,5:1 sur le
+fond de la carte ; sinon le jeton, ramené à 4,5:1 (saturation à 0 %, thème
+réglé à la main). La ligne « salon / serveur » est un lien qui ouvre l'appel.
+Dans la liste des salons, un salon vocal prend l'encre, l'icône et la graisse
+des salons (fond « sélectionné » seulement ouvert) ; le haut-parleur d'un salon
+occupé, où l'on n'est pas connecté, reste vert. Les occupants prennent la
+couleur des salons, forte au survol et en parlant. Colonne étroite : le nom et le statut se
 coupent (points de suspension), puis les chevrons disparaissent (le menu passe
 au clic droit), puis la manette ; micro, casque et engrenage ne sont jamais
 coupés. La déconnexion est en bas des paramètres.

@@ -146,6 +146,8 @@ impl App {
         // Le serveur de l'appel (aucun pour un MP), puis son salon.
         self.store.guild = my.guild_id;
         self.store.select_channel(my.channel_id);
+        // La vue d'appel, pas la discussion du salon vocal si elle était ouverte.
+        self.video_ui.chat_open.remove(&my.channel_id);
         self.scroll_to_bottom = true;
     }
 
@@ -266,7 +268,7 @@ impl App {
                     // Rangée du bas : caméra, partage, tableau de sons, à largeurs égales.
                     let n = tools.count();
                     if n > 0 {
-                        ui.add_space(t.voice_rows_space());
+                        ui.add_space(t.voice_rows_space(ui.spacing().item_spacing.y));
                         let w = tool_width(ui.available_width(), n, gap);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;

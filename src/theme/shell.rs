@@ -455,9 +455,10 @@ impl Tokens {
     }
 
     /// Espace ajouté entre la rangée du haut du panneau vocal et celle du bas, avant l'écart
-    /// vertical de la disposition (4) : de quoi faire 12 entre les rangées dans le client.
-    pub fn voice_rows_space(&self) -> f32 {
-        if self.shell() { 8.0 } else { self.spacing.item_y }
+    /// vertical de la disposition (`item_y`, celui de l'`Ui` à l'appel) : de quoi faire 12 entre
+    /// les rangées dans le client, quel que soit cet écart.
+    pub fn voice_rows_space(&self, item_y: f32) -> f32 {
+        if self.shell() { (12.0 - item_y).max(0.0) } else { self.spacing.item_y }
     }
 
     /// Ce que peint une ligne de salon vocal de la colonne des salons.
@@ -470,8 +471,9 @@ impl Tokens {
         if self.shell() {
             let ink = self.channel_row_ink(RowState { selected: mine || open, hovered, ..RowState::default() });
             let fill = if open { Some(c.selected) } else if hovered { Some(c.row_hover) } else { None };
-            // Le haut-parleur d'un salon occupé garde sa teinte, faute de relevé du client.
-            return VoiceRowLook { fill, text: ink.text, icon: if occupied { c.online } else { ink.icon }, weight: ink.weight };
+            // Salon occupé où je ne suis pas et qui n'est pas ouvert : le haut-parleur garde sa teinte
+            // verte, faute de relevé d'une autre (le client donne l'icône forte au salon connecté ou ouvert).
+            return VoiceRowLook { fill, text: ink.text, icon: if occupied && !(mine || open) { c.online } else { ink.icon }, weight: ink.weight };
         }
         let fill = if mine { Some(c.selected) } else if hovered { Some(c.row_hover) } else { None };
         let text = if mine { c.text_strong } else if hovered { c.text } else { c.muted };
@@ -503,30 +505,62 @@ impl Tokens {
     }
 
     /// Texte d'état du panneau vocal : connecté, connexion en cours, chiffrement de bout en
-    /// bout absent, échec. Calqués : couleurs de retour du client (positif, avertissement,
-    /// critique), lisibles sur `panel_bg` dans chaque préréglage ; ailleurs, en ligne,
-    /// absent et danger comme avant. `idle` reste celui des pastilles.
+    /// bout absent, échec. Calqués : couleurs de retour du client (positif, avertissement),
+    /// à condition que `online` et `idle` soient ceux du préréglage (un thème réglé à la main
+    /// ou désaturé garde ses jetons) et que la valeur tienne 4,5:1 sur `panel_bg` ; sinon le
+    /// jeton, ramené à 4,5:1 par la recherche de `readable_on`. Critique : `danger`, de même.
+    /// Ailleurs : en ligne, absent et danger comme avant. `idle` reste celui des pastilles.
     pub fn voice_status_ink(&self, s: VoiceStatus) -> Color32 {
         let c = &self.colors;
-        if self.shell() {
-            let (positive, warning) = match self.base {
-                Preset::Cendre => (0x7ecb94, 0xfcb529),
-                Preset::Onyx => (0x41a063, 0xce8100),
-                Preset::Clair => (0x01713a, 0x945300),
-                _ => (0x5eb479, 0xea9800),
-            };
-            let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
-            return match s {
-                VoiceStatus::Connected => rgb(positive),
-                VoiceStatus::Connecting | VoiceStatus::EncryptionOff => rgb(warning),
-                VoiceStatus::Failed => c.danger,
-            };
-        }
-        match s {
+        let before = match s {
             VoiceStatus::Connected => c.online,
             VoiceStatus::Connecting | VoiceStatus::EncryptionOff => c.idle,
             VoiceStatus::Failed => c.danger,
+        };
+        if !self.shell() {
+            return before;
         }
+        let ground = self.panel_bg();
+        if let Some((online, idle, positive, warning)) = Self::voice_client_inks(self.base)
+            && c.online == online
+            && c.idle == idle
+        {
+            // Valeurs relevées sur le client : retour positif et avertissement du préréglage.
+            let want = match s {
+                VoiceStatus::Connected => Some(positive),
+                VoiceStatus::Connecting | VoiceStatus::EncryptionOff => Some(warning),
+                VoiceStatus::Failed => None,
+            };
+            if let Some(want) = want.filter(|w| contrast_ratio(*w, ground) >= super::MIN_TEXT) {
+                return want;
+            }
+        }
+        self.readable_on(before, ground)
+    }
+
+    /// Par préréglage calqué : `online` et `idle` d'origine, puis le retour positif et
+    /// l'avertissement du client (valeurs relevées sur le client).
+    fn voice_client_inks(base: Preset) -> Option<(Color32, Color32, Color32, Color32)> {
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let (online, idle, positive, warning) = match base {
+            Preset::Sombre => (0x3d9e60, 0xffcb6e, 0x5eb479, 0xea9800),
+            Preset::Cendre => (0x23a55a, 0xf0b232, 0x7ecb94, 0xfcb529),
+            Preset::Onyx => (0x45a366, 0xffc04e, 0x41a063, 0xce8100),
+            Preset::Clair => (0x01783e, 0xa87708, 0x01713a, 0x945300),
+            _ => return None,
+        };
+        Some((rgb(online), rgb(idle), rgb(positive), rgb(warning)))
+    }
+
+    /// `want` s'il tient 4,5:1 sur `ground`, sinon la couleur la plus proche, sur la route vers
+    /// le texte fort, qui le tient (le texte fort lui-même en dernier recours).
+    fn readable_on(&self, want: Color32, ground: Color32) -> Color32 {
+        let ok = |c: Color32| contrast_ratio(c, ground) >= super::MIN_TEXT;
+        if ok(want) {
+            return want;
+        }
+        let strong = self.colors.text_strong;
+        (1..=16).map(|i| lerp_color(want, strong, i as f32 / 16.0)).find(|c| ok(*c)).unwrap_or(strong)
     }
 
     // --- En-tête de salon ---
@@ -951,7 +985,10 @@ mod tests {
             let hot = t.voice_row_look(false, false, true, false);
             assert_eq!((hot.fill, hot.text), (Some(c.row_hover), c.text_strong), "{}", p.key());
             let mine = t.voice_row_look(true, false, false, true);
-            assert_eq!((mine.fill, mine.text, mine.weight, mine.icon), (None, c.text_strong, Weight::Medium, c.online), "{}", p.key());
+            assert_eq!((mine.fill, mine.text, mine.weight, mine.icon), (None, c.text_strong, Weight::Medium, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon), "{} : connecté, le haut-parleur prend l'icône forte", p.key());
+            let away = t.voice_row_look(false, false, false, true);
+            assert_eq!(away.icon, c.online, "{} : occupé sans moi, il garde le vert", p.key());
+            assert_eq!(t.voice_row_look(false, true, false, true).icon, t.channel_row_ink(RowState { selected: true, ..RowState::default() }).icon, "{} : ouvert", p.key());
             assert_eq!(t.voice_row_look(true, true, false, false).fill, Some(c.selected), "{}", p.key());
         }
         let r = Preset::Rouille.tokens();
@@ -990,9 +1027,25 @@ mod tests {
             }
         }
         let ink = |p: Preset, s| p.tokens().voice_status_ink(s);
-        assert_eq!(ink(Preset::Sombre, VoiceStatus::Connected), Color32::from_rgb(0x5e, 0xb4, 0x79));
-        assert_eq!(ink(Preset::Cendre, VoiceStatus::Connected), Color32::from_rgb(0x7e, 0xcb, 0x94));
-        assert_eq!(ink(Preset::Clair, VoiceStatus::Connecting), Color32::from_rgb(0x94, 0x53, 0x00));
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        // Table entière : positif, avertissement ; critique = danger.
+        for (p, positive, warning) in [(Preset::Sombre, 0x5eb479, 0xea9800), (Preset::Cendre, 0x7ecb94, 0xfcb529), (Preset::Onyx, 0x41a063, 0xce8100), (Preset::Clair, 0x01713a, 0x945300)] {
+            assert_eq!((ink(p, VoiceStatus::Connected), ink(p, VoiceStatus::Connecting), ink(p, VoiceStatus::EncryptionOff)), (rgb(positive), rgb(warning), rgb(warning)), "{}", p.key());
+            assert_eq!(ink(p, VoiceStatus::Failed), p.tokens().colors.danger, "{}", p.key());
+            // La table des pastilles d'origine suit le préréglage.
+            let c = p.tokens().colors;
+            assert_eq!(Tokens::voice_client_inks(p).map(|v| (v.0, v.1)), Some((c.online, c.idle)), "{}", p.key());
+        }
+        // Un thème dont online ou idle sont réglés à la main garde ses jetons (ramenés à 4,5:1).
+        let mut tuned = Preset::Clair.tokens();
+        tuned.colors.online = rgb(0x00aa00);
+        tuned.colors.idle = rgb(0xaa00aa);
+        for s in [VoiceStatus::Connected, VoiceStatus::Connecting] {
+            assert!(contrast_ratio(tuned.voice_status_ink(s), tuned.panel_bg()) >= super::super::MIN_TEXT, "{s:?}");
+        }
+        let mut keep = Preset::Clair.tokens();
+        keep.colors.online = rgb(0x005a2a);
+        assert_eq!(keep.voice_status_ink(VoiceStatus::Connected), rgb(0x005a2a), "un jeton déjà lisible reste tel quel");
         let r = Preset::Rouille.tokens();
         assert_eq!((r.voice_status_ink(VoiceStatus::Connected), r.voice_status_ink(VoiceStatus::EncryptionOff), r.voice_status_ink(VoiceStatus::Failed)), (r.colors.online, r.colors.idle, r.colors.danger));
     }
@@ -1003,13 +1056,14 @@ mod tests {
     fn voice_buttons_follow_the_client() {
         for p in QUATRE {
             let t = p.tokens();
-            assert_eq!((t.voice_button_side(6.0), t.voice_button_icon(6.0), t.voice_button_gap(), t.voice_rows_space()), (32.0, 20.0, 4.0, 8.0), "{}", p.key());
+            assert_eq!((t.voice_button_side(6.0), t.voice_button_icon(6.0), t.voice_button_gap(), t.voice_rows_space(4.0)), (32.0, 20.0, 4.0, 8.0), "{}", p.key());
+            assert_eq!((t.voice_rows_space(4.0), t.voice_rows_space(6.0), t.voice_rows_space(14.0)), (8.0, 6.0, 0.0), "{} : 12 entre les rangées, quel que soit item_y", p.key());
             assert_eq!(t.voice_button_hover(), t.press_fill(), "{}", p.key());
         }
         let r = Preset::Rouille.tokens();
         assert_eq!(r.voice_button_side(6.0), Tokens::icon_button_side(r.typography.button, 6.0));
         assert_eq!(r.voice_button_side(6.0), 27.0);
-        assert_eq!((r.voice_button_gap(), r.voice_rows_space(), r.voice_button_hover()), (r.spacing.item_y / 2.0, r.spacing.item_y, r.colors.row_hover));
+        assert_eq!((r.voice_button_gap(), r.voice_rows_space(4.0), r.voice_button_hover()), (r.spacing.item_y / 2.0, r.spacing.item_y, r.colors.row_hover));
     }
 
     /// En-tête de salon : icône de 20, titre et sujet en 500, filet de `panel_border` suivi de 4,
