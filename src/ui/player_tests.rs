@@ -155,3 +155,51 @@ fn a_video_left_unseen_is_paused() {
     }
     assert!(h.sent().contains(&"pause"));
 }
+
+/// Lecture figée en cours, avec ou sans image et son.
+fn playing(video: bool, audio: bool) -> Handle {
+    let info = Info { duration_us: 1_000_000, video: video.then_some((4, 2)), rotation: 0, audio };
+    Handle::fixed(Phase::Playing, info, 0, None)
+}
+
+#[test]
+fn a_hidden_window_pauses_a_silent_video_and_a_gif_then_resumes_them() {
+    for gif in [false, true] {
+        let ctx = egui::Context::default();
+        // Un GIF se met en pause même si son fichier a une piste son.
+        let h = playing(true, gif);
+        preview(&ctx, 7, h.clone(), true, false);
+        update(&ctx, |a| a.gif = gif);
+        window_hidden(&ctx, true);
+        assert_eq!(h.sent(), vec!["pause"], "gif : {gif}");
+        assert!(!h.is_quiet());
+        window_hidden(&ctx, false);
+        assert_eq!(h.sent(), vec!["lecture"], "elle repart au retour");
+        // Rien à relancer la fois suivante.
+        window_hidden(&ctx, false);
+        assert!(h.sent().is_empty());
+    }
+}
+
+#[test]
+fn a_hidden_window_keeps_the_sound_of_a_video_but_stops_its_pictures() {
+    let ctx = egui::Context::default();
+    let h = playing(true, true);
+    preview(&ctx, 7, h.clone(), true, false);
+    window_hidden(&ctx, true);
+    assert!(h.sent().is_empty(), "le son continue : pas de pause");
+    assert!(h.is_quiet(), "mais plus d'image publiée");
+    window_hidden(&ctx, false);
+    assert!(!h.is_quiet());
+    assert!(h.sent().is_empty(), "rien n'était en pause : rien à relancer");
+}
+
+#[test]
+fn a_hidden_window_does_not_resume_what_the_user_paused() {
+    let ctx = egui::Context::default();
+    let h = paused(true);
+    preview(&ctx, 7, h.clone(), true, false);
+    window_hidden(&ctx, true);
+    window_hidden(&ctx, false);
+    assert!(h.sent().is_empty(), "la pause de l'utilisateur reste");
+}

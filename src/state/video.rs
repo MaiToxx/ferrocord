@@ -14,6 +14,7 @@ use super::{Cmd, Store};
 use crate::video::{Frame, FrameData, Quality};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Une tuile de la vue d'appel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -286,6 +287,14 @@ impl Store {
 /// Réveil de l'interface, appelable depuis n'importe quel fil.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Réveil de l'interface dans un délai (`request_repaint_after`).
+pub type WakeAfter = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// Plus petit intervalle entre deux réveils de la vidéo : 60 passes par seconde au plus.
+const WAKE_FLOOR: Duration = Duration::from_micros(16_667);
+/// Intervalle entre deux images d'une même source au-delà duquel la mesure repart de zéro.
+const PERIOD_RESET: Duration = Duration::from_millis(250);
+
 /// Image prête pour une texture : RGBA, alpha opaque, sans bourrage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rgba {
@@ -314,12 +323,84 @@ struct Slot {
     image: Option<Rgba>,
     /// Tampon rendu par l'interface, réutilisé pour l'image suivante.
     spare: Vec<u32>,
+    /// Arrivée de la dernière image, et intervalle moyen entre deux images
+    /// (`None` tant que la cadence de la source n'est pas connue).
+    last_push: Option<Instant>,
+    period: Option<Duration>,
+}
+
+impl Slot {
+    /// Une image arrive à `now` : la cadence de la source suit.
+    fn note_arrival(&mut self, now: Instant) {
+        self.period = match self.last_push.map(|t| now.saturating_duration_since(t)) {
+            Some(dt) if dt >= Duration::from_millis(2) && dt < PERIOD_RESET => Some(self.period.map_or(dt, |p| (p * 3 + dt) / 4)),
+            Some(dt) if dt >= PERIOD_RESET => None,
+            _ => self.period,
+        };
+        self.last_push = Some(now);
+    }
+}
+
+/// Ce que `push` fait du réveil de l'interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakePlan {
+    /// Rien : une passe est déjà prévue et prendra cette image.
+    Skip,
+    /// Tout de suite.
+    Now,
+    /// À la fin de la fenêtre en cours.
+    After(Duration),
+}
+
+/// Regroupe les réveils : le premier suit l'image sans attendre, les autres
+/// attendent la fin d'une fenêtre égale à la période de la source la plus
+/// rapide, pour que quatre caméras déphasées ne fassent pas quatre passes.
+#[derive(Default)]
+struct Pacer {
+    /// Plus tôt qu'un nouveau réveil immédiat est permis.
+    due: Option<Instant>,
+    /// Passe déjà demandée, pas encore faite.
+    scheduled: Option<Instant>,
+}
+
+impl Pacer {
+    fn plan(&mut self, now: Instant, window: Duration) -> WakePlan {
+        if self.scheduled.is_some_and(|s| now >= s) {
+            self.scheduled = None;
+        }
+        if self.scheduled.is_some() {
+            return WakePlan::Skip;
+        }
+        match self.due {
+            Some(due) if now < due => {
+                // La passe demandée à `due` compte comme un réveil : la fenêtre suivante court depuis elle.
+                self.scheduled = Some(due);
+                self.due = Some(due + window);
+                WakePlan::After(due - now)
+            }
+            _ => {
+                self.due = Some(now + window);
+                WakePlan::Now
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct SinkInner {
     slots: HashMap<Tile, Slot>,
     wake: Option<Wake>,
+    wake_after: Option<WakeAfter>,
+    pacer: Pacer,
+}
+
+impl SinkInner {
+    /// Fenêtre de regroupement : la période de la source la plus rapide parmi
+    /// les tuiles affichées, jamais sous 1/60 s.
+    fn window(&self) -> Duration {
+        let fastest = self.slots.values().filter(|s| s.visible).filter_map(|s| s.period).min();
+        fastest.map_or(WAKE_FLOOR, |p| (p / 8 * 7).max(WAKE_FLOOR))
+    }
 }
 
 /// File d'images vers l'interface : une seule image en attente par tuile
@@ -344,8 +425,19 @@ impl VideoSink {
         self.lock().wake = Some(wake);
     }
 
+    /// Réveil différé : avec lui, les réveils des images sont regroupés
+    /// (au plus un par période de la source la plus rapide, 60 par seconde
+    /// au plus) ; sans lui, chaque image réveille.
+    pub fn set_wake_after(&self, wake: WakeAfter) {
+        self.lock().wake_after = Some(wake);
+    }
+
     /// Nouvelle image pour cette tuile (fil du décodeur ou de la capture).
     pub fn push(&self, tile: Tile, frame: &Frame) {
+        self.push_at(tile, frame, Instant::now());
+    }
+
+    fn push_at(&self, tile: Tile, frame: &Frame, now: Instant) {
         let (shown, mut buf) = {
             let mut g = self.lock();
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
@@ -355,18 +447,27 @@ impl VideoSink {
         if !to_rgba(frame, w, h, &mut buf) {
             return;
         }
-        let wake = {
+        let (wake, after, plan) = {
             let mut g = self.lock();
-            let wake = g.wake.clone();
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
             if let Some(old) = slot.image.replace(Rgba { width: w, height: h, pixels: buf }) {
                 slot.spare = old.pixels;
             }
             slot.generation += 1;
-            wake
+            slot.note_arrival(now);
+            let (wake, after) = (g.wake.clone(), g.wake_after.clone());
+            let plan = if after.is_some() {
+                let window = g.window();
+                g.pacer.plan(now, window)
+            } else {
+                WakePlan::Now
+            };
+            (wake, after, plan)
         };
-        if let Some(w) = wake {
-            w();
+        match (plan, wake, after) {
+            (WakePlan::Now, Some(w), _) => w(),
+            (WakePlan::After(d), _, Some(a)) => a(d),
+            _ => {}
         }
     }
 
@@ -658,6 +759,93 @@ mod tests {
         sink.show(&[(bob.clone(), (1000, 1000))]);
         assert_eq!(sink.wanted_quality(&bob), (1920, 1080));
         assert_eq!(ladder((641, 300)), (960, 540));
+    }
+
+    /// Passes demandées (instants, en secondes) quand des images sont poussées
+    /// aux instants donnés (ms) ; les tuiles de `tiles` sont affichées.
+    fn passes_of(pushes: &[(u64, Tile)], tiles: &[Tile]) -> Vec<f64> {
+        let base = Instant::now();
+        let sink = VideoSink::default();
+        let log = Arc::new(Mutex::new(Vec::<Option<Duration>>::new()));
+        let (now, later) = (log.clone(), log.clone());
+        sink.set_wake(Arc::new(move || now.lock().unwrap_or_else(PoisonError::into_inner).push(None)));
+        sink.set_wake_after(Arc::new(move |d| later.lock().unwrap_or_else(PoisonError::into_inner).push(Some(d))));
+        sink.show(&tiles.iter().map(|t| (t.clone(), (32, 18))).collect::<Vec<_>>());
+        let mut out = Vec::new();
+        for (ms, tile) in pushes {
+            sink.push_at(tile.clone(), &test_pattern(64, 36, 1, 1), base + Duration::from_millis(*ms));
+            for delay in log.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+                out.push(*ms as f64 / 1000.0 + delay.map_or(0.0, |d| d.as_secs_f64()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn staggered_sources_wake_the_interface_at_most_once_per_period() {
+        let (bob, carol) = (Tile::Camera(BOB), Tile::Camera(CAROL));
+        // Deux sources à 60 images par seconde, déphasées de 8 ms, pendant 2 s.
+        let mut pushes = Vec::new();
+        for i in 0..120u64 {
+            pushes.push((i * 1000 / 60, bob.clone()));
+            pushes.push((i * 1000 / 60 + 8, carol.clone()));
+        }
+        let passes = passes_of(&pushes, &[bob.clone(), carol.clone()]);
+        assert!(passes.len() <= 2 * 60 + 4, "{} passes en 2 s (240 sans regroupement)", passes.len());
+        assert!(passes.len() >= 60, "la vidéo continue d'avancer : {}", passes.len());
+        // Chaque image a sa passe dans la période qui suit.
+        for (ms, _) in &pushes {
+            let t = *ms as f64 / 1000.0;
+            assert!(passes.iter().any(|p| *p >= t - 1e-9 && *p <= t + 0.0170), "image de {ms} ms sans passe");
+        }
+        // Quatre caméras à 30 images par seconde, déphasées : au plus 30 passes par seconde et par période.
+        let cams: Vec<Tile> = (10..14).map(Tile::Camera).collect();
+        let mut pushes = Vec::new();
+        for i in 0..60u64 {
+            for (k, t) in cams.iter().enumerate() {
+                pushes.push((i * 1000 / 30 + k as u64 * 8, t.clone()));
+            }
+        }
+        let passes = passes_of(&pushes, &cams);
+        assert!(passes.len() <= 2 * 37, "quatre sources, {} passes en 2 s", passes.len());
+    }
+
+    #[test]
+    fn one_source_alone_is_never_delayed() {
+        let bob = Tile::Camera(BOB);
+        let pushes: Vec<(u64, Tile)> = (0..90u64).map(|i| (i * 1000 / 30, bob.clone())).collect();
+        let passes = passes_of(&pushes, std::slice::from_ref(&bob));
+        assert_eq!(passes.len(), pushes.len(), "une passe par image");
+        for (p, (ms, _)) in passes.iter().zip(&pushes) {
+            assert!((p - *ms as f64 / 1000.0).abs() < 1e-9, "réveil immédiat");
+        }
+    }
+
+    #[test]
+    fn four_images_in_one_window_ask_for_one_immediate_and_one_deferred_pass() {
+        let tiles: Vec<Tile> = (10..14).map(Tile::Camera).collect();
+        let pushes: Vec<(u64, Tile)> = tiles.iter().enumerate().map(|(k, t)| (k as u64 * 3, t.clone())).collect();
+        let passes = passes_of(&pushes, &tiles);
+        assert_eq!(passes.len(), 2, "{passes:?}");
+        assert_eq!(passes[0], 0.0);
+        assert!(passes[1] > 0.0 && passes[1] <= 0.0167 + 1e-9, "la dernière image attend la fin de la fenêtre : {passes:?}");
+    }
+
+    #[test]
+    fn without_a_deferred_wake_every_image_wakes() {
+        let sink = VideoSink::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        sink.set_wake(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let bob = Tile::Camera(BOB);
+        sink.show(&[(bob.clone(), (32, 18))]);
+        let base = Instant::now();
+        for i in 0..4 {
+            sink.push_at(bob.clone(), &test_pattern(64, 36, 1, 1), base + Duration::from_millis(i));
+        }
+        assert_eq!(n.load(Ordering::Relaxed), 4);
     }
 
     #[test]

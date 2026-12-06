@@ -229,6 +229,8 @@ struct Shared {
     closed: AtomicBool,
     /// GIF en vidéo : lu en boucle, sans son (lot VID).
     gif: AtomicBool,
+    /// Fenêtre non vue : le son continue, mais aucune image n'est convertie ni publiée.
+    quiet: AtomicBool,
     audio: Arc<AudioOut>,
     wake: Wake,
 }
@@ -271,7 +273,7 @@ impl Handle {
     pub fn loading(wake: Wake) -> Handle {
         let (tx, rx) = mpsc::channel();
         let state = State { phase: Phase::Loading, info: Info::default(), picture: None, generation: 0, rx: Some(rx) };
-        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
+        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
         Handle { shared: Arc::new(shared), tx }
     }
 
@@ -322,6 +324,15 @@ impl Handle {
     /// boucle et sans son, comme Discord.
     pub fn set_gif(&self) {
         self.shared.gif.store(true, Ordering::Relaxed);
+    }
+
+    /// La fenêtre n'est pas vue : les images ne sont plus publiées (le son continue).
+    pub fn set_quiet(&self, quiet: bool) {
+        self.shared.quiet.store(quiet, Ordering::Relaxed);
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.shared.quiet.load(Ordering::Relaxed)
     }
 
     pub fn is_gif(&self) -> bool {
@@ -520,6 +531,10 @@ impl Player<'_> {
 
     /// Publie l'image `f`, réduite à la taille affichée.
     fn publish(&mut self, f: &Frame) {
+        // Fenêtre non vue : ni conversion, ni image publiée, ni réveil.
+        if self.shared.quiet.load(Ordering::Relaxed) {
+            return;
+        }
         let shown = self.shared.shown.load(Ordering::Relaxed);
         let (bw, bh) = if shown == 0 { DEFAULT_BOX } else { ((shown >> 32) as u32, shown as u32) };
         // Image tournée à l'affichage : le cadre l'est aussi.

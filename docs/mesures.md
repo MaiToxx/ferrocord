@@ -606,9 +606,13 @@ sur six seulement : le travail restant frôle le seuil de 5 %.
   de fils tokio : un paquet coûte 0,5 à 6,5 µs ; tokio a déjà deux fils ;
   aucun fil ne se réveille en boucle hors des deux surveillances de fichiers
   corrigées ;
-- fenêtre réduite ou masquée : eframe 0.37 ne dessine déjà plus et endort sa
-  boucle (`sleep_if_invisible_or_minimized`) ; non mesuré ici (le banc ne
-  réduit pas la fenêtre) ;
+- fenêtre réduite ou masquée : eframe 0.37 ne dessine plus la fenêtre réduite
+  et endort sa boucle (`sleep_if_invisible_or_minimized`), mais la fenêtre
+  cachée dans la zone de notification est redessinée à 10 Hz (winit ne signale
+  pas l'occultation sous Windows). Depuis, les tuiles vidéo de la fenêtre
+  principale sortent alors du décodage (les fenêtres détachées continuent) et
+  le lecteur du fil se met en pause ; non mesuré ici (le banc ne réduit pas la
+  fenêtre) ;
 - envoi des textures par lots, cache des mises en page : déjà en place
   (lots C8 et M), le banc `--bench` reste sous 4 ms par image.
 
@@ -1516,6 +1520,28 @@ Non mesuré après correction sur un vrai partage : les essais couvrent la
 minuterie, le recadrage et un encodeur unique pour une fenêtre qui alterne
 entre deux hauteurs. À relire dans `partage.log` au prochain partage : 60
 images par seconde, le débit visé, et des images clés seulement aux arrivées.
+
+Vidéo qui n'est pas vue. Quatre cas où la vidéo n'a plus de raison de tourner,
+tous couverts par des essais mais pas encore mesurés par cycles :
+
+- fenêtre principale réduite ou cachée dans la zone de notification : ses
+  tuiles sortent d'un coup de la file d'images (définition 0 demandée, plus
+  aucune conversion), les textures restent pour le retour, les fenêtres
+  détachées gardent les leurs ; le lecteur du fil met en pause un GIF ou une
+  vidéo muette (relancés au retour s'ils l'ont été par la fenêtre) et, pour
+  une vidéo avec son, garde le son sans convertir ni publier d'image ;
+- page opaque ouverte (Paramètres, Paramètres du serveur, Modifier le salon) :
+  une fois l'ouverture finie (0,15 s), les panneaux de l'interface dessous ne
+  sont plus dessinés, donc ni tuiles vidéo, ni animations du fil, ni réveil ;
+- tuile en plein écran : les panneaux ne sont plus refaits à chaque image ;
+- réveils des images regroupés : le premier suit l'image, les suivants
+  attendent la fin d'une fenêtre égale à la période de la source la plus
+  rapide (au plus 60 passes par seconde), au lieu d'une passe par image de
+  chaque source.
+
+À mesurer sur la machine : cycles des fils de décodage fenêtre réduite 60 s
+pendant un direct, page Paramètres ouverte sur un appel, et passes par
+seconde de l'aperçu `appel-direct` à deux sources.
 
 Méthode : le temps processeur par fil de Windows (`GetThreadTimes`,
 `TotalProcessorTime`) est échantillonné toutes les 15,6 ms. Pour un travail

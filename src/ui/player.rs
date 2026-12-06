@@ -116,6 +116,8 @@ struct Active {
     drag: Option<f32>,
     /// Dernière passe où la vidéo a été dessinée.
     drawn: u64,
+    /// Mise en pause par la fenêtre (réduite ou cachée), à relancer à son retour.
+    window_paused: bool,
 }
 
 /// Demande à l'orchestrateur.
@@ -181,7 +183,38 @@ pub(super) fn progress(ctx: &egui::Context, attachment: u64) -> Option<(bool, u6
 
 /// Pose une lecture toute faite (aperçu, tests) : `handle` figé, sans orchestrateur.
 pub fn preview(ctx: &egui::Context, attachment: u64, handle: Handle, video: bool, full: bool) {
-    let a = Active { id: attachment, handle: Some(handle), tex: None, seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr() };
+    let a = Active { id: attachment, handle: Some(handle), tex: None, seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false };
+    ctx.data_mut(|d| d.insert_temp(id(), a));
+}
+
+/// La fenêtre principale n'est plus vue (réduite, ou cachée dans la zone de
+/// notification) ou l'est de nouveau ; appelé aux passages de logique, qui
+/// tournent même fenêtre réduite. Une vidéo muette et un GIF se mettent en
+/// pause (ce qu'eux seuls ont mis en pause repart au retour) ; une vidéo avec
+/// son continue d'être entendue, mais ne convertit plus aucune image.
+pub(super) fn window_hidden(ctx: &egui::Context, hidden: bool) {
+    let Some(mut a) = active(ctx) else { return };
+    let Some(h) = a.handle.clone() else { return };
+    if hidden {
+        if !a.video {
+            return;
+        }
+        let snap = h.snapshot();
+        if snap.phase == Phase::Playing && (a.gif || !snap.info.audio) {
+            h.pause();
+            a.window_paused = true;
+        } else {
+            h.set_quiet(true);
+        }
+    } else {
+        h.set_quiet(false);
+        if a.window_paused {
+            h.play();
+            a.window_paused = false;
+            // Rien n'a été dessiné pendant l'absence : la pause « hors de vue » attend.
+            a.drawn = ctx.cumulative_pass_nr();
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(id(), a));
 }
 
@@ -197,7 +230,7 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
                 if let Some(h) = &handle {
                     h.set_volume(volume);
                 }
-                let a = Active { id: attachment, handle, tex: None, seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr() };
+                let a = Active { id: attachment, handle, tex: None, seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false };
                 ctx.data_mut(|d| d.insert_temp(id(), a));
             }
             Cmd::Close => {
