@@ -257,7 +257,10 @@ curseur. Chaque aide rend la valeur du client dans les préréglages calqués et
 remis à 8 à chaque application d'un de ces préréglages). Les états des boutons pleins (survol,
 appui) ne sont ceux du client que si l'accent, le rouge ou le vert sont ceux du préréglage ;
 réglés, ils se dérivent du repos réel (`on_accent` à 4,5:1), et le contour de « ma réponse »
-d'un sondage suit l'accent réglé. Une valeur qui n'atteint pas
+d'un sondage suit l'accent réglé. De même, l'anneau de parole d'une tuile d'appel et la
+pastille vocale du rail ne prennent le vert du client que si `online` est celui du préréglage ;
+désaturé ou réglé, l'anneau s'en dérive (éclairci à 3:1 sur le fond des tuiles et sur le noir)
+et la pastille aussi (foncée jusqu'à ce que l'icône blanche y tienne 3:1). Une valeur qui n'atteint pas
 `MIN_TEXT` ou `MIN_MUTED` est ramenée à la couleur la plus proche qui l'atteint.
 
 ## 6. États
