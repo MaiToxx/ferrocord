@@ -1028,8 +1028,13 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
     let _spares = Spares;
     let mut fps = quality.fps.clamp(1, 60);
     let mut enc = Enc::new(cfg.codec, first_level(quality));
-    // Une bascule de source est en cours d'ouverture sur son fil.
-    let mut switching = false;
+    // Une bascule de source est en cours d'ouverture sur son fil, vers cette source et cette qualité.
+    let mut switching: Option<(String, Quality)> = None;
+    // Échec d'une bascule : l'ancienne source continue, et l'interface est priée d'y revenir
+    // (bandeau, magasin, rôle du direct), sinon elle afficherait la source refusée.
+    let switch_failed = |why: String, wanted: (String, Quality), kept: &Source, quality: Quality| {
+        (cfg.report)(VideoUp::SwitchFailed { why: vf::switch_failed(lang, why), wanted, kept: (kept.id.clone(), quality) });
+    };
     let mut reducer = Reducer::default();
     // Boîte d'encodage déjà dite à la capture (`None` : à redire, capture neuve).
     let mut told_box: Option<(u32, u32)> = None;
@@ -1082,14 +1087,28 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                 // Autre source ou autre qualité : la nouvelle capture est prête, ou a échoué.
                 if let Some(done) = s.switched.take() {
                     drop(s);
-                    switching = false;
-                    let mut held = None;
+                    let wanted = switching.take();
                     match done {
                         Ok(cand) => {
                             let Candidate { source: next, quality: q, capture: fresh, gate } = cand;
                             // L'ancienne capture se ferme sans le verrou du slot : son rappel le prend.
                             drop(std::mem::replace(&mut capture, fresh));
-                            held = gate.go_live();
+                            // L'ancienne capture est fermée : ce qui reste dans la boîte vient d'elle,
+                            // avec une horloge qui n'est pas celle de la nouvelle. Elle est jetée, et
+                            // la nouvelle passe en service sous le même verrou : sa première image
+                            // prend la place, sans qu'aucune autre n'ait pu s'y glisser.
+                            let mut sl = lock(&mail.slot);
+                            if let Some(old) = sl.frame.take() {
+                                capture::recycle(old);
+                            }
+                            if let Some(f) = gate.go_live() {
+                                sl.delivered = sl.delivered.wrapping_add(1);
+                                sl.frame = Some(f);
+                                // La première image de la nouvelle source est une image clé, servie tout de suite.
+                                sl.keyframe = true;
+                                sl.urgent = true;
+                            }
+                            drop(sl);
                             crate::sharelog::line(format_args!("partage : bascule vers {} en {}x{} à {} images/s", next.id.split(':').next().unwrap_or(""), q.width, q.height, q.fps));
                             // L'encodeur est rouvert si la cadence change ; la définition, elle, suit le palier.
                             if q.fps.clamp(1, 60) != fps {
@@ -1114,31 +1133,26 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                         }
                         Err(why) => {
                             crate::sharelog::line(format_args!("partage : bascule impossible ({why}), l'ancienne source continue"));
-                            (cfg.report)(VideoUp::Problem(vf::switch_failed(lang, why)));
+                            if let Some(wanted) = wanted {
+                                switch_failed(why, wanted, &source, quality);
+                            }
                         }
                     }
                     s = lock(&mail.slot);
-                    if let Some(f) = held {
-                        // Une image plus récente de la nouvelle capture a pu arriver entre-temps.
-                        if s.frame.is_none() {
-                            s.delivered = s.delivered.wrapping_add(1);
-                            s.frame = Some(f);
-                        } else {
-                            capture::recycle(f);
-                        }
-                        // La première image de la nouvelle source est une image clé, servie tout de suite.
-                        s.keyframe = true;
-                        s.urgent = true;
-                    }
                     stall.rearm(Instant::now(), s.delivered);
                     last.1 = Instant::now();
                     continue;
                 }
-                if !switching && let Some((id, q)) = s.switch.take() {
+                if switching.is_none() && let Some((id, q)) = s.switch.take() {
                     drop(s);
+                    // Même source, même qualité : rien à rouvrir (une seconde capture pour rien).
+                    if q == quality && capture::canonical_id(&id) == capture::canonical_id(&source.id) {
+                        s = lock(&mail.slot);
+                        continue;
+                    }
                     match spawn_switch(cfg.backend.clone(), mail.clone(), &id, q, make_on_frame()) {
-                        Ok(()) => switching = true,
-                        Err(why) => (cfg.report)(VideoUp::Problem(vf::switch_failed(lang, why))),
+                        Ok(()) => switching = Some((id, q)),
+                        Err(why) => switch_failed(why, (id, q), &source, quality),
                     }
                     s = lock(&mail.slot);
                     continue;
@@ -2183,10 +2197,15 @@ mod tests {
         let problems = Arc::new(Mutex::new(Vec::new()));
         let p = problems.clone();
         let report: Report = Arc::new(move |u| {
-            if let VideoUp::Problem(t) = u {
+            if let VideoUp::Problem(t) | VideoUp::SwitchFailed { why: t, .. } = u {
                 lock(&p).push(t);
             }
         });
+        let (sending, rx) = start_share_with(backend, report);
+        (sending, problems, rx)
+    }
+
+    fn start_share_with(backend: &Arc<Reopening>, report: Report) -> (Sending, tmpsc::Receiver<VoiceCtl>) {
         let (net, rx) = tmpsc::channel(256);
         let sending = Sending::start(SendCfg {
             backend: backend.clone(),
@@ -2201,7 +2220,7 @@ mod tests {
             report,
             fail: VideoUp::ShareFailed,
         });
-        (sending, problems, rx)
+        (sending, rx)
     }
 
     /// Images clés, parmi celles que la connexion a reçues depuis le dernier vidage.
@@ -2215,13 +2234,23 @@ mod tests {
         keys
     }
 
+    /// Écarts d'exactement 16 000 µs entre images qui se suivent : celles de la
+    /// nouvelle source, dont l'écart d'origine est conservé par le recalage.
+    /// Sans recalage, elles seraient toutes ramenées à 1 µs après la précédente.
+    fn true_gaps(pts: &[u64], after: u64) -> usize {
+        let tail: Vec<u64> = pts.iter().copied().filter(|p| *p > after).collect();
+        tail.windows(2).filter(|p| p[1] - p[0] == 16_000).count()
+    }
+
     #[test]
     fn switching_the_source_keeps_the_clock_and_sends_one_key_frame() {
         let backend = reopening();
         let (sending, problems, mut rx) = start_share(&backend);
         wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        // L'ancienne source compte depuis longtemps : son horloge est loin devant celle d'une capture neuve.
+        let old = |n: u64| 10_000_000 + n * 16_000;
         for n in 1..=6 {
-            feed_to(&backend, 0, n * 16_000);
+            feed_to(&backend, 0, old(n));
             wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
         }
         let _ = keys_sent(&mut rx);
@@ -2230,21 +2259,95 @@ mod tests {
         wait_until("nouvelle source ouverte", &|| lock(&backend.feeds).len() == 2);
         assert_eq!(*lock(&backend.opened), ["screen:1", "window:7"]);
         let before = lock(&backend.pts).len();
-        feed_to(&backend, 0, 7 * 16_000);
+        feed_to(&backend, 0, old(7));
         wait_until("l'ancienne source encode encore", &|| lock(&backend.pts).len() > before);
+        let old_last = lock(&backend.pts).iter().copied().max().unwrap_or(0);
+        assert!(old_last >= old(7), "l'ancienne horloge est en avance : {old_last}");
         // Première image de la nouvelle : elle prend le relais, son horloge repart de zéro.
-        for n in 0..6 {
+        for n in 0..8 {
+            let seen = lock(&backend.pts).len();
             feed_to(&backend, 1, 1_000 + n * 16_000);
-            std::thread::sleep(Duration::from_millis(15));
+            wait_until("image de la nouvelle source encodée", &|| lock(&backend.pts).len() > seen);
         }
-        let at = lock(&backend.pts).len();
-        wait_until("images de la nouvelle source", &|| lock(&backend.pts).len() >= at + 3);
         drop(sending);
         let pts = lock(&backend.pts).clone();
         assert!(pts.windows(2).all(|p| p[1] > p[0]), "horodatages croissants sans retour en arrière : {pts:?}");
-        assert!(pts.last().is_some_and(|last| *last >= 7 * 16_000), "l'horloge continue au lieu de repartir de zéro : {pts:?}");
+        assert!(true_gaps(&pts, old_last) >= 3, "les images de la nouvelle source gardent leur écart d'origine : {pts:?}");
         assert_eq!(keys_sent(&mut rx), 1, "une seule image clé pour la bascule");
         assert!(lock(&problems).is_empty(), "rien à signaler : {:?}", lock(&problems));
+    }
+
+    #[test]
+    fn a_leftover_picture_of_the_old_source_does_not_set_the_clock_of_the_new_one() {
+        let backend = reopening();
+        let (sending, problems, _rx) = start_share(&backend);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        let old = |n: u64| 10_000_000 + n * 16_000;
+        for n in 1..=6 {
+            feed_to(&backend, 0, old(n));
+            wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
+        }
+        let old_last = lock(&backend.pts).iter().copied().max().unwrap_or(0);
+        // La nouvelle capture est ouverte à la main, avec le rappel normal : le résultat
+        // est déposé avec une image de l'ancienne encore dans la boîte, d'un seul geste.
+        let m = sending.mail.clone();
+        let live: Box<dyn FnMut(Frame) + Send> = Box::new(move |f| {
+            lock(&m.slot).frame = Some(f);
+            m.ready.notify_one();
+        });
+        let b = backend.clone();
+        let opening = std::thread::spawn(move || open_candidate(b.as_ref(), source_of("window:7").unwrap(), Quality::HD_30, live));
+        wait_until("nouvelle source ouverte", &|| lock(&backend.feeds).len() == 2);
+        feed_to(&backend, 1, 1_000);
+        let Ok(cand) = opening.join().unwrap() else { panic!("la nouvelle source devait s'ouvrir") };
+        let stale = old(8);
+        {
+            let mut s = lock(&sending.mail.slot);
+            s.frame = Some(tiny(stale));
+            s.switched = Some(Ok(cand));
+        }
+        sending.mail.ready.notify_one();
+        for n in 1..8 {
+            let seen = lock(&backend.pts).len();
+            // La première image est celle gardée par la porte : elle part seule, les suivantes en direct.
+            wait_until("image de la nouvelle source encodée", &|| lock(&backend.pts).len() > seen);
+            feed_to(&backend, 1, 1_000 + n * 16_000);
+        }
+        wait_until("dernière image encodée", &|| lock(&backend.pts).len() >= 14);
+        drop(sending);
+        let pts = lock(&backend.pts).clone();
+        assert!(!pts.contains(&stale), "l'image de l'ancienne source est jetée : {pts:?}");
+        assert!(pts.windows(2).all(|p| p[1] > p[0]), "horodatages croissants : {pts:?}");
+        assert!(true_gaps(&pts, old_last) >= 3, "la nouvelle horloge est recalée sur sa propre première image : {pts:?}");
+        assert!(lock(&problems).is_empty(), "rien à signaler : {:?}", lock(&problems));
+    }
+
+    /// L'échec d'une bascule dit à l'interface quelle source sert encore, et une
+    /// demande de la source en service ne rouvre rien.
+    #[test]
+    fn a_failed_switch_tells_which_source_is_still_running() {
+        let backend = reopening();
+        lock(&backend.refuse).push("window:9".into());
+        let said: Arc<Mutex<Vec<VideoUp>>> = Arc::default();
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| lock(&s).push(u));
+        let (sending, _rx) = start_share_with(&backend, report);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        feed_to(&backend, 0, 10_000);
+        wait_until("image encodée", &|| !lock(&backend.pts).is_empty());
+        sending.switch("window:9", Quality::FHD_30);
+        wait_until("échec rapporté", &|| lock(&said).iter().any(|u| matches!(u, VideoUp::SwitchFailed { .. })));
+        let failed = lock(&said).iter().find_map(|u| if let VideoUp::SwitchFailed { wanted, kept, .. } = u { Some((wanted.clone(), kept.clone())) } else { None });
+        assert_eq!(failed, Some((("window:9".to_string(), Quality::FHD_30), ("screen:1".to_string(), Quality { width: 0, height: 0, fps: 60 }))));
+        // L'interface redemande la source en service (retour après l'échec) : rien ne s'ouvre.
+        sending.switch("screen:1", Quality { width: 0, height: 0, fps: 60 });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*lock(&backend.opened), ["screen:1"], "aucune capture rouverte pour la source déjà en service");
+        assert_eq!(lock(&said).iter().filter(|u| matches!(u, VideoUp::SwitchFailed { .. })).count(), 1, "et rien à signaler");
+        // Un nouvel essai de la source refusée, lui, repart.
+        sending.switch("window:9", Quality::FHD_30);
+        wait_until("nouvel essai", &|| lock(&said).iter().filter(|u| matches!(u, VideoUp::SwitchFailed { .. })).count() == 2);
+        drop(sending);
     }
 
     #[test]

@@ -45,12 +45,49 @@ const SILENCE: Duration = Duration::from_secs(5);
 const WARM_UP: Duration = Duration::from_millis(400);
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(4);
 
-const UNAVAILABLE: &str = "caméra DirectShow indisponible";
-const INVALID: &str = "format vidéo non pris en charge par cette caméra";
+/// Pourquoi une caméra n'a pas pu s'ouvrir ou s'est perdue. Les textes passent par
+/// `i18n` : ils remontent à l'utilisateur dans la langue de l'interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// COM ou un filtre du graphe refuse.
+    Unavailable,
+    /// Format de la caméra non pris en charge (hors RGB24, hors bornes).
+    Invalid,
+    /// La caméra choisie n'est plus dans la liste.
+    Gone,
+    /// Aucun mode de capture dans les bornes.
+    NoMode,
+    /// Windows ne sait pas convertir cette caméra en RGB.
+    NoRgb,
+    /// La caméra a changé de format en cours de route.
+    Changed,
+}
+
+const UNAVAILABLE: Why = Why::Unavailable;
+const INVALID: Why = Why::Invalid;
+/// Sans image depuis [`SILENCE`] : réservé au journal.
 const TIMEOUT: &str = "la caméra n'envoie plus d'images";
 
-fn failure(why: &'static str) -> CaptureError {
-    CaptureError::Backend(why.to_string())
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::i18n::table::share::t as st;
+        let lang = crate::i18n::language();
+        f.write_str(match self {
+            Why::Unavailable => st::ERR_DSHOW_UNAVAILABLE.get(lang),
+            Why::Invalid => st::ERR_DSHOW_FORMAT.get(lang),
+            Why::Gone => st::ERR_GONE.get(lang),
+            Why::NoMode => st::ERR_DSHOW_NO_MODE.get(lang),
+            Why::NoRgb => st::ERR_DSHOW_NO_RGB.get(lang),
+            Why::Changed => st::ERR_DSHOW_CHANGED.get(lang),
+        })
+    }
+}
+
+fn failure(why: Why) -> CaptureError {
+    match why {
+        Why::Gone => CaptureError::NotFound,
+        other => CaptureError::Backend(other.to_string()),
+    }
 }
 
 // Les interfaces de Qedit.h sont absentes des métadonnées de `windows` : l'ordre
@@ -92,6 +129,11 @@ impl Pacing {
     }
 }
 
+/// Rend à la réserve de la capture le tampon d'une image copiée du pilote.
+fn give_back(bytes: Vec<u8>) {
+    recycle(Frame { width: 0, height: 0, pts_us: 0, data: FrameData::Bgra(bytes) });
+}
+
 /// État du rappel : cadence, et drapeau d'une image invalide déjà signalée.
 struct Gate {
     pacing: Pacing,
@@ -100,7 +142,7 @@ struct Gate {
 
 #[implement(ISampleGrabberCB)]
 struct Callback {
-    send: mpsc::SyncSender<Result<Vec<u8>, &'static str>>,
+    send: mpsc::SyncSender<Result<Vec<u8>, Why>>,
     last: Mutex<Gate>,
     bytes: usize,
     dimensions: (usize, usize, bool),
@@ -129,7 +171,7 @@ impl ISampleGrabberCB_Impl for Callback_Impl {
                 if !changed.is_null() {
                     let media = Media::take(changed);
                     if rgb_dimensions(&media.0)? != self.dimensions {
-                        return Err("la caméra a changé de format : rallumez-la");
+                        return Err(Why::Changed);
                     }
                 }
                 if !gate.pacing.ready(now) {
@@ -139,15 +181,21 @@ impl ISampleGrabberCB_Impl for Callback_Impl {
                 if pointer.is_null() {
                     return Err(INVALID);
                 }
-                Ok(Some(std::slice::from_raw_parts(pointer, length as usize).to_vec()))
+                // Tampon puisé dans la réserve de la capture, rendu par le fil de travail : pas
+                // d'allocation de plusieurs Mo à chaque image retenue.
+                let mut bytes = spare(length as usize);
+                bytes.extend_from_slice(std::slice::from_raw_parts(pointer, length as usize));
+                Ok(Some(bytes))
             })()
         };
         // Une seule image, au plus `MAX_BYTES`, attend le fil de travail.
         match result {
             Ok(Some(bytes)) => {
                 // Une image que le fil occupé ne prend pas ne use pas la cadence.
-                if self.send.try_send(Ok(bytes)).is_ok() {
-                    gate.pacing.commit(now);
+                match self.send.try_send(Ok(bytes)) {
+                    Ok(()) => gate.pacing.commit(now),
+                    Err(mpsc::TrySendError::Full(Ok(bytes)) | mpsc::TrySendError::Disconnected(Ok(bytes))) => give_back(bytes),
+                    Err(_) => {}
                 }
             }
             Ok(None) => {}
@@ -209,7 +257,7 @@ impl Drop for ComScope {
 
 /// Périphériques de capture vidéo de DirectShow : (identifiant, nom, moniker). À appeler
 /// sur un fil dont le COM est initialisé ; les monikers ne sortent pas de ce fil.
-fn monikers() -> Result<Vec<(String, String, IMoniker)>, &'static str> {
+fn monikers() -> Result<Vec<(String, String, IMoniker)>, Why> {
     // SAFETY: COM est initialisé par l'appelant. La liaison au stockage ne lit que
     // les informations d'enregistrement ; `BindToObject` est réservé à la capture
     // demandée, plus bas. Les chaînes de Windows sont bornées avant d'être lues.
@@ -269,7 +317,7 @@ pub(super) fn list() -> Vec<(String, String)> {
 }
 
 /// Dimensions (largeur, hauteur, lignes du bas d'abord) d'un format vidéo borné à 1080p.
-fn dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), &'static str> {
+fn dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), Why> {
     if media.majortype != MEDIATYPE_Video || media.pbFormat.is_null() || media.cbFormat as usize > 65536 {
         return Err(INVALID);
     }
@@ -291,7 +339,7 @@ fn dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), &'static st
 }
 
 /// Comme [`dimensions`], et le format est exactement du RGB24 de type `VideoInfo`.
-fn rgb_dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), &'static str> {
+fn rgb_dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), Why> {
     let dimensions = dimensions(media)?;
     if media.subtype != MEDIASUBTYPE_RGB24 || media.formattype != FORMAT_VideoInfo {
         return Err(INVALID);
@@ -306,7 +354,7 @@ fn rgb_dimensions(media: &AM_MEDIA_TYPE) -> Result<(usize, usize, bool), &'stati
 
 /// Règle la caméra sur le mode natif (borné à 1080p) le plus proche de `want` :
 /// les modes sont essayés du plus proche au moins proche jusqu'à ce que l'un soit accepté.
-fn configure(builder: &ICaptureGraphBuilder2, source: &IBaseFilter, want: Quality) -> Result<(), &'static str> {
+fn configure(builder: &ICaptureGraphBuilder2, source: &IBaseFilter, want: Quality) -> Result<(), Why> {
     // SAFETY: graphe possédé par ce fil ; seuls des formats bornés peuvent être choisis. Les blocs
     // rendus par `GetStreamCaps` sont repris par `Media::take`, et le bloc de capacités est lu sans alignement.
     unsafe {
@@ -357,7 +405,7 @@ fn configure(builder: &ICaptureGraphBuilder2, source: &IBaseFilter, want: Qualit
                 return Ok(());
             }
         }
-        Err("la caméra n'offre aucun mode de capture jusqu'à 1920×1080")
+        Err(Why::NoMode)
     }
 }
 
@@ -382,15 +430,15 @@ impl Drop for Graph {
 /// Ce que le fil de travail sait d'un graphe prêt.
 struct Running {
     graph: Graph,
-    receive: mpsc::Receiver<Result<Vec<u8>, &'static str>>,
+    receive: mpsc::Receiver<Result<Vec<u8>, Why>>,
     width: usize,
     height: usize,
     bottom_up: bool,
 }
 
 /// Construit le graphe de la caméra `device` (identifiant de [`list`]) et le lance.
-fn build(device: &str, want: Quality, stopped: &AtomicBool) -> Result<Running, &'static str> {
-    let (_, _, moniker) = monikers()?.into_iter().find(|(id, _, _)| id == device).ok_or("la caméra choisie n'est plus disponible")?;
+fn build(device: &str, want: Quality, stopped: &AtomicBool) -> Result<Running, Why> {
+    let (_, _, moniker) = monikers()?.into_iter().find(|(id, _, _)| id == device).ok_or(Why::Gone)?;
     // SAFETY: seul chemin d'activation, après un geste explicite d'allumage de la caméra. Le graphe,
     // la négociation du format et l'arrêt restent sur ce fil ; l'allocateur négocié est vérifié avant
     // qu'un filtre ne livre quoi que ce soit.
@@ -410,7 +458,7 @@ fn build(device: &str, want: Quality, stopped: &AtomicBool) -> Result<Running, &
         graph.AddFilter(&filter, w!("Camera frames")).map_err(|_| UNAVAILABLE)?;
         let sink: IBaseFilter = CoCreateInstance(&NULL_RENDERER, None, CLSCTX_INPROC_SERVER).map_err(|_| UNAVAILABLE)?;
         graph.AddFilter(&sink, w!("Camera sink")).map_err(|_| UNAVAILABLE)?;
-        builder.RenderStream(Some(&PIN_CATEGORY_CAPTURE), &MEDIATYPE_Video, &source, &filter, &sink).map_err(|_| "Windows n'a pas pu convertir cette caméra en vidéo RGB")?;
+        builder.RenderStream(Some(&PIN_CATEGORY_CAPTURE), &MEDIATYPE_Video, &source, &filter, &sink).map_err(|_| Why::NoRgb)?;
         let mut media = Media(AM_MEDIA_TYPE::default());
         running.grabber.GetConnectedMediaType(&mut media.0).ok().map_err(|_| INVALID)?;
         let (width, height, bottom_up) = rgb_dimensions(&media.0)?;
@@ -497,6 +545,7 @@ fn work(device: String, want: Quality, stopped: Arc<AtomicBool>, ended: Arc<Atom
                 if let Some(frame) = to_frame(&bytes, (width, height, bottom_up), want, start.elapsed().as_micros() as u64) {
                     on_frame(frame);
                 }
+                give_back(bytes);
             }
             Err(mpsc::RecvTimeoutError::Timeout) if last.elapsed() < SILENCE => {}
             Ok(Err(why)) => {
@@ -558,7 +607,7 @@ pub(super) fn snapshot(device: &str, max_w: u32) -> Result<Frame, CaptureError> 
     )?;
     let got = rx.recv_timeout(SNAPSHOT_WAIT);
     drop(handle);
-    got.map_err(|_| CaptureError::Backend("aucune image".into()))
+    got.map_err(|_| CaptureError::Backend(crate::i18n::table::share::t::ERR_NO_PICTURE.get(crate::i18n::language()).to_string()))
 }
 
 #[cfg(test)]
@@ -623,6 +672,21 @@ mod tests {
         assert!(to_frame(&bytes[..23], (4, 2, true), Quality::SOURCE, 0).is_none());
         assert!(to_frame(&bytes, (1921, 2, true), Quality::SOURCE, 0).is_none());
         super::super::drop_spares();
+    }
+
+    /// Les échecs qui remontent à l'utilisateur passent par `i18n` : la caméra disparue
+    /// devient `NotFound`, les autres un texte traduit (jamais le même dans les deux langues).
+    #[test]
+    fn failures_reaching_the_user_are_translated() {
+        use crate::i18n::table::share::t as st;
+        use crate::i18n::Lang;
+        assert_eq!(failure(Why::Gone), CaptureError::NotFound);
+        for why in [Why::Unavailable, Why::Invalid, Why::NoMode, Why::NoRgb, Why::Changed] {
+            let CaptureError::Backend(text) = failure(why) else { panic!("texte traduit attendu pour {why:?}") };
+            assert!(!text.is_empty());
+        }
+        assert_ne!(st::ERR_DSHOW_NO_MODE.get(Lang::Fr), st::ERR_DSHOW_NO_MODE.get(Lang::En));
+        assert!(st::ERR_DSHOW_CHANGED.get(Lang::Fr).contains('\u{a0}'), "espace insécable avant les deux-points");
     }
 
     #[test]

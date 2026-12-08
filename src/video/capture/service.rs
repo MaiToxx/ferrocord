@@ -231,7 +231,7 @@ impl crate::state::video_prefs::CameraService for CameraTest {
             };
             // Caméra choisie débranchée : la première de Windows, comme dans un appel.
             let list = cameras();
-            let source = wanted.and_then(|id| list.iter().find(|s| s.id == id).cloned()).or_else(|| list.into_iter().next());
+            let source = pick_camera(list, wanted.as_deref());
             let Some(source) = source else { return fail(super::CaptureError::NotFound) };
             let (on, wake_frame) = (stopped.clone(), wake.clone());
             let on_frame = Box::new(move |f: crate::video::Frame| {
@@ -286,6 +286,17 @@ impl Drop for CameraTest {
     }
 }
 
+/// Caméra à essayer : celle choisie si elle est encore dans la liste, sinon la
+/// première. Un identifiant enregistré avant les caméras DirectShow (sans
+/// moteur) est lu comme Media Foundation, comme dans l'envoi d'un appel.
+fn pick_camera(list: Vec<Source>, wanted: Option<&str>) -> Option<Source> {
+    let found = wanted.and_then(|id| {
+        let id = super::canonical_id(id);
+        list.iter().find(|s| s.id == id).cloned()
+    });
+    found.or_else(|| list.into_iter().next())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +305,17 @@ mod tests {
 
     fn src(id: &str, kind: SourceKind) -> Source {
         Source { id: id.into(), name: id.into(), kind }
+    }
+
+    /// « Tester la vidéo » retrouve la caméra choisie, même enregistrée sans préfixe de moteur.
+    #[test]
+    fn the_tested_camera_is_the_chosen_one_even_when_saved_without_an_engine_prefix() {
+        let list = vec![src("camera:mf:first", SourceKind::Camera), src(r"camera:mf:\\?\usb#vid", SourceKind::Camera), src("camera:dshow:virtual", SourceKind::Camera)];
+        assert_eq!(pick_camera(list.clone(), Some(r"camera:\\?\usb#vid")).map(|s| s.id), Some(r"camera:mf:\\?\usb#vid".to_string()));
+        assert_eq!(pick_camera(list.clone(), Some("camera:dshow:virtual")).map(|s| s.id), Some("camera:dshow:virtual".to_string()));
+        assert_eq!(pick_camera(list.clone(), Some("camera:mf:gone")).map(|s| s.id), Some("camera:mf:first".to_string()), "débranchée : la première");
+        assert_eq!(pick_camera(list, None).map(|s| s.id), Some("camera:mf:first".to_string()));
+        assert!(pick_camera(Vec::new(), Some("camera:x")).is_none());
     }
 
     fn image(shade: u8) -> Frame {

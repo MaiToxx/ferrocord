@@ -56,7 +56,14 @@ pub struct Share {
     pub key: String,
     /// Dernière mesure de ce qui est envoyé (`None` : pas encore mesuré).
     pub stats: Option<super::video_link::SendStats>,
+    /// Sources que ce partage a montrées avant l'actuelle (identifiant, nom,
+    /// qualité), la plus récente en dernier : si le changement de source échoue,
+    /// la source restée en service y est retrouvée avec son nom.
+    pub earlier: Vec<(String, String, Quality)>,
 }
+
+/// Combien de sources passées un partage retient.
+const EARLIER_KEPT: usize = 8;
 
 /// Une tuile de la grille, et ce qu'elle montre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +162,14 @@ impl Store {
         let (Some(my), Some(me)) = (self.voice.me, self.me.as_ref().map(|m| m.id)) else { return false };
         let key = stream_key(my.guild_id, my.channel_id, me);
         if let Some(sh) = self.video.share.as_mut().filter(|sh| sh.key == key) {
+            if (sh.source_id.as_str(), sh.quality) != (source_id, quality) {
+                let left = (sh.source_id.clone(), sh.name.clone(), sh.quality);
+                sh.earlier.retain(|e| (e.0.as_str(), e.2) != (left.0.as_str(), left.2));
+                sh.earlier.push(left);
+                if sh.earlier.len() > EARLIER_KEPT {
+                    sh.earlier.remove(0);
+                }
+            }
             (sh.source_id, sh.name, sh.quality, sh.audio) = (source_id.to_string(), name.to_string(), quality, audio);
             sh.stats = None;
             return true;
@@ -162,10 +177,28 @@ impl Store {
         if self.video.share.is_some() {
             self.video_stop_share();
         }
-        self.video.share = Some(Share { source_id: source_id.to_string(), name: name.to_string(), quality, audio, key: key.clone(), stats: None });
+        self.video.share = Some(Share { source_id: source_id.to_string(), name: name.to_string(), quality, audio, key: key.clone(), stats: None, earlier: Vec::new() });
         self.stream.request(&key, true);
         self.push_command(Cmd::Video(VideoCmd::StartShare { source_id: source_id.to_string(), quality, audio, stream_key: key, guild_id: my.guild_id, channel_id: my.channel_id }));
         true
+    }
+
+    /// Le changement de source de mon partage a échoué : la capture d'avant sert
+    /// toujours. Le partage revient à `kept` (source et qualité restées en
+    /// service), nom compris, pour que le bandeau dise vrai et que choisir de
+    /// nouveau la source refusée relance un essai. Sans effet si on demande déjà
+    /// autre chose que `wanted` : un choix plus récent reste le bon.
+    pub fn video_revert_share(&mut self, wanted: (&str, Quality), kept: (&str, Quality)) {
+        let Some(sh) = self.video.share.as_mut() else { return };
+        if (sh.source_id.as_str(), sh.quality) != wanted || wanted == kept {
+            return;
+        }
+        let name = sh.earlier.iter().rev().find(|e| (e.0.as_str(), e.2) == kept).map(|e| e.1.clone()).unwrap_or_else(|| kept.0.to_string());
+        let failed = (std::mem::replace(&mut sh.source_id, kept.0.to_string()), std::mem::replace(&mut sh.name, name), std::mem::replace(&mut sh.quality, kept.1));
+        sh.earlier.retain(|e| (e.0.as_str(), e.2) != kept);
+        sh.earlier.push(failed);
+        sh.earlier.truncate(EARLIER_KEPT);
+        sh.stats = None;
     }
 
     pub fn video_stop_share(&mut self) {
@@ -743,6 +776,31 @@ mod tests {
         let sh = s.video.share.clone().unwrap();
         assert_eq!((sh.source_id.as_str(), sh.name.as_str(), sh.quality, sh.audio, &sh.key), ("fenetre-7", "Bloc-notes", Quality::SOURCE_60, false, &key));
         assert_eq!(s.stream.get(&key).map(|c| c.mine), Some(true));
+    }
+
+    /// Changement de source refusé par la capture : le magasin revient à la source
+    /// restée en service (nom compris), et la choisir de nouveau relance un essai.
+    #[test]
+    fn a_failed_source_change_brings_the_share_back_to_the_running_source() {
+        use crate::state::video_link::VideoUp;
+        let mut s = in_call();
+        let q = Quality { width: 1280, height: 720, fps: 30 };
+        assert!(s.video_start_share("screen:1", "Écran 1", q, true));
+        assert!(s.video_start_share("window:7", "Bloc-notes", Quality::SOURCE_60, true));
+        let fail = |s: &mut Store, wanted: (&str, Quality)| s.apply_video_up(VideoUp::SwitchFailed { why: "raté".into(), wanted: (wanted.0.into(), wanted.1), kept: ("screen:1".into(), q) });
+        // Un choix plus récent que celui qui a échoué reste le bon.
+        assert!(s.video_start_share("window:9", "Autre", q, true));
+        assert_eq!(fail(&mut s, ("window:7", Quality::SOURCE_60)).as_deref(), Some("raté"));
+        assert_eq!(s.video.share.as_ref().map(|x| x.source_id.as_str()), Some("window:9"));
+        // La demande qui a échoué : retour à l'écran, avec son nom.
+        assert!(s.video_start_share("window:7", "Bloc-notes", Quality::SOURCE_60, true));
+        assert_eq!(fail(&mut s, ("window:7", Quality::SOURCE_60)).as_deref(), Some("raté"));
+        let sh = s.video.share.clone().unwrap();
+        assert_eq!((sh.source_id.as_str(), sh.name.as_str(), sh.quality), ("screen:1", "Écran 1", q));
+        assert!(video_cmds(&mut s).iter().all(|c| !matches!(c, VideoCmd::StopShare)), "le direct reste ouvert");
+        // Choisir de nouveau la source refusée : le magasin la redemande.
+        assert!(s.video_start_share("window:7", "Bloc-notes", Quality::SOURCE_60, true));
+        assert_eq!(s.video.share.as_ref().map(|x| x.source_id.as_str()), Some("window:7"));
     }
 
     #[test]
