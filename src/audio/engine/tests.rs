@@ -290,6 +290,49 @@ fn trames_nulles_sont_un_micro_coupe() {
     assert_eq!(*counts.lock().unwrap(), (5, 10));
 }
 
+/// Sourdine aussitôt après un mot : le maintien de la porte ne survit pas à la
+/// coupure, et un bruit faible au retour n'ouvre rien.
+#[test]
+fn sourdine_apres_un_mot_n_arme_pas_la_porte() {
+    use crate::audio::dsp::level::HOLD_FRAMES;
+    let mut e = Engine::new();
+    e.set_gate(Gate::Voice { auto: false, threshold_db: -40.0 });
+    assert_eq!(e.push_capture(&sine(200.0, 0.5, 0, FRAME)).len(), 1);
+    assert!(e.speaking_now());
+    e.set_muted(true);
+    assert!(e.push_capture(&vec![0.0005; FRAME * 50]).is_empty());
+    assert!(!e.speaking_now());
+    e.set_muted(false);
+    let quiet = sine(200.0, 0.001, 0, FRAME);
+    for _ in 0..HOLD_FRAMES + 2 {
+        assert!(e.push_capture(&quiet).is_empty(), "le bruit de pièce ne part pas");
+        assert!(!e.speaking_now());
+    }
+}
+
+/// Trames nulles après un mot (micro virtuel à porte) : la porte reste ouverte
+/// le temps du maintien, sans chaîne ni apprentissage du seuil.
+#[test]
+fn trames_nulles_gardent_le_maintien_sans_apprendre() {
+    use crate::audio::dsp::level::HOLD_FRAMES;
+    let counts = Arc::new(Mutex::new((0, 0)));
+    let mut e = Engine::new();
+    e.set_gate(Gate::Voice { auto: true, threshold_db: -40.0 });
+    e.set_processor(Some(Box::new(Counter { processed: counts.clone() })));
+    e.push_capture(&sine(200.0, 0.5, 0, FRAME));
+    assert!(e.speaking_now());
+    let seuil = e.cap.threshold_db();
+    let zero = vec![0.0; FRAME];
+    for i in 0..HOLD_FRAMES {
+        e.push_capture(&zero);
+        assert!(e.speaking_now(), "maintien à la trame nulle {i}");
+    }
+    e.push_capture(&zero);
+    assert!(!e.speaking_now(), "le maintien est épuisé");
+    assert_eq!(counts.lock().unwrap().0, 1, "la chaîne n'a traité que le mot");
+    assert_eq!(e.cap.threshold_db(), seuil, "le seuil n'a pas bougé");
+}
+
 /// Sourdine : le tampon de gigue avance sans que rien ne soit décodé ; à la
 /// reprise, le son revient au paquet suivant, sans valeur non finie.
 #[test]

@@ -237,6 +237,14 @@ impl Capture {
         // sur le bruit de la pièce au retour du micro. En appui-pour-parler,
         // la décision ne dépend pas du niveau : la trame suit le chemin normal.
         let dead = matches!(self.gate, Gate::Voice { .. }) && self.cap.iter().all(|s| *s == 0.0);
+        if self.muted {
+            self.vad.reset_hold();
+        }
+        // Trame nulle pendant le maintien de la porte : elle reste ouverte
+        // (la DTX code le silence), sans chaîne ni apprentissage du bruit de
+        // fond, pour que les pauses d'un micro virtuel à porte ne fassent pas
+        // basculer « je parle ».
+        let coasting = dead && !self.muted && self.vad.coast();
         if self.muted || dead {
             // Micro coupé : la chaîne ne tourne pas (seul l'historique du son
             // joué avance, pour reprendre sans réapprendre l'écho), la porte
@@ -245,8 +253,23 @@ impl Capture {
                 p.idle(&self.far_end);
             }
             self.level_db = rms_db(&self.cap);
+            if coasting {
+                if let Some(tap) = &mut self.tap {
+                    tap(&self.cap);
+                }
+                if let Some(f) = self.enc.as_mut().and_then(|e| e.encode(&self.cap))
+                    && f.len() > 2
+                {
+                    out.push(f);
+                }
+                self.open = true;
+                return;
+            }
             if let Some(tap) = &mut self.tap {
                 tap(&[]);
+            }
+            if self.open && !self.muted {
+                out.extend((0..TRAILING_SILENCE).map(|_| SILENCE.to_vec()));
             }
             self.open = false;
             return;
