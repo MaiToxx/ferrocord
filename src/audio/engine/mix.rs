@@ -56,7 +56,9 @@ impl Ramp {
     pub fn scale(&mut self, buf: &mut [f32], target: f32) {
         // Volume à 100 % depuis toujours : rien à multiplier.
         if target == 1.0 && self.current.is_none_or(|c| c == 1.0) {
-            self.current = Some(1.0);
+            // L'état entier, pas seulement `current` : un passage direct à 0 doit
+            // lancer une rampe depuis 1, pas tomber d'un coup.
+            *self = Self { current: Some(1.0), from: 1.0, goal: 1.0, done: RAMP_FRAMES };
             return;
         }
         let frames = buf.len() / 2;
@@ -157,6 +159,23 @@ mod tests {
             l.apply(&mut after);
         }
         assert!((after[100] - orig[100]).abs() < 0.01);
+    }
+
+    /// Le volume de sortie à 100 % depuis toujours, puis directement à 0 :
+    /// la décroissance prend 960 échantillons par voie, sans marche.
+    #[test]
+    fn le_volume_de_sortie_de_100_a_0_glisse_sans_marche() {
+        let mut r = Ramp::default();
+        let mut a = vec![1.0f32; 1920];
+        r.scale(&mut a, 1.0);
+        assert!(a.iter().all(|x| *x == 1.0));
+        let mut b = vec![1.0f32; 1920];
+        r.scale(&mut b, 0.0);
+        let left: Vec<f32> = b.chunks(2).map(|s| s[0]).collect();
+        assert!((left[0] - (1.0 - 1.0 / 960.0)).abs() < 1e-6, "premier échantillon {}", left[0]);
+        assert_eq!(left[959], 0.0);
+        let worst = left.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
+        assert!(worst < 2.0 / 960.0, "marche de {worst}");
     }
 
     /// Un saut de 1 à 0 décroît sur 960 échantillons par voie, sans marche.

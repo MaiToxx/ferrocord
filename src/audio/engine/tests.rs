@@ -598,6 +598,23 @@ fn les_pertes_masquees_sont_comptees() {
     assert_eq!(e.take_stats(), PlayStats::default(), "relevé vidé");
 }
 
+/// Un flux propre joué jusqu'à la file vide (fin de prise de parole) ne
+/// compte aucune perte : les masquages de fin de flux n'en sont pas.
+#[test]
+fn un_flux_propre_et_sa_fin_ne_comptent_aucune_perte() {
+    let pk = packets(300.0, 0.3, 30);
+    let mut e = Engine::new();
+    let mut buf = vec![0.0; FRAME * 2];
+    for (i, p) in pk.iter().enumerate() {
+        e.receive(1, i as u16, 0, p);
+        e.pull_playback(&mut buf);
+    }
+    for _ in 0..40 {
+        e.pull_playback(&mut buf);
+    }
+    assert_eq!(e.take_stats().concealed, 0);
+}
+
 /// En retard, des trames presque muettes sont jetées après décodage ; la
 /// parole, non.
 #[test]

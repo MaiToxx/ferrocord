@@ -107,11 +107,11 @@ struct Peer {
     /// Des paquets ont été avancés sans être décodés (sourdine, personne
     /// rendue muette) : le décodeur repart de zéro au prochain décodage.
     stale: bool,
-    /// Trames masquées ou reconstruites, trames décodées puis jetées au
-    /// rattrapage : pas encore rendues à [`Playback::take_stats`].
-    concealed: u32,
+    /// Trames décodées puis jetées au rattrapage : pas encore rendues à
+    /// [`Playback::take_stats`].
     quiet_trimmed: u32,
     /// Compteurs de la gigue déjà rendus.
+    seen_lost: u64,
     seen_dropped: u64,
     seen_restarts: u64,
 }
@@ -141,8 +141,8 @@ impl Peer {
             decoding: true,
             gain: Ramp::default(),
             stale: false,
-            concealed: 0,
             quiet_trimmed: 0,
+            seen_lost: 0,
             seen_dropped: 0,
             seen_restarts: 0,
         })
@@ -184,12 +184,14 @@ impl Peer {
 
     /// Rend à `st` ce que la gigue et le décodage ont compté depuis le dernier relevé.
     fn drain(&mut self, st: &mut PlayStats) {
-        let dropped = self.jitter.dropped;
+        let (lost, dropped) = (self.jitter.lost, self.jitter.dropped);
         let restarts = self.jitter.restarts;
         st.trimmed += u32::try_from(dropped - self.seen_dropped).unwrap_or(u32::MAX) + std::mem::take(&mut self.quiet_trimmed);
         st.restarts += u32::try_from(restarts - self.seen_restarts).unwrap_or(u32::MAX);
-        st.concealed += std::mem::take(&mut self.concealed);
-        (self.seen_dropped, self.seen_restarts) = (dropped, restarts);
+        // Les vrais trous de numérotation seulement : les masquages de fin de
+        // flux (file vide) ne sont pas des pertes.
+        st.concealed += u32::try_from(lost - self.seen_lost).unwrap_or(u32::MAX);
+        (self.seen_lost, self.seen_dropped, self.seen_restarts) = (lost, dropped, restarts);
     }
 
     /// Avance le tampon de gigue d'une trame comme `render`, sans décoder :
@@ -236,14 +238,8 @@ impl Peer {
                     n
                 }
                 Next::Packet(p) => codec::packet_samples(p),
-                Next::Recover(p) if decode => {
-                    self.concealed += 1;
-                    self.dec.recover(p, &mut self.pend)
-                }
-                Next::Conceal if decode => {
-                    self.concealed += 1;
-                    self.dec.conceal(&mut self.pend)
-                }
+                Next::Recover(p) if decode => self.dec.recover(p, &mut self.pend),
+                Next::Conceal if decode => self.dec.conceal(&mut self.pend),
                 Next::Recover(_) | Next::Conceal => FRAME,
                 Next::Silent => break,
             };

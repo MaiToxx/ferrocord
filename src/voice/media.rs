@@ -24,8 +24,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::mpsc as tmpsc;
 
 const RATE_PER_MS: usize = 48;
-/// Taille de l'anneau du son joué (trois trames) : la sortie seule en dépend.
-const MAX_FAR: usize = 3 * crate::audio::engine::FRAME;
 /// Âge visé de la référence d'écho : une trame plus une période de lecture
 /// (480). Le surplus est jeté à chaque trame, de sorte que l'âge ne dérive
 /// plus avec les rappels en retard ni avec l'écart d'horloge.
@@ -347,7 +345,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
 }
 
 /// Rappel de lecture.
-fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::UnboundedSender<AudioUp>, far: Arc<Ring>) -> PlaybackFn {
+fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::UnboundedSender<AudioUp>, far: Option<Arc<Ring>>) -> PlaybackFn {
     let mut eng = Playback::new();
     let mut mono = vec![0.0f32; PLAY_CHUNK];
     let mut since = 0usize;
@@ -355,6 +353,7 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
     let mut clips: Vec<Playing> = Vec::with_capacity(MAX_CLIPS);
     let mut eq = 0u32;
     let mut rec_seen = 0u32;
+    let mut far_plein = false;
     let mut last_call: Option<std::time::Instant> = None;
     let s = shared;
     Box::new(move |out: &mut [f32]| {
@@ -404,13 +403,19 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
         Compteurs::ajoute(&SANTE.gigue_reinitialisee, st.restarts);
         Compteurs::ajoute(&SANTE.rognages, st.trimmed);
         // La référence d'écho est le son réellement joué, en mono.
-        for chunk in out.chunks(2 * PLAY_CHUNK) {
-            let frames = chunk.len() / 2;
-            for (m, lr) in mono.iter_mut().zip(chunk.as_chunks::<2>().0) {
-                *m = (lr[0] + lr[1]) * 0.5;
-            }
-            if far.push(&mono[..frames]) < frames {
-                Compteurs::incr(&SANTE.debordements_lecture);
+        // Sans lecteur (sortie seule), personne ne la vide : rien à copier ni à compter.
+        if let Some(far) = &far {
+            for chunk in out.chunks(2 * PLAY_CHUNK) {
+                let frames = chunk.len() / 2;
+                for (m, lr) in mono.iter_mut().zip(chunk.as_chunks::<2>().0) {
+                    *m = (lr[0] + lr[1]) * 0.5;
+                }
+                // Un épisode (de « pas plein » à « plein »), pas chaque rappel.
+                let plein = far.push(&mono[..frames]) < frames;
+                if plein && !far_plein {
+                    Compteurs::incr(&SANTE.debordements_lecture);
+                }
+                far_plein = plein;
             }
         }
         since += out.len() / 2;
@@ -449,7 +454,7 @@ impl Media {
         }
         let far = Arc::new(Ring::new(48_000));
         let capture = capture_fn(shared.clone(), net, up.clone(), far.clone());
-        let playback = playback_fn(shared, rx, up, far);
+        let playback = playback_fn(shared, rx, up, Some(far));
         let (input, output) = (prefs.input_device.clone(), prefs.output_device.clone());
         let (streams, err) = match backend.open(input.as_deref(), output.as_deref(), capture, playback) {
             // Un sens raté alors que l'autre tourne : son erreur est montrée tout de suite.
@@ -468,7 +473,7 @@ impl Media {
         let (tx, rx) = mpsc::channel();
         // Personne n'écoute « qui parle » hors appel.
         let (up, _) = tmpsc::unbounded_channel();
-        let playback = playback_fn(shared, rx, up, Arc::new(Ring::new(MAX_FAR)));
+        let playback = playback_fn(shared, rx, up, None);
         let output = prefs.output_device.clone();
         let (streams, err) = match backend.open_output(output.as_deref(), playback) {
             Ok(s) => (Some(s), None),
@@ -659,7 +664,7 @@ mod tests {
         let shared = Arc::new(Shared::new(&s, false));
         let (tx, rx) = mpsc::channel();
         let (utx, _up) = tmpsc::unbounded_channel();
-        let mut play = playback_fn(shared.clone(), rx, utx, Arc::new(Ring::new(48_000)));
+        let mut play = playback_fn(shared.clone(), rx, utx, Some(Arc::new(Ring::new(48_000))));
         let pcm = Pcm { channels: 1, data: vec![16384i16; 1500].into() };
         let _ = tx.send(PlayMsg::Clip { id: 1, pcm: pcm.clone(), pos: 500, volume: 0.5, deafen: true });
         let mut out = vec![0.0f32; FRAME * 2];
@@ -679,6 +684,23 @@ mod tests {
         assert!(out.iter().all(|x| *x == 0.0));
     }
 
+    /// Sans lecteur de la référence d'écho (sortie seule), le compteur de
+    /// débordements ne bouge pas, même après des centaines de rappels.
+    #[test]
+    fn playback_without_echo_reader_counts_no_overflow() {
+        let s = settings(|_| {});
+        let shared = Arc::new(Shared::new(&s, false));
+        let (_tx, rx) = mpsc::channel();
+        let (utx, _up) = tmpsc::unbounded_channel();
+        let mut play = playback_fn(shared, rx, utx, None);
+        let avant = SANTE.debordements_lecture.load(Relaxed);
+        let mut out = vec![0.0f32; FRAME * 2];
+        for _ in 0..100 {
+            play(&mut out);
+        }
+        assert_eq!(SANTE.debordements_lecture.load(Relaxed), avant);
+    }
+
     /// Un son court plein échelle à volume de sortie 200 % : le limiteur unique
     /// le garde sous 1 (plus d'écrêtage dur après lui), et la référence
     /// d'écho reçoit ce qui est vraiment joué.
@@ -689,7 +711,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (utx, _up) = tmpsc::unbounded_channel();
         let far = Arc::new(Ring::new(48_000));
-        let mut play = playback_fn(shared, rx, utx, far.clone());
+        let mut play = playback_fn(shared, rx, utx, Some(far.clone()));
         let wave: Vec<i16> = (0..FRAME * 20).map(|i| (30_000.0 * (i as f32 * 0.09).sin()) as i16).collect();
         let _ = tx.send(PlayMsg::Clip { id: 1, pcm: Pcm { channels: 1, data: wave.into() }, pos: 0, volume: 1.0, deafen: false });
         let mut all = Vec::new();
@@ -720,7 +742,7 @@ mod tests {
         let far = Arc::new(Ring::new(48_000));
         let mut cap = capture_fn(shared.clone(), ntx, utx.clone(), far.clone());
         let (ptx, prx) = mpsc::channel();
-        let mut play = playback_fn(shared.clone(), prx, utx, far);
+        let mut play = playback_fn(shared.clone(), prx, utx, Some(far));
         let mut enc = Engine::new();
         enc.set_gate(Gate::PushToTalk { pressed: true });
         let pk: Vec<Vec<u8>> = enc.push_capture(&sine(FRAME * 100, 0.3));
@@ -785,7 +807,7 @@ mod tests {
             let shared = Arc::new(Shared::new(&s, false));
             let (tx, rx) = mpsc::channel();
             let (utx, _up) = tmpsc::unbounded_channel();
-            let mut play = playback_fn(shared.clone(), rx, utx, Arc::new(Ring::new(48_000)));
+            let mut play = playback_fn(shared.clone(), rx, utx, Some(Arc::new(Ring::new(48_000))));
             let mut all = Vec::new();
             let mut out = vec![0.0f32; FRAME * 2];
             for (i, p) in pk.iter().enumerate() {
@@ -818,7 +840,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (utx, mut up) = tmpsc::unbounded_channel();
         let far = Arc::new(Ring::new(48_000));
-        let mut play = playback_fn(shared.clone(), rx, utx, far.clone());
+        let mut play = playback_fn(shared.clone(), rx, utx, Some(far.clone()));
         let mut enc = Engine::new();
         enc.set_gate(Gate::PushToTalk { pressed: true });
         let pk: Vec<Vec<u8>> = enc.push_capture(&sine(FRAME * 20, 0.5));
