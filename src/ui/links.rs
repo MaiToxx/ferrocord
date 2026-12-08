@@ -377,6 +377,11 @@ impl App {
         }
         let requests = self.install.requests.as_ref().map(Listener::poll).unwrap_or_default();
         for r in requests {
+            // L'installateur ou le désinstalleur veut l'exécutable libre : fermeture propre (réglages sauvés).
+            if r == Request::Quit {
+                self.quit_app();
+                continue;
+            }
             self.show_window();
             if let Request::Open(link) = r
                 && let Some(t) = links::parse(&link)
@@ -541,6 +546,34 @@ mod tests {
         });
         out.textures_delta.clear();
         out
+    }
+
+    /// L'installateur demande la fermeture par le canal de l'instance unique : l'application se ferme
+    /// pour de bon (réglages sauvés par la fermeture ordinaire), alors qu'un simple « montrer » ne la ferme pas.
+    #[cfg(windows)]
+    #[test]
+    fn quit_request_from_the_installer_closes_the_open_app() {
+        use crate::install::single::{claim, send, Claim};
+        use std::time::{Duration, Instant};
+        let name = format!(r"\\.\pipe\ferrocord-test-quitter-{}", std::process::id());
+        let Claim::First(listener) = claim(&name, &Request::Show, false, Duration::from_secs(2)) else { panic!("première instance attendue") };
+        let (mut app, _) = app(None);
+        app.attach_install(Box::new(Fake::default()), Some(listener), &Args::default());
+        let closed = |out: &egui::FullOutput| out.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+        send(&name, &Request::Show).unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            assert!(!closed(&frame(&mut app, |_| {})), "« montrer » ne ferme rien");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        send(&name, &Request::Quit).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut seen = false;
+        while !seen && Instant::now() < end {
+            seen = closed(&frame(&mut app, |_| {}));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(seen, "demande de fermeture reçue et suivie");
     }
 
     #[test]

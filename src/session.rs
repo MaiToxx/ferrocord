@@ -91,6 +91,15 @@ impl Backend for Session {
         self.conn = Some(net::connect_filtered(self.rt().handle(), token, endpoints, wake, self.watch.clone(), self.interest.clone()));
     }
 
+    /// Une requête de fermeture de session, sur le runtime (qui survit à la connexion fermée).
+    fn revoke_session(&mut self, token: Token) {
+        let endpoints = Endpoints { identity: self.endpoints.identity.reread_mode(), ..self.endpoints.clone() };
+        self.rt().handle().spawn(async move {
+            // Échec ou délai : le jeton est déjà oublié ici, la session expirera d'elle-même.
+            let _ = tokio::time::timeout(net::REVOKE_WAIT, net::revoke_own_session(&endpoints, token.expose())).await;
+        });
+    }
+
     fn set_list_watch(&mut self, watch: Arc<crate::state::members::ListWatch>) {
         self.watch = watch;
     }

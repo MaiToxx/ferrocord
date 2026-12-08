@@ -9,6 +9,9 @@ pub const FRAME: usize = 960;
 pub const MAX_PACKET: usize = 1275;
 /// Échantillons par voie d'un paquet de 120 ms, le plus long qu'Opus permet.
 pub const MAX_DECODED: usize = 5760;
+/// Échantillons par voie de 2,5 ms, la plus courte trame d'Opus : le masquage
+/// se fait par multiples de cette durée.
+const MIN_CONCEAL: usize = 120;
 /// Trame de silence que Discord demande d'envoyer à chaque arrêt de l'émission,
 /// pour que les autres clients n'interpolent pas la dernière trame.
 pub const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
@@ -50,11 +53,14 @@ pub fn packet_samples(packet: &[u8]) -> usize {
 /// entrelacé) et rend le nombre d'échantillons par voie, 0 en cas d'erreur.
 pub struct VoiceDecoder {
     dec: Decoder,
+    /// Durée (par voie) du dernier paquet décodé : une trame perdue est
+    /// masquée sur autant, pas sur 20 ms quelle que soit la cadence reçue.
+    last: usize,
 }
 
 impl VoiceDecoder {
     pub fn new() -> Option<Self> {
-        Some(Self { dec: Decoder::new(SAMPLE_RATE, Channels::Stereo).ok()? })
+        Some(Self { dec: Decoder::new(SAMPLE_RATE, Channels::Stereo).ok()?, last: FRAME })
     }
 
     /// Remet le décodeur à neuf (après des paquets avancés sans être décodés).
@@ -63,18 +69,29 @@ impl VoiceDecoder {
     }
 
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> usize {
-        self.dec.decode_float(packet, out, false).unwrap_or(0)
+        let n = self.dec.decode_float(packet, out, false).unwrap_or(0);
+        if n > 0 {
+            self.last = n;
+        }
+        n
     }
 
-    /// Masquage d'une trame perdue (PLC).
+    /// Longueur (en échantillons stéréo entrelacés) de la trame à masquer :
+    /// la durée du dernier paquet, de 2,5 à 120 ms, par multiples de 2,5 ms.
+    fn lost_len(&self, out: &[f32]) -> usize {
+        let per_channel = (self.last / MIN_CONCEAL * MIN_CONCEAL).clamp(MIN_CONCEAL, MAX_DECODED);
+        (per_channel * 2).min(out.len() / 2 * 2)
+    }
+
+    /// Masquage d'une trame perdue (PLC), de la durée du dernier paquet.
     pub fn conceal(&mut self, out: &mut [f32]) -> usize {
-        let n = out.len().min(FRAME * 2);
+        let n = self.lost_len(out);
         self.dec.decode_float(&[], &mut out[..n], false).unwrap_or(0)
     }
 
     /// Reconstruit la trame perdue à partir de la FEC portée par la suivante.
     pub fn recover(&mut self, next: &[u8], out: &mut [f32]) -> usize {
-        let n = out.len().min(FRAME * 2);
+        let n = self.lost_len(out);
         match self.dec.decode_float(next, &mut out[..n], true) {
             Ok(n) if n > 0 => n,
             _ => self.conceal(out),
@@ -108,6 +125,23 @@ mod tests {
         // On ignore la mise en route de l'encodeur ; décalage du codec < 1 trame.
         let c = best_corr(&src[FRAME * 10..FRAME * 40], &left[FRAME * 10..], FRAME);
         assert!(c > 0.95, "corrélation {c}");
+    }
+
+    /// Après un paquet de 10 ms, 10 ms sont masquées ; après 60 ms, 60 ms.
+    #[test]
+    fn le_masquage_dure_comme_le_dernier_paquet() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        let mut dec = VoiceDecoder::new().unwrap();
+        let mut out = vec![0.0; MAX_DECODED * 2];
+        for (ms, per_channel) in [(10, 480), (60, 2880), (2, 120), (120, 5760)] {
+            // Un paquet de `ms` millisecondes (le plus court : 2,5 ms, arrondi à 2 ms ici).
+            let len = if ms == 2 { 120 } else { per_channel };
+            let p = enc.encode(&sine(300.0, 0.4, 0, len)).unwrap();
+            assert_eq!(dec.decode(&p, &mut out), len, "paquet de {ms} ms");
+            assert_eq!(dec.conceal(&mut out), per_channel, "masquage après {ms} ms");
+        }
+        // Avant tout paquet : 20 ms.
+        assert_eq!(VoiceDecoder::new().unwrap().conceal(&mut out), FRAME);
     }
 
     #[test]

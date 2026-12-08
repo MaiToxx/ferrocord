@@ -57,6 +57,8 @@ pub(super) struct Composer {
     draft: Draft,
     drafts: Drafts,
     cache: Option<Cached>,
+    /// Dernière mise en page du champ (lot L98).
+    layout: super::composer_emoji::Kept,
     /// La liste de propositions était ouverte à l'image précédente : Entrée
     /// lui revient au lieu d'envoyer.
     popup_open: bool,
@@ -150,6 +152,8 @@ impl Composer {
         self.draft = self.drafts.take(channel);
         self.channel = Some(channel);
         self.cache = None;
+        // La mise en page du brouillon quitté ne sert plus : on ne la garde pas.
+        self.layout = Default::default();
         self.popup_open = false;
         self.recount();
     }
@@ -472,18 +476,19 @@ impl App {
         // avant que la barre de réponse ne voie la touche) pour l'annuler.
         let replying = self.actions.reply.as_ref().is_some_and(|r| r.channel_id == cid);
         let store = &self.store;
-        let Composer { draft, cache, .. } = &mut self.input;
+        let Composer { draft, cache, layout: kept, .. } = &mut self.input;
         let Draft { text, links } = draft;
         let links: &[(String, String)] = links;
         // Invite sur une ligne (champ vide seulement : sinon elle n'est pas dessinée).
         let shown_hint = if text.is_empty() { fit_hint(ui, &hint, ui.available_width()) } else { String::new() };
         // Emojis du champ en image (lot T4) : places notées à la mise en page.
         let spots = std::cell::RefCell::new(Vec::new());
+        let kept = std::cell::RefCell::new(kept);
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let font = egui::TextStyle::Body.resolve(ui.style());
-            let (job, s) = super::composer_emoji::input_job(ui, buf.as_str(), links, &font, wrap, Some(t));
+            let (galley, s) = super::composer_emoji::input_layout(ui, &mut kept.borrow_mut(), buf.as_str(), links, &font, wrap, Some(t));
             *spots.borrow_mut() = s;
-            ui.fonts_mut(|f| f.layout_job(job))
+            galley
         };
         let edit = egui::TextEdit::multiline(text).frame(egui::Frame::NONE).desired_rows(1).desired_width(f32::INFINITY).hint_text(RichText::new(&shown_hint).color(t.composer_hint_ink())).layouter(&mut layouter);
         let filter = edit.get_event_filter();

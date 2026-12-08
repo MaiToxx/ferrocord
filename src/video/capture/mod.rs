@@ -1,7 +1,9 @@
 //! Capture vidéo (lot M3) : caméras (`Windows.Media.Capture`), écrans et
 //! fenêtres (Windows Graphics Capture, par la crate `windows-capture`), et le
-//! son d'un partage (`sound`). Seul `process_sound` contient de l'`unsafe`
-//! (boucle WASAPI par processus, que Windows n'offre pas autrement).
+//! son d'un partage (`sound`). `process_sound` (boucle WASAPI par processus),
+//! `cursor` (pointeur système dessiné dans les images, formes GDI) et, pour
+//! l'initialisation WinRT de la demande d'autorisation, `screen` contiennent
+//! de l'`unsafe`, que Windows n'offre pas autrement.
 //!
 //! Rien ne tourne hors d'une capture : chaque [`open`] crée son fil, arrêté
 //! quand on lâche le [`CaptureHandle`]. Les vignettes ([`thumbnail`]) ouvrent
@@ -16,6 +18,8 @@
 #[cfg(windows)]
 mod camera;
 pub mod pixels;
+#[cfg(windows)]
+mod cursor;
 #[cfg(windows)]
 mod process_sound;
 #[cfg(windows)]
@@ -86,6 +90,9 @@ pub enum CaptureError {
     NotFound,
     /// Les réglages de confidentialité de Windows refusent la caméra.
     CameraDenied,
+    /// Les réglages de confidentialité de Windows 11 (« Captures d'écran et
+    /// enregistrement ») refusent la capture d'écran à Ferrocord.
+    ScreenDenied,
     /// Rien à capturer sur ce système (Windows trop ancien, autre système).
     Unsupported,
     /// Erreur de Windows, telle quelle.
@@ -97,6 +104,7 @@ impl fmt::Display for CaptureError {
         match self {
             CaptureError::NotFound => write!(f, "source introuvable"),
             CaptureError::CameraDenied => write!(f, "caméra refusée par Windows"),
+            CaptureError::ScreenDenied => write!(f, "capture d'écran refusée par Windows"),
             CaptureError::Unsupported => write!(f, "capture non prise en charge"),
             CaptureError::Backend(m) => write!(f, "{m}"),
         }

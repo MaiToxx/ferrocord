@@ -49,7 +49,9 @@ pub mod t {
         UNINSTALL_TITLE = "Désinstaller Ferrocord", "Uninstall Ferrocord";
         UNINSTALL_BODY = "Ferrocord, ses raccourcis et ses entrées du registre seront retirés. Vos réglages et votre cache sont gardés, sauf si vous cochez la case.", "Ferrocord, its shortcuts and its registry entries will be removed. Your settings and cache are kept unless you tick the box.";
         UNINSTALL_WIPE = "Supprimer aussi mes réglages et le cache", "Also delete my settings and the cache";
-        UNINSTALL_TOKENS = "Les jetons enregistrés restent dans le Gestionnaire d'identifiants de Windows\u{a0}: déconnectez-vous dans Ferrocord avant de désinstaller pour les retirer.", "Saved tokens stay in the Windows Credential Manager: log out in Ferrocord before uninstalling to remove them.";
+        UNINSTALL_TOKENS = "Les jetons enregistrés restent dans le Gestionnaire d'identifiants de Windows, sauf si vous cochez la case\u{a0}: ils sont alors effacés, et les sessions ouvertes par Ferrocord (code QR) sont fermées chez Discord.", "Saved tokens stay in the Windows Credential Manager unless you tick the box: they are then erased, and the sessions Ferrocord opened (QR code) are closed at Discord.";
+        SETUP_FORCE_TITLE = "Ferrocord est encore ouvert", "Ferrocord is still open";
+        SETUP_FORCE_BODY = "Ferrocord n'a pas fermé après la demande. Le fermer de force\u{a0}? Un appel ou un partage en cours serait coupé, et ce qui n'est pas enregistré serait perdu.", "Ferrocord did not close when asked. Force it to close? A call or a share in progress would be cut, and anything unsaved would be lost.";
         UNINSTALL_GO = "Désinstaller", "Uninstall";
         UNINSTALL_CANCEL = "Annuler", "Cancel";
     }

@@ -79,7 +79,10 @@ Les images et les textures ne coûtent rien de mesurable.
 - Maillage d'icône réutilisé à un autre emplacement en le décalant : l'accroche
   aux pixels dépend de la position, le résultat différait du tracé direct
   (jusqu'à un pixel sur `Screen`, `Gear`, `Download`). Remplacé par la clé à
-  l'emplacement exact ; une liste qui défile refait ses icônes comme avant.
+  l'emplacement exact. Repris au lot L98 (position entière, voir la section L98
+  de `docs/mesures.md`) : un maillage décalé d'un nombre entier de pixels
+  physiques ne diffère du tracé direct que d'un pixel de frange sur quelques
+  icônes, et une liste qui défile ne refait plus ses icônes.
 
 ## Pas fait, et pourquoi
 

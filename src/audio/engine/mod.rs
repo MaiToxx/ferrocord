@@ -24,7 +24,8 @@ pub use codec::{MAX_DECODED, VoiceDecoder};
 use crate::audio::dsp::level::{rms_db, VoiceGate, FLOOR_DB};
 use codec::VoiceEncoder;
 use jitter::{Jitter, Next};
-use mix::Limiter;
+use crate::voice::sante::{self, Etage, SANTE};
+use mix::{Limiter, Ramp};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,18 @@ use std::time::{Duration, Instant};
 const TRAILING_SILENCE: usize = 5;
 /// Personne purgée après 5 s sans rien à jouer.
 const PURGE_FRAMES: u32 = 250;
-/// Une personne « parle » si une trame non silencieuse est arrivée depuis moins que ça.
+/// Une personne dont la voix n'est pas décodée (sourdine, personne rendue
+/// muette) « parle » si un paquet de plus de 3 octets est arrivé depuis moins que ça.
 const SPEAKING_WINDOW: Duration = Duration::from_millis(250);
+/// Niveau (dBFS, valeur efficace d'une trame décodée) au-dessus duquel une
+/// personne « parle » : un souffle ou un appui-pour-parler tenu en silence,
+/// qui passent la porte de l'autre, restent dessous.
+const SPEAKING_DB: f32 = -45.0;
+/// Maintien de « parle » après la dernière trame au-dessus du seuil : 200 ms.
+const SPEAKING_HOLD_FRAMES: u32 = 10;
+/// Une trame décodée plus basse que ça (dBFS) est jetée en priorité quand la
+/// lecture a du retard à rattraper : le décodeur l'a vue, son état reste juste.
+const QUIET_DB: f32 = -48.0;
 /// Borne du nombre de personnes suivies (un salon vocal en compte 99 au plus).
 const MAX_PEERS: usize = 128;
 const MAX_PREFS: usize = 1024;
@@ -84,10 +95,36 @@ struct Peer {
     pend_pos: usize,
     pend_len: usize,
     idle: u32,
+    /// Dernier paquet de plus de 3 octets (filtre préalable : un paquet DTX
+    /// est muet sans qu'on ait à le décoder).
     last_voice: Option<Instant>,
+    /// Trames restantes de maintien de « parle », posées par l'énergie du son décodé.
+    voiced: u32,
+    /// La voix est décodée à chaque trame (faux : sourdine ou personne rendue muette).
+    decoding: bool,
+    /// Volume de la personne, glissé sur 20 ms quand il change.
+    gain: Ramp,
     /// Des paquets ont été avancés sans être décodés (sourdine, personne
     /// rendue muette) : le décodeur repart de zéro au prochain décodage.
     stale: bool,
+    /// Trames décodées puis jetées au rattrapage : pas encore rendues à
+    /// [`Playback::take_stats`].
+    quiet_trimmed: u32,
+    /// Compteurs de la gigue déjà rendus.
+    seen_lost: u64,
+    seen_dropped: u64,
+    seen_restarts: u64,
+}
+
+/// Ce que la lecture a rencontré depuis le dernier relevé (compteurs de santé).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayStats {
+    /// Trames perdues masquées ou reconstruites.
+    pub concealed: u32,
+    /// Tampons de gigue remis à zéro (flux recommencé).
+    pub restarts: u32,
+    /// Trames jetées pour rattraper un retard ou un débordement.
+    pub trimmed: u32,
 }
 
 impl Peer {
@@ -100,7 +137,14 @@ impl Peer {
             pend_len: 0,
             idle: 0,
             last_voice: None,
+            voiced: 0,
+            decoding: true,
+            gain: Ramp::default(),
             stale: false,
+            quiet_trimmed: 0,
+            seen_lost: 0,
+            seen_dropped: 0,
+            seen_restarts: 0,
         })
     }
 
@@ -114,17 +158,50 @@ impl Peer {
             self.stale = false;
         }
         let len = out.len();
-        let active = self.advance(len, Some(out));
+        self.decoding = true;
+        let active = self.advance(len, Some(&mut *out));
         if !active {
             self.pend_len = 0;
         }
+        // « Parle » suit l'énergie du son décodé, pas la taille des paquets.
+        if active && rms_db(out) > SPEAKING_DB {
+            self.voiced = SPEAKING_HOLD_FRAMES;
+        } else {
+            self.voiced = self.voiced.saturating_sub(1);
+        }
         active
+    }
+
+    /// Vrai si la personne parle : son décodé au-dessus du seuil depuis moins
+    /// de 200 ms ; sans décodage, un paquet de plus de 3 octets depuis moins de 250 ms.
+    fn speaking(&self, now: Instant) -> bool {
+        if self.decoding {
+            self.voiced > 0
+        } else {
+            self.last_voice.is_some_and(|t| now.saturating_duration_since(t) < SPEAKING_WINDOW)
+        }
+    }
+
+    /// Rend à `st` ce que la gigue et le décodage ont compté depuis le dernier relevé.
+    fn drain(&mut self, st: &mut PlayStats) {
+        let (lost, dropped) = (self.jitter.lost, self.jitter.dropped);
+        let restarts = self.jitter.restarts;
+        st.trimmed += u32::try_from(dropped - self.seen_dropped).unwrap_or(u32::MAX) + std::mem::take(&mut self.quiet_trimmed);
+        st.restarts += u32::try_from(restarts - self.seen_restarts).unwrap_or(u32::MAX);
+        // Les vrais trous de numérotation seulement : les masquages de fin de
+        // flux (file vide) ne sont pas des pertes.
+        st.concealed += u32::try_from(lost - self.seen_lost).unwrap_or(u32::MAX);
+        (self.seen_lost, self.seen_dropped, self.seen_restarts) = (lost, dropped, restarts);
     }
 
     /// Avance le tampon de gigue d'une trame comme `render`, sans décoder :
     /// la voix n'est pas entendue (sourdine, personne rendue muette).
     fn skip(&mut self, len: usize) {
         self.stale = true;
+        self.decoding = false;
+        self.voiced = 0;
+        // Réentendue, la voix monte en 20 ms au lieu de sauter.
+        self.gain.mute();
         self.advance(len, None);
     }
 
@@ -147,8 +224,19 @@ impl Peer {
                 break;
             }
             let decode = out.is_some();
-            let n = match self.jitter.pop() {
-                Next::Packet(p) if decode => self.dec.decode(p, &mut self.pend),
+            let n = match self.jitter.pop_mode(decode) {
+                Next::Packet(p) if decode => {
+                    let n = self.dec.decode(p, &mut self.pend);
+                    // En retard, une trame décodée presque muette est jetée
+                    // (le décodeur l'a vue) : la parole n'est pas rognée.
+                    if n > 0 && self.jitter.behind() && rms_db(&self.pend[..n * 2]) < QUIET_DB {
+                        self.quiet_trimmed += 1;
+                        self.pend_pos = 0;
+                        self.pend_len = 0;
+                        continue;
+                    }
+                    n
+                }
                 Next::Packet(p) => codec::packet_samples(p),
                 Next::Recover(p) if decode => self.dec.recover(p, &mut self.pend),
                 Next::Conceal if decode => self.dec.conceal(&mut self.pend),
@@ -257,7 +345,7 @@ impl Capture {
                 if let Some(tap) = &mut self.tap {
                     tap(&self.cap);
                 }
-                if let Some(f) = self.enc.as_mut().and_then(|e| e.encode(&self.cap))
+                if let Some(f) = self.encode()
                     && f.len() > 2
                 {
                     out.push(f);
@@ -289,7 +377,7 @@ impl Capture {
         }
         if want {
             // libopus : un paquet de 2 octets ou moins est une trame DTX à ne pas envoyer.
-            if let Some(f) = self.enc.as_mut().and_then(|e| e.encode(&self.cap))
+            if let Some(f) = self.encode()
                 && f.len() > 2
             {
                 out.push(f);
@@ -298,6 +386,14 @@ impl Capture {
             out.extend((0..TRAILING_SILENCE).map(|_| SILENCE.to_vec()));
         }
         self.open = want;
+    }
+
+    /// Encode la trame en cours, en mesurant les cycles de l'encodeur.
+    fn encode(&mut self) -> Option<Vec<u8>> {
+        let t = sante::chronometre();
+        let f = self.enc.as_mut().and_then(|e| e.encode(&self.cap));
+        sante::noter(Etage::Encodage, t);
+        f
     }
 
     pub fn set_gate(&mut self, g: Gate) {
@@ -354,9 +450,14 @@ pub struct Playback {
     scratch: Vec<f32>,
     /// Égaliseur des voix (plugin, lot E4) ; à plat, il ne traite rien.
     eq: crate::audio::dsp::eq::Eq3,
+    /// Le limiteur unique de la sortie : il passe après les voix, les sons,
+    /// le fichier joué et le volume de sortie (voir [`Playback::finish`]).
     limiter: Limiter,
+    /// Volume de sortie, glissé sur 20 ms quand il change.
+    out_gain: Ramp,
     far_end: Vec<f32>,
     tap: Option<PeerTap>,
+    stats: PlayStats,
 }
 
 impl Default for Playback {
@@ -376,8 +477,10 @@ impl Playback {
             scratch: vec![0.0; FRAME * 2],
             eq: crate::audio::dsp::eq::Eq3::new(),
             limiter: Limiter::default(),
+            out_gain: Ramp::default(),
             far_end: vec![0.0; FRAME],
             tap: None,
+            stats: PlayStats::default(),
         }
     }
 
@@ -398,13 +501,16 @@ impl Playback {
         let Some(peer) = self.peers.get_mut(&user_id) else { return };
         peer.jitter.insert(seq, opus);
         peer.idle = 0;
-        // Trames de 3 octets ou moins : silence ou DTX, pas de la parole.
+        // Trames de 3 octets ou moins : silence ou DTX, pas de la parole
+        // (filtre préalable ; l'énergie du son décodé tranche ensuite).
         if opus.len() > SILENCE.len() {
             peer.last_voice = Some(now);
         }
     }
 
     /// Mixage de toutes les personnes, stéréo entrelacé, de longueur quelconque.
+    /// Aucun limiteur ici : l'appelant ajoute ses sons, puis passe par
+    /// [`finish`](Self::finish).
     pub fn pull_playback(&mut self, stereo: &mut [f32]) {
         let mut filled = 0;
         while filled < stereo.len() {
@@ -420,6 +526,8 @@ impl Playback {
     }
 
     fn render_mix(&mut self) {
+        let start = sante::chronometre();
+        let mut decoding = 0u64;
         self.mix.fill(0.0);
         for (id, peer) in self.peers.iter_mut() {
             let p = self.prefs.get(id).copied().unwrap_or_default();
@@ -430,28 +538,59 @@ impl Playback {
                 peer.skip(self.scratch.len());
                 continue;
             }
-            if !peer.render(&mut self.scratch) {
+            let t = sante::chronometre();
+            let active = peer.render(&mut self.scratch);
+            let cost = sante::cycles().saturating_sub(t);
+            SANTE.etages.noter(Etage::Decodage, cost);
+            decoding += cost;
+            if !active {
                 continue;
             }
             if let Some(tap) = &mut self.tap {
                 tap(Some(*id), &self.scratch);
             }
             if !heard {
+                peer.gain.mute();
                 continue;
             }
-            for (m, s) in self.mix.iter_mut().zip(&self.scratch) {
-                *m += s * p.volume;
-            }
+            peer.gain.add(&mut self.mix, &self.scratch, p.volume);
+        }
+        for peer in self.peers.values_mut() {
+            peer.drain(&mut self.stats);
         }
         self.peers.retain(|_, p| p.idle < PURGE_FRAMES);
         // Avant le limiteur : une bande poussée ne sature pas la sortie.
         self.eq.process(&mut self.mix);
-        self.limiter.apply(&mut self.mix);
-        for (f, s) in self.far_end.iter_mut().zip(self.mix.as_chunks::<2>().0) {
-            *f = (s[0] + s[1]) * 0.5;
-        }
+        SANTE.etages.noter(Etage::Mixage, sante::cycles().saturating_sub(start).saturating_sub(decoding));
         if let Some(tap) = &mut self.tap {
             tap(None, &[]);
+        }
+    }
+
+    /// Dernière étape de la sortie, sur ce que `pull_playback` a rendu et que
+    /// l'appelant a complété (sons courts, fichier joué) : volume de sortie
+    /// (glissé sur 20 ms), puis le limiteur unique, qui garde la crête sous 1
+    /// sans couper la forme d'onde. `out` est alors ce qui part au périphérique.
+    pub fn finish(&mut self, out: &mut [f32], volume: f32) {
+        let t = sante::chronometre();
+        self.out_gain.scale(out, volume);
+        self.limiter.apply(out);
+        sante::noter(Etage::Mixage, t);
+    }
+
+    /// Ce que la lecture a rencontré depuis le dernier appel.
+    pub fn take_stats(&mut self) -> PlayStats {
+        std::mem::take(&mut self.stats)
+    }
+
+    /// Garde dans la référence d'écho de l'`Engine` la fin du son joué (mono).
+    fn track_far(&mut self, out: &[f32]) {
+        let pairs = out.as_chunks::<2>().0;
+        let n = pairs.len().min(FRAME);
+        self.far_end.copy_within(n.., 0);
+        let tail = FRAME - n;
+        for (f, s) in self.far_end[tail..].iter_mut().zip(&pairs[pairs.len() - n..]) {
+            *f = (s[0] + s[1]) * 0.5;
         }
     }
 
@@ -496,7 +635,7 @@ impl Playback {
         let mut v: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.last_voice.is_some_and(|t| now.saturating_duration_since(t) < SPEAKING_WINDOW))
+            .filter(|(_, p)| p.speaking(now))
             .map(|(id, _)| *id)
             .collect();
         v.sort_unstable();
@@ -539,6 +678,13 @@ impl Engine {
     /// Mixage de toutes les personnes, stéréo entrelacé, de longueur quelconque.
     pub fn pull_playback(&mut self, stereo: &mut [f32]) {
         self.play.pull_playback(stereo);
+        self.play.finish(stereo, 1.0);
+        self.play.track_far(stereo);
+    }
+
+    /// Ce que la lecture a rencontré depuis le dernier appel.
+    pub fn take_stats(&mut self) -> PlayStats {
+        self.play.take_stats()
     }
 
     pub fn set_gate(&mut self, g: Gate) {

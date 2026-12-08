@@ -103,9 +103,11 @@ impl Window {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Un autre Ferrocord ouvert depuis l'installation : rien à faire avant qu'il soit quitté.
+    /// Un autre Ferrocord ouvert depuis l'installation : il reçoit une demande de fermeture (réglages
+    /// sauvés), attendue 3 s au plus ; sinon l'arrêt forcé n'a lieu qu'avec l'accord de la personne.
     fn blocked(&mut self) -> bool {
-        let busy = setup::running(&self.places.target());
+        let ask: &dyn Fn() -> bool = &setup::ask_force;
+        let busy = !setup::close_running(&self.places.target(), Some(ask));
         if busy {
             self.error = Some(it::SETUP_RUNNING.get(self.lang).to_string());
         }
@@ -151,6 +153,10 @@ impl Window {
         if cancel {
             self.finish(ui, Outcome::Closed);
         } else if go && !self.blocked() {
+            // Effacement demandé : les sessions ouvertes par Ferrocord sont fermées chez Discord, les jetons effacés.
+            if self.wipe {
+                setup::sign_out_all();
+            }
             match setup::uninstall(&mut crate::install::hive::UserHive, &self.places, self.wipe) {
                 Ok(left) => self.finish(ui, Outcome::Uninstalled(left)),
                 Err(e) => self.error = Some(f::setup_failed(lang, e)),

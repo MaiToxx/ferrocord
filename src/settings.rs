@@ -89,11 +89,15 @@ pub struct Account {
     pub avatar: Option<ImageHash>,
     /// Dernier endroit ouvert.
     pub place: Option<Place>,
+    /// Le jeton enregistré est celui d'une session ouverte par Ferrocord lui-même (connexion par
+    /// code QR) : la déconnexion la ferme aussi chez Discord. Un jeton collé vient d'ailleurs
+    /// (le client officiel, souvent) et partage sa session : il n'est jamais révoqué.
+    pub own_session: bool,
 }
 
 impl Account {
     pub fn new(key: AccountKey) -> Self {
-        Account { key, user_id: None, name: None, avatar: None, place: None }
+        Account { key, user_id: None, name: None, avatar: None, place: None, own_session: false }
     }
 }
 
@@ -310,7 +314,11 @@ fn account(t: &DeTable<'_>) -> Result<Account, FieldError> {
         Some(("mp", _)) => Some(Place { guild: None, channel }),
         Some((s, span)) => Some(Place { guild: Some(s.parse::<u64>().map_err(|_| (Some(span), vf::field_error(language(), "comptes.serveur", vt::ID_OR_MP.get(language()))))?), channel }),
     };
-    Ok(Account { key, user_id, name, avatar, place })
+    let own_session = match field("session_ferrocord") {
+        None => false,
+        Some(v) => v.get_ref().as_bool().ok_or((Some(v.span()), vf::field_error(language(), "comptes.session_ferrocord", vt::TRUE_OR_FALSE.get(language()))))?,
+    };
+    Ok(Account { key, user_id, name, avatar, place, own_session })
 }
 
 fn account_key(v: &DeValue<'_>) -> Result<AccountKey, String> {
@@ -395,6 +403,9 @@ pub fn export(s: &Settings) -> String {
         if let Some(h) = a.avatar {
             out.push_str(&format!("avatar = \"{h}\"\n"));
         }
+        if a.own_session {
+            out.push_str("session_ferrocord = true\n");
+        }
         if let Some(p) = a.place {
             match p.guild {
                 Some(g) => out.push_str(&format!("serveur = \"{g}\"\n")),
@@ -427,8 +438,9 @@ mod tests {
                     name: Some("Moi \"Fictif\" \\ é".into()),
                     avatar: Some(ImageHash::synthetic(5)),
                     place: Some(Place { guild: Some(2000000000000000001), channel: Some(3000000000000000011) }),
+                    own_session: true,
                 },
-                Account { key: AccountKey::imported(), user_id: None, name: None, avatar: None, place: Some(Place { guild: None, channel: Some(4) }) },
+                Account { place: Some(Place { guild: None, channel: Some(4) }), ..Account::new(AccountKey::imported()) },
                 Account { place: Some(Place { guild: None, channel: None }), ..Account::new(AccountKey::of_user(9)) },
             ],
             declined_import: Some(FileMark { size: 57, modified_ns: 1_700_000_000_123_456_789 }),

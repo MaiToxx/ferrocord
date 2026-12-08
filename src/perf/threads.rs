@@ -68,12 +68,17 @@ impl Sampler {
                 let mut reader = os::Reader::default();
                 let mut scan = Scan::default();
                 let mut before: HashMap<u32, u64> = HashMap::new();
+                let mut audio_vu = [0u64; crate::voice::sante::NB_ETAGES];
                 #[cfg(windows)]
                 let mut memory = super::memory::Journal::default();
                 while !flag.load(Ordering::Relaxed) {
                     let now = scan.read(&mut reader, Instant::now());
                     for (name, ms) in deltas(&mut before, now, main) {
                         rec.record_key(Cow::Owned(format!("fil.{name}")), ms);
+                    }
+                    // Coût du son par étage (millions de cycles depuis le relevé précédent).
+                    for (key, mcycles) in crate::voice::sante::SANTE.etages.releve(&mut audio_vu) {
+                        rec.record_key(Cow::Borrowed(key), mcycles);
                     }
                     // Mémoire du processus et, de loin en loin, sa répartition (lot « ram »).
                     #[cfg(windows)]

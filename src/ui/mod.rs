@@ -257,6 +257,10 @@ pub trait Backend {
     /// Fonction à appeler quand des événements arrivent.
     fn set_wake(&mut self, wake: Wake);
     fn connect(&mut self, token: Token);
+    /// Ferme chez Discord la session de ce jeton (déconnexion d'une session ouverte par
+    /// Ferrocord). Sans attendre, sans rien rendre : hors ligne ou refusée, la déconnexion
+    /// locale a déjà eu lieu. Le réseau simulé de l'aperçu n'a rien à fermer.
+    fn revoke_session(&mut self, _token: Token) {}
     /// Ferme la connexion ; aucun de ses événements n'arrive plus ensuite.
     fn disconnect(&mut self);
     fn is_connected(&self) -> bool;
@@ -407,6 +411,9 @@ pub struct App {
     replacing: Option<accounts::Replacing>,
     /// Dernier jeton enregistré refusé par Discord (« Essayer le jeton du fichier » peut le remplacer).
     refused: Option<(AccountKey, Token)>,
+    /// Jeton obtenu par une connexion que Ferrocord a lui-même faite (code QR) : sa session est fermée chez
+    /// Discord à la déconnexion. Jamais un jeton collé, ni `DISCORD_TOKEN`.
+    own_token: Option<Token>,
     /// Heure murale du démarrage (première image), en secondes.
     start_secs: Option<u64>,
     /// Heure murale (instant de la copie, délai de l'étape 2).
@@ -636,6 +643,7 @@ impl App {
             stale_count: 0,
             replacing: None,
             refused: None,
+            own_token: None,
             start_secs: None,
             clock: Arc::new(SystemTime::now),
             recovery: None,

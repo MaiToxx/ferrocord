@@ -30,6 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+// Plantage natif (pilote, bibliothèque du système) : filtre d'exception non gérée (audit 2, lot L91).
+#[cfg(windows)]
+mod native;
+
 /// Rapports gardés : les plus anciens sont effacés.
 pub const KEEP: usize = 10;
 /// Événements techniques gardés en mémoire.
@@ -62,7 +66,7 @@ pub fn default_dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     return None;
     #[cfg(not(target_os = "android"))]
-    Some(dirs::data_local_dir()?.join("ferrocord").join("plantages"))
+    Some(crate::platform::data_local_dir()?.join("ferrocord").join("plantages"))
 }
 
 /// À appeler une fois au lancement : les rapports iront dans `dir`.
@@ -70,8 +74,16 @@ pub fn default_dir() -> Option<PathBuf> {
 pub fn install(dir: Option<PathBuf>) {
     STARTED.get_or_init(Instant::now);
     if let Some(d) = dir {
+        #[cfg(windows)]
+        native::install(&d);
         let _ = DIR.set(d);
     }
+}
+
+/// Secondes depuis `install` (le filtre d'exception native n'alloue rien).
+#[cfg(windows)]
+fn uptime_s() -> u64 {
+    STARTED.get().map_or(0, |s| s.elapsed().as_secs())
 }
 
 /// Note un événement technique dans le journal circulaire. `what` est un nom

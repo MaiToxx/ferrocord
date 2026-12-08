@@ -466,3 +466,63 @@ async fn direct_horloge_du_son_pendant_une_image_etalee() {
     assert!(audio[1] < 5 * 960, "horloge du son avancée par l'envoi étalé : {}", audio[1]);
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
+
+/// Prochain PLI de `media` envoyé par le client (autres RTCP sautés).
+async fn next_pli(server: &FakeVoice, h: &Handshake, media: u32) {
+    loop {
+        if let Media::Rtcp(plain) = server.recv_media(&h.cipher).await
+            && rtcp::parse(&plain).contains(&rtcp::Feedback::Pli { media })
+        {
+            return;
+        }
+    }
+}
+
+/// Un émetteur qui se tait sur une image dont le dernier paquet est perdu
+/// (écran immobile) : sans nouveau paquet, la minuterie du client abandonne
+/// l'image et redemande une image clé ; la suivante reprend le flux.
+#[tokio::test]
+async fn emetteur_muet_apres_une_perte_retrouve_une_image_apres_pli() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.send(json!({"op": 11, "seq": 1, "d": {"user_ids": [OTHER.to_string()]}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::UserJoined(OTHER));
+    c.send(json!({"op": 12, "seq": 2, "d": {
+        "user_id": OTHER.to_string(), "audio_ssrc": 777, "video_ssrc": OTHER_VIDEO,
+        "streams": [{"type": "video", "rid": "100", "ssrc": OTHER_VIDEO, "rtx_ssrc": OTHER_RTX, "active": true, "quality": 100}],
+    }})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoState { user_id: OTHER, active: true });
+    let first = image(9, 12_000, true);
+    let parts = h264::packetize(&first, 1100);
+    let mut counter = 10u32;
+    server.send_sealed(&h, &rtp::header_with(103, true, 499, 87_000, OTHER_VIDEO), &[0x41, 0x9a], counter).await;
+    // Toute l'image sauf son paquet marqué, puis plus rien.
+    for (k, p) in parts.iter().enumerate().take(parts.len() - 1) {
+        counter += 1;
+        server.send_sealed(&h, &rtp::header_with(103, false, 500 + k as u16, 90_000, OTHER_VIDEO), p, counter).await;
+    }
+    // Le premier PLI part à l'arrivée (image clé attendue), le second à l'abandon.
+    next_pli(&server, &h, OTHER_VIDEO).await;
+    next_pli(&server, &h, OTHER_VIDEO).await;
+    // L'émetteur repart sur une image clé (deux, la première sert de calage).
+    let mut seq = 500 + parts.len() as u16 - 1;
+    for ts in [180_000u32, 270_000] {
+        let img = image(3, 3_000, true);
+        let ps = h264::packetize(&img, 1100);
+        for (k, p) in ps.iter().enumerate() {
+            counter += 1;
+            server.send_sealed(&h, &rtp::header_with(103, k + 1 == ps.len(), seq, ts, OTHER_VIDEO), p, counter).await;
+            seq += 1;
+        }
+    }
+    match next(&mut rx).await {
+        VoiceEvent::Video { user_id, frame } => {
+            assert_eq!((user_id, frame.keyframe, frame.ts90k), (OTHER, true, 270_000));
+        }
+        e => panic!("image attendue, reçu {e:?}"),
+    }
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}

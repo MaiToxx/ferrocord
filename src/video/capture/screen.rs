@@ -7,8 +7,9 @@
 //! ne la retire pas, c'est l'indicateur de Windows). Seules les vignettes la
 //! retirent quand Windows le permet, pour ne pas faire clignoter chaque fenêtre.
 
+use super::cursor::{Pointer, Target as PointerTarget};
 use super::pixels::scale_bgra;
-use super::{effective_quality, fit, source_id, CaptureError, CaptureHandle, Options, Quality, Source, SourceKind, WindowInfo};
+use super::{effective_quality, fit, source_id, CaptureError, E_ACCESSDENIED, CaptureHandle, Options, Quality, Source, SourceKind, WindowInfo};
 use crate::video::{Frame, FrameData};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -25,6 +26,72 @@ const SNAPSHOT_WAIT: Duration = Duration::from_millis(1500);
 
 fn backend(e: impl std::fmt::Display) -> CaptureError {
     CaptureError::Backend(e.to_string())
+}
+
+/// Erreur de Windows : le refus de la confidentialité (`E_ACCESSDENIED`, réglage
+/// « Captures d'écran et enregistrement » de Windows 11) devient
+/// [`CaptureError::ScreenDenied`], toute autre erreur reste telle quelle.
+fn classify(code: i32, message: String) -> CaptureError {
+    if code == E_ACCESSDENIED {
+        CaptureError::ScreenDenied
+    } else {
+        CaptureError::Backend(message)
+    }
+}
+
+/// Attente au plus longue d'une réponse à l'invite de Windows.
+const CONSENT_LIMIT: Duration = Duration::from_secs(120);
+/// Pas de l'attente de la réponse de Windows.
+const CONSENT_POLL: Duration = Duration::from_millis(50);
+
+/// Demande à Windows l'autorisation de capture programmatique dont cette
+/// application a besoin (Windows 11 récent), avec la réponse attendue au plus
+/// [`CONSENT_LIMIT`].
+///
+/// Sûr : un refus net (réglage « Captures d'écran et enregistrement » coupé)
+/// est rendu tel quel, et la réponse est attendue sans bloquer l'interface.
+/// À vérifier sur Windows 11 : si l'invite du système apparaît pour cet
+/// exécutable, et à quelle première ouverture ; un exécutable non empaqueté
+/// peut répondre « non déclaré » sans invite, auquel cas l'appel est sans effet
+/// et la décision revient à l'ouverture de la capture.
+///
+/// Interface absente (Windows plus ancien) ou réponse indécise : `Ok`, la
+/// capture part comme avant et c'est Windows qui tranche à son ouverture.
+/// Seul un refus net (`DeniedByUser`, `DeniedBySystem`) donne `ScreenDenied`.
+///
+/// Adapté de Serein (crates/discord-voice/src/screen/capture_windows.rs), © 2026 Serein contributors, MIT OR Apache-2.0, repris sous MIT.
+fn request_access() -> Result<(), CaptureError> {
+    use windows_future::{AsyncStatus, IAsyncInfo};
+    use windows::core::Interface;
+    use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+    // SAFETY: l'activation WinRT demande un appartement initialisé sur ce fil ;
+    // un mode déjà initialisé est sans effet, seul l'appel ci-dessous décide.
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+    // Les versions de Windows sans cette interface disent leur décision à l'ouverture de la capture.
+    let Ok(operation) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Programmatic) else { return Ok(()) };
+    let Ok(info) = operation.cast::<IAsyncInfo>() else { return Ok(()) };
+    let start = Instant::now();
+    while info.Status() == Ok(AsyncStatus::Started) {
+        if start.elapsed() > CONSENT_LIMIT {
+            let _ = info.Cancel();
+            return Ok(());
+        }
+        std::thread::sleep(CONSENT_POLL);
+    }
+    match operation.GetResults() {
+        Ok(status) if consent_refused(status) => Err(CaptureError::ScreenDenied),
+        // Un exécutable non empaqueté répond « non déclaré » même là où la capture est
+        // permise : cette décision revient à l'ouverture de la capture.
+        _ => Ok(()),
+    }
+}
+
+/// Le propriétaire a-t-il refusé la capture ?
+fn consent_refused(status: windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus) -> bool {
+    use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus as Status;
+    status == Status::DeniedByUser || status == Status::DeniedBySystem
 }
 
 pub(super) fn screens() -> Vec<Source> {
@@ -109,6 +176,8 @@ struct Flags {
     target: Arc<AtomicU64>,
     /// Taille native de la source, écrite à chaque image (voir [`CaptureHandle::source_size`]).
     source: Arc<AtomicU64>,
+    /// Pointeur composé dans les images (le pointeur de Windows est alors coupé).
+    pointer: Option<Pointer>,
 }
 
 /// Durée d'échecs de lecture de suite tolérée avant d'abandonner la capture.
@@ -142,6 +211,7 @@ struct Handler {
     due: Option<Instant>,
     /// Texture de lecture, gardée d'une image à l'autre.
     staging: Option<Staging>,
+    pointer: Option<Pointer>,
 }
 
 /// Texture intermédiaire lisible par le processeur, à la taille de la source.
@@ -253,9 +323,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Flags>) -> Result<Self, String> {
-        let Flags { want, sink, ended, failed, target, source } = ctx.flags;
+        let Flags { want, sink, ended, failed, target, source, pointer } = ctx.flags;
         let period = Duration::from_micros(1_000_000 / u64::from(want.fps.max(1)));
-        Ok(Handler { want, sink, ended, failed, target, source, failures: 0, period, start: Instant::now(), due: None, staging: None })
+        Ok(Handler { want, sink, ended, failed, target, source, failures: 0, period, start: Instant::now(), due: None, staging: None, pointer })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WgcFrame, control: InternalCaptureControl) -> Result<(), String> {
@@ -292,6 +362,12 @@ impl GraphicsCaptureApiHandler for Handler {
         if !read {
             return Ok(());
         }
+        // Le pointeur système, là où Windows le montre (absent des jeux en présentation
+        // indépendante pour la capture de Windows) : une lecture de position et un mélange
+        // de quelques centaines de pixels, forme gardée par poignée.
+        if let Some(pointer) = &mut self.pointer {
+            pointer.draw(&mut out, (dw, dh), (w, h));
+        }
         let image = Frame { width: dw, height: dh, pts_us: now.duration_since(self.start).as_micros() as u64, data: FrameData::Bgra(out) };
         match &mut self.sink {
             Sink::Stream(on_frame) => on_frame(image),
@@ -320,13 +396,29 @@ struct Shared {
     source: Arc<AtomicU64>,
     /// Partage suivi (et non vignette d'une image) : l'intervalle minimal d'images peut être demandé.
     paced: bool,
+    /// Pointeur composé par Ferrocord (partage suivi seulement) plutôt que dessiné par Windows.
+    compose_pointer: bool,
 }
 
 fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawBorderSettings, sink: Sink, shared: Shared) -> Result<Control, CaptureError> {
     let item = target(kind, raw)?;
-    let cursor = if cursor { CursorCaptureSettings::Default } else { CursorCaptureSettings::WithoutCursor };
+    // Pointeur composé par nous (partage suivi) : celui de Windows est coupé, pour qu'il ne soit pas en double.
+    let compose = cursor && shared.compose_pointer;
+    let cursor = if cursor && !compose { CursorCaptureSettings::Default } else { CursorCaptureSettings::WithoutCursor };
     // Une seule image sur `k` demandée à Windows quand la cadence voulue en est un multiple entier.
     let interval = if shared.paced && GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) { refresh_hz(&item).and_then(|hz| min_interval(hz, want.fps)) } else { None };
+    let pointer = compose.then(|| {
+        Pointer::new(match &item {
+            Target::Screen(m) => PointerTarget::Display(m.as_raw_hmonitor().expose_provenance()),
+            Target::Window(w) => PointerTarget::Window(w.as_raw_hwnd().expose_provenance()),
+        })
+    });
+    // La bibliothèque perd le code de Windows quand la conversion de la source échoue (elle ne
+    // dit plus que « conversion impossible ») : un essai à part le garde, pour reconnaître le refus.
+    if let Err(e) = GraphicsCaptureItemType::try_from(target(kind, raw)?) {
+        let message = e.message();
+        return Err(classify(e.code().0, if message.is_empty() { e.to_string() } else { message }));
+    }
     let Shared { ended, failed, target, source, .. } = shared;
     let settings = Settings::new(
         item,
@@ -336,13 +428,19 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
         interval.map_or(MinimumUpdateIntervalSettings::Default, MinimumUpdateIntervalSettings::Custom),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags { want, sink, ended, failed, target, source },
+        Flags { want, sink, ended, failed, target, source, pointer },
     );
-    Handler::start_free_threaded(settings).map_err(backend)
+    Handler::start_free_threaded(settings).map_err(|e| match &e {
+        windows_capture::capture::GraphicsCaptureApiError::GraphicsCaptureApiError(windows_capture::graphics_capture_api::Error::WindowsError(w)) => classify(w.code().0, e.to_string()),
+        _ => backend(e),
+    })
 }
 
 pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on_frame: Box<dyn FnMut(Frame) + Send>) -> Result<CaptureHandle, CaptureError> {
-    let shared = Shared { paced: true, ..Shared::default() };
+    // Autorisation de capture de Windows 11, demandée à l'ouverture d'un partage (pas aux
+    // vignettes, pour ne pas montrer l'invite sur la liste des sources).
+    request_access()?;
+    let shared = Shared { paced: true, compose_pointer: true, ..Shared::default() };
     // Sans le cadre jaune que Windows dessine autour de ce qui est capturé
     // (gênant pendant tout un partage, signalé par l'utilisateur, 0.1.15),
     // là où Windows le permet (Windows 11) ; refusé : avec, comme avant.
@@ -442,6 +540,23 @@ mod tests {
             })
             .count();
         assert_eq!(kept, 60);
+    }
+
+    #[test]
+    fn le_refus_de_confidentialite_de_windows_est_distingue_des_autres_erreurs() {
+        assert_eq!(classify(E_ACCESSDENIED, "Accès refusé".into()), CaptureError::ScreenDenied);
+        assert_eq!(classify(0x8000_4005_u32 as i32, "échec".into()), CaptureError::Backend("échec".into()), "autre erreur : inchangée");
+        assert_eq!(classify(0, "x".into()), CaptureError::Backend("x".into()));
+    }
+
+    #[test]
+    fn seul_un_refus_net_de_l_autorisation_arrete_le_partage() {
+        use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus as S;
+        assert!(consent_refused(S::DeniedByUser));
+        assert!(consent_refused(S::DeniedBySystem));
+        assert!(!consent_refused(S::Allowed));
+        assert!(!consent_refused(S::NotDeclaredByApp), "exécutable non empaqueté : Windows tranche à l'ouverture");
+        assert!(!consent_refused(S::UserPromptRequired));
     }
 
     #[test]

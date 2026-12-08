@@ -17,9 +17,13 @@ use std::time::{Duration, Instant};
 pub enum Request {
     Show,
     Open(String),
+    /// Fermer l'application (réglages sauvés d'abord) : l'installateur ou le désinstalleur qui a besoin
+    /// de l'exécutable libre (audit 2, lot L91).
+    Quit,
 }
 
 const SHOW: &str = "montrer";
+const QUIT: &str = "quitter";
 const OPEN: &str = "ouvrir ";
 /// Taille maximale d'une demande (un lien et son mot-clé).
 const MAX_REQUEST: usize = MAX_LINK + 16;
@@ -27,6 +31,7 @@ const MAX_REQUEST: usize = MAX_LINK + 16;
 pub fn encode(r: &Request) -> String {
     match r {
         Request::Show => format!("{SHOW}\n"),
+        Request::Quit => format!("{QUIT}\n"),
         Request::Open(link) => format!("{OPEN}{link}\n"),
     }
 }
@@ -41,6 +46,9 @@ pub fn decode(bytes: &[u8]) -> Option<Request> {
     }
     if text == SHOW {
         return Some(Request::Show);
+    }
+    if text == QUIT {
+        return Some(Request::Quit);
     }
     let link = text.strip_prefix(OPEN)?;
     (!link.is_empty() && link.len() <= MAX_LINK).then(|| Request::Open(link.to_string()))
@@ -248,13 +256,17 @@ mod tests {
 
     #[test]
     fn requests_round_trip_and_garbage_is_refused() {
-        for r in [Request::Show, Request::Open("discord://-/channels/1/2".into())] {
+        for r in [Request::Show, Request::Quit, Request::Open("discord://-/channels/1/2".into())] {
             assert_eq!(decode(encode(&r).as_bytes()), Some(r));
         }
         assert_eq!(decode(b"ouvrir \n"), None);
         assert_eq!(decode(b"ouvrir a\x07b"), None);
         assert_eq!(decode(b"\xff\xfe"), None);
         assert_eq!(decode(b"effacer tout"), None);
+        // « quitter » ne se déguise pas : ni argument, ni autre casse.
+        assert_eq!(decode(b"quitter\n"), Some(Request::Quit));
+        assert_eq!(decode(b"quitter tout"), None);
+        assert_eq!(decode(b"Quitter"), None);
         assert_eq!(decode(format!("ouvrir {}", "a".repeat(MAX_LINK + 1)).as_bytes()), None);
     }
 

@@ -1605,6 +1605,28 @@ le gain en cycles reste à mesurer sur la machine) :
   239 Hz, 31,4 ms pour 30, 12,5 ms à 120 Hz. Sinon (143 ou 144 Hz pour 60),
   l'intervalle de Windows reste le sien et `keep` trie, ce qui garde une
   cadence régulière.
+  Rien changé de plus (audit 2, src-video-12). Limite du journal : `partage.log`
+  compte les images envoyées (29 à 55 images par seconde pour 60 demandées en
+  1080p), pas celles que livre Windows ; il ne sépare donc pas un écran
+  immobile d'une cadence plafonnée par Windows. Le plafond n'est ni prouvé ni
+  écarté ; l'intervalle ne change que si un relevé des images livrées le
+  montre, un intervalle de 1 ms ne faisant sinon que livrer des images en trop.
+- **Pointeur dans les jeux (audit 2, src-video-11).** Windows Graphics
+  Capture ne dessine pas le pointeur des jeux en présentation indépendante.
+  Quand « montrer le pointeur » est actif, le pointeur de Windows est coupé et
+  Ferrocord compose le pointeur système dans chaque image gardée, après la
+  réduction (`capture/cursor.rs`) : position lue par `GetCursorInfo`, rapportée
+  à l'écran ou à la fenêtre partagés et à la taille réduite, forme rastérisée
+  une fois par poignée (et remise à l'échelle une fois par taille), rien quand
+  le jeu le cache. Les vignettes gardent le pointeur de Windows. Le coût par
+  image (une lecture de position, un mélange de quelques centaines de pixels)
+  est à mesurer en cycles sur le fil de capture en 1440p60.
+- **Autorisation de capture de Windows 11 (audit 2, src-video-10).** À
+  l'ouverture d'un partage (pas aux vignettes), Ferrocord demande à Windows
+  l'autorisation de capture programmatique ; un refus, ou une erreur
+  `E_ACCESSDENIED` au départ, donne un message qui indique les réglages
+  « Captures d'écran et enregistrement » de Windows. Windows sans cette
+  interface : la capture part comme avant.
 - **Caméra.** Les pixels sont lus droit dans le tampon verrouillé de l'image
   (`IMemoryBufferByteAccess`), recopiés une fois dans des plans de la
   réserve, et restent en NV12 jusqu'à l'encodeur matériel (`FrameData::Nv12`) :
@@ -1783,6 +1805,33 @@ pendant un partage de 2 min sans spectateur, avant et après.
   dans ce lot : pas de compilation `--release` ; aucun chiffre n'est donc
   donné ici, à relever à la main avant et après.
 
+### Lot L98 : icônes reposées et brouillon de la saisie gardé
+
+- Icônes (`theme/icons.rs`) : la clé du maillage gardé ne porte plus la
+  position exacte mais la fraction de pixel physique de l'angle haut-gauche
+  (au 64e). Le maillage est tracé près de l'origine, puis translaté d'un
+  nombre entier de pixels physiques : une liste qui défile d'un pixel entier
+  reprend ses icônes au lieu de les re-trianguler. Une translation entière
+  commute avec l'accroche aux pixels d'epaint ; seuls quelques tracés qui
+  tombent pile entre deux pixels (engrenage, écrans) changent d'un pixel de
+  frange au gré de l'arrondi, comme le tracé direct lui-même d'une position à
+  l'autre. Essais : `cached_mesh_matches_direct_drawing`,
+  `scrolling_by_whole_pixels_reuses_the_mesh`. Le maillage déjà translaté est
+  aussi gardé par position entière (borné comme le premier) : une image
+  immobile repose le même `Arc`, sans copie (`still_icon_reuses_the_placed_mesh`).
+  Les icônes dont le tracé direct varie d'un pixel de frange sont listées dans
+  l'essai ; toutes les autres sont identiques au tracé direct.
+- Saisie (`ui/composer_emoji.rs`, `ui/composer.rs`) : la mise en page du
+  brouillon (balayage de mise en forme, repérage des emojis, `LayoutJob`,
+  galerie) est gardée d'une image à l'autre et rendue tant que le texte, les
+  liens, la largeur, la police, l'échelle, le thème et les polices installées
+  sont les mêmes ; jetée quand l'atlas des glyphes repart de zéro. Essai :
+  `input_layout_is_kept_until_something_changes`.
+- Mesure : non faite dans ce lot (pas de compilation `--release`). À relever
+  à la main, en cycles du fil d'interface : 8 s de défilement de la liste des
+  salons, puis un brouillon de 4 000 caractères et un curseur qui clignote
+  pendant 30 s, avant et après.
+
 ## 2. Le script `tools/mesures.ps1`
 
 ### Commande
@@ -1875,6 +1924,21 @@ donc l'écrire lui-même :
   ont bougé d'au moins 1 Mo) et `mem.carte.<poste>` (répartition de la
   mémoire privée à 10, 30 et 60 s puis toutes les 5 minutes : `tas`,
   `tas_alloue`, `autre`, `piles`, `module.<dll>`).
+  Depuis le lot « son reçu » : `audio.mcycles.<étage>` (`echo`, `bruit`,
+  `gain`, `encodage`, `mixage`, `decodage`) : millions de cycles du
+  processeur dépensés par l'étage depuis le relevé précédent, sur le fil
+  audio qui l'exécute (`QueryThreadCycleTime`, pas le temps de fil de Windows,
+  qui sous-estime le travail calé sur l'horloge de l'écran). Les mêmes
+  cycles, avec le pire passage de chaque étage, sont dits dans la ligne de
+  santé de l'appel (journal technique, toutes les 30 s), à côté des
+  compteurs du son : pertes masquées, réinitialisations de gigue, trames
+  rognées, manques et débordements de lecture, trames de micro perdues, pire
+  écart entre deux rappels du périphérique et rappels de capture dépassant la
+  moitié de leur période. `mixage` couvre la somme des voix, l'égaliseur, le
+  volume de sortie et le limiteur, sans le décodage, compté à part.
+  Pour comparer avant et après un changement du chemin de lecture : quatre
+  voix et un son court, `FERROCORD_PERF=1`, puis la médiane de
+  `audio.mcycles.mixage` par relevé.
   Rien d'autre : ni nom de personne, ni identifiant, ni texte, ni jeton ;
 - désactivé, l'application tourne sans l'enveloppe de mesure : la seule
   dépense est la lecture de la variable au démarrage. Activé, l'écriture se
@@ -1945,3 +2009,15 @@ avances d'une phrase de référence sont identiques avec et sans le hinting liss
   son (suppression de bruit, Opus) ne se compare qu'avec les mêmes réglages.
 - **Charge de la machine.** Toute autre tâche lourde (compilation,
   navigateur) fausse les deux séries ; fermez-les.
+
+## Réception vidéo : minuterie et chien de garde
+
+La connexion vocale arme, tant qu'un flux vidéo d'un autre participant est
+reçu, une minuterie de 40 ms : elle relance les NACK dus, abandonne une
+image incomplète bloquée depuis 500 ms et redemande une image clé sans
+attendre de paquet. Un flux regardé qui ne rend plus d'image pendant une
+seconde reçoit en plus un PLI et un FIR, et l'op 15 est renvoyée (au plus une
+fois par seconde pendant le blocage, toutes les 5 s sinon). À relever sur un
+direct regardé dix minutes : PLI et op 15 par minute (quelques paquets par
+seconde au plus) et processeur du fil de connexion, en cycles
+(`QueryThreadCycleTime`), moins de 1 % d'un cœur de plus.

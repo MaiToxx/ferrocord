@@ -3,6 +3,12 @@
 //! les trous à combler (FEC si le paquet suivant est là, sinon PLC).
 //!
 //! Tout est préalloué : ni `insert` ni `pop` n'allouent.
+//!
+//! Le rattrapage d'un retard (file plus longue que le délai visé) jette des
+//! trames, mais de préférence des silences : la parole n'est rognée qu'au-delà
+//! d'un second seuil, ou après avoir été décodée et jugée presque muette (idée
+//! tirée de RustCord, `crates/voice/src/audio.rs`, MIT OR Apache-2.0 ; le
+//! code est propre à Ferrocord).
 
 /// Capacité en paquets (320 ms de trames de 20 ms) : au-delà, on rattrape.
 pub const SLOTS: usize = 16;
@@ -11,12 +17,18 @@ pub const MIN_DELAY: usize = 2;
 pub const MAX_DELAY: usize = 10;
 /// Plus long paquet accepté (une datagramme UDP ordinaire).
 pub const MAX_PACKET_BYTES: usize = 1500;
+/// Taille (octets) d'une trame de silence ou DTX d'Opus, au plus.
+const SILENCE_BYTES: usize = 3;
 /// Trames masquées par PLC quand le flux s'interrompt, avant de se taire.
 const MAX_CONCEAL: u32 = 5;
 /// Trames sans incident avant de raccourcir le délai d'une trame (10 s).
 const STABLE_FRAMES: u32 = 500;
 /// Excès de délai toléré avant de jeter des trames pour rattraper.
 const CATCH_UP_MARGIN: usize = 3;
+/// Excès au-delà duquel on jette aussi de la parole non décodée…
+const FORCE_MARGIN: usize = 8;
+/// … sans dépasser, en trames, ce qui laisse de la place dans le tampon.
+const FORCE_MAX_SPAN: usize = SLOTS - 2;
 /// Saut arrière au-delà duquel on considère que le flux a recommencé.
 const RESTART_BACKWARD: i32 = 1000;
 
@@ -53,7 +65,10 @@ pub struct Jitter {
     stable: u32,
     pub lost: u64,
     pub late: u64,
+    /// Trames jetées (rattrapage et débordement).
     pub dropped: u64,
+    /// Flux recommencés (saut arrière de la numérotation).
+    pub restarts: u64,
 }
 
 impl Default for Jitter {
@@ -78,6 +93,7 @@ impl Jitter {
             lost: 0,
             late: 0,
             dropped: 0,
+            restarts: 0,
         }
     }
 
@@ -117,6 +133,19 @@ impl Jitter {
             .unwrap_or(0)
     }
 
+    /// Vrai si la file est plus longue que le délai visé de plus que la marge
+    /// de rattrapage : la lecture est en retard.
+    pub fn behind(&self) -> bool {
+        self.span() > self.delay + CATCH_UP_MARGIN
+    }
+
+    /// La trame attendue est un silence, une trame DTX (3 octets ou moins) ou
+    /// un trou : la jeter ne coûte aucune parole.
+    fn next_is_silent(&self) -> bool {
+        let s = &self.slots[self.next as usize % SLOTS];
+        !(s.full && s.seq == self.next) || s.len <= SILENCE_BYTES
+    }
+
     /// Jette la trame attendue (rattrapage).
     fn skip(&mut self) {
         let i = self.next as usize % SLOTS;
@@ -141,6 +170,7 @@ impl Jitter {
             self.clear();
             self.playing = false;
             self.next = seq;
+            self.restarts += 1;
             d = 0;
         }
         // Pendant le remplissage, un paquet antérieur au premier reçu est encore jouable.
@@ -179,7 +209,16 @@ impl Jitter {
         slot.data[..data.len()].copy_from_slice(data);
     }
 
+    /// Trame suivante, un retard étant rattrapé sur des silences d'abord.
+    #[cfg(test)]
     pub fn pop(&mut self) -> Next<'_> {
+        self.pop_mode(true)
+    }
+
+    /// Comme [`pop`](Self::pop). `listening` : la voix est entendue ; faux, la
+    /// parole n'a pas à être ménagée (personne rendue muette), le retard est
+    /// rattrapé dès la marge passée.
+    pub fn pop_mode(&mut self, listening: bool) -> Next<'_> {
         if !self.playing {
             if self.count == 0 {
                 self.wait = 0;
@@ -207,7 +246,8 @@ impl Jitter {
             // par `grow`, qui le fait.
             return Next::Conceal;
         }
-        if self.span() > self.delay + CATCH_UP_MARGIN {
+        let span = self.span();
+        if span > self.delay + CATCH_UP_MARGIN && (!listening || self.next_is_silent() || span > (self.delay + FORCE_MARGIN).min(FORCE_MAX_SPAN)) {
             self.skip();
         }
         self.stable += 1;
@@ -321,6 +361,54 @@ mod tests {
             j.pop();
         }
         assert!(j.dropped > 0);
+    }
+
+    /// Des paquets de parole (plus de 3 octets).
+    fn voice(seq: u16) -> [u8; 6] {
+        let b = seq.to_be_bytes();
+        [b[0], b[1], 9, 9, 9, 9]
+    }
+
+    /// File longue sur de la parole : rien n'est jeté avant le second seuil ;
+    /// sur du silence, une trame part dès la marge.
+    #[test]
+    fn le_rattrapage_menage_la_parole() {
+        let fill = |j: &mut Jitter, n: u16, speech: bool| {
+            for s in 0..n {
+                if speech {
+                    j.insert(s, &voice(s));
+                } else {
+                    j.insert(s, &pkt(s));
+                }
+            }
+        };
+        // Excès de 5 trames (marge de 3 passée, second seuil de 8 non atteint).
+        let mut j = Jitter::new();
+        j.delay = 3;
+        fill(&mut j, 8, true);
+        assert!(j.behind());
+        assert!(matches!(j.pop(), Next::Packet(p) if p[..2] == 0u16.to_be_bytes()), "la première trame de parole est jouée");
+        assert_eq!(j.dropped, 0, "aucune parole jetée");
+
+        let mut j = Jitter::new();
+        j.delay = 3;
+        fill(&mut j, 8, false);
+        assert!(matches!(j.pop(), Next::Packet(p) if p[..2] == 1u16.to_be_bytes()), "la trame de silence a été jetée");
+        assert_eq!(j.dropped, 1);
+
+        // Au-delà du second seuil, la parole est jetée aussi.
+        let mut j = Jitter::new();
+        j.delay = 3;
+        fill(&mut j, 14, true);
+        j.pop();
+        assert_eq!(j.dropped, 1);
+
+        // Personne rendue muette : la marge suffit.
+        let mut j = Jitter::new();
+        j.delay = 3;
+        fill(&mut j, 8, true);
+        j.pop_mode(false);
+        assert_eq!(j.dropped, 1);
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl App {
                 RemoteEvent::Token(token) => {
                     self.qr_close();
                     let remember = self.remember;
-                    self.add_account(token, remember);
+                    self.add_own_account(token, remember);
                     return;
                 }
                 RemoteEvent::Cancelled => self.qr.step = Step::Ended(End::Cancelled),

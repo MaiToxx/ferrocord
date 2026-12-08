@@ -37,7 +37,7 @@ pub fn default_path() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     return None;
     #[cfg(not(target_os = "android"))]
-    Some(dirs::data_local_dir()?.join("ferrocord").join("partage.log"))
+    Some(crate::platform::data_local_dir()?.join("ferrocord").join("partage.log"))
 }
 
 /// À appeler une fois au lancement. Sans cet appel (tests), rien n'est écrit.

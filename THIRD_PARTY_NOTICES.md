@@ -1,0 +1,64 @@
+# Éléments repris de projets tiers
+
+Ferrocord est publié sous sa propre licence ; les passages ci-dessous sont
+adaptés de projets sous licence libre, avec leur attribution. Ce fichier est
+aussi montré dans Paramètres > À propos.
+
+## Tableau des passages repris
+
+| Fichier de Ferrocord | Fichier source | Modifications |
+|---|---|---|
+| `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | Demande d'autorisation de capture de Windows 11 : attente bornée par un délai, refus net classé en `CaptureError::ScreenDenied`, interface absente ou réponse indécise laissées à l'ouverture de la capture. |
+| `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | Pointeur système composé dans les images après la réduction, sur le tampon de sortie ; poignées gardées en entiers (sans `unsafe impl Send`) ; forme rastérisée une fois par poignée puis remise à l'échelle de la réduction ; position rapportée à l'écran ou à la fenêtre partagés. |
+| `src/voice/sante.rs` | RustCord, `crates/voice/src/health.rs` | Compteurs atomiques à libellés français, rapporteur appelé depuis la boucle de connexion existante (une ligne au journal toutes les 30 s si un compteur a bougé, une en fin d'appel) ; compteurs propres à Ferrocord. |
+| `src/net/voice/conn.rs` (`bind_udp`, `ws_send`) | RustCord, `crates/voice/src/stream.rs` et `transport.rs` | Tailles des tampons de la socket UDP (réécrites avec `socket2`) et délai de 5 s sur l'envoi WebSocket, dépassement traité comme une perte de connexion. |
+| `src/audio/engine/mix.rs` (`Ramp`) | Serein, `crates/discord-voice/src/limiter.rs` | Gain glissé sur une trame de 20 ms au lieu d'une marche, réécrit pour le moteur de Ferrocord : rampe tenue d'une tranche à l'autre (le périphérique rend des tranches de longueur quelconque), départ à zéro pour une voix réentendue, volume de sortie compris. Le limiteur de Ferrocord est conservé, remonte désormais selon le temps et place les valeurs non finies à zéro. |
+| `src/audio/engine/jitter.rs` (rattrapage), `src/voice/sante.rs` (compteurs du son) | RustCord, `crates/voice/src/audio.rs` et `health.rs` | Retard de lecture rattrapé sur des trames silencieuses d'abord, parole rognée seulement au-delà d'un second seuil ou si elle est presque muette une fois décodée ; trames rognées, masquées et manques de lecture comptés. Code propre à Ferrocord, idées et libellés repris. |
+
+Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
+elles le sont ici sous la licence MIT, dont le texte suit.
+
+## Serein
+
+Copyright (c) 2026 Serein contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## RustCord, crates/voice
+
+Copyright (c) 2026 Serein contributors
+Copyright (c) 2026 VRonGitHub (RustCord)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

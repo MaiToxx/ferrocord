@@ -478,6 +478,38 @@ fn failed(e: ApiError, make: impl FnOnce(Problem) -> AccountEvent) -> Event {
     e.into_event(|p| Event::Account(make(p)))
 }
 
+/// Attente maximale de la fermeture d'une session (connexion, requête et réponse comprises).
+pub const REVOKE_WAIT: Duration = Duration::from_secs(10);
+
+/// Ferme chez Discord la session que ce jeton représente (`POST /auth/logout`, corps vide) : à la
+/// déconnexion d'une session que Ferrocord a ouverte lui-même, pour qu'elle ne reste pas valide
+/// sur un jeton oublié. Un jeton déjà refusé (401) vaut fermé. Une seule requête, sans nouvel
+/// essai : hors ligne ou en échec, l'appelant a déjà oublié le jeton localement.
+pub async fn revoke_own_session(endpoints: &super::Endpoints, token: &str) -> Result<(), Problem> {
+    let who = super::identity::Identity::new(&endpoints.identity, false);
+    let http = crate::platform::http_builder()
+        .user_agent(who.user_agent())
+        // Comme les autres requêtes qui portent le jeton : jamais par un proxy imposé par l'environnement.
+        .no_proxy()
+        .connect_timeout(super::rest::CONNECT_TIMEOUT)
+        // Une redirection ne sort jamais de l'hôte demandé : le jeton ne la suit pas.
+        .redirect(super::rest::same_host_redirects())
+        .build()
+        .map_err(|e| Problem::Network(e.to_string()))?;
+    let url = format!("{}/auth/logout", endpoints.api);
+    let resp = who
+        .rest(http.post(url).header("Authorization", token), &Method::POST)
+        .json(&json!({}))
+        .timeout(REVOKE_WAIT)
+        .send()
+        .await
+        .map_err(|e| Problem::Network(e.to_string()))?;
+    match resp.status().as_u16() {
+        200..=299 | 401 => Ok(()),
+        status => Err(Problem::Http(status)),
+    }
+}
+
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: AccountCmd) {
     let out = &ctx.out;
     let ev = match cmd {

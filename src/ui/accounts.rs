@@ -198,6 +198,35 @@ impl App {
         self.open_session(Origin::Typed { token: token.clone(), remember }, token);
     }
 
+    /// Ajoute un compte dont le jeton vient d'une connexion que Ferrocord a faite lui-même (code
+    /// QR) : sa session sera fermée chez Discord à la déconnexion, ce que ne fait jamais un jeton collé.
+    pub fn add_own_account(&mut self, token: Token, remember: bool) {
+        self.add_account(token.clone(), remember);
+        // Après `add_account` : ouvrir une session efface le jeton de la précédente.
+        self.own_token = Some(token);
+    }
+
+    /// Le jeton est-il celui d'une connexion que Ferrocord a lui-même faite ?
+    fn is_own(&self, token: &Token) -> bool {
+        self.own_token.as_ref() == Some(token)
+    }
+
+    /// Ferme chez Discord la session ouverte si c'est Ferrocord qui l'a ouverte (code QR) : un
+    /// jeton collé, venu du client officiel, partage sa session et la fermerait aussi. À appeler
+    /// avant de fermer la session ; hors ligne ou refusé, la déconnexion locale a lieu quand même.
+    fn revoke_own_session(&mut self) {
+        let Some(cur) = self.current.as_ref() else { return };
+        let own = match &cur.origin {
+            Origin::Stored(k) => self.prefs.now.account(k).is_some_and(|a| a.own_session),
+            Origin::Typed { .. } => self.is_own(&cur.token),
+            Origin::Legacy { .. } | Origin::Env => false,
+        };
+        if own {
+            let token = cur.token.clone();
+            self.backend.revoke_session(token);
+        }
+    }
+
     /// Passe à un compte enregistré : la session en cours est fermée, puis le
     /// jeton est lu dans le coffre (hors du fil d'interface).
     pub fn switch_account(&mut self, key: AccountKey) {
@@ -233,6 +262,7 @@ impl App {
             return false;
         }
         if self.current_account() == Some(&key) {
+            self.revoke_own_session();
             self.close_session();
             self.set_phase(Phase::Login);
         }
@@ -478,6 +508,7 @@ impl App {
         }
         let expected = expected.filter(|_| !old(Old::Unchecked));
         self.confirm = None;
+        self.revoke_own_session();
         let origin = self.current.take().map(|c| c.origin);
         self.close_session();
         self.set_phase(Phase::Login);
@@ -570,6 +601,7 @@ impl App {
         self.menu_open = false;
         self.confirm = None;
         self.current = None;
+        self.own_token = None;
         // Question de remplacement sans réponse : le coffre garde son jeton.
         self.replacing = None;
         if !cancel_writes {
@@ -698,6 +730,7 @@ impl App {
                 _ => None,
             }),
             place: None,
+            own_session: false,
         };
         let session_token = cur.token.clone();
         let todo = match &cur.origin {
@@ -746,7 +779,10 @@ impl App {
             return;
         }
         let key = existing.unwrap_or_else(|| identity.key.clone());
-        let account = Account { key: key.clone(), ..identity };
+        // L'origine du jeton à écrire. Compte déjà listé : retenue seulement à l'écriture réussie
+        // (`stored`) ; compte nouveau : poussée tout de suite par `upsert`, retirée si l'écriture échoue.
+        let own_session = self.is_own(&token);
+        let account = Account { key: key.clone(), own_session, ..identity };
         // Liste pleine vérifiée plus haut : l'ajout passe toujours ici.
         if !self.upsert(account.clone()) {
             return;
@@ -1233,6 +1269,14 @@ impl App {
                 if self.prefs.now.account(&key).is_none() && !self.upsert(s.account.clone()) {
                     let name = self.account_label(&key);
                     self.notify(vf::in_vault_list_full(self.lang, name, MAX_ACCOUNTS));
+                }
+                // D'où vient le jeton écrit : une session de Ferrocord (QR) sera fermée à la déconnexion.
+                if !s.recopy
+                    && let Some(x) = self.prefs.now.account_mut(&key)
+                    && x.own_session != s.account.own_session
+                {
+                    x.own_session = s.account.own_session;
+                    self.prefs.urgent();
                 }
                 let user = s.account.user_id;
                 // La session devient celle d'un compte enregistré.

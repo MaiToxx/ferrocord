@@ -8,6 +8,7 @@ use super::{
     rtp, video, CloseReason, ConnKind, VoiceConfig, VoiceCtl, VoiceEvent, VoiceParams,
 };
 use crate::video::{Codec, EncodedFrame};
+use crate::voice::sante::{self, Compteurs, Rapporteur, SANTE};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -58,6 +59,8 @@ const AUDIO_GAP_FRAMES: u64 = 4;
 /// parte avec lui : en dessous, la trame sort en rafale de la file et son heure
 /// d'envoi ne dit pas l'heure de son contenu.
 const AUDIO_SR_MIN_GAP: Duration = Duration::from_millis(10);
+/// Pas de la minuterie de réception vidéo (relance des NACK, abandon, chien de garde).
+const VIDEO_TICK: Duration = Duration::from_millis(40);
 /// Sans émission, une trame de silence part à ce rythme : sans trafic
 /// sortant, les routeurs (NAT) oublient la correspondance UDP et plus rien
 /// n'arrive pendant les silences.
@@ -67,9 +70,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Attente du Hello (op 8) après l'ouverture : sans lui, aucun battement ne
 /// part et une connexion muette ne serait jamais détectée.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Envoi d'un message sur le WebSocket vocal : une connexion TCP à moitié
+/// morte ne doit pas figer la boucle (et avec elle l'audio et la vidéo) ;
+/// au-delà, la connexion est tenue pour perdue et reprise.
+/// (Délai d'envoi : idée de RustCord, crates/voice/src/transport.rs, MIT, Copyright (c) 2026 Serein contributors, Copyright (c) 2026 VRonGitHub (RustCord).)
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tampon de réception de la socket UDP : une image clé de direct arrive en
+/// centaines de paquets d'un coup, et les 64 Kio par défaut de Windows
+/// débordent (pertes lues comme de la congestion).
+/// (Tailles de tampon : reprises de RustCord, crates/voice/src/stream.rs, MIT, même copyright.)
+const UDP_RECV_BUFFER: usize = 4 << 20;
+/// Tampon d'envoi de la socket UDP.
+const UDP_SEND_BUFFER: usize = 1 << 20;
 
 pub(super) async fn run(p: VoiceParams, mut e2ee: Box<dyn FrameCrypto>, cfg: VoiceConfig, mut ctl: mpsc::Receiver<VoiceCtl>, ev: mpsc::Sender<VoiceEvent>) {
     let reason = drive(&p, e2ee.as_mut(), &cfg, &mut ctl, &ev).await;
+    // Les compteurs sont communs à l'appel et aux directs : seule la connexion
+    // d'appel les vide, sous une étiquette qui ne les attribue à aucune.
+    if matches!(p.kind, ConnKind::Voice) {
+        sante::fin_d_appel(ETIQUETTE_SANTE);
+    }
     let _ = ev.send(VoiceEvent::Closed(reason)).await;
 }
 
@@ -153,6 +173,8 @@ struct State {
     live: bool,
     /// Dernier paquet RTP envoyé (maintien UDP).
     last_rtp: Option<Instant>,
+    /// Attente d'étalement des images vidéo dans le tour en cours (pas un retard).
+    pace_slept: Duration,
     /// Dernier paquet audio parti : mesure les silences pour l'horodatage.
     last_audio: Option<Instant>,
     /// Paquets et octets de son partis depuis cette identification (rapport
@@ -179,6 +201,8 @@ struct State {
     /// Image clé déjà demandée pour ce trou : une seule demande par trou, les
     /// images clés suivantes seraient jetées de la même façon.
     key_asked: bool,
+    /// Dernier tic de la minuterie de réception vidéo (`None` : désarmée).
+    video_tick: Option<Instant>,
     /// Mise en forme des images H.264 envoyées (SPS conforme, SPS et PPS aux images clés).
     h264: video::h264::Normalizer,
     /// Dernier état du chiffrement de bout en bout annoncé à l'appelant
@@ -372,6 +396,10 @@ fn stop(kind: &ConnKind, reason: CloseReason, why: &str) -> End {
 
 /// Début des lignes du journal d'une connexion : l'appel et le direct passent
 /// par la même tâche, rien d'autre ne les distinguerait.
+/// Étiquette de la ligne de santé : les compteurs couvrent toutes les
+/// connexions vocales ouvertes en même temps (appel et directs regardés).
+const ETIQUETTE_SANTE: &str = "vocal (appel et directs)";
+
 fn label(kind: &ConnKind) -> &'static str {
     match kind {
         ConnKind::Voice => "connexion (appel)",
@@ -592,6 +620,8 @@ struct Ctx<'a> {
     told_codec: Codec,
     /// `Reconnecting` a été annoncé, `Resumed` pas encore.
     reconnecting: bool,
+    /// Ligne de santé du journal, toutes les 30 s (voir `voice::sante`).
+    rapport: Rapporteur,
 }
 
 async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, ctl: &mut mpsc::Receiver<VoiceCtl>, ev: &mpsc::Sender<VoiceEvent>) -> CloseReason {
@@ -602,7 +632,7 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
     // Le lien vidéo sait dès l'ouverture si c'est un direct : la file de
     // contrôle est lue avant la première identification (voir `State::idle`).
     let video = video::Link::new(cfg.video_codecs.clone(), matches!(p.kind, ConnKind::Stream { .. }));
-    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, video, ..State::default() }, told_codec: Codec::H264, reconnecting: false };
+    let mut cx = Ctx { p, cfg, e2ee, ev, st: State { seq_ack: -1, video, ..State::default() }, told_codec: Codec::H264, reconnecting: false, rapport: Rapporteur::new(std::time::Instant::now()) };
     let lbl = label(&p.kind);
     // Les appels ne s'abandonnent pas : une fois établi, un appel se rouvre
     // tant que l'utilisateur ne raccroche pas (le direct garde sa limite).
@@ -740,6 +770,52 @@ async fn sleep_opt(at: Option<Instant>) {
     }
 }
 
+/// Envoie un message sur le WebSocket vocal, au plus `limit` : un dépassement
+/// est compté et vaut une perte de connexion (même suite qu'une erreur d'envoi).
+async fn ws_send_within(ws: &mut Ws, m: WsMsg, limit: Duration, c: &Compteurs) -> Step {
+    match tokio::time::timeout(limit, ws.send(m)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(End::Lost(Cause::SendFailed)),
+        Err(_) => {
+            Compteurs::incr(&c.envois_ws_hors_delai);
+            Err(End::Lost(Cause::SendFailed))
+        }
+    }
+}
+
+async fn ws_send(ws: &mut Ws, m: WsMsg) -> Step {
+    ws_send_within(ws, m, WS_SEND_TIMEOUT, &SANTE).await
+}
+
+/// Envoi UDP sans attente : si le système refuse (tampon d'envoi plein), le
+/// paquet est jeté et compté. Rend vrai si le paquet est parti.
+/// Tous les refus sont comptés (tampon plein, hôte injoignable, pas de
+/// tampon système). Après un vrai `WouldBlock`, tokio efface la disponibilité
+/// en écriture : le reste d'une rafale synchrone est alors jeté et compté sans
+/// être essayé, jusqu'à ce que le pilote la redonne.
+fn udp_try_send(sock: &UdpSocket, pkt: &[u8], c: &Compteurs) -> bool {
+    match sock.try_send(pkt) {
+        Ok(_) => true,
+        Err(_) => {
+            Compteurs::incr(&c.envois_refuses);
+            false
+        }
+    }
+}
+
+/// Socket UDP vocale : tampons agrandis (le système peut plafonner ou refuser,
+/// il garde alors sa valeur par défaut, sans erreur), non bloquante, liée à `local`.
+fn bind_udp(local: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = if local.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(UDP_RECV_BUFFER);
+    let _ = sock.set_send_buffer_size(UDP_SEND_BUFFER);
+    sock.set_nonblocking(true)?;
+    sock.bind(&local.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
 async fn recv_udp(sock: Option<&UdpSocket>, buf: &mut [u8]) -> usize {
     match sock {
         // Une erreur (ICMP « port injoignable » sous Windows) n'arrête rien ;
@@ -790,8 +866,8 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         }
         v
     };
-    if ws.send(WsMsg::text(first.to_string())).await.is_err() {
-        return End::Lost(Cause::SendFailed);
+    if let Err(end) = ws_send(&mut ws, WsMsg::text(first.to_string())).await {
+        return end;
     }
     let mut hb: Option<Heartbeat> = None;
     let mut disc: Option<Discovery> = None;
@@ -808,10 +884,20 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         // seulement hors émission, comme avant.
         let keeps = !cx.st.speaking || !cx.st.video.screen();
         let keep_at = if cx.st.cipher.is_some() && keeps { cx.st.last_rtp.map(|t| t + KEEPALIVE) } else { None };
+        // Début du traitement du tour (après l'attente) : son retard est compté.
+        let mut debut: Option<Instant> = None;
+        // Minuterie de réception vidéo : armée seulement tant qu'un flux est reçu.
+        let tick_at = if cx.st.video.receiving() { Some(*cx.st.video_tick.get_or_insert_with(Instant::now) + VIDEO_TICK) } else { cx.st.video_tick = None; None };
         let step = tokio::select! {
             m = ws.next() => match m {
-                Some(Ok(WsMsg::Text(t))) => cx.on_json(&mut ws, t.as_str(), &mut hb, &mut disc).await,
-                Some(Ok(WsMsg::Binary(b))) => cx.on_binary(&mut ws, &b).await,
+                Some(Ok(WsMsg::Text(t))) => {
+                    debut = Some(Instant::now());
+                    cx.on_json(&mut ws, t.as_str(), &mut hb, &mut disc).await
+                }
+                Some(Ok(WsMsg::Binary(b))) => {
+                    debut = Some(Instant::now());
+                    cx.on_binary(&mut ws, &b).await
+                }
                 Some(Ok(WsMsg::Close(f))) => {
                     let code = f.map(|f| u16::from(f.code));
                     match close_action(code) {
@@ -822,27 +908,48 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                 Some(Ok(_)) => Ok(()),
                 Some(Err(_)) | None => Err(End::Lost(Cause::Socket)),
             },
-            _ = sleep_opt(hb_at) => cx.heartbeat(&mut ws, &mut hb).await,
+            _ = sleep_opt(hb_at) => {
+                debut = Some(Instant::now());
+                cx.heartbeat(&mut ws, &mut hb).await
+            }
             // Pas de Hello : connexion muette, à reprendre.
             _ = tokio::time::sleep_until(hello_by), if hb.is_none() => Err(End::Lost(Cause::NoHello)),
-            _ = sleep_opt(disc_at) => cx.retry_discovery(&mut disc).await,
+            _ = sleep_opt(disc_at) => {
+                debut = Some(Instant::now());
+                cx.retry_discovery(&mut disc).await
+            }
+            _ = sleep_opt(tick_at) => {
+                debut = Some(Instant::now());
+                cx.st.video_tick = Some(Instant::now());
+                cx.video_tick(&mut ws).await
+            }
             // La trame de silence n'est jamais chiffrée de bout en bout.
             _ = sleep_opt(keep_at) => {
-                cx.send_rtp(&rtp::SILENCE).await;
+                debut = Some(Instant::now());
+                cx.send_rtp(&rtp::SILENCE);
                 Ok(())
             }
             c = ctl.recv() => match c {
                 None | Some(VoiceCtl::Disconnect) => {
-                    let _ = ws.close(None).await;
+                    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
                     Err(End::Stop(CloseReason::Requested))
                 }
-                Some(VoiceCtl::Opus(f)) => cx.send_audio(&mut ws, &f).await,
-                Some(VoiceCtl::Speaking(b)) => cx.set_speaking(&mut ws, b).await,
-                Some(VoiceCtl::Video(f)) => cx.send_video(&f).await,
+                Some(VoiceCtl::Opus(f)) => {
+                    debut = Some(Instant::now());
+                    cx.send_audio(&mut ws, &f).await
+                }
+                Some(VoiceCtl::Speaking(b)) => {
+                    debut = Some(Instant::now());
+                    cx.set_speaking(&mut ws, b).await
+                }
+                Some(VoiceCtl::Video(f)) => {
+                    debut = Some(Instant::now());
+                    cx.send_video(&f).await
+                }
                 Some(VoiceCtl::VideoState { active, width, height, fps }) => cx.set_video(&mut ws, active.then_some((width, height, fps))).await,
                 Some(VoiceCtl::RequestKeyframe(user)) => {
                     if let Some(p) = cx.st.video.request_keyframe(user) {
-                        cx.send_rtcp(&p).await;
+                        cx.send_rtcp(&p);
                     }
                     Ok(())
                 }
@@ -851,8 +958,22 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                     None => Ok(()),
                 },
             },
-            n = recv_udp(cx.st.udp.as_ref(), &mut buf) => cx.on_udp(&mut ws, &buf[..n], &mut disc).await,
+            n = recv_udp(cx.st.udp.as_ref(), &mut buf) => {
+                if n > 0 {
+                    Compteurs::incr(&SANTE.paquets_recus);
+                }
+                debut = Some(Instant::now());
+                cx.on_udp(&mut ws, &buf[..n], &mut disc).await
+            }
         };
+        // Retard du tour : le traitement, sans l'étalement voulu des images
+        // (attente de `send_video`) ni l'attente des événements.
+        if let Some(d) = debut {
+            SANTE.retard_tour(d.elapsed().saturating_sub(std::mem::take(&mut cx.st.pace_slept)));
+        }
+        if matches!(cx.p.kind, ConnKind::Voice) {
+            cx.rapport.tick(std::time::Instant::now(), ETIQUETTE_SANTE);
+        }
         if let Err(end) = step {
             return end;
         }
@@ -914,7 +1035,7 @@ impl Ctx<'_> {
     }
 
     async fn send(ws: &mut Ws, v: Value) -> Step {
-        ws.send(WsMsg::text(v.to_string())).await.map_err(|_| End::Lost(Cause::SendFailed))
+        ws_send(ws, WsMsg::text(v.to_string())).await
     }
 
     async fn flush(ws: &mut Ws, out: Vec<Outgoing>) -> Step {
@@ -928,7 +1049,7 @@ impl Ctx<'_> {
                     WsMsg::binary(b)
                 }
             };
-            ws.send(m).await.map_err(|_| End::Lost(Cause::SendFailed))?;
+            ws_send(ws, m).await?;
         }
         Ok(())
     }
@@ -1020,7 +1141,7 @@ impl Ctx<'_> {
                 if self.st.cipher.is_some() && (self.st.speaking || !self.st.video.screen()) {
                     if moved && !self.st.speaking {
                         for _ in 0..5 {
-                            self.send_rtp(&rtp::SILENCE).await;
+                            self.send_rtp(&rtp::SILENCE);
                         }
                     }
                     self.send_speaking(ws, self.st.speaking).await?;
@@ -1100,7 +1221,9 @@ impl Ctx<'_> {
             (_, IpAddr::V4(_)) => (IpAddr::from([0, 0, 0, 0]), 0).into(),
             (_, IpAddr::V6(_)) => (IpAddr::from([0u16; 8]), 0).into(),
         };
-        let sock = UdpSocket::bind(local).await.map_err(|_| End::Lost(Cause::Udp))?;
+        let sock = bind_udp(local).map_err(|_| End::Lost(Cause::Udp))?;
+        let sref = socket2::SockRef::from(&sock);
+        crate::sharelog::line(format_args!("{} : tampons UDP relus : réception {} octets, envoi {} octets", label(&self.p.kind), sref.recv_buffer_size().unwrap_or(0), sref.send_buffer_size().unwrap_or(0)));
         // Socket « connectée » : seuls les paquets du serveur vocal sont lus.
         sock.connect((ip, port)).await.map_err(|_| End::Lost(Cause::Udp))?;
         let _ = sock.send(&rtp::discovery_request(ssrc)).await;
@@ -1248,7 +1371,7 @@ impl Ctx<'_> {
     }
 
     /// Paquet vidéo ou RTX : extension de délai de lecture ajoutée, puis scellé.
-    async fn send_video_pkt(&mut self, p: &video::send::RtpOut) {
+    fn send_video_pkt(&mut self, p: &video::send::RtpOut) {
         let mut header = [0u8; rtp::HEADER_LEN + 4];
         header[..rtp::HEADER_LEN].copy_from_slice(&p.header);
         header[0] |= 0x10;
@@ -1256,7 +1379,7 @@ impl Ctx<'_> {
         let mut body = Vec::with_capacity(4 + p.payload.len());
         body.extend_from_slice(&VIDEO_EXT_PLAYOUT);
         body.extend_from_slice(&p.payload);
-        self.send_sealed(&header, &body).await;
+        self.send_sealed(&header, &body);
     }
 
     async fn send_speaking(&mut self, ws: &mut Ws, on: bool) -> Step {
@@ -1280,7 +1403,7 @@ impl Ctx<'_> {
         if !on && self.st.video.screen() {
             if self.st.cipher.is_some() {
                 for _ in 0..5 {
-                    self.send_rtp(&rtp::SILENCE).await;
+                    self.send_rtp(&rtp::SILENCE);
                 }
             }
             return Ok(());
@@ -1294,7 +1417,7 @@ impl Ctx<'_> {
         self.st.speaking_moved = true;
         if !on {
             for _ in 0..5 {
-                self.send_rtp(&rtp::SILENCE).await;
+                self.send_rtp(&rtp::SILENCE);
             }
         }
         self.send_speaking(ws, on).await?;
@@ -1312,11 +1435,11 @@ impl Ctx<'_> {
             self.send_speaking(ws, true).await?;
         }
         if let Some(frame) = self.e2ee.encrypt(opus)
-            && let Some(gap) = self.send_rtp(&frame).await
+            && let Some(gap) = self.send_rtp(&frame)
             && self.st.video.screen()
             && let Some(sr) = self.st.audio_report(Instant::now(), video::rtcp::ntp_now(), gap)
         {
-            self.send_rtcp(&sr).await;
+            self.send_rtcp(&sr);
             if !std::mem::replace(&mut self.st.audio_sr_logged, true) {
                 crate::sharelog::line(format_args!("{} : rapport d'émetteur du son envoyé (toutes les 5 s)", label(&self.p.kind)));
             }
@@ -1326,7 +1449,7 @@ impl Ctx<'_> {
 
     /// Envoie un paquet audio. Rend l'écart avec le paquet audio précédent
     /// (`Duration::MAX` pour le premier), ou `None` si rien n'est parti.
-    async fn send_rtp(&mut self, payload: &[u8]) -> Option<Duration> {
+    fn send_rtp(&mut self, payload: &[u8]) -> Option<Duration> {
         let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return None };
         // L'horodatage suit l'horloge du micro, silences compris : après un
         // silence (porte de voix fermée, DTX d'Opus), il saute la durée
@@ -1352,7 +1475,7 @@ impl Ctx<'_> {
         let header = rtp::header(self.st.rtp_seq, self.st.rtp_ts, self.st.ssrc);
         let mut sent = None;
         if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce)
-            && sock.send(&pkt).await.is_ok()
+            && udp_try_send(sock, &pkt, &SANTE)
         {
             // Comptés pour le rapport d'émetteur : charge reçue, avant le chiffrement de transport.
             self.st.audio_packets = self.st.audio_packets.wrapping_add(1);
@@ -1369,18 +1492,18 @@ impl Ctx<'_> {
     }
 
     /// Paquet RTP vidéo ou RTX déjà construit : chiffrement de transport et envoi.
-    async fn send_sealed(&mut self, header: &[u8], payload: &[u8]) {
+    fn send_sealed(&mut self, header: &[u8], payload: &[u8]) {
         let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return };
         if let Some(pkt) = cipher.seal(header, payload, self.st.nonce) {
-            let _ = sock.send(&pkt).await;
+            udp_try_send(sock, &pkt, &SANTE);
         }
         self.st.nonce = self.st.nonce.wrapping_add(1);
     }
 
-    async fn send_rtcp(&mut self, plain: &[u8]) {
+    fn send_rtcp(&mut self, plain: &[u8]) {
         let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return };
         if let Some(pkt) = video::rtcp::seal(cipher, plain, self.st.nonce) {
-            let _ = sock.send(&pkt).await;
+            udp_try_send(sock, &pkt, &SANTE);
         }
         self.st.nonce = self.st.nonce.wrapping_add(1);
     }
@@ -1460,20 +1583,21 @@ impl Ctx<'_> {
         let rate = self.st.video.pace_rate().max(1);
         let (start, mut sent) = (Instant::now(), 0usize);
         for p in &pkts {
-            self.send_video_pkt(p).await;
+            self.send_video_pkt(p);
             sent += p.payload.len();
             if sent > PACE_BURST {
                 let due = Duration::from_secs_f64((sent - PACE_BURST) as f64 / rate as f64);
                 let elapsed = start.elapsed();
                 if due > elapsed + Duration::from_millis(2) {
                     tokio::time::sleep(due - elapsed).await;
+                    self.st.pace_slept += start.elapsed().saturating_sub(elapsed);
                 }
             }
         }
         // La file du son n'a pas été lue pendant cet envoi : l'attente n'est pas un silence.
         self.st.audio_held(start, start.elapsed());
         if let Some(sr) = sr {
-            self.send_rtcp(&sr).await;
+            self.send_rtcp(&sr);
         }
         Ok(())
     }
@@ -1504,7 +1628,7 @@ impl Ctx<'_> {
         // Plafond par demande : sous de fortes pertes, tout renvoyer d'un
         // trait (des milliers de paquets) ne fait qu'aggraver l'engorgement.
         for r in fb.retransmit.iter().take(MAX_RTX) {
-            self.send_video_pkt(r).await;
+            self.send_video_pkt(r);
         }
         // Pertes dites à l'encodeur, qui baisse son débit (événement perdable).
         if !fb.retransmit.is_empty() {
@@ -1519,6 +1643,25 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Tic de la minuterie vidéo : relances, images rendues par un abandon,
+    /// chien de garde et op 15 périodique.
+    async fn video_tick(&mut self, ws: &mut Ws) -> Step {
+        if self.st.cipher.is_none() {
+            return Ok(());
+        }
+        let t = self.st.video.tick(std::time::Instant::now());
+        for c in &t.rtcp {
+            self.send_rtcp(c);
+        }
+        for r in t.received {
+            self.deliver_video(r)?;
+        }
+        match t.wants {
+            Some(op) => Self::send(ws, op).await,
+            None => Ok(()),
+        }
+    }
+
     async fn on_video_rtp(&mut self, p: &rtp::Packet<'_>) -> Step {
         if !self.st.video.owns(p.ssrc) {
             return Ok(());
@@ -1526,8 +1669,13 @@ impl Ctx<'_> {
         let Some(payload) = self.st.cipher.as_ref().and_then(|c| p.open(c)) else { return Ok(()) };
         let now = std::time::Instant::now();
         let Some(r) = self.st.video.on_rtp(video::RtpMeta { ssrc: p.ssrc, payload_type: p.payload_type, seq: p.seq, ts: p.timestamp, marker: p.marker }, &payload, now) else { return Ok(()) };
+        self.deliver_video(r)
+    }
+
+    /// Envoie les RTCP d'un flux et remet ses images au décodeur.
+    fn deliver_video(&mut self, r: video::Received) -> Step {
         for c in &r.rtcp {
-            self.send_rtcp(c).await;
+            self.send_rtcp(c);
         }
         let Some(codec) = r.codec else { return Ok(()) };
         for f in r.frames {
@@ -1823,5 +1971,68 @@ mod route_tests {
         for op in [4, 11, 12, 13] {
             assert!(generic_op_line(op), "op {op}");
         }
+    }
+
+    /// La socket vocale a des tampons agrandis (le système peut plafonner :
+    /// toute valeur au-delà des 64 Kio par défaut convient).
+    #[tokio::test]
+    async fn the_voice_socket_has_enlarged_buffers() {
+        let sock = bind_udp((IpAddr::from([127, 0, 0, 1]), 0).into()).unwrap();
+        let sref = socket2::SockRef::from(&sock);
+        assert!(sref.recv_buffer_size().unwrap() >= 1 << 20, "réception : {}", sref.recv_buffer_size().unwrap());
+        assert!(sref.send_buffer_size().unwrap() > 64 << 10, "envoi : {}", sref.send_buffer_size().unwrap());
+    }
+
+    /// Un serveur qui ne lit plus : l'envoi finit par échouer au délai, sans bloquer.
+    #[tokio::test]
+    async fn a_websocket_send_that_stalls_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Garde la connexion ouverte sans jamais lire.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(ws);
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let c = Compteurs::new();
+        let t0 = std::time::Instant::now();
+        let mut ended = None;
+        for _ in 0..400 {
+            if let Err(e) = ws_send_within(&mut ws, WsMsg::binary(vec![0u8; 1 << 20]), Duration::from_millis(300), &c).await {
+                ended = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(ended, Some(End::Lost(Cause::SendFailed))), "l'envoi doit finir en perte de connexion");
+        assert!(t0.elapsed() < Duration::from_secs(20), "pas de blocage : {:?}", t0.elapsed());
+        assert_eq!(c.envois_ws_hors_delai.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// Un envoi UDP n'attend jamais : paquet parti ou jeté, chaque refus du système est compté.
+    #[tokio::test]
+    async fn a_refused_udp_send_is_dropped_and_counted() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(server.local_addr().unwrap()).await.unwrap();
+        // Tampon d'envoi réduit au minimum, pour que le système refuse.
+        let _ = socket2::SockRef::from(&sock).set_send_buffer_size(1);
+        let c = Compteurs::new();
+        let t0 = std::time::Instant::now();
+        let (mut sent, mut dropped) = (0u32, 0u32);
+        for _ in 0..20_000 {
+            if udp_try_send(&sock, &[0u8; 1200], &c) {
+                sent += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "aucune attente : {:?}", t0.elapsed());
+        assert_eq!(sent + dropped, 20_000);
+        // Chaque paquet jeté est compté, ni plus ni moins. Limite : sous Windows,
+        // aucun refus n'est garanti sur la boucle locale (alors 0 == 0).
+        assert_eq!(c.envois_refuses.load(std::sync::atomic::Ordering::Relaxed), dropped);
     }
 }

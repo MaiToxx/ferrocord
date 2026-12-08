@@ -10,6 +10,7 @@
 //!   typées qui ne gardent que les champs affichés.
 
 mod account;
+pub use account::{revoke_own_session, REVOKE_WAIT};
 // Attentes avec gigue (lot « fiable »).
 pub mod backoff;
 // Compteurs de la connexion et mémoire négative (lot « fiable »).

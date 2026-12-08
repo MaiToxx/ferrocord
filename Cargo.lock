@@ -1326,7 +1326,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "ferrocord"
-version = "0.1.76"
+version = "0.1.77"
 dependencies = [
  "aws-lc-rs",
  "bytemuck",
@@ -1356,6 +1356,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "socket2",
  "symphonia",
  "sys-locale",
  "tokio",
@@ -1369,6 +1370,7 @@ dependencies = [
  "windows",
  "windows-capture",
  "windows-core",
+ "windows-future",
  "windows-native-keyring-store",
  "windows-registry",
  "winit",

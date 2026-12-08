@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.76"
+version = "0.1.77"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -54,6 +54,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 # Langue du système au démarrage (Windows : GetUserPreferredUILanguages), sans dépendance.
 sys-locale = "0.3.2"
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+# Tampons de la socket UDP vocale (déjà dans Cargo.lock par tokio).
+socket2 = "0.6.5"
 # io-util : lecture des trames du tube Rich Presence (lot R) ; déjà activée par
 # d'autres dépendances (cargo tree), nommée ici : rien ne s'ajoute.
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
@@ -136,12 +138,14 @@ winapi-util = "0.1.11"
 # Win32_Graphics_Gdi : ScreenToClient, barre de titre intégrée (lot V1, src/platform/caption.rs).
 # Win32_Security_Cryptography : DPAPI, clé de l'historique hors ligne (lot H, src/offline/dpapi.rs).
 # Win32_System_Memory : polices du système projetées en mémoire, pas copiées (lot C9, src/platform/mapped.rs).
+# Win32_System_WindowsProgramming : QueryThreadCycleTime, cycles par étage du son (src/voice/sante.rs).
 # Win32_System_ProcessStatus : compteurs de mémoire du processus pour le journal de performance (lot « ram », src/perf/memory.rs). Liaisons seules.
 # Globalization : fuseau horaire IANA du système (Calendar.GetTimeZone), pour net/identity.rs.
 # Win32_Graphics_Dwm, Win32_UI_Controls (structure MARGINS) : fond Mica ou acrylique de
 # Windows 11 (lot E5, `unsafe` isolé dans src/platform/backdrop.rs). Liaisons seules, aucune crate.
 # Win32_UI_Shell : raccourcis .lnk de l'installation (IShellLinkW, lot distrib, `unsafe` isolé dans src/install/shortcut.rs).
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "Media_SpeechSynthesis", "UI_Notifications", "Devices_Enumeration", "Foundation_Collections", "Graphics_Imaging", "Media_Capture", "Media_Capture_Frames", "Media_Devices", "Media_MediaProperties", "Storage_Streams", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Globalization", "Win32_Graphics_Gdi", "Win32_System_WinRT", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Wdk_System_Threading", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "Media_SpeechSynthesis", "UI_Notifications", "Devices_Enumeration", "Foundation_Collections", "Graphics_Imaging", "Media_Capture", "Media_Capture_Frames", "Media_Devices", "Media_MediaProperties", "Storage_Streams", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Globalization", "Win32_Graphics_Gdi", "Win32_System_WinRT", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Wdk_System_Threading", "Win32_Storage_FileSystem", "Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_UI_HiDpi", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_IO"] }
+# Win32_System_Diagnostics_Debug, Win32_System_Kernel, Win32_System_IO (WriteFile) : filtre d'exception non gérée, rapport de plantage natif (src/crash/native.rs). Liaisons seules.
 # Nom et icône des notifications (clé AppUserModelId du registre de
 # l'utilisateur) : interface sûre des mêmes auteurs, sur les mêmes crates de base.
 windows-registry = "0.6.1"
@@ -161,6 +165,9 @@ windows-capture = "2.0.1"
 # Déjà présente (base de `windows`) : nommée pour la macro `#[implement]` du
 # rappel d'activation de la boucle WASAPI par processus (lot M3).
 windows-core = "0.62.2"
+# Déjà présente (base de `windows`) : l'état de l'invite d'autorisation de capture
+# (`AsyncStatus`, `Status()`), que `windows` ne ré-exporte pas.
+windows-future = "0.3.2"
 # Rendu Direct3D 12 (lot « d3d », fonctionnalité « rendu-wgpu ») : le wgpu d'eframe,
 # nommé ici pour ne lui donner QUE le dorsal DX12 (ni Vulkan, ni Metal, ni GLES, ni WebGPU).
 wgpu = { version = "30.0.2", default-features = false, features = ["dx12"], optional = true }

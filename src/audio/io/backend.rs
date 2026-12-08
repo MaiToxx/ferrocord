@@ -575,6 +575,9 @@ where
     }
     if let Ok(mut c) = shared.capture.try_lock() {
         c.feed(data);
+    } else {
+        // Verrou pris : ce morceau de micro est perdu.
+        crate::voice::sante::Compteurs::incr(&crate::voice::sante::SANTE.micro_perdues);
     }
 }
 
@@ -585,6 +588,9 @@ fn playback_data<T: SizedSample + FromSample<f32>>(shared: &Shared, data: &mut [
     {
         p.fill(data);
         return;
+    }
+    if !shared.left.load(Relaxed) {
+        crate::voice::sante::Compteurs::incr(&crate::voice::sante::SANTE.manques_lecture);
     }
     data.iter_mut().for_each(|d| *d = T::EQUILIBRIUM);
 }
