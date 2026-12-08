@@ -105,7 +105,9 @@ struct Shown {
     /// convertisseur ([`VideoSink::give_back`]). Rien n'est alloué ni recopié
     /// par image sur le fil d'interface.
     last: Option<Arc<egui::ColorImage>>,
-    /// Case de la réserve de la conversion par la carte, rendue avec la tuile.
+    /// Case de la réserve de la conversion par la carte, rendue avec la tuile
+    /// et dès que la tuile repasse sur le processeur : une tuile au processeur
+    /// ne garde ni case, ni cible, ni plans en mémoire de la carte.
     lease: Option<Lease>,
     /// La dernière image est celle de la carte (sinon celle du processeur).
     on_gpu: bool,
@@ -217,6 +219,10 @@ impl Screens {
                         None => e.tex = Some(ctx.load_texture("video", image.clone(), TextureOptions::LINEAR)),
                     }
                     (e.generation, e.on_gpu) = (generation, false);
+                    // Retour au processeur : la case retourne à la réserve (la `Drop` la marque à libérer).
+                    if e.lease.take().is_some() {
+                        sink.allow_gpu_again();
+                    }
                     // L'image d'avant est téléversée depuis au moins une image :
                     // si egui l'a lâchée, son tampon sert à la conversion suivante.
                     if let Some(old) = e.last.replace(image).and_then(|old| Arc::try_unwrap(old).ok()) {
@@ -234,8 +240,11 @@ impl Screens {
                             painter.add(lease.pass_shape(rect, planes, sink, tile));
                             (e.generation, e.on_gpu, e.gpu_size) = (generation, true, Vec2::new(out.0 as f32, out.1 as f32));
                         }
-                        // Plus de case libre : l'image est perdue, la tuile garde la dernière.
-                        None => sink.give_back_planes(tile, planes),
+                        // Plus de case libre : cette image est perdue, les suivantes passent par le processeur.
+                        None => {
+                            sink.give_back_planes(tile, planes);
+                            sink.deny_gpu(tile);
+                        }
                     }
                 }
             }

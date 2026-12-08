@@ -23,6 +23,20 @@
 //!   ne pas déranger le peintre d'egui.
 //! - Échec (shader, FBO) : une ligne au journal, une fois, et le chemin carte
 //!   est coupé pour la session ([`Gpu::broken`]).
+//!
+//! Choix assumés :
+//! - Une tuile qui repasse sur le processeur rend sa case aussitôt. Une tuile
+//!   sans case libre reste sur le processeur ([`VideoSink::deny_gpu`]) jusqu'à
+//!   la libération d'une case ou sa sortie de l'écran.
+//! - Les cibles ne sont jamais rendues à egui (`free_texture`) : la réserve est
+//!   inscrite une fois et son stockage est remis à 0 × 0 à la libération.
+//! - Fenêtre principale masquée : les tuiles gardent leur texture (choix de la
+//!   fenêtre masquée, qui garde la dernière image), donc leur case et la
+//!   mémoire de la carte, jusqu'au retour de la fenêtre.
+//! - Un rappel de passe écarté par egui (rectangle de découpe vide) emporte ses
+//!   plans : la case repart de plans vides, réalloués à l'image suivante.
+//! - Le GLSL n'est vérifié que par la compilation ; `ShaderCoeffs::apply`, sa
+//!   recopie en Rust, est comparée au convertisseur du processeur par un essai.
 
 use crate::state::video::{Planes, Tile, VideoSink};
 use crate::video::convert::ShaderCoeffs;

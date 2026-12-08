@@ -466,6 +466,9 @@ struct Slot {
     spare: Vec<u32>,
     /// Plans rendus par l'interface, réutilisés pour l'image suivante.
     spare_planes: Planes,
+    /// La carte n'a pas de case libre pour cette tuile : elle reste sur le
+    /// processeur jusqu'à ce qu'une case se libère ou qu'elle quitte l'écran.
+    no_gpu: bool,
     /// Arrivée de la dernière image, et intervalle moyen entre deux images
     /// (`None` tant que la cadence de la source n'est pas connue).
     last_push: Option<Instant>,
@@ -596,7 +599,7 @@ impl VideoSink {
             let mut g = self.lock();
             let gpu = g.gpu;
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
-            (slot.shown, std::mem::take(&mut slot.spare), gpu)
+            (slot.shown, std::mem::take(&mut slot.spare), gpu && !slot.no_gpu)
         };
         let (w, h) = fit((frame.width, frame.height), shown);
         let yuv = !matches!(frame.data, FrameData::Bgra(_));
@@ -697,6 +700,21 @@ impl VideoSink {
     pub fn give_back_planes(&self, tile: &Tile, planes: Planes) {
         if let Some(slot) = self.lock().slots.get_mut(tile).filter(|s| s.visible) {
             slot.spare_planes = planes;
+        }
+    }
+
+    /// La réserve de la carte est pleine pour cette tuile : ses images repassent
+    /// par le processeur jusqu'à [`Self::allow_gpu_again`] ou sa sortie de l'écran.
+    pub fn deny_gpu(&self, tile: &Tile) {
+        if let Some(slot) = self.lock().slots.get_mut(tile) {
+            slot.no_gpu = true;
+        }
+    }
+
+    /// Une case de la carte s'est libérée : les tuiles refusées peuvent réessayer.
+    pub fn allow_gpu_again(&self) {
+        for slot in self.lock().slots.values_mut() {
+            slot.no_gpu = false;
         }
     }
 
@@ -1259,6 +1277,30 @@ mod tests {
         sink.set_gpu(false);
         sink.push(tile.clone(), &nv12_4x4(4));
         assert!(matches!(sink.take_image(&tile, 5), Some((6, Image::Rgba(_)))));
+    }
+
+    #[test]
+    fn tile_denied_a_card_slot_falls_back_to_the_cpu() {
+        let sink = VideoSink::default();
+        sink.set_gpu(true);
+        let tile = Tile::Camera(BOB);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &i420_4x4(0));
+        let Some((1, Image::Planes(p))) = sink.take_image(&tile, 0) else { panic!("des plans étaient attendus") };
+        sink.give_back_planes(&tile, p);
+        sink.deny_gpu(&tile);
+        sink.push(tile.clone(), &i420_4x4(1));
+        assert!(matches!(sink.take_image(&tile, 1), Some((2, Image::Rgba(_)))));
+        // Une case se libère : la tuile réessaie la carte.
+        sink.allow_gpu_again();
+        sink.push(tile.clone(), &i420_4x4(2));
+        assert!(matches!(sink.take_image(&tile, 2), Some((3, Image::Planes(_)))));
+        // Refusée puis sortie de l'écran : le refus est oublié.
+        sink.deny_gpu(&tile);
+        sink.show(&[]);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &i420_4x4(3));
+        assert!(matches!(sink.take_image(&tile, 0), Some((_, Image::Planes(_)))));
     }
 
     #[test]
