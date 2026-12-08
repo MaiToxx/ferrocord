@@ -64,7 +64,26 @@ fn les_analyseurs_udp_ne_paniquent_jamais() {
     let rtcp_fir = rtcp::fir(1, 2, 3);
     let discovery = rtp::discovery_reply(42, "203.0.113.7", 50_000).to_vec();
     let h264_frame = [&[0u8, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 1, 0x65][..], &[0x11; 3000][..]].concat();
+    // Rapports du serveur, construits à la main : SR à 2 blocs, RR à 1 bloc,
+    // REMB à 2 SSRC.
+    let block = |ssrc: u32| {
+        let mut b = ssrc.to_be_bytes().to_vec();
+        b.extend_from_slice(&[10, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 90, 0, 1, 0, 0, 0, 0, 5, 0]);
+        b
+    };
+    let mut sr = vec![0x82, 200, 0, 18, 0, 0, 0, 5];
+    sr.extend_from_slice(&[0; 20]);
+    sr.extend(block(11));
+    sr.extend(block(22));
+    let mut rr = vec![0x81, 201, 0, 12, 0, 0, 0, 6];
+    rr.extend(block(11));
+    let mut remb = vec![0x8F, 206, 0, 5, 0, 0, 0, 7, 0, 0, 0, 0];
+    remb.extend_from_slice(b"REMB");
+    remb.extend_from_slice(&[2, 0x0C, 0x01, 0x02]);
+    remb.extend_from_slice(&[0, 0, 0, 11, 0, 0, 0, 22]);
+    let reports = [sr, rr, remb];
     let mut seeds = vec![rtp_ok, rtp_ext, rtcp_nack, rtcp_fir, discovery];
+    seeds.extend(reports);
     seeds.extend(h264::packetize(&h264_frame, 1100));
     seeds.extend(vp8::packetize(&[0x10; 2500], 1100));
     let cases = hostile(&seeds);
@@ -79,6 +98,11 @@ fn les_analyseurs_udp_ne_paniquent_jamais() {
         let _ = rtp::discovery_response(p);
         let _ = rtp::discovery_request_ssrc(p);
         let _ = rtcp::parse(p);
+        let _ = rtcp::blocks(p).count();
+        let mut census = rtcp::Census::default();
+        census.opened(p, rtcp::Mine { audio: 10, video: 11, rtx: 12 }, 0x1234_5678_9ABC_DEF0);
+        census.refused(p);
+        let _ = census.text(60);
         let _ = h264::nal_units(p);
         let _ = h264::is_keyframe(p);
         let _ = h264::depacketize([p.as_slice()]);

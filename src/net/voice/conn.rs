@@ -187,9 +187,45 @@ struct State {
     /// « Je parle » a changé sans que le serveur l'ait appris (coupure) : à
     /// la reprise, les silences de fin partent avant l'annonce.
     speaking_moved: bool,
+    /// Relevé des retours RTCP du serveur vocal (stab-video-09), pour le
+    /// journal : observe sans agir. Remis à zéro à chaque ligne.
+    rtcp: video::rtcp::Census,
+    rtcp_since: Option<Instant>,
+    /// Plafond des lignes sur l'op 15 reçue (stab-video-03) ; remis à zéro
+    /// avec l'identification, gardé par les reprises.
+    server_wants: ServerWantsLog,
 }
 
+/// Intervalle entre deux lignes du relevé RTCP, par connexion.
+const RTCP_EVERY: Duration = Duration::from_secs(60);
+
 impl State {
+    /// Ligne du relevé RTCP, si elle est due. `end` : fin de session, le
+    /// relevé est toujours remis à zéro, et la ligne n'est rendue que si
+    /// quelque chose est arrivé ou parti. Sinon : une par `RTCP_EVERY`, s'il
+    /// est arrivé du RTCP ou parti de la vidéo (le son seul ne la déclenche pas).
+    fn rtcp_due(&mut self, now: Instant, end: bool) -> Option<String> {
+        let Some(since) = self.rtcp_since else {
+            if end {
+                self.rtcp = video::rtcp::Census::default();
+            }
+            return None;
+        };
+        let active = self.rtcp.received() || self.rtcp.video_sent > 0;
+        let due = if end {
+            active || self.rtcp.audio_sent > 0
+        } else {
+            now.saturating_duration_since(since) >= RTCP_EVERY && active
+        };
+        if !due && !end {
+            return None;
+        }
+        let line = due.then(|| self.rtcp.text(now.saturating_duration_since(since).as_secs()));
+        self.rtcp = video::rtcp::Census::default();
+        self.rtcp_since = None;
+        line
+    }
+
     /// Rapport d'émetteur du son, s'il est dû : un par `rtcp::SR_EVERY` au
     /// plus, parti avec une trame à l'heure (`gap` : écart avec le paquet
     /// audio précédent). Juste après un envoi, `rtp_ts` est l'horodatage du
@@ -343,6 +379,196 @@ fn label(kind: &ConnKind) -> &'static str {
     }
 }
 
+/// L'op 15 reçue (Media Sink Wants, du serveur vers l'émetteur) a-t-elle sa
+/// ligne générique « opération N reçue » ? Non : la parole (5), les battements
+/// (6), l'accueil (8) et l'op 15, qui a son résumé en nombres.
+fn generic_op_line(op: u8) -> bool {
+    !matches!(op, 5 | 6 | 8 | 15)
+}
+
+/// Une valeur de l'op 15 : part de qualité voulue, de 0 à 100.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WantValue {
+    Val(u8),
+    /// Non entière, arrondie.
+    Approx(u8),
+    /// Au-dessus de 100.
+    Over,
+    /// Pas un nombre, non fini ou négatif.
+    Bad,
+}
+
+fn read_want(v: &Value) -> WantValue {
+    match v.as_f64() {
+        Some(f) if f.is_finite() && f >= 0.0 => {
+            if f > 100.0 {
+                WantValue::Over
+            } else if f.fract() != 0.0 {
+                WantValue::Approx(f.round() as u8)
+            } else {
+                WantValue::Val(f as u8)
+            }
+        }
+        _ => WantValue::Bad,
+    }
+}
+
+/// Valeurs entières ou arrondies d'un groupe de clés.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WantGroup {
+    n: u32,
+    /// Sans sens si `n` vaut 0.
+    min: u8,
+    max: u8,
+}
+
+impl WantGroup {
+    fn add(&mut self, v: WantValue) {
+        let (WantValue::Val(x) | WantValue::Approx(x)) = v else { return };
+        if self.n == 0 {
+            (self.min, self.max) = (x, x);
+        } else {
+            self.min = self.min.min(x);
+            self.max = self.max.max(x);
+        }
+        self.n = self.n.saturating_add(1);
+    }
+}
+
+/// Résumé en nombres d'une op 15 reçue : jamais une SSRC ni un texte reçu.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ServerWants {
+    ours: Option<WantValue>,
+    audio: Option<WantValue>,
+    any: Option<WantValue>,
+    remote: WantGroup,
+    other: WantGroup,
+    over: u32,
+    approx: u32,
+    bad: u32,
+    unknown: u32,
+    pixels: u32,
+    our_pixels: Option<u64>,
+    not_object: bool,
+}
+
+/// Lit une op 15 (Media Sink Wants) sans rien en faire d'autre : un seul
+/// passage, ni `unwrap` ni indexation.
+fn read_server_wants(d: &Value, video_ssrc: u32, audio_ssrc: u32, is_remote: impl Fn(u32) -> bool) -> ServerWants {
+    let mut w = ServerWants::default();
+    let Some(obj) = d.as_object() else {
+        w.not_object = true;
+        return w;
+    };
+    for (key, v) in obj {
+        if key == "pixelCounts" {
+            match v.as_object() {
+                Some(px) => {
+                    w.pixels = u32::try_from(px.len()).unwrap_or(u32::MAX);
+                    if video_ssrc != 0
+                        && let Some(p) = px.get(&video_ssrc.to_string())
+                    {
+                        match p.as_f64() {
+                            Some(f) if f.is_finite() && f > 0.0 => w.our_pixels = Some(f.round() as u64),
+                            _ => w.bad = w.bad.saturating_add(1),
+                        }
+                    }
+                }
+                None => w.unknown = w.unknown.saturating_add(1),
+            }
+            continue;
+        }
+        let val = read_want(v);
+        if key == "any" {
+            w.any = Some(val);
+        } else if let Ok(s) = key.parse::<u32>() {
+            if video_ssrc != 0 && s == video_ssrc {
+                w.ours = Some(val);
+            } else if audio_ssrc != 0 && s == audio_ssrc {
+                w.audio = Some(val);
+            } else if is_remote(s) {
+                w.remote.add(val);
+            } else {
+                w.other.add(val);
+            }
+        } else {
+            w.unknown = w.unknown.saturating_add(1);
+            continue;
+        }
+        match val {
+            WantValue::Over => w.over = w.over.saturating_add(1),
+            WantValue::Approx(_) => w.approx = w.approx.saturating_add(1),
+            WantValue::Bad => w.bad = w.bad.saturating_add(1),
+            WantValue::Val(_) => {}
+        }
+    }
+    w
+}
+
+/// Plafond des lignes de l'op 15 par identification.
+const SERVER_WANTS_LINES: u32 = 60;
+
+/// Lignes écrites pour l'op 15 reçue, et celles que le plafond a fait taire.
+#[derive(Default)]
+struct ServerWantsLog {
+    written: u32,
+    skipped: u32,
+}
+
+fn want_text(v: Option<WantValue>, absent: &str) -> String {
+    match v {
+        None => absent.to_owned(),
+        Some(WantValue::Val(n)) => n.to_string(),
+        Some(WantValue::Approx(n)) => format!("≈ {n}"),
+        Some(WantValue::Over) => "> 100".to_owned(),
+        Some(WantValue::Bad) => "illisible".to_owned(),
+    }
+}
+
+fn group_text(g: WantGroup) -> String {
+    if g.n == 0 { "0".to_owned() } else { format!("{} ({} à {})", g.n, g.min, g.max) }
+}
+
+impl ServerWantsLog {
+    /// Ligne du journal pour cette op 15, ou `None` au-delà du plafond.
+    fn note(&mut self, w: &ServerWants, announced: Option<(u32, u32)>, others: usize) -> Option<String> {
+        if self.written >= SERVER_WANTS_LINES {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.written += 1;
+        let ann = announced.map_or_else(|| "non".to_owned(), |(w, h)| format!("{w}x{h}"));
+        let mut s = if w.not_object {
+            format!("op 15 reçue (n° {}) : forme inattendue (pas un objet) ; vidéo annoncée {ann} ; autres connectés {others}", self.written)
+        } else {
+            let px = w.our_pixels.map_or_else(|| "absente".to_owned(), |p| p.to_string());
+            format!(
+                "op 15 reçue (n° {}) : notre vidéo {} ; any {} ; notre son {} ; vidéos d'autres {} ; autres clés {} ; au-delà de 100 : {} ; non entières : {} ; illisibles : {} ; champs inconnus : {} ; pixels : {} entrées, notre vidéo {px} ; vidéo annoncée {ann} ; autres connectés {others}",
+                self.written,
+                want_text(w.ours, "absente"),
+                want_text(w.any, "absent"),
+                want_text(w.audio, "absent"),
+                group_text(w.remote),
+                group_text(w.other),
+                w.over,
+                w.approx,
+                w.bad,
+                w.unknown,
+                w.pixels
+            )
+        };
+        if self.written == SERVER_WANTS_LINES {
+            s.push_str(" ; plafond atteint, les suivantes sont seulement comptées");
+        }
+        Some(s)
+    }
+
+    /// Ligne qui dit combien d'op 15 le plafond a fait taire, une seule fois.
+    fn take_skipped(&mut self) -> Option<String> {
+        (self.skipped > 0).then(|| format!("op 15 reçues sans ligne (plafond) : {}", std::mem::take(&mut self.skipped)))
+    }
+}
+
 /// Attente avant l'essai suivant, `failures` échecs d'affilée : doublée à
 /// chaque échec jusqu'à 32 fois la base. Après un refus HTTP d'un appel qui
 /// a déjà été établi, bien plus longue (240 fois la base, 2 minutes avec les
@@ -417,6 +643,13 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
             }
             Err(_) => End::Lost(Cause::BadRequest),
         };
+        // Fin de session : le relevé des retours RTCP, puis les op 15 non écrites.
+        if let Some(l) = cx.st.rtcp_due(Instant::now(), true) {
+            crate::sharelog::line(format_args!("{lbl} : {l}"));
+        }
+        if let Some(l) = cx.st.server_wants.take_skipped() {
+            crate::sharelog::line(format_args!("{lbl} : {l}"));
+        }
         let cause = match end {
             End::Stop(reason) => {
                 crate::sharelog::line(format_args!("{lbl} : arrêt ({reason:?}) après {} s", began.elapsed().as_secs()));
@@ -708,8 +941,9 @@ impl Ctx<'_> {
             self.st.seq_ack = s;
         }
         let d = &env.d;
-        // Journal : tout sauf la parole (5), les battements (6) et l'accueil (8).
-        if !matches!(env.op, 5 | 6 | 8) {
+        // Journal : tout sauf la parole (5), les battements (6), l'accueil (8)
+        // et l'op 15, qui a sa ligne de résumé (plafonnée).
+        if generic_op_line(env.op) {
             crate::sharelog::line(format_args!("{} : opération {} reçue", label(&self.p.kind), env.op));
         }
         match env.op {
@@ -761,7 +995,19 @@ impl Ctx<'_> {
                 {
                     h.pending = None;
                     let ms = u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let now = Instant::now();
+                    self.st.rtcp.beat(ms);
+                    self.st.rtcp_since.get_or_insert(now);
+                    self.rtcp_line(now);
                     self.emit(VoiceEvent::Ping(ms)).await?;
+                }
+            }
+            15 => {
+                // Media Sink Wants : lu pour le journal, sans aucun effet.
+                let w = read_server_wants(d, self.st.video.video_ssrc(), self.st.ssrc, |s| self.st.video.owns(s));
+                let announced = self.st.want_video.map(|(width, height, _)| (width, height));
+                if let Some(l) = self.st.server_wants.note(&w, announced, self.st.users.len()) {
+                    crate::sharelog::line(format_args!("{} : {l}", label(&self.p.kind)));
                 }
             }
             9 => {
@@ -1111,6 +1357,8 @@ impl Ctx<'_> {
             // Comptés pour le rapport d'émetteur : charge reçue, avant le chiffrement de transport.
             self.st.audio_packets = self.st.audio_packets.wrapping_add(1);
             self.st.audio_octets = self.st.audio_octets.wrapping_add(payload.len() as u32);
+            self.st.rtcp.audio_sent = self.st.rtcp.audio_sent.saturating_add(1);
+            self.st.rtcp_since.get_or_insert_with(Instant::now);
             sent = Some(gap);
         }
         self.st.last_rtp = Some(Instant::now());
@@ -1204,6 +1452,10 @@ impl Ctx<'_> {
         crate::sharelog::SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.st.video_gap = false;
         let (pkts, sr) = self.st.video.send_frame(f.codec, f.ts90k, &data, std::time::Instant::now());
+        if !pkts.is_empty() {
+            self.st.rtcp.video_sent = self.st.rtcp.video_sent.saturating_add(pkts.len() as u64);
+            self.st.rtcp_since.get_or_insert_with(Instant::now);
+        }
         // Envoi étalé : les premiers octets d'un trait, la suite au rythme permis.
         let rate = self.st.video.pace_rate().max(1);
         let (start, mut sent) = (Instant::now(), 0usize);
@@ -1226,11 +1478,29 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo comptent ; le reste
-    /// (rapports de réception de l'audio, RTCP non authentifié) est ignoré.
+    /// Écrit la ligne du relevé RTCP si elle est due (au plus une par minute).
+    fn rtcp_line(&mut self, now: Instant) {
+        if let Some(l) = self.st.rtcp_due(now, false) {
+            crate::sharelog::line(format_args!("{} : {l}", label(&self.p.kind)));
+        }
+    }
+
+    /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo agissent ; le reste
+    /// (rapports de réception, REMB, RTCP non authentifié) n'agit sur rien,
+    /// mais est compté pour le journal (`Census`).
     async fn on_rtcp(&mut self, pkt: &[u8]) -> Step {
-        let Some(plain) = self.st.cipher.as_ref().and_then(|c| video::rtcp::open(c, pkt)) else { return Ok(()) };
+        let now = Instant::now();
+        self.st.rtcp_since.get_or_insert(now);
+        let Some(plain) = self.st.cipher.as_ref().and_then(|c| video::rtcp::open(c, pkt)) else {
+            self.st.rtcp.refused(pkt);
+            self.rtcp_line(now);
+            return Ok(());
+        };
+        let mine = video::rtcp::Mine { audio: self.st.ssrc, video: self.st.video.video_ssrc(), rtx: self.st.video.rtx_ssrc() };
+        self.st.rtcp.opened(&plain, mine, video::rtcp::ntp_now());
         let fb = self.st.video.on_rtcp(&plain);
+        self.st.rtcp.nacked = self.st.rtcp.nacked.saturating_add(fb.retransmit.len() as u64);
+        self.rtcp_line(now);
         // Plafond par demande : sous de fortes pertes, tout renvoyer d'un
         // trait (des milliers de paquets) ne fait qu'aggraver l'engorgement.
         for r in fb.retransmit.iter().take(MAX_RTX) {
@@ -1421,5 +1691,135 @@ mod route_tests {
         let mut st = State::default();
         st.audio_held(t0, Duration::from_millis(150));
         assert_eq!(st.last_audio, None);
+    }
+
+    /// Pose un événement du relevé RTCP à `t`.
+    fn touch(st: &mut State, t: Instant) {
+        st.rtcp_since.get_or_insert(t);
+    }
+
+    #[test]
+    fn releve_rtcp_une_ligne_par_minute() {
+        let t0 = Instant::now();
+        let mut st = State::default();
+        st.rtcp.beat(40);
+        touch(&mut st, t0);
+        st.rtcp.video_sent = 10;
+        assert_eq!(st.rtcp_due(t0, false), None);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(59), false), None);
+        let line = st.rtcp_due(t0 + Duration::from_secs(60), false).expect("ligne due");
+        assert!(line.starts_with("rtcp reçu en 60 s"), "{line}");
+        assert!(st.rtcp_since.is_none() && !st.rtcp.received() && st.rtcp.video_sent == 0);
+        // Un RTCP à 60 s donne aussi la ligne.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.refused(&[0x80, 201, 0, 0]);
+        assert!(st.rtcp_due(t0 + Duration::from_secs(60), false).is_some());
+    }
+
+    #[test]
+    fn releve_rtcp_video_sans_retour_puis_son_seul() {
+        let t0 = Instant::now();
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.video_sent = 3;
+        st.rtcp.beat(30);
+        assert!(st.rtcp_due(t0 + Duration::from_secs(61), false).is_some());
+        // Du son seul : pas de ligne à la minute, une ligne « aucun » à la fin.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.audio_sent = 100;
+        st.rtcp.beat(30);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(61), false), None);
+        let end = st.rtcp_due(t0 + Duration::from_secs(62), true).expect("ligne de fin");
+        assert!(end.contains(": aucun"), "{end}");
+        assert!(st.rtcp_since.is_none());
+        // Seulement des battements : rien, mais remis à zéro.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.beat(30);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(5), true), None);
+        assert!(st.rtcp_since.is_none() && st.rtcp.text(0).contains("battement 0"));
+    }
+
+    const OURS: u32 = 3_735_928_559;
+    const REMOTE: u32 = 2_882_400_001;
+
+    fn wants_json() -> Value {
+        json!({"3735928559": 0, "any": 50, "pixelCounts": {"3735928559": 921600.4, "2882400001": 1000.0}, "2882400001": 100, "77": 250, "78": "x", "79": 42.6, "99999999999": 5, "zarbi": 1})
+    }
+
+    #[test]
+    fn op_15_lue_en_nombres() {
+        let w = read_server_wants(&wants_json(), OURS, 10, |s| s == REMOTE);
+        assert_eq!(w.ours, Some(WantValue::Val(0)));
+        assert_eq!(w.any, Some(WantValue::Val(50)));
+        assert_eq!(w.audio, None);
+        assert_eq!(w.remote, WantGroup { n: 1, min: 100, max: 100 });
+        assert_eq!(w.other, WantGroup { n: 1, min: 43, max: 43 });
+        assert_eq!((w.over, w.approx, w.bad, w.unknown, w.pixels), (1, 1, 1, 2, 2));
+        assert_eq!(w.our_pixels, Some(921_600));
+        assert!(!w.not_object);
+    }
+
+    #[test]
+    fn op_15_cas_limites() {
+        let read = |d: Value, v: u32| read_server_wants(&d, v, 10, |_| false);
+        assert!(read(json!([1, 2]), OURS).not_object);
+        assert!(read(Value::Null, OURS).not_object);
+        let w = read(json!({"3735928559": -1}), OURS);
+        assert_eq!((w.ours, w.bad), (Some(WantValue::Bad), 1));
+        let w = read(json!({"3735928559": 50.0}), OURS);
+        assert_eq!((w.ours, w.approx), (Some(WantValue::Val(50)), 0));
+        let w = read(json!({"3735928559": 0.4}), OURS);
+        assert_eq!((w.ours, w.approx), (Some(WantValue::Approx(0)), 1));
+        let w = read(json!({"pixelCounts": 5}), OURS);
+        assert_eq!((w.unknown, w.pixels, w.our_pixels), (1, 0, None));
+        let w = read(json!({"0": 100}), 0);
+        assert_eq!((w.ours, w.other), (None, WantGroup { n: 1, min: 100, max: 100 }));
+    }
+
+    #[test]
+    fn op_15_plafonnee_et_sans_identifiant() {
+        let w = read_server_wants(&wants_json(), OURS, 10, |s| s == REMOTE);
+        let mut log = ServerWantsLog::default();
+        let first = log.note(&w, Some((1280, 720)), 1).expect("première ligne");
+        for k in ["n° 1", "notre vidéo 0", "any 50", "au-delà de 100 : 1", "vidéo annoncée 1280x720", "autres connectés 1"] {
+            assert!(first.contains(k), "{k} absent de {first}");
+        }
+        assert!(log.note(&w, None, 0).expect("deuxième").contains("vidéo annoncée non"));
+        let mut lines = vec![first];
+        for n in 3..=SERVER_WANTS_LINES {
+            lines.push(log.note(&w, None, 0).unwrap_or_else(|| panic!("ligne {n}")));
+        }
+        assert!(lines.last().is_some_and(|l| l.contains("plafond atteint")));
+        assert_eq!(log.note(&w, None, 0), None);
+        assert_eq!(log.note(&w, None, 0), None);
+        let skipped = log.take_skipped().expect("lignes tues");
+        assert!(skipped.ends_with(": 2"), "{skipped}");
+        assert_eq!(log.take_skipped(), None);
+        assert!(ServerWantsLog::default().note(&w, None, 0).is_some_and(|l| l.contains("n° 1")));
+        // Aucune valeur reçue n'est écrite.
+        let odd = read_server_wants(&json!([1]), OURS, 10, |_| false);
+        let mut fresh = ServerWantsLog::default();
+        let mut all = lines;
+        all.extend(fresh.note(&odd, None, 2));
+        assert!(all.last().is_some_and(|l| l.contains("forme inattendue")));
+        all.push(skipped);
+        for l in &all {
+            for bad in ["3735928559", "2882400001", "99999999999", "zarbi", "pixelCounts"] {
+                assert!(!l.contains(bad), "{bad} dans {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn lignes_generiques_des_operations() {
+        for op in [5, 6, 8, 15] {
+            assert!(!generic_op_line(op), "op {op}");
+        }
+        for op in [4, 11, 12, 13] {
+            assert!(generic_op_line(op), "op {op}");
+        }
     }
 }

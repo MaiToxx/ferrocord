@@ -243,6 +243,11 @@ impl Link {
         self.video_ssrc
     }
 
+    /// SSRC de la retransmission de notre vidéo (0 : pas encore attribuée).
+    pub fn rtx_ssrc(&self) -> u32 {
+        self.rtx_ssrc
+    }
+
     /// Ready : SSRC vidéo et RTX attribués.
     pub fn on_ready(&mut self, d: &Value, audio_ssrc: u32) {
         self.audio_ssrc = audio_ssrc;

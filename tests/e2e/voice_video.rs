@@ -228,6 +228,46 @@ async fn direct_go_live() {
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
 
+/// L'op 15 reçue du serveur (Media Sink Wants vers l'émetteur) est seulement
+/// journalisée : la vidéo continue de partir, aucun événement ne remonte.
+#[tokio::test]
+async fn op_15_recue_sans_effet() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    let video_ssrc = MY_SSRC + 1;
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    let wants = json!({"op": 15, "d": {video_ssrc.to_string(): 0, "any": 0, "pixelCounts": {video_ssrc.to_string(): 0.0}}});
+    c.send(wants.clone()).await;
+    for (n, ts) in [(1u8, 90_000u32), (2, 93_000)] {
+        ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: n == 1, ts90k: ts, data: image(n, 3000, n == 1) })).await;
+        loop {
+            let (_, marker, _, t, ssrc, _) = next_rtp(&server, &h).await;
+            assert_eq!((t, ssrc), (ts, video_ssrc));
+            if marker {
+                break;
+            }
+        }
+        // Une seconde op 15 pendant l'envoi.
+        c.send(wants.clone()).await;
+    }
+    // Rien d'autre qu'un battement ne remonte, et la connexion reste ouverte.
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Some(VoiceEvent::Ping(_)) => {}
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "événement inattendu après l'op 15 : {quiet:?}");
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
 /// VP8 proposé (encodé et décodé) : la Session Update qui choisit VP8 est
 /// remontée à l'appelant, puis les images VP8 partent en type de charge 105.
 #[tokio::test]

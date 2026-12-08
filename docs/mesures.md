@@ -1655,6 +1655,99 @@ Au moment de la mesure, ni Discord ni Ferrocord ne tournaient : aucune
 mesure de processus en cours d'usage n'a pu être faite. C'est le rôle du
 script de la partie 2.
 
+### Retours RTCP du serveur vocal (audit 2, stab-video-09)
+
+`partage.log` (`%LOCALAPPDATA%\ferrocord`) reçoit, pour chaque connexion
+vocale (étiquette « connexion (appel) » ou « connexion (direct) »), au plus
+une ligne par minute commençant par « rtcp reçu en N s », plus une à la fin
+de la session quand quelque chose est arrivé ou parti. Elle compte les
+retours du serveur : rapports sur mes flux (pertes, gigue, aller-retour),
+REMB, battement de la passerelle, comparés aux NACK et aux paquets partis.
+Rien n'en est branché sur l'envoi : le relevé observe seulement. Aucune
+SSRC, adresse ni identifiant n'y est écrit. Au-delà de 2 Mio, le journal
+passe à `partage.1.log` au lancement suivant (un seul ancien est gardé) :
+lire les deux fichiers.
+
+Règle de lecture, au prochain audit. L'utilisateur n'a rien à faire hors de
+son usage ordinaire (appels avec caméra, directs). Une session regroupe les
+lignes d'une même étiquette jusqu'à sa ligne « coupée » ou « arrêt ». Seules
+comptent les lignes « rtcp reçu ». Une ligne est « avec vidéo » si « partis :
+vidéo » y dépasse 0. On décide quand les lignes avec vidéo totalisent au
+moins 30 min sur au moins 3 sessions ; sinon on attend l'audit suivant, et
+le relevé reste en place. Ordre de lecture :
+
+a) Des refusés SR ou RR dans une session où des NACK ou des PLI se
+   déchiffrent : ouvrir un constat sur le déchiffrement des rapports du
+   serveur, à régler avant tout le reste.
+b) Aucun bloc sur ma vidéo dans les lignes avec vidéo : clore l'étape 2 pour
+   les RR. Si des blocs « autres » y sont nombreux, vérifier d'abord la
+   correspondance des SSRC. S'il n'arrive de blocs que sur mon son, examiner
+   cela à part.
+c) Pertes : ne retenir que les lignes avec vidéo de 30 s ou plus, avec au
+   moins 500 paquets vidéo partis et au moins un bloc sur ma vidéo. Dans
+   chacune, RR = pertes moy et NACK = redemandés / partis × 100. Ne pas
+   prendre le % de la ligne « envoi », qui estime les paquets par
+   octets / 1100.
+   - Écart |RR − NACK| d'au plus 1 point dans au moins 90 % des lignes
+     retenues : clore l'étape 2.
+   - RR au-dessus de 2 % et NACK à 2 % ou moins, dans au moins 10 % des
+     lignes et au moins 3 lignes : passer à `Pace.step(max(NACK, RR))`, dans
+     un lot à part.
+   - NACK au-dessus de 2 % et RR à 1 % ou moins, dans au moins 10 % des
+     lignes et au moins 3 lignes : si ces lignes n'ont qu'un émetteur, régler
+     Pace sur les pertes RR et ne garder les NACK que pour les renvois ;
+     sinon, max(NACK, RR) au plus.
+   - Les deux motifs à 10 % ou plus : max(NACK, RR) seulement.
+   - Tout autre cas : clore l'étape 2.
+d) Délai : par session, la base est le plus petit minimum de ligne, pris sur
+   les lignes d'au moins 2 mesures ; lire l'aller-retour des RR si la session
+   en a, sinon le battement. Dans au moins 2 sessions, un minimum de ligne au
+   moins 100 ms au-dessus de la base, sur au moins 2 lignes avec vidéo de
+   suite, que des pertes suivent ou non : spécifier une baisse sur la hausse
+   du délai, dans un lot à part. Le maximum de ligne ne compte pas (biais
+   jusqu'à environ 250 ms : le SR est horodaté avant l'envoi étalé de
+   l'image). Sinon, rien.
+e) REMB visant ma vidéo : au moins un en 30 min de vidéo, plafonner
+   l'encodeur au REMB, avec l'hystérésis de la mise en attente (écart de plus
+   de 20 %, un changement au plus toutes les 6 s). Aucun : clore la partie REMB.
+f) Un TWCC reçu se note seulement : l'étape 4 reste un chantier à part.
+g) L'étape 3 (envoyer des RR) ne se décide pas ici : elle reste écartée faute
+   de fait public.
+
+#### op 15 reçue (audit 2, stab-video-03)
+
+Chaque op 15 reçue du serveur (ce qu'il demande à l'émetteur) écrit une ligne
+« op 15 reçue (n° K) » faite de nombres : valeur visant notre vidéo, `any`,
+valeur visant notre son, groupes d'autres clés, valeurs hors plage, pixels,
+vidéo annoncée, autres connectés. 60 lignes au plus par identification, puis
+une ligne « op 15 reçues sans ligne (plafond) » à la fin de la connexion. Elle
+n'a aucun effet. Relever ces lignes (les deux fichiers du journal) sur au
+moins 5 partages, puis trancher :
+
+a) Obéir à 0 seulement si deux conditions sont réunies : chaque 0 visant
+   notre vidéo (ou `any`, quand notre vidéo est absente) arrive sans pixels
+   pour notre vidéo (absents ou à 0), et la valeur remonte ensuite à 50 ou
+   100, avec des pixels, quand le spectateur regarde de nouveau. Coder alors
+   `Sending::set_want(q)` sur la mise en attente : 0, l'encodeur n'est plus
+   nourri (aperçu local et op 12 gardés, image clé à la reprise) ; 100,
+   qualité pleine. Un seul 0 accompagné de pixels > 0 pour notre vidéo
+   interdit d'obéir à 0 : chez un émetteur à une seule couche, la tuile
+   affichée se figerait.
+b) 50 : passer au palier inférieur seulement si 50 arrive avec des pixels,
+   pour notre vidéo, nettement sous la surface encodée. Sinon, ignorer 50.
+c) Notre vidéo toujours à 100, ou absente avec `any` à 100, sans valeur
+   « > 100 », « ≈ » ni illisible, sur au moins 5 partages avec vidéo annoncée :
+   clore et le noter dans `docs/passerelle-utilisateur.md`.
+d) Forme inattendue (pas un objet, champs inconnus seulement, valeurs au-delà
+   de 100 ou non entières) : la noter dans la documentation, puis clore.
+
+Portée : le journal ne contient aucune session caméra, la règle ne vaut pour
+elle que si des appels caméra y apparaissent ; sinon elle se limite au
+partage. Le nombre d'autres connectés ne dit pas si quelqu'un regarde. Après
+un éventuel `set_want(0)`, vérifier qu'aucune ligne « coupée » ou « arrêt » du
+direct ne suit une longue pause, et mesurer par cycles le fil d'envoi vidéo
+pendant un partage de 2 min sans spectateur, avant et après.
+
 ## 2. Le script `tools/mesures.ps1`
 
 ### Commande
