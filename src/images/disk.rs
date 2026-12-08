@@ -11,10 +11,18 @@
 //! pendant que les images sont déjà lues et écrites (une lecture va
 //! directement au fichier ; l'index ne sert qu'aux plafonds).
 //!
-//! Chaque fichier porte un nom dérivé d'une empreinte de l'adresse (jamais
-//! l'adresse elle-même) et commence par l'adresse complète : une collision
-//! d'empreintes ou un fichier abîmé se lit comme une absence.
+//! Chaque fichier porte un nom dérivé d'une empreinte de la clé (jamais la
+//! clé elle-même) et commence par cette clé : une collision d'empreintes ou
+//! un fichier abîmé se lit comme une absence. La clé est l'adresse sans la
+//! signature d'une pièce jointe ([`crate::net::cdn::cache_key`]) : ni `ex`,
+//! ni `is`, ni `hm` n'est écrit sur le disque.
+//!
+//! Deux parties ([`Layout`]) : `commun/` pour ce qui n'a rien de personnel
+//! (emojis, autocollants, badges, décorations), 64 Mo ; `<compte>/` pour le
+//! reste (pièces jointes, avatars, bannières, icônes), 256 Mo par compte.
+//! Le dossier d'un compte disparaît avec lui (déconnexion, compte retiré).
 
+use crate::state::model::ImageRef;
 use std::{
     collections::HashMap,
     fs,
@@ -22,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, SystemTime},
 };
@@ -49,6 +57,128 @@ impl DiskConfig {
     }
 }
 
+/// Plafond de la partie commune.
+const COMMON_BYTES: u64 = 64 << 20;
+/// Nom du dossier de la partie commune (les comptes portent leur identifiant).
+pub const COMMON_DIR: &str = "commun";
+
+/// Cette image n'a rien de personnel : elle va dans la partie commune.
+pub fn is_common(image: &ImageRef) -> bool {
+    matches!(
+        image,
+        ImageRef::Twemoji(_)
+            | ImageRef::CustomEmoji { .. }
+            | ImageRef::Sticker { .. }
+            | ImageRef::LottieSticker { .. }
+            | ImageRef::BadgeIcon { .. }
+            | ImageRef::BadgeArt { .. }
+            | ImageRef::TagBadge { .. }
+            | ImageRef::Decoration { .. }
+            | ImageRef::Nameplate { .. }
+    )
+}
+
+/// Dossier d'un compte sous la racine du cache.
+pub fn account_dir(root: &Path, user: u64) -> PathBuf {
+    root.join(user.to_string())
+}
+
+/// Les deux parties du cache : la commune (ouverte tout de suite) et celle
+/// du compte ouvert (rouverte à chaque changement de compte ; avant la
+/// connexion, il n'y en a pas : les images personnelles ne passent pas par
+/// le disque).
+pub struct Layout {
+    cfg: DiskConfig,
+    common: Option<Arc<Disk>>,
+    account: Option<(u64, Arc<Disk>)>,
+}
+
+impl Layout {
+    /// Ouvre la partie commune (E/S bloquantes) et supprime l'ancien dossier
+    /// sans parties : ses fichiers, à plat sous la racine, ne sont plus lus ;
+    /// il se reconstruit. Rien n'est supprimé de ce qui n'est pas un fichier
+    /// du cache, et l'absence du dossier n'est pas une erreur.
+    pub fn open(cfg: DiskConfig) -> Layout {
+        remove_flat_files(&cfg.dir);
+        let common = Disk::open(DiskConfig { dir: cfg.dir.join(COMMON_DIR), max_bytes: COMMON_BYTES.min(cfg.max_bytes), max_age: cfg.max_age }).ok().map(Arc::new);
+        Layout { cfg, common, account: None }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.cfg.dir
+    }
+
+    pub fn common(&self) -> Option<&Arc<Disk>> {
+        self.common.as_ref()
+    }
+
+    /// Compte dont la partie est ouverte.
+    pub fn account(&self) -> Option<u64> {
+        self.account.as_ref().map(|(u, _)| *u)
+    }
+
+    /// Ouvre la partie de `user` (aucune pour `None`). Rend le cache
+    /// nouvellement ouvert, que l'appelant parcourt ([`Disk::scan`]) hors du
+    /// fil des demandes ; `None` : rien de neuf (même compte, ou fermeture).
+    pub fn set_account(&mut self, user: Option<u64>) -> Option<Arc<Disk>> {
+        if self.account() == user {
+            return None;
+        }
+        self.account = user.and_then(|u| Disk::open(DiskConfig { dir: account_dir(&self.cfg.dir, u), ..self.cfg.clone() }).ok().map(|d| (u, Arc::new(d))));
+        self.account.as_ref().map(|(_, d)| d.clone())
+    }
+
+    /// Partie où va `image` ; `None` : image personnelle sans compte ouvert.
+    pub fn disk_for(&self, image: &ImageRef) -> Option<Arc<Disk>> {
+        if is_common(image) { self.common.clone() } else { self.account.as_ref().map(|(_, d)| d.clone()) }
+    }
+
+    /// Comptes à garder : `users` et le compte ouvert (jamais supprimé sous ses pieds).
+    pub fn keep(&self, users: &[u64]) -> Vec<u64> {
+        let mut keep = users.to_vec();
+        keep.extend(self.account());
+        keep
+    }
+
+    /// Ferme la partie de `user` si c'est la partie ouverte : son dossier va
+    /// être supprimé, plus aucune écriture n'y est prévue.
+    pub fn close_account(&mut self, user: u64) {
+        if self.account() == Some(user) {
+            self.account = None;
+        }
+    }
+}
+
+/// Supprime les fichiers du cache posés à plat sous `root` (ancienne
+/// disposition) ; les dossiers (parties) ne sont pas touchés.
+fn remove_flat_files(root: &Path) {
+    let Ok(dir) = fs::read_dir(root) else { return };
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        if entry.metadata().is_ok_and(|m| m.is_file()) && (ext == Some(EXT) || ext == Some(TMP_EXT)) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Supprime les dossiers des comptes absents de `users` (E/S bloquantes).
+/// La partie commune et tout dossier qui n'est pas un identifiant restent.
+pub fn keep_only(root: &Path, users: &[u64]) {
+    let Ok(dir) = fs::read_dir(root) else { return };
+    for entry in dir.flatten() {
+        let Some(user) = entry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
+        if !users.contains(&user) && entry.metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Supprime le dossier de `user` (E/S bloquantes) ; absent : rien à faire.
+pub fn erase(root: &Path, user: u64) {
+    let _ = fs::remove_dir_all(account_dir(root, user));
+}
+
 struct Entry {
     used: SystemTime,
     size: u64,
@@ -65,10 +195,10 @@ struct Index {
     total: u64,
 }
 
-/// Empreinte de 128 bits (deux FNV-1a 64 bits) de l'adresse, en hexadécimal.
+/// Empreinte de 128 bits (deux FNV-1a 64 bits) de la clé, en hexadécimal.
 /// Stable d'une version à l'autre (contrairement au hachage de `std`).
-pub fn file_name(url: &str) -> String {
-    let fnv = |seed: u64| url.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3));
+pub fn file_name(key: &str) -> String {
+    let fnv = |seed: u64| key.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3));
     format!("{:016x}{:016x}.{EXT}", fnv(0xCBF2_9CE4_8422_2325), fnv(0x6C62_272E_07BB_0142))
 }
 
@@ -156,14 +286,14 @@ impl Disk {
         self.index().total
     }
 
-    /// Contenu enregistré pour `url`, s'il est intact et pas périmé.
-    pub fn get(&self, url: &str) -> Option<Vec<u8>> {
-        let name = file_name(url);
+    /// Contenu enregistré pour la clé `key`, s'il est intact et pas périmé.
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let name = file_name(key);
         let path = self.path(&name);
         let data = fs::read(&path).ok()?;
         let now = SystemTime::now();
         let fresh = fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).map_or(true, |age| age <= self.cfg.max_age));
-        let body = fresh.then(|| payload(&data, url)).flatten();
+        let body = fresh.then(|| payload(&data, key)).flatten();
         let Some(body) = body else {
             self.remove(&name);
             return None;
@@ -178,20 +308,20 @@ impl Disk {
         Some(body.to_vec())
     }
 
-    /// Enregistre `data` pour `url` (écriture dans un fichier temporaire
+    /// Enregistre `data` pour la clé `key` (écriture dans un fichier temporaire
     /// puis renommage : un fichier n'est jamais lu à moitié écrit).
-    pub fn put(&self, url: &str, data: &[u8]) {
-        let size = (MAGIC.len() + 4 + url.len() + data.len()) as u64;
-        if size > self.cfg.max_bytes || u32::try_from(url.len()).is_err() {
+    pub fn put(&self, key: &str, data: &[u8]) {
+        let size = (MAGIC.len() + 4 + key.len() + data.len()) as u64;
+        if size > self.cfg.max_bytes || u32::try_from(key.len()).is_err() {
             return;
         }
-        let name = file_name(url);
+        let name = file_name(key);
         let tmp = self.path(&format!("{name}.{}.{}.{TMP_EXT}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
         let written = (|| -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(MAGIC)?;
-            f.write_all(&(url.len() as u32).to_le_bytes())?;
-            f.write_all(url.as_bytes())?;
+            f.write_all(&(key.len() as u32).to_le_bytes())?;
+            f.write_all(key.as_bytes())?;
             f.write_all(data)?;
             f.sync_all()?;
             drop(f);
@@ -211,9 +341,9 @@ impl Disk {
         self.shrink();
     }
 
-    /// Oublie le fichier de `url` (image abîmée).
-    pub fn forget(&self, url: &str) {
-        self.remove(&file_name(url));
+    /// Oublie le fichier de la clé `key` (image abîmée).
+    pub fn forget(&self, key: &str) {
+        self.remove(&file_name(key));
     }
 
     fn remove(&self, name: &str) {
@@ -250,12 +380,12 @@ impl Disk {
     }
 }
 
-/// Contenu d'un fichier du cache s'il est bien celui de `url`.
-fn payload<'a>(data: &'a [u8], url: &str) -> Option<&'a [u8]> {
+/// Contenu d'un fichier du cache s'il est bien celui de `key`.
+fn payload<'a>(data: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let rest = data.strip_prefix(MAGIC)?;
     let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
     let stored = rest.get(4..4 + len)?;
-    (stored == url.as_bytes()).then(|| rest.get(4 + len..)).flatten()
+    (stored == key.as_bytes()).then(|| rest.get(4 + len..)).flatten()
 }
 
 #[cfg(test)]
@@ -410,6 +540,111 @@ mod tests {
         assert_eq!(n, RENAME_TRIES);
         drop(_held);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// La tête d'un fichier garde la clé, jamais la signature de l'adresse.
+    #[test]
+    fn file_head_holds_the_key_without_signature() {
+        let d = dir("head");
+        let disk = Disk::open(DiskConfig::new(d.clone())).unwrap_or_else(|e| panic!("{e}"));
+        let signed = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=0a&is=0b&hm=0c&width=64&height=64";
+        let renewed = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=ff&is=ee&hm=dd&width=64&height=64";
+        let key = crate::net::cdn::cache_key(signed);
+        disk.put(&key, b"abc");
+        // Une signature renouvelée retrouve le fichier : aucun nouveau téléchargement.
+        assert_eq!(disk.get(&crate::net::cdn::cache_key(renewed)).as_deref(), Some(&b"abc"[..]));
+        let raw = fs::read(d.join(file_name(&key))).unwrap_or_else(|e| panic!("{e}"));
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("width=64") && !text.contains("hm=") && !text.contains("ex=") && !text.contains("is="), "{text}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn files(d: &Path) -> usize {
+        fs::read_dir(d).map_or(0, |r| r.flatten().filter(|e| e.path().extension().is_some_and(|x| x == EXT)).count())
+    }
+
+    /// Un emoji va dans la partie commune, une pièce jointe dans celle du compte ;
+    /// sans compte ouvert, le personnel ne passe pas par le disque.
+    #[test]
+    fn layout_routes_common_and_personal_images() {
+        let root = dir("layout");
+        let emoji = ImageRef::CustomEmoji { id: 5 };
+        let media = ImageRef::Media { owner: 1, slot: 0, rev: 7 };
+        let mut layout = Layout::open(DiskConfig::new(root.clone()));
+        assert!(layout.disk_for(&media).is_none(), "avant la connexion : commun seul");
+        layout.disk_for(&emoji).unwrap_or_else(|| panic!("commun")).put("e", b"1");
+        assert!(layout.set_account(Some(42)).is_some());
+        assert!(layout.set_account(Some(42)).is_none(), "même compte : rien de rouvert");
+        layout.disk_for(&media).unwrap_or_else(|| panic!("compte")).put("m", b"2");
+        assert_eq!(files(&root.join(COMMON_DIR)), 1);
+        assert_eq!(files(&root.join("42")), 1);
+        assert_eq!(layout.disk_for(&emoji).and_then(|d| d.get("m")), None, "les parties ne se mélangent pas");
+        // Changement de compte : l'autre partie, la commune reste.
+        layout.set_account(Some(43));
+        assert_eq!(layout.disk_for(&media).and_then(|d| d.get("m")), None);
+        assert_eq!(layout.disk_for(&emoji).and_then(|d| d.get("e")).as_deref(), Some(&b"1"[..]));
+        layout.set_account(None);
+        assert!(layout.disk_for(&media).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `keep_only` supprime les comptes retirés, jamais la partie commune ni
+    /// le compte ouvert ; la déconnexion supprime le dossier du compte.
+    #[test]
+    fn removed_accounts_lose_their_folder() {
+        let root = dir("accounts");
+        let mut layout = Layout::open(DiskConfig::new(root.clone()));
+        for u in [1u64, 2, 3] {
+            layout.set_account(Some(u));
+            layout.disk_for(&ImageRef::Media { owner: u, slot: 0, rev: 1 }).unwrap_or_else(|| panic!("compte")).put("m", b"x");
+        }
+        layout.disk_for(&ImageRef::CustomEmoji { id: 1 }).unwrap_or_else(|| panic!("commun")).put("e", b"x");
+        fs::create_dir_all(root.join("divers")).unwrap_or_else(|e| panic!("{e}"));
+        // Le compte 3 est ouvert : gardé même absent de la liste.
+        keep_only(&root, &layout.keep(&[1]));
+        assert!(root.join("1").exists() && !root.join("2").exists() && root.join("3").exists());
+        assert!(root.join(COMMON_DIR).exists() && root.join("divers").exists());
+        assert_eq!(files(&root.join(COMMON_DIR)), 1);
+        // Déconnexion du compte 3 : fermé puis supprimé ; les autres restent.
+        layout.close_account(3);
+        erase(&root, 3);
+        assert!(!root.join("3").exists() && root.join("1").exists());
+        assert!(layout.disk_for(&ImageRef::Media { owner: 1, slot: 0, rev: 1 }).is_none());
+        assert_eq!(files(&root.join(COMMON_DIR)), 1, "la partie commune reste");
+        erase(&root, 99);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Ancien dossier à plat : ses fichiers sont supprimés une fois, sans
+    /// toucher aux parties, et son absence n'est pas une erreur.
+    #[test]
+    fn legacy_flat_files_are_removed_once() {
+        let root = dir("legacy");
+        let _ = Layout::open(DiskConfig::new(root.join("absent").join("images")));
+        fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(root.join(file_name("a")), b"x").unwrap_or_else(|e| panic!("{e}"));
+        fs::write(root.join("b.img.1.2.tmp"), b"x").unwrap_or_else(|e| panic!("{e}"));
+        fs::create_dir_all(root.join("7")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(root.join("7").join(file_name("a")), b"x").unwrap_or_else(|e| panic!("{e}"));
+        let layout = Layout::open(DiskConfig::new(root.clone()));
+        assert_eq!(files(&root), 0);
+        assert!(!root.join("b.img.1.2.tmp").exists());
+        assert_eq!(files(&root.join("7")), 1, "les dossiers de comptes restent");
+        drop(layout);
+        let _ = Layout::open(DiskConfig::new(root.clone()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Les budgets sont séparés : 64 Mo au plus pour le commun.
+    #[test]
+    fn common_part_has_its_own_smaller_budget() {
+        let root = dir("budget");
+        let layout = Layout::open(DiskConfig::new(root.clone()));
+        assert_eq!(layout.common().map(|d| d.cfg.max_bytes), Some(COMMON_BYTES));
+        let mut layout = layout;
+        let account = layout.set_account(Some(1)).map(|d| d.cfg.max_bytes);
+        assert_eq!(account, Some(256 << 20));
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Une erreur qui n'est pas un partage refusé n'est pas réessayée.

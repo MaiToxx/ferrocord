@@ -2070,3 +2070,24 @@ une liaison saturée.
 À relever sur un partage 1440p60 pendant un jeu : « pire durée de traitement
 d'un tour (ms) » de la ligne de santé, et images clés par minute, avant et
 après ; processeur du fil de connexion en cycles (`QueryThreadCycleTime`).
+
+## Cache disque d'images : un dossier par compte, clé sans signature
+
+Le cache disque est en deux parties : `images/commun/` (emojis, autocollants,
+badges, décorations ; 64 Mo) et `images/<compte>/` (pièces jointes, embeds,
+avatars, bannières, icônes ; 256 Mo par compte, âge inchangé). Le dossier d'un
+compte est supprimé à la déconnexion et quand le compte quitte la liste
+(le balayage qui purge déjà l'historique hors ligne). L'ancien dossier à plat
+est supprimé au premier lancement. La clé d'une pièce jointe n'a plus ni `ex`,
+ni `is`, ni `hm` : la tête des fichiers ne les contient pas non plus.
+
+Essais : `images::disk` (aiguillage, comptes retirés, déconnexion, migration,
+tête de fichier), `net::cdn::tests::cache_key_ignores_the_attachment_signature`
+et `images::disk_cache_survives_restart` (bout en bout).
+
+À relever sur un vrai compte (non mesuré ici, hors ligne) : sur une session de
+30 minutes qui rouvre, le lendemain, des salons riches en pièces jointes dont
+les signatures ont été renouvelées, le nombre de requêtes d'images vers
+`media.discordapp.net`, avant et après. Avant : une par pièce jointe visible ;
+après : seulement celles que le disque n'a jamais vues. Une icône de serveur
+vue par deux comptes est téléchargée deux fois (une par compte), acceptée.

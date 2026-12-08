@@ -44,11 +44,13 @@ pub(in crate::ui) struct OfflineUi {
     /// Ce que les instantanés de la session ont en commun (serveurs, MP,
     /// salons inchangés) : pas refait d'un enregistrement à l'autre.
     capture: Capture,
+    /// Compte dont la partie du cache d'images est ouverte (`Some(None)` : aucun).
+    images_user: Option<Option<u64>>,
 }
 
 impl Default for OfflineUi {
     fn default() -> Self {
-        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None, capture: Capture::default() }
+        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None, capture: Capture::default(), images_user: None }
     }
 }
 
@@ -88,8 +90,21 @@ impl App {
         self.current.as_ref().is_some_and(|c| c.ready)
     }
 
+    /// Le compte de la session prête (connu par READY) a sa partie du cache
+    /// d'images ; sans session, il n'y en a pas. Rien n'est envoyé tant que
+    /// le compte ne change pas.
+    fn images_account_tick(&mut self) {
+        let user = self.store.me.as_ref().map(|u| u.id).filter(|_| self.current.is_some());
+        if self.offline.images_user != Some(user) {
+            self.offline.images_user = Some(user);
+            self.images.set_account(user);
+            self.desk.set_account(user);
+        }
+    }
+
     /// À chaque image : réponses du fil, effacements, demandes, enregistrement.
     pub(in crate::ui) fn offline_tick(&mut self) {
+        self.images_account_tick();
         if !self.offline.attached {
             return;
         }
@@ -104,6 +119,8 @@ impl App {
         // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus d'historique.
         let kept = self.kept_users();
         if let Some(users) = sweep(&mut self.offline.known, &mut self.offline.swept, kept) {
+            // Les images des mêmes comptes : leurs dossiers suivent l'historique.
+            self.images.keep_only(users.clone());
             self.offline.backend.keep_only(users);
         }
         self.offline_receive();

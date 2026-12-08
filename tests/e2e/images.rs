@@ -265,25 +265,50 @@ async fn disk_cache_survives_restart() {
     http.on("GET", &route, [Response::bytes(200, png(64, 4), "image/webp")]);
     {
         let images = start_images(&http, Some(DiskConfig::new(dir.clone())));
+        images.set_account(Some(ME));
         assert!(matches!(settle(&images, &[(alice, 40.0)]).await[..], [Image::Ready(_)]));
         assert_eq!(http.requests().len(), 1);
     }
-    let files: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    // Un avatar est personnel : dans le dossier du compte ouvert.
+    let acct = dir.join(ME.to_string());
+    let files: Vec<String> = std::fs::read_dir(&acct).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(!files[0].contains("avatars") && !files[0].contains(ALICE_AVATAR), "nom dérivé d'une empreinte : {}", files[0]);
 
     // Nouvelle instance (redémarrage), même dossier : aucune requête.
     let images = start_images(&http, Some(DiskConfig::new(dir.clone())));
+    images.set_account(Some(ME));
     assert!(matches!(settle(&images, &[(alice, 40.0)]).await[..], [Image::Ready(_)]));
     assert_eq!(http.requests().len(), 1, "servie par le disque");
     assert_eq!(images.stats(), Stats { bytes: 40 * 40 * 4, textures: 1, pending: 0, failed: 0 });
 
     // Fichier abîmé sur le disque : toléré, l'image est retéléchargée.
-    let path = dir.join(&files[0]);
+    let path = acct.join(&files[0]);
     std::fs::write(&path, b"FCI1\x05\0\0\0abc").unwrap_or_else(|e| panic!("{e}"));
     let images = start_images(&http, Some(DiskConfig::new(dir.clone())));
+    images.set_account(Some(ME));
     assert!(matches!(settle(&images, &[(alice, 40.0)]).await[..], [Image::Ready(_)]));
     assert_eq!(http.requests().len(), 2);
+
+    // Déconnexion : le dossier du compte part, par le fil du cache ; la partie commune reste.
+    images.erase_account(ME);
+    let deadline = Instant::now() + GUARD;
+    while acct.exists() {
+        assert!(Instant::now() < deadline, "dossier du compte toujours là");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(dir.join("commun").exists());
+    // Comptes retirés de la liste : leurs dossiers partent, les autres restent.
+    for u in [1u64, 2] {
+        std::fs::create_dir_all(dir.join(u.to_string())).unwrap_or_else(|e| panic!("{e}"));
+    }
+    images.keep_only(vec![1]);
+    let deadline = Instant::now() + GUARD;
+    while dir.join("2").exists() {
+        assert!(Instant::now() < deadline, "dossier du compte retiré toujours là");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(dir.join("1").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

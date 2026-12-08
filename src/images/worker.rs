@@ -11,7 +11,7 @@
 //! voyage avec l'image jusqu'à sa transformation en texture).
 
 use super::decode;
-use super::disk::{Disk, DiskConfig};
+use super::disk::{self, Disk, DiskConfig, Layout};
 use super::{Key, Source};
 use crate::net::cdn::FetchError;
 use eframe::egui::ColorImage;
@@ -69,6 +69,13 @@ pub(super) enum ToWorker {
     Visible(HashSet<Key>),
     /// Le réseau est revenu : les attentes après erreur réseau sont oubliées.
     NetworkBack,
+    /// Compte ouvert (`None` : aucun) : la partie du cache disque qui lui
+    /// est propre est rouverte.
+    Account(Option<u64>),
+    /// Comptes gardés : les dossiers des autres sont supprimés.
+    KeepOnly(Vec<u64>),
+    /// Le dossier de ce compte est supprimé (déconnexion).
+    Erase(u64),
 }
 
 /// Échec rapporté à l'interface.
@@ -371,11 +378,11 @@ pub(super) async fn run(
 ) {
     // Ouverture sans parcours : le parcours du dossier se fait à côté, sans
     // retarder les premières images.
-    let disk = match disk {
-        Some(c) => tokio::task::spawn_blocking(move || Disk::open(c).ok()).await.ok().flatten().map(Arc::new),
+    let mut layout = match disk {
+        Some(c) => tokio::task::spawn_blocking(move || Layout::open(c)).await.ok(),
         None => None,
     };
-    if let Some(d) = disk.clone() {
+    if let Some(d) = layout.as_ref().and_then(|l| l.common().cloned()) {
         tokio::task::spawn_blocking(move || d.scan());
     }
     let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<Done>();
@@ -406,6 +413,24 @@ pub(super) async fn run(
                         }
                     }
                     ToWorker::NetworkBack => memo.network_back(),
+                    ToWorker::Account(user) => {
+                        if let Some(d) = layout.as_mut().and_then(|l| l.set_account(user)) {
+                            tokio::task::spawn_blocking(move || d.scan());
+                        }
+                    }
+                    ToWorker::KeepOnly(users) => {
+                        if let Some(l) = &layout {
+                            let (root, keep) = (l.root().to_path_buf(), l.keep(&users));
+                            tokio::task::spawn_blocking(move || disk::keep_only(&root, &keep));
+                        }
+                    }
+                    ToWorker::Erase(user) => {
+                        if let Some(l) = &mut layout {
+                            l.close_account(user);
+                            let root = l.root().to_path_buf();
+                            tokio::task::spawn_blocking(move || disk::erase(&root, user));
+                        }
+                    }
                     ToWorker::Visible(visible) => {
                         queue.retain(|j| {
                             let keep = visible.contains(&j.key);
@@ -509,7 +534,7 @@ pub(super) async fn run(
                 max_side: job.max_side,
                 waiters: waiters.clone(),
                 source: source.clone(),
-                disk: disk.clone(),
+                disk: layout.as_ref().and_then(|l| l.disk_for(&job.key.image)),
                 shared: shared.clone(),
                 reply: reply.clone(),
                 done: done_tx.clone(),
@@ -704,7 +729,7 @@ impl Task {
     /// lisent comme une image, ou comme le WebM d'une plaque animée).
     async fn source_bytes(&self) -> Result<Vec<u8>, LoadError> {
         if let Some(d) = self.disk.clone() {
-            let u = self.url.clone();
+            let u = crate::net::cdn::cache_key(&self.url);
             let cached = self.shared.decode(move |_| d.get(&u).filter(|b| super::anim::readable(b)));
             if let Some(b) = cached.await.flatten() {
                 return Ok(b);
@@ -715,7 +740,7 @@ impl Task {
             return Err(LoadError::Decode);
         }
         let Some(d) = self.disk.clone() else { return Ok(bytes) };
-        let u = self.url.clone();
+        let u = crate::net::cdn::cache_key(&self.url);
         let kept = self.shared.decode(move |_| {
             d.put(&u, &bytes);
             bytes
@@ -726,7 +751,7 @@ impl Task {
     async fn source_image(&self) -> Result<DynamicImage, LoadError> {
         let max = self.max_side;
         if let Some(d) = self.disk.clone() {
-            let u = self.url.clone();
+            let u = crate::net::cdn::cache_key(&self.url);
             let cached = self.shared.decode(move |probe| {
                 let bytes = d.get(&u)?;
                 let _busy = Busy::enter(probe);
@@ -744,7 +769,7 @@ impl Task {
             }
         }
         let bytes = self.source.fetch(self.url.clone()).await.map_err(LoadError::Fetch)?;
-        let (d, u) = (self.disk.clone(), self.url.clone());
+        let (d, u) = (self.disk.clone(), crate::net::cdn::cache_key(&self.url));
         let decoded = self.shared.decode(move |probe| {
             let _busy = Busy::enter(probe);
             let img = decode::decode(&bytes, max).ok()?;

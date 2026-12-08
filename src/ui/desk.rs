@@ -87,6 +87,13 @@ fn rgb(c: egui::Color32) -> [u8; 3] {
     [c.r(), c.g(), c.b()]
 }
 
+impl DeskUi {
+    /// Compte ouvert : les avatars des notifications sont lus dans sa partie du cache d'images.
+    pub(super) fn set_account(&mut self, user: Option<u64>) {
+        self.backend.set_account(user);
+    }
+}
+
 impl App {
     /// Branche le vrai bureau (notifications, sons, icône) et lit `notify.toml`.
     pub fn attach_desktop(&mut self, mut d: Box<dyn Desktop>) {

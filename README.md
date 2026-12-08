@@ -102,7 +102,7 @@ Sur Android : jeton chiffré par une clé du Keystore d'Android (fichier dans le
 - Reconnexion automatique avec reprise de session (pas de messages perdus)
 - Gestion des limites de débit de Discord (429)
 - Permissions : salons inaccessibles masqués, saisie fermée (avec la raison) sans droit d'écrire ou pendant une exclusion temporaire, historique non demandé sans droit de le lire
-- Avatars (auteurs des messages, conversations privées, toi) et icônes des serveurs et des groupes, téléchargés depuis le CDN de Discord sans jamais y envoyer ton jeton, gardés dans un cache disque borné (`%LOCALAPPDATA%\ferrocord\images`, 256 Mo au plus)
+- Avatars (auteurs des messages, conversations privées, toi) et icônes des serveurs et des groupes, téléchargés depuis le CDN de Discord sans jamais y envoyer ton jeton, gardés dans un cache disque borné (`%LOCALAPPDATA%\ferrocord\images`, un dossier par compte de 256 Mo au plus et une partie commune de 64 Mo)
 
 ## Ajouté depuis
 
@@ -155,7 +155,7 @@ La majorité de la mémoire restante vient du pilote graphique chargé par Windo
 
 ### Images
 
-- Cache disque : `%LOCALAPPDATA%\ferrocord\images` (le dossier de cache de ton compte Windows), 256 Mo au plus. Un fichier inutilisé depuis 30 jours est supprimé ; au-delà du plafond, les moins récemment utilisés partent jusqu'à redescendre à 90 %. Le dossier peut être supprimé à tout moment (les images sont alors retéléchargées).
+- Cache disque : `%LOCALAPPDATA%\ferrocord\images` (le dossier de cache de ton compte Windows), un dossier par compte (256 Mo au plus chacun, effacé à la déconnexion et quand le compte est retiré de la liste) et une partie commune `commun` (emojis, autocollants, badges, décorations ; 64 Mo au plus). Une pièce jointe est gardée sous une clé sans sa signature : quand Discord la renouvelle, l'image n'est pas retéléchargée. Un fichier inutilisé depuis 30 jours est supprimé ; au-delà du plafond, les moins récemment utilisés partent jusqu'à redescendre à 90 %. Le dossier peut être supprimé à tout moment (les images sont alors retéléchargées).
 - Une image en échec réseau est retentée au premier redessin qui suit la fin de son délai (5 s, doublé à chaque échec, 10 min au plus) : aucun réveil n'est programmé pour cela, une fenêtre au repos ne retente rien. Une image introuvable (404) n'est plus redemandée pendant la session.
 - Si le CDN répond 429 (trop de requêtes), plus aucune image n'est demandée pendant le délai qu'il indique (30 s s'il n'en indique pas, 5 min au plus), puis une seule à la fois avant de reprendre le rythme normal.
 - L'adresse des icônes de groupe (`cdn.discordapp.com/channel-icons/…`) n'est pas documentée par Discord : c'est celle qu'utilise l'app officielle. Si elle changeait, ces icônes seraient remplacées par des pastilles aux initiales.

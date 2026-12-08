@@ -166,7 +166,8 @@ pub struct Config {
     pub worker: WorkerConfig,
 }
 
-/// Dossier du cache disque : `<cache>/ferrocord/images`.
+/// Racine du cache disque : `<cache>/ferrocord/images`, avec dessous
+/// `commun/` et un dossier par compte (`disk::Layout`).
 pub fn default_dir() -> Option<PathBuf> {
     Some(crate::platform::cache_dir()?.join("ferrocord").join("images"))
 }
@@ -350,6 +351,30 @@ impl Images {
         let job = self.source.fetch(url);
         rt.spawn(async move { done(job.await) });
         true
+    }
+
+    /// Compte ouvert (`None` : aucun) : la partie personnelle du cache disque
+    /// (`<racine>/<compte>`) est rouverte, sans relancer le fil. Avant la
+    /// connexion, seule la partie commune sert. Sans effet si rien n'a changé.
+    pub fn set_account(&self, user: Option<u64>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ToWorker::Account(user));
+        }
+    }
+
+    /// Comptes gardés : le cache disque des autres comptes est supprimé (le
+    /// compte ouvert et la partie commune restent).
+    pub fn keep_only(&self, users: Vec<u64>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ToWorker::KeepOnly(users));
+        }
+    }
+
+    /// Supprime le cache disque de `user` (déconnexion), par le fil du cache.
+    pub fn erase_account(&self, user: u64) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ToWorker::Erase(user));
+        }
     }
 
     /// Aucune image n'est chargée : les remplaçants sont dessinés.

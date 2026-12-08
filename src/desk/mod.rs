@@ -77,6 +77,9 @@ pub trait Desktop {
     fn custom_sounds(&self) -> bool {
         false
     }
+    /// Compte ouvert (`None` : aucun) : les avatars des notifications sont
+    /// lus dans sa partie du cache d'images.
+    fn set_account(&mut self, _user: Option<u64>) {}
     /// Met l'icône dans cet état (rien n'est fait s'il n'a pas changé).
     fn tray(&mut self, state: &TrayState);
     /// Événements arrivés depuis le dernier appel.

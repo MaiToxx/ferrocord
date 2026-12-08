@@ -46,6 +46,7 @@ enum Job {
     Sound(Kind, u8),
     Silence(Kind),
     Mixer(Arc<dyn Mixer>),
+    Account(Option<u64>),
 }
 
 /// Bureau de Windows.
@@ -63,7 +64,7 @@ impl Desk {
         let (jobs, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         install_handlers(tx.clone(), wake.clone());
-        let worker = Worker { tx, wake, source, images, disk: None, notifier: None, registered: false, live: VecDeque::new(), players: Vec::new(), sons: Banque::new(crate::audio::sons::perso::dossier()), slot: 0, mixer: None };
+        let worker = Worker { tx, wake, source, images, account: None, disk: None, notifier: None, registered: false, live: VecDeque::new(), players: Vec::new(), sons: Banque::new(crate::audio::sons::perso::dossier()), slot: 0, mixer: None };
         // Sans fil, les demandes sont perdues sans bruit : l'application reste utilisable.
         let _ = std::thread::Builder::new().name("ferrocord-bureau".into()).spawn(move || worker.run(rx));
         Desk { jobs, events, tray: None, accent: [0, 0, 0] }
@@ -89,6 +90,10 @@ impl Desktop for Desk {
 
     fn silence(&mut self, kind: Kind) {
         let _ = self.jobs.send(Job::Silence(kind));
+    }
+
+    fn set_account(&mut self, user: Option<u64>) {
+        let _ = self.jobs.send(Job::Account(user));
     }
 
     fn set_call_mixer(&mut self, mixer: Arc<dyn Mixer>) {
@@ -210,6 +215,8 @@ struct Worker {
     wake: Wake,
     source: Arc<dyn Source>,
     images: Option<PathBuf>,
+    /// Compte ouvert, et sa partie du cache d'images (ouverte à la première lecture).
+    account: Option<u64>,
     disk: Option<Disk>,
     notifier: Option<ToastNotifier>,
     registered: bool,
@@ -247,6 +254,10 @@ impl Worker {
                 }
                 Job::Silence(kind) => self.silence(kind),
                 Job::Mixer(m) => self.mixer = Some(m),
+                Job::Account(u) => {
+                    self.account = u;
+                    self.disk = None;
+                }
             }
         }
     }
@@ -304,8 +315,10 @@ impl Worker {
     /// lisent pas le WebP du CDN). Rien n'est téléchargé.
     fn avatar_file(&mut self, image: &ImageRef) -> Option<PathBuf> {
         let dir = self.images.clone()?;
+        // Les avatars sont dans la partie du compte ouvert : aucun sans compte.
+        let account = self.account?;
         if self.disk.is_none() {
-            self.disk = Disk::open(DiskConfig::new(dir.clone())).ok();
+            self.disk = Disk::open(DiskConfig::new(crate::images::disk::account_dir(&dir, account))).ok();
         }
         let disk = self.disk.as_ref()?;
         let bytes = AVATAR_SIZES.iter().find_map(|s| disk.get(&self.source.url(image, *s)))?;

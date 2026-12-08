@@ -159,6 +159,28 @@ pub fn still_url(url: &str, width: u32, height: u32) -> String {
     u.into()
 }
 
+/// Clé d'une adresse dans le cache disque des images. Une pièce jointe du
+/// CDN ou du proxy média porte une signature (`ex`, `is`, `hm`) que Discord
+/// renouvelle : la même image revient avec une autre signature, et c'est
+/// pourtant la même image. La clé retire ces trois paramètres et garde le
+/// reste (chemin, `width`, `height`, `format`, `quality`). Toute autre
+/// adresse (avatars, emojis, hôtes tiers) sert de clé telle quelle. Le
+/// téléchargement, lui, utilise toujours l'adresse signée reçue.
+pub fn cache_key(url: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(url) else { return url.to_string() };
+    let attachment = u.domain().is_some_and(|h| h == "cdn.discordapp.com" || h == "media.discordapp.net") && (u.path().starts_with("/attachments/") || u.path().starts_with("/ephemeral-attachments/"));
+    if !attachment {
+        return url.to_string();
+    }
+    let kept: Vec<(String, String)> = u.query_pairs().filter(|(k, _)| !matches!(k.as_ref(), "ex" | "is" | "hm")).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    u.into()
+}
+
 /// Taille demandée au proxy pour afficher `w` × `h` pixels : la même
 /// proportion, le grand côté arrondi au palier supérieur. Redimensionner la
 /// fenêtre ne redemande donc l'image qu'en changeant de palier ; la copie
@@ -562,6 +584,26 @@ mod tests {
         assert_eq!(media_url("https://images-ext-1.discordapp.net/external/x/a.png", 8, 8), "https://images-ext-1.discordapp.net/external/x/a.png?width=8&height=8");
         assert_eq!(media_url("pas une adresse", 8, 8), "pas une adresse");
         assert!(ok(Discord, &media_url(u, 1, 1)));
+    }
+
+    #[test]
+    fn cache_key_ignores_the_attachment_signature() {
+        let a = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=0a&is=0b&hm=0c";
+        let renewed = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=ff&is=ee&hm=dd";
+        assert_eq!(cache_key(a), cache_key(renewed), "même pièce jointe, autre signature");
+        assert_eq!(cache_key(a), "https://cdn.discordapp.com/attachments/1/2/a.png");
+        // Taille et format restent dans la clé, signature retirée.
+        let m = |sig: &str, w: u32| format!("https://media.discordapp.net/attachments/1/2/a.png?{sig}&format=webp&quality=lossless&width={w}&height=9");
+        assert_eq!(cache_key(&m("ex=0a&is=0b&hm=0c", 64)), cache_key(&m("hm=zz&is=yy&ex=xx", 64)));
+        assert_ne!(cache_key(&m("ex=0a&is=0b&hm=0c", 64)), cache_key(&m("ex=0a&is=0b&hm=0c", 128)));
+        assert!(!cache_key(&media_url(a, 64, 64)).contains("hm="));
+        assert_eq!(cache_key(&media_url(a, 64, 64)), cache_key(&media_url(renewed, 64, 64)));
+        let e = "https://cdn.discordapp.com/ephemeral-attachments/1/2/a.png?ex=0a&is=0b&hm=0c&x=1";
+        assert_eq!(cache_key(e), "https://cdn.discordapp.com/ephemeral-attachments/1/2/a.png?x=1");
+        // Adresses hors pièces jointes : inchangées.
+        for same in ["https://cdn.discordapp.com/avatars/1/h.webp?size=64", "https://cdn.discordapp.com/emojis/5.webp?size=48&ex=1", "https://media.tenor.com/x/a.gif", "pas une adresse"] {
+            assert_eq!(cache_key(same), same);
+        }
     }
 
     /// Partie D : sans `quality=lossless`, le proxy recompresse (JPEG → JPEG).
