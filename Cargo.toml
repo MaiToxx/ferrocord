@@ -11,7 +11,7 @@ license = "MIT"
 # ici ne concernent que ferrocord ; tools/signer reste un outil à part.
 [workspace]
 members = ["android"]
-# vendor/glutin-winit et vendor/egui-winit : copies modifiées, branchée par [patch.crates-io] plus bas.
+# vendor/glutin-winit et vendor/egui-winit : copies modifiées, branchées par [patch.crates-io] plus bas.
 exclude = ["vendor"]
 
 [dependencies]
