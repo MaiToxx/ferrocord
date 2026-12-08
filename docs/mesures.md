@@ -2189,3 +2189,37 @@ Plugin coupé par défaut (`audio/dsp/dfn/`). Mesures faites hors ligne, sans ve
   de Serein : 0,18 ms par pas (médiane) sur un Apple M5 Pro.
 - **Taille de l'exécutable** : à relever avant et après sur une version optimisée ; attendu :
   +4,3 Mo.
+
+
+## Texte bidirectionnel : arabe et hébreu mêlés au latin (lot L104)
+
+egui 0.37 met chaque passage en forme avec HarfBuzz mais n'applique pas l'algorithme
+bidirectionnel d'Unicode : une ligne qui mêle hébreu ou arabe et latin se lisait dans le désordre.
+`src/ui/bidi.rs` (crate `unicode-bidi`) découpe le texte avant la mise en page (un mot de droite à
+gauche par section, chaque neutre ou chiffre arabe seul, le latin par morceaux de même niveau),
+puis range les passages de chaque ligne dans l'ordre visuel (règles L1 et L2) et refait le
+maillage de la ligne (fonds, glyphes, soulignés, barrés) : un glyphe par caractère, dans l'ordre
+logique, comme le reste de Ferrocord le suppose. Le texte latin ne passe que par `needs_bidi`
+(un test d'ASCII sur le texte entier, puis une recherche de classe sur les seuls caractères
+au-delà de U+0590). Messages, pseudos et saisie sont concernés ; les lignes restent alignées à
+gauche. Bornes : 16 Kio de texte et 128 lignes ; au-delà, ou si une ligne n'a pas la forme
+attendue (mot coupé par le retour à la ligne, texte tronqué), la mise en page d'avant est rendue.
+
+Cycles du fil (`QueryThreadCycleTime`), message de 150 à 200 caractères, **build de test non
+optimisé** (`cargo test --lib bidi::tests::measure_costs -- --ignored --nocapture
+--test-threads=1`, à refaire en `--release` sur la machine pour les chiffres définitifs) :
+
+| Étape | Cycles par message |
+|---|---|
+| `needs_bidi`, message latin | 15 000 (0,7 % de la mise en page latine : 2 000 000) |
+| mise en page egui, message mixte, avant le lot | 6 000 000 |
+| `split_sections` | 300 000 |
+| mise en page du texte coupé (une section par mot et par neutre) | 30 000 000 |
+| `reorder` | 1 300 000 |
+
+Une mise en page mixte coûte donc environ cinq fois celle d'avant, presque tout dans les sections
+de plus ; elle n'est faite qu'une fois par message (cache de `text_cache`, puis cache de galleys
+d'egui sur le texte coupé) et une fois par pseudo (même cache). Le texte latin ne change pas :
+`latin_text_is_untouched` vérifie que la galley est identique à celle d'egui. À relever sur une
+vraie conversation : temps d'image d'un fil de 50 messages mixtes, avant et après, au premier
+affichage puis au défilement.

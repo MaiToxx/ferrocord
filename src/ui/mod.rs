@@ -59,6 +59,7 @@ mod groups;
 mod login;
 mod login_form;
 mod captcha;
+mod bidi;
 mod markdown;
 mod members;
 mod message;

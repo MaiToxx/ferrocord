@@ -528,6 +528,9 @@ impl App {
                 out
             })
             .inner;
+        // Lignes qui mêlent droite à gauche et latin (lot L104) : le clic et le glissé posent le
+        // curseur par le test de position de `bidi`, pas par celui d'egui (abscisses croissantes).
+        super::bidi::follow_pointer(ui, &out.text_edit.response.response, &out.text_edit.galley, out.text_edit.galley_pos);
         // Repère de l'invite, quand elle est affichée : le texte posé au départ du champ vide.
         if !shown_hint.is_empty() {
             crate::sonde!(ui, "saisie.invite", egui::Rect::from_min_size(out.text_edit.galley_pos, ui.painter().layout_no_wrap(shown_hint.clone(), egui::TextStyle::Body.resolve(ui.style()), egui::Color32::PLACEHOLDER).size()));

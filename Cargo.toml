@@ -42,6 +42,9 @@ vello_cpu = { version = "0.2.0", default-features = false, features = ["std", "u
 # Décompression du flux de la passerelle (zlib-stream). Déjà présente dans
 # l'exécutable (PNG, via image), avec le moteur Rust pur miniz_oxide.
 flate2 = "1.1.11"
+# Algorithme bidirectionnel d'Unicode (UAX n° 9) : ordre visuel des lignes qui mêlent arabe ou
+# hébreu et latin (src/ui/bidi.rs, lot L104). Aucune dépendance obligatoire.
+unicode-bidi = "0.3.18"
 futures-util ={ version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # Décodage des avatars et icônes (PNG, JPEG, WebP, GIF), sans les autres formats
 # ni rayon. Déjà présente dans l'exécutable (PNG, via eframe et arboard) ; seuls
