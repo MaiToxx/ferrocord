@@ -186,6 +186,37 @@ fn refused_close_brings_the_bar_into_view() {
     assert!(!app.guild_settings.guard.reveal, "la barre est dessinée même sans champ modifié");
 }
 
+/// « Réinitialiser » libère aussi la fenêtre quand le brouillon n'est fait que d'une image en encodage.
+#[test]
+fn reset_drops_an_image_only_draft() {
+    let (mut app, p) = with_overview_draft();
+    app.guild_settings.overview.type_name(&p, &p.name);
+    app.guild_settings.overview.encode_for_test();
+    assert_eq!(app.guild_draft_page(), Some(Page::Overview));
+    frame(&mut app, esc()); // refusé : retour à la vue d'ensemble, barre visible
+    assert!(app.guild_settings.win.is_some());
+    // Écran très haut : la barre, au bas d'une longue page, est cliquable sans défilement.
+    let tall = |app: &mut App, events: Vec<egui::Event>| {
+        let ctx = app.ctx.clone();
+        app.logic_pass();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 3000.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
+        out.textures_delta.clear();
+        out
+    };
+    tall(&mut app, Vec::new());
+    tall(&mut app, Vec::new());
+    let out = tall(&mut app, Vec::new());
+    let at = super::super::tests::find(&out, crate::i18n::table::admin::t::RESET.get(Lang::Fr)).expect("« Réinitialiser » introuvable").center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    tall(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+    tall(&mut app, vec![button(false)]);
+    tall(&mut app, Vec::new());
+    assert_eq!(app.guild_draft_page(), None);
+    frame(&mut app, esc());
+    assert_eq!(app.guild_settings.win, None);
+}
+
 /// Une liste déroulante ouverte prend Échap : le premier la ferme, le second ferme la fenêtre
 /// (paramètres du serveur et paramètres de l'utilisateur).
 #[test]

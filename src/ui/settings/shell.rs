@@ -41,6 +41,7 @@ pub(in crate::ui) fn shake_offset(shake: Option<f64>, now: f64) -> Option<f32> {
 pub(in crate::ui) struct Guard {
     pub warned: bool,
     /// La barre est à amener en vue (elle peut être au bas d'une longue page) : levé par celui qui la dessine.
+    /// Les barres de « Modifier le salon » (panneau bas toujours visible) ne le consomment pas : il y reste levé jusqu'à `clear()`, sans effet.
     pub reveal: bool,
     shake: Option<f64>,
 }

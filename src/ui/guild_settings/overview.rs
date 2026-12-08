@@ -455,7 +455,12 @@ impl App {
             ui.scroll_to_rect(bar.response.rect, Some(egui::Align::BOTTOM));
         }
         if reset {
-            self.guild_settings.overview.reset(p);
+            let d = &mut self.guild_settings.overview;
+            d.reset(p);
+            // Ici seulement (pas dans `Draft::reset`, que `follow` appelle) : l'image en recadrage ou en encodage est abandonnée.
+            d.cropping = None;
+            d.encoding = None;
+            d.error = None;
             self.guild_settings.guard.clear();
         } else if save && self.store.save_guild(guild, edit) {
             self.guild_settings.overview.sent = true;
