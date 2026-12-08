@@ -210,6 +210,8 @@ struct State {
     /// Relevé des retours RTCP du serveur vocal (stab-video-09), pour le
     /// journal : observe sans agir. Remis à zéro à chaque ligne.
     rtcp: video::rtcp::Census,
+    /// Validation des rapports d'émetteur d'un direct regardé (L112).
+    sr: video::rtcp::SrFilter,
     rtcp_since: Option<Instant>,
     /// Plafond des lignes sur l'op 15 reçue (stab-video-03) ; remis à zéro
     /// avec l'identification, gardé par les reprises.
@@ -1317,6 +1319,9 @@ impl Ctx<'_> {
             self.st.heard.unknown += 1;
             return Ok(());
         };
+        if self.st.video.screen() {
+            self.st.sr.note_rtp(p.ssrc, p.timestamp, 48_000);
+        }
         let Some((frame, transport)) = p.open_with_transport(cipher) else {
             self.st.heard.sealed += 1;
             return Ok(());
@@ -1657,6 +1662,9 @@ impl Ctx<'_> {
         };
         let mine = video::rtcp::Mine { audio: self.st.ssrc, video: self.st.video.video_ssrc(), rtx: self.st.video.rtx_ssrc() };
         self.st.rtcp.opened(&plain, mine, video::rtcp::ntp_now());
+        if self.st.video.screen() {
+            self.sender_reports(&plain);
+        }
         let fb = self.st.video.on_rtcp(&plain);
         self.st.rtcp.nacked = self.st.rtcp.nacked.saturating_add(fb.retransmit.len() as u64);
         self.rtcp_line(now);
@@ -1678,6 +1686,24 @@ impl Ctx<'_> {
             return Err(End::Stop(CloseReason::Requested));
         }
         Ok(())
+    }
+
+    /// Rapports d'émetteur du son et de l'image d'un direct regardé, validés
+    /// puis transmis à la synchronisation (événement perdable : un rapport
+    /// manqué est remplacé cinq secondes plus tard).
+    fn sender_reports(&mut self, plain: &[u8]) {
+        for sr in video::rtcp::sender_infos(plain) {
+            if sr.ssrc == self.st.ssrc {
+                continue;
+            }
+            let (user_id, video) = match (self.st.ssrcs.get(&sr.ssrc), self.st.video.user_of(sr.ssrc)) {
+                (Some(&u), _) => (u, false),
+                (None, Some(u)) => (u, true),
+                (None, None) => continue,
+            };
+            let valid = self.st.sr.accept(sr.ssrc, sr.ntp, sr.rtp);
+            let _ = self.ev.try_send(VoiceEvent::SenderReport { user_id, video, ntp: sr.ntp, rtp: sr.rtp, valid });
+        }
     }
 
     /// Tic de la minuterie vidéo : relances, images rendues par un abandon,
@@ -1714,6 +1740,9 @@ impl Ctx<'_> {
         let Some((payload, transport)) = self.st.cipher.as_ref().and_then(|c| p.open_with_transport(c)) else { return Ok(()) };
         if let Some(seq) = transport {
             self.st.video.on_transport(seq, now);
+        }
+        if self.st.video.screen() && self.st.video.user_of(p.ssrc).is_some() {
+            self.st.sr.note_rtp(p.ssrc, p.timestamp, 90_000);
         }
         let Some(r) = self.st.video.on_rtp(video::RtpMeta { ssrc: p.ssrc, payload_type: p.payload_type, seq: p.seq, ts: p.timestamp, marker: p.marker }, &payload, now) else { return Ok(()) };
         self.deliver_video(r)

@@ -378,6 +378,11 @@ impl Link {
         self.rtx.retain(|_, v| remotes.contains_key(v));
     }
 
+    /// Personne dont `ssrc` est le flux vidéo regardé (pas sa retransmission).
+    pub fn user_of(&self, ssrc: u32) -> Option<u64> {
+        self.remotes.get(&ssrc).map(|r| r.user)
+    }
+
     /// Le paquet de cette SSRC est de la vidéo (ou son RTX).
     pub fn owns(&self, ssrc: u32) -> bool {
         self.remotes.contains_key(&ssrc) || self.rtx.contains_key(&ssrc)

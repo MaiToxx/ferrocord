@@ -319,6 +319,8 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 }
             }
             e = net_rx.recv() => match e {
+                // Les rapports d'émetteur ne servent qu'aux directs regardés.
+                Some(NetEvent::SenderReport { .. }) => {}
                 Some(NetEvent::Audio { user_id, seq, opus, .. }) => media.send(PlayMsg::Packet { user_id, seq, opus }),
                 Some(NetEvent::Step(p)) => out.event(VoiceEvent::Step(Some(match p {
                     Phase::Signaling => ConnStep::Signaling,

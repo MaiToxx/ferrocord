@@ -35,6 +35,8 @@ const RESTART_BACKWARD: i32 = 1000;
 struct Slot {
     full: bool,
     seq: u16,
+    /// Horodatage RTP du paquet (synchronisation avec l'image d'un direct).
+    ts: u32,
     len: usize,
     data: [u8; MAX_PACKET_BYTES],
 }
@@ -69,6 +71,8 @@ pub struct Jitter {
     pub dropped: u64,
     /// Flux recommencés (saut arrière de la numérotation).
     pub restarts: u64,
+    /// Horodatage RTP du dernier paquet rendu par [`Jitter::pop_mode`] (`Next::Packet`).
+    pub last_ts: u32,
 }
 
 impl Default for Jitter {
@@ -79,7 +83,7 @@ impl Default for Jitter {
 
 impl Jitter {
     pub fn new() -> Self {
-        let slots = (0..SLOTS).map(|_| Slot { full: false, seq: 0, len: 0, data: [0; MAX_PACKET_BYTES] }).collect();
+        let slots = (0..SLOTS).map(|_| Slot { full: false, seq: 0, ts: 0, len: 0, data: [0; MAX_PACKET_BYTES] }).collect();
         Self {
             slots,
             count: 0,
@@ -94,6 +98,7 @@ impl Jitter {
             late: 0,
             dropped: 0,
             restarts: 0,
+            last_ts: 0,
         }
     }
 
@@ -157,7 +162,13 @@ impl Jitter {
         self.next = self.next.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub fn insert(&mut self, seq: u16, data: &[u8]) {
+        self.insert_ts(seq, 0, data);
+    }
+
+    /// Comme [`insert`](Self::insert), en gardant l'horodatage RTP du paquet.
+    pub fn insert_ts(&mut self, seq: u16, ts: u32, data: &[u8]) {
         if data.is_empty() || data.len() > MAX_PACKET_BYTES {
             return;
         }
@@ -205,6 +216,7 @@ impl Jitter {
         }
         slot.full = true;
         slot.seq = seq;
+        slot.ts = ts;
         slot.len = data.len();
         slot.data[..data.len()].copy_from_slice(data);
     }
@@ -262,6 +274,7 @@ impl Jitter {
             self.count -= 1;
             let s = &mut self.slots[i];
             s.full = false;
+            self.last_ts = s.ts;
             return Next::Packet(&s.data[..s.len]);
         }
         self.lost += 1;
@@ -301,6 +314,21 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn l_horodatage_suit_le_paquet_rendu() {
+        let mut j = Jitter::new();
+        for (s, ts) in [(10u16, 9600u32), (11, 10560), (12, 11520), (13, 12480)] {
+            j.insert_ts(s, ts, &pkt(s));
+        }
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            if let Next::Packet(_) = j.pop() {
+                got.push(j.last_ts);
+            }
+        }
+        assert_eq!(got, vec![9600, 10560, 11520, 12480]);
     }
 
     #[test]

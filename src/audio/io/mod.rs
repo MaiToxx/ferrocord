@@ -15,6 +15,24 @@ pub mod ring;
 pub mod service;
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Latence de la sortie (µs) : temps entre le rappel de lecture et l'instant
+/// où ce qu'il écrit sort du périphérique, telle que l'annonce le pilote à
+/// chaque rappel. Lue par le rappel de lecture de l'appel pour dater le son
+/// d'un direct regardé (`voice::sync`) ; une seule sortie à la fois.
+static OUTPUT_LATENCY_US: AtomicU32 = AtomicU32::new(0);
+
+/// Dernière latence annoncée de la sortie, en µs (0 : inconnue).
+pub fn output_latency_us() -> u32 {
+    OUTPUT_LATENCY_US.load(Ordering::Relaxed)
+}
+
+#[cfg(any(windows, target_os = "android"))]
+fn set_output_latency(d: std::time::Duration) {
+    // Un pilote qui annonce plus d'une seconde se trompe : borné.
+    OUTPUT_LATENCY_US.store(u32::try_from(d.as_micros().min(1_000_000)).unwrap_or(0), Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {

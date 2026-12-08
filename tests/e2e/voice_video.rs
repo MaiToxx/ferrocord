@@ -650,3 +650,78 @@ async fn emetteur_muet_apres_une_perte_retrouve_une_image_apres_pli() {
     }
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
+
+/// Prochain rapport d'émetteur remonté (les autres événements sont sautés).
+async fn next_report(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
+    loop {
+        let e = next(rx).await;
+        if matches!(e, VoiceEvent::SenderReport { .. }) {
+            return e;
+        }
+    }
+}
+
+/// Direct regardé : les rapports d'émetteur du son et de l'image remontent
+/// pour la synchronisation, validés (SSRC vue, NTP croissant), et ceux d'une
+/// SSRC inconnue sont ignorés.
+#[tokio::test]
+async fn direct_regarde_rapports_d_emetteur_remontes_et_valides() {
+    let mut server = FakeVoice::start().await;
+    let mut p = server.params();
+    p.kind = ConnKind::Stream { stream_key: format!("guild:{GUILD}:{CHANNEL}:{OTHER}") };
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.send(json!({"op": 11, "seq": 1, "d": {"user_ids": [OTHER.to_string()]}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::UserJoined(OTHER));
+    c.send(json!({"op": 12, "seq": 2, "d": {
+        "user_id": OTHER.to_string(), "audio_ssrc": 777, "video_ssrc": OTHER_VIDEO,
+        "streams": [{"type": "video", "rid": "100", "ssrc": OTHER_VIDEO, "rtx_ssrc": OTHER_RTX, "active": true, "quality": 100}],
+    }})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoState { user_id: OTHER, active: true });
+    // Le son de l'auteur : son op 5 donne sa SSRC audio.
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": 777, "speaking": 2}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Speaking { user_id: OTHER, speaking: true });
+    // Un paquet de son et un paquet d'image : les SSRC deviennent connues du filtre.
+    server.send_audio(&h, 777, 1, 48_000, 1, b"son").await;
+    server.send_sealed(&h, &rtp::header_with(103, true, 500, 90_000, OTHER_VIDEO), &[0x41, 0x9a], 2).await;
+    let ntp = 3_900_000_000u64 << 32;
+    // Rapport de la SSRC inconnue d'abord : sans suite ; puis le son, l'image, un rapport rejoué, un saut RTP.
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(5555, ntp, 1, 1, 1), 3).await;
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(777, ntp, 48_480, 1, 1), 4).await;
+    assert_eq!(next_report(&mut rx).await, VoiceEvent::SenderReport { user_id: OTHER, video: false, ntp, rtp: 48_480, valid: true });
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(OTHER_VIDEO, ntp, 91_500, 1, 1), 5).await;
+    assert_eq!(next_report(&mut rx).await, VoiceEvent::SenderReport { user_id: OTHER, video: true, ntp, rtp: 91_500, valid: true });
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(777, ntp, 48_480, 1, 1), 6).await;
+    assert_eq!(next_report(&mut rx).await, VoiceEvent::SenderReport { user_id: OTHER, video: false, ntp, rtp: 48_480, valid: false });
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(777, ntp + (5 << 32), 48_000 * 21, 1, 1), 7).await;
+    assert_eq!(next_report(&mut rx).await, VoiceEvent::SenderReport { user_id: OTHER, video: false, ntp: ntp + (5 << 32), rtp: 48_000 * 21, valid: false });
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Dans un appel (pas un direct), aucun rapport d'émetteur ne remonte.
+#[tokio::test]
+async fn appel_sans_rapports_d_emetteur_remontes() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    c.send(json!({"op": 11, "seq": 1, "d": {"user_ids": [OTHER.to_string()]}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::UserJoined(OTHER));
+    c.send(json!({"op": 12, "seq": 2, "d": {"user_id": OTHER.to_string(), "audio_ssrc": 777, "video_ssrc": 0, "streams": []}})).await;
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": 777, "speaking": 1}})).await;
+    server.send_audio(&h, 777, 1, 48_000, 1, b"son").await;
+    server.send_rtcp_sealed(&h, &rtcp::sender_report(777, 3_900_000_000u64 << 32, 48_480, 1, 1), 2).await;
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+        loop {
+            if let Some(VoiceEvent::SenderReport { .. }) = rx.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "un appel ne remonte pas les rapports d'émetteur");
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}

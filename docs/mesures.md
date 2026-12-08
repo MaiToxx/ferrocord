@@ -2311,3 +2311,40 @@ décodeur (conversion) et du fil d'interface (téléversement et passe) ; temps 
 de trame ne monte pas.
 
 Relevés : à faire.
+
+
+## Directs regardés : son et image synchronisés (audit 2, lot L112)
+
+Dans un direct regardé, l'image est montrée à l'heure où sort du périphérique le son de même instant
+(le son mène, il n'est jamais retardé). Les rapports d'émetteur (SR) du son (48 kHz) et de l'image
+(90 kHz) relient leurs horodatages RTP à une même heure NTP ; le rappel de lecture publie, pour chaque
+paquet joué, l'heure où son premier échantillon sort (instant du rappel plus la latence annoncée par le
+pilote, sans verrou ni allocation, seulement pour le son d'un direct regardé). Le fil de décodage tient
+les images décodées dans une file de 8 au plus et les montre à leur échéance : en retard de plus de
+250 ms elle est montrée tout de suite (`sync_late`), en avance de plus de 500 ms aussi, avec remise à
+zéro des repères (`sync_reset`). Sans rapport, ou sans son joué depuis 2 s, une enveloppe de gigue
+(cible de 60 à 240 ms, +100 ms/s au plus, -2 ms/s) lisse l'arrivée des images. La caméra d'un appel garde
+l'affichage immédiat. Une image perdue ou redemandée vide la file.
+
+Contrôles : un rapport est refusé sans paquet déjà reçu de sa SSRC, avec une heure NTP nulle ou qui ne
+croît pas, ou avec un horodatage RTP à plus de 10 s du dernier reçu ; un rapport de plus de 30 s est
+ignoré ; la phase d'un rapport au suivant ne bouge que de 100 ms. `FERROCORD_SYNC=0` rend le
+comportement d'avant (image montrée à son arrivée).
+
+Journal : une ligne toutes les 10 s pendant un direct regardé dans `partage.log` (écart moyen entre
+l'échéance et le moment où l'image est montrée, images en retard, remises à zéro, rapports acceptés et
+refusés).
+
+Essais sans matériel : une heure de dérive de l'horloge de l'émetteur (50 ppm sur le son) donne un écart
+inférieur à 20 ms sans remise à zéro (`voice::sync`) ; la file, les bornes, l'enveloppe, la validation des
+rapports (`rtcp`) et le fil de décodage réel (`voice::video`) ont leurs essais.
+
+À mesurer (nécessite un vrai direct, non fait dans ce lot) :
+
+- Écart son-image d'un direct local (fichier avec bips et éclairs synchronisés, boucle locale) sur
+  5 minutes, avant (`FERROCORD_SYNC=0`) et après : attendu, moins de 45 ms en moyenne après.
+- Latence ajoutée à l'image d'un direct, moyenne et 99e centile, avant et après.
+- Cycles du rappel de sortie audio avec un direct regardé : surcoût attendu inférieur à 1 %.
+- Casque filaire et casque Bluetooth (latence annoncée par le pilote, écart constant à attendre avec le second).
+
+Relevés : à faire.

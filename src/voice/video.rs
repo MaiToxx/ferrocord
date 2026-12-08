@@ -10,6 +10,7 @@
 //! Capture et codecs passent par [`VideoBackend`] : Windows en vrai, une
 //! fausse source dans les tests.
 
+use super::sync::{judge, Envelope, Presence, Queue, Verdict};
 use super::AudioBackend;
 use crate::i18n::table::share::{f as sf, t as st};
 use crate::i18n::table::video::{f as vf, t as vt};
@@ -1574,6 +1575,8 @@ pub(super) struct Receiving {
     net: tmpsc::Sender<VoiceCtl>,
     report: Report,
     users: HashMap<u64, Dec>,
+    /// Direct regardé : images présentées à l'heure du son (`voice::sync`) ; rien pour la caméra d'un appel.
+    presence: Option<Arc<Presence>>,
 }
 
 /// Images en attente par décodeur : environ une demi-seconde à 60 images/s,
@@ -1605,7 +1608,13 @@ const SHOW_AT_LEAST_EVERY: Duration = Duration::from_millis(100);
 
 impl Receiving {
     pub fn new(backend: Arc<dyn VideoBackend>, sink: VideoSink, net: tmpsc::Sender<VoiceCtl>, report: Report) -> Self {
-        Receiving { backend, sink, net, report, users: HashMap::new() }
+        Receiving { backend, sink, net, report, users: HashMap::new(), presence: None }
+    }
+
+    /// Les images d'un direct regardé sont présentées à l'heure du son (ou lissées sans rapport).
+    pub fn with_presence(mut self, presence: Option<Arc<Presence>>) -> Self {
+        self.presence = presence;
+        self
     }
 
     /// Image de `user`, pour la tuile `tile`.
@@ -1614,7 +1623,7 @@ impl Receiving {
             let (tx, rx) = mpsc::sync_channel(DECODE_QUEUE);
             let gap = Arc::new(AtomicBool::new(false));
             let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone() };
+            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone(), presence: self.presence.clone() };
             let counted = super::teardown::Thread::start();
             let spawned = std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || {
                 let _counted = counted;
@@ -1656,6 +1665,7 @@ struct DecodeJob {
     sink: VideoSink,
     net: tmpsc::Sender<VoiceCtl>,
     report: Report,
+    presence: Option<Arc<Presence>>,
 }
 
 /// Un décodeur de la carte graphique a échoué sur une image clé : il est
@@ -1671,6 +1681,30 @@ fn fall_back_to_software(backend: &dyn VideoBackend, d: &mut Box<dyn Decoder>, f
     *d = soft;
     crate::sharelog::line(format_args!("décodage vidéo par la carte graphique en échec sur une image clé : décodage sur le processeur"));
     true
+}
+
+/// Pause entre deux lignes du journal sur la synchronisation d'un direct.
+const SYNC_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Montre une image décodée et rend ses plans au décodeur courant (s'il y en a un).
+fn show(j: &DecodeJob, dec: &mut Option<(Codec, Box<dyn Decoder>)>, img: Frame) {
+    j.sink.push(j.tile.clone(), &img);
+    // Convertie pour l'affichage : ses plans serviront à la suivante.
+    if let Some((_, d)) = dec {
+        d.recycle(img);
+    }
+}
+
+/// Montre les images de la file dont l'échéance est venue.
+fn show_due(j: &DecodeJob, dec: &mut Option<(Codec, Box<dyn Decoder>)>, queue: &mut Queue<Frame>, last_shown: &mut Option<Instant>) {
+    let now = Instant::now();
+    while let Some((deadline, img)) = queue.pop_due(now) {
+        if let Some(p) = &j.presence {
+            p.note_gap(now, deadline);
+        }
+        *last_shown = Some(now);
+        show(j, dec, img);
+    }
 }
 
 fn decode_thread(j: DecodeJob) {
@@ -1689,13 +1723,36 @@ fn decode_thread(j: DecodeJob) {
     let mut lowered_before = false;
     // Dernière image montrée : garantit un affichage même si le décodage est en retard.
     let mut last_shown: Option<Instant> = None;
+    // Images décodées qui attendent leur heure (direct regardé), enveloppe de gigue sans échéance connue, dernière ligne du journal.
+    let mut queue: Queue<Frame> = Queue::default();
+    let mut envelope: Option<Envelope> = None;
+    let mut last_log = Instant::now();
     let ask = |asked: &mut Option<Instant>| {
         if asked.is_none_or(|t| t.elapsed() >= KEYFRAME_EVERY) {
             *asked = Some(Instant::now());
             let _ = j.net.try_send(VoiceCtl::RequestKeyframe(j.user));
         }
     };
-    while let Ok(f) = j.rx.recv() {
+    loop {
+        show_due(&j, &mut dec, &mut queue, &mut last_shown);
+        let f = match queue.next_due() {
+            Some(due) => match j.rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(f) => f,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match j.rx.recv() {
+                Ok(f) => f,
+                Err(_) => break,
+            },
+        };
+        let arrived = Instant::now();
+        if let Some(p) = &j.presence
+            && last_log.elapsed() >= SYNC_LOG_EVERY
+        {
+            last_log = arrived;
+            crate::sharelog::line(format_args!("{}", p.line()));
+        }
         // Images encore en attente derrière celle-ci.
         let behind = j.waiting.fetch_sub(1, Relaxed).saturating_sub(1);
         if behind >= LAG_FRAMES {
@@ -1731,6 +1788,8 @@ fn decode_thread(j: DecodeJob) {
         // Tuile hors champ : rien n'est décodé ; il faudra une image clé au retour.
         if !j.sink.is_visible(&j.tile) || j.gap.swap(false, Relaxed) {
             need_key = true;
+            // Une image perdue : celles qui attendent ne valent plus rien.
+            queue.clear().for_each(drop);
             continue;
         }
         if need_key && !f.keyframe {
@@ -1758,11 +1817,13 @@ fn decode_thread(j: DecodeJob) {
                 Ok(()) => need_key = false,
                 Err(CodecError::Corrupt(_)) => {
                     need_key = true;
+                    queue.clear().for_each(drop);
                     ask(&mut asked);
                 }
                 Err(_) => {
                     dec = None;
                     need_key = true;
+                    queue.clear().for_each(drop);
                     ask(&mut asked);
                 }
             }
@@ -1775,20 +1836,63 @@ fn decode_thread(j: DecodeJob) {
         match decoded {
             Ok(Some(img)) => {
                 need_key = false;
-                last_shown = Some(Instant::now());
-                j.sink.push(j.tile.clone(), &img);
-                // Convertie pour l'affichage : ses plans serviront à la suivante.
-                d.recycle(img);
+                // Échéance : l'heure où sort le son de même instant, sinon l'enveloppe de gigue ;
+                // la caméra d'un appel (aucune synchronisation) est montrée tout de suite.
+                let now = Instant::now();
+                let (verdict, known) = match &j.presence {
+                    None => (Verdict::Now, None),
+                    Some(p) => match p.deadline(f.ts90k, now) {
+                        Some(d) => (judge(d, now), Some(d)),
+                        None => (judge(envelope.get_or_insert_with(|| Envelope::new(arrived)).observe(arrived, f.ts90k), now), None),
+                    },
+                };
+                // Les comptes ne regardent que les échéances sûres (celles du son).
+                if let (Some(p), Some(_)) = (&j.presence, known) {
+                    match verdict {
+                        Verdict::Late => p.note_late(),
+                        Verdict::Reset => {
+                            p.reset();
+                            envelope = None;
+                        }
+                        _ => {}
+                    }
+                }
+                let due = match verdict {
+                    Verdict::Wait(d) => Some(d),
+                    // Derrière des images qui attendent : à leur suite, jamais avant elles.
+                    _ if !queue.is_empty() => Some(now),
+                    _ => None,
+                };
+                match due {
+                    None => {
+                        if let (Some(p), Some(d), true) = (&j.presence, known, verdict != Verdict::Reset) {
+                            p.note_gap(now, d);
+                        }
+                        last_shown = Some(now);
+                        j.sink.push(j.tile.clone(), &img);
+                        // Convertie pour l'affichage : ses plans serviront à la suivante.
+                        d.recycle(img);
+                    }
+                    Some(at) => {
+                        // File pleine : la plus ancienne est montrée tout de suite.
+                        if let Some(old) = queue.push(at, img) {
+                            last_shown = Some(now);
+                            show(&j, &mut dec, old);
+                        }
+                    }
+                }
             }
             Ok(None) => need_key = false,
             Err(CodecError::Corrupt(_)) => {
                 need_key = true;
+                queue.clear().for_each(drop);
                 ask(&mut asked);
             }
             Err(_) => {
                 // Décodeur en panne : un neuf repartira de la prochaine image clé.
                 dec = None;
                 need_key = true;
+                queue.clear().for_each(drop);
                 ask(&mut asked);
             }
         }
@@ -3551,6 +3655,142 @@ mod tests {
         let full = crate::state::video_link::sink_quality(g.sink.wanted_quality(&g.tile));
         assert!(full > LAG_QUALITY);
         assert_eq!(wants, vec![LAG_QUALITY, full], "baisse puis qualité rendue : {:?}", g.asked);
+    }
+
+    // ---- Présentation à l'heure du son (direct regardé, L112) ----
+
+    /// Décodeur qui montre toute image, sauf celle dont le premier octet est 0xFF (illisible).
+    struct Marked;
+
+    impl Decoder for Marked {
+        fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
+            if f.data.first() == Some(&0xFF) {
+                return Err(CodecError::Corrupt("image perdue".into()));
+            }
+            Ok(Some(Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }))
+        }
+    }
+
+    struct MarkedBackend;
+
+    impl VideoBackend for MarkedBackend {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, _: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            Err(CaptureError::NotFound)
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            None
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            Some(Box::new(Marked))
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    /// Envoie les images `(horodatage, image clé, premier octet)` d'un coup à un décodeur d'essai
+    /// et rend les moments (depuis l'envoi) où la tuile en montre une, observée `watch_ms` ms.
+    fn presented(presence: Option<Arc<Presence>>, frames: &[(u32, bool, u8)], watch_ms: u64) -> Vec<Duration> {
+        let sink = VideoSink::default();
+        let tile = Tile::Stream("guild:1:2:3".into());
+        sink.show(&[(tile.clone(), (1920, 1080))]);
+        let (net, _rx) = tmpsc::channel(256);
+        let mut r = Receiving::new(Arc::new(MarkedBackend), sink.clone(), net, Arc::new(|_| {})).with_presence(presence);
+        let start = Instant::now();
+        for &(ts90k, keyframe, byte) in frames {
+            r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe, ts90k, data: vec![byte; 10] });
+            // Pas d'arriéré : une image décodée derrière d'autres qui attendent n'est pas montrée.
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let (mut seen, mut at) = (0, Vec::new());
+        while start.elapsed() < Duration::from_millis(watch_ms) {
+            if let Some((g, _)) = sink.take_image(&tile, seen) {
+                // Plusieurs images poussées entre deux relevés comptent chacune.
+                at.extend(std::iter::repeat_n(start.elapsed(), (g - seen) as usize));
+                seen = g;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(r);
+        at
+    }
+
+    /// Un direct dont le son de l'horodatage image 0 sort `out_ms` ms après maintenant (négatif : avant).
+    fn synced(out_ms: i64) -> Arc<Presence> {
+        let p = Arc::new(Presence::forced());
+        let now = Instant::now();
+        let at = super::super::sync::us_of(now) as i64 + out_ms * 1000;
+        p.clock.played(0, at as u64);
+        p.report(false, 1 << 40, 0, true, now);
+        p.report(true, 1 << 40, 0, true, now);
+        p
+    }
+
+    #[test]
+    fn a_watched_image_waits_for_the_output_time_of_its_sound() {
+        let p = synced(300);
+        let at = presented(Some(p.clone()), &[(0, true, 1), (3000, false, 1)], 600);
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!(at[0] >= Duration::from_millis(280) && at[0] < Duration::from_millis(420), "première image à {:?}", at[0]);
+        let step = at[1] - at[0];
+        assert!(step >= Duration::from_millis(20) && step < Duration::from_millis(80), "deuxième image {step:?} après");
+        assert_eq!(p.counts().0, 0);
+    }
+
+    #[test]
+    fn without_synchronisation_the_image_is_shown_at_once() {
+        let at = presented(None, &[(0, true, 1)], 300);
+        assert_eq!(at.len(), 1);
+        assert!(at[0] < Duration::from_millis(100), "{at:?}");
+    }
+
+    #[test]
+    fn an_image_more_than_250_ms_late_is_shown_at_once_and_counted() {
+        let p = synced(-400);
+        let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
+        assert_eq!(at.len(), 1);
+        assert!(at[0] < Duration::from_millis(100), "{at:?}");
+        assert_eq!(p.counts().0, 1, "sync_late");
+    }
+
+    #[test]
+    fn an_image_more_than_500_ms_early_is_shown_at_once_and_resets_the_clock() {
+        let p = synced(800);
+        let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
+        assert_eq!(at.len(), 1);
+        assert!(at[0] < Duration::from_millis(100), "{at:?}");
+        assert_eq!(p.counts().1, 1, "sync_reset");
+        assert_eq!(p.deadline(0, Instant::now()), None, "repères remis à zéro");
+    }
+
+    #[test]
+    fn a_lost_image_empties_the_waiting_images() {
+        let p = synced(300);
+        // Trois images attendent, puis une image illisible : celles qui attendent ne sont jamais montrées.
+        let at = presented(Some(p), &[(0, true, 1), (3000, false, 1), (6000, false, 1), (9000, false, 0xFF)], 700);
+        assert!(at.is_empty(), "{at:?}");
+    }
+
+    #[test]
+    fn at_most_eight_images_wait_and_the_oldest_leaves_at_once() {
+        let p = synced(300);
+        let frames: Vec<_> = (0..12u32).map(|k| (k * 300, k == 0, 1u8)).collect();
+        let at = presented(Some(p), &frames, 600);
+        assert_eq!(at.len(), 12, "{at:?}");
+        let early = at.iter().filter(|t| **t < Duration::from_millis(200)).count();
+        assert_eq!(early, 4, "quatre images cèdent leur place : {at:?}");
+    }
+
+    #[test]
+    fn without_a_report_the_envelope_holds_the_first_image_for_its_target() {
+        // Un direct sans son ni rapport : enveloppe de gigue, cible de 60 ms au départ.
+        let p = Arc::new(Presence::forced());
+        let at = presented(Some(p), &[(0, true, 1)], 400);
+        assert_eq!(at.len(), 1);
+        assert!(at[0] >= Duration::from_millis(50) && at[0] < Duration::from_millis(150), "{at:?}");
     }
 
     // ---- Repli du décodage par la carte graphique ----

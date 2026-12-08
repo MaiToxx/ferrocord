@@ -26,7 +26,9 @@ use codec::VoiceEncoder;
 use jitter::{Jitter, Next};
 use crate::voice::sante::{self, Etage, SANTE};
 use mix::{Limiter, Ramp};
+use crate::voice::sync::Clock;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Trames de silence envoyées à chaque arrêt de l'émission (demandé par Discord).
@@ -114,6 +116,11 @@ struct Peer {
     seen_lost: u64,
     seen_dropped: u64,
     seen_restarts: u64,
+    /// Horloge du direct regardé dont c'est le son (rien pour une voix d'appel).
+    clock: Option<Arc<Clock>>,
+    /// Dernier paquet de ce mixage, pour l'horloge : son horodatage RTP et sa
+    /// position (en paires stéréo) dans la trame mixée.
+    mark: Option<(u32, usize)>,
 }
 
 /// Ce que la lecture a rencontré depuis le dernier relevé (compteurs de santé).
@@ -145,6 +152,8 @@ impl Peer {
             seen_lost: 0,
             seen_dropped: 0,
             seen_restarts: 0,
+            clock: None,
+            mark: None,
         })
     }
 
@@ -234,6 +243,9 @@ impl Peer {
                         self.pend_pos = 0;
                         self.pend_len = 0;
                         continue;
+                    }
+                    if n > 0 && self.clock.is_some() && self.mark.is_none() {
+                        self.mark = Some((self.jitter.last_ts, filled / 2));
                     }
                     n
                 }
@@ -458,6 +470,11 @@ pub struct Playback {
     far_end: Vec<f32>,
     tap: Option<PeerTap>,
     stats: PlayStats,
+    /// Heure (µs depuis `voice::sync::epoch`) où sortira la première
+    /// trame du prochain tirage, et position (paires stéréo) du début du
+    /// mixage en cours dans ce tirage ; pour les horloges des directs.
+    out_at_us: u64,
+    block_at: usize,
 }
 
 impl Default for Playback {
@@ -481,6 +498,8 @@ impl Playback {
             far_end: vec![0.0; FRAME],
             tap: None,
             stats: PlayStats::default(),
+            out_at_us: 0,
+            block_at: 0,
         }
     }
 
@@ -490,7 +509,7 @@ impl Playback {
 
     // Le numéro de séquence suffit à ordonner ; l'horodatage saute pendant les
     // pauses (aucune trame envoyée) sans que ce soit une perte.
-    fn receive_at(&mut self, user_id: u64, seq: u16, _timestamp: u32, opus: &[u8], now: Instant) {
+    fn receive_at(&mut self, user_id: u64, seq: u16, timestamp: u32, opus: &[u8], now: Instant) {
         if !self.peers.contains_key(&user_id) {
             if self.peers.len() >= MAX_PEERS {
                 return;
@@ -499,7 +518,7 @@ impl Playback {
             self.peers.insert(user_id, p);
         }
         let Some(peer) = self.peers.get_mut(&user_id) else { return };
-        peer.jitter.insert(seq, opus);
+        peer.jitter.insert_ts(seq, timestamp, opus);
         peer.idle = 0;
         // Trames de 3 octets ou moins : silence ou DTX, pas de la parole
         // (filtre préalable ; l'énergie du son décodé tranche ensuite).
@@ -515,6 +534,7 @@ impl Playback {
         let mut filled = 0;
         while filled < stereo.len() {
             if self.mix_pos == self.mix.len() {
+                self.block_at = filled / 2;
                 self.render_mix();
                 self.mix_pos = 0;
             }
@@ -545,6 +565,10 @@ impl Playback {
             decoding += cost;
             if !active {
                 continue;
+            }
+            // Le son d'un direct regardé : l'heure où son premier paquet sort du périphérique.
+            if let (Some((ts, at)), Some(clock)) = (peer.mark.take(), &peer.clock) {
+                clock.played(ts, self.out_at_us + ((self.block_at + at) as u64 * 1_000_000 / u64::from(SAMPLE_RATE)));
             }
             if let Some(tap) = &mut self.tap {
                 tap(Some(*id), &self.scratch);
@@ -581,6 +605,22 @@ impl Playback {
     /// Ce que la lecture a rencontré depuis le dernier appel.
     pub fn take_stats(&mut self) -> PlayStats {
         std::mem::take(&mut self.stats)
+    }
+
+    /// `user_id` est le son d'un direct regardé : son horloge est publiée à
+    /// chaque mixage. Sans allocation quand l'horloge est déjà la bonne ; à
+    /// appeler après `receive` (la personne existe).
+    pub fn watch(&mut self, user_id: u64, clock: &Arc<Clock>) {
+        if let Some(p) = self.peers.get_mut(&user_id)
+            && !p.clock.as_ref().is_some_and(|c| Arc::ptr_eq(c, clock))
+        {
+            p.clock = Some(clock.clone());
+        }
+    }
+
+    /// Heure (µs depuis `voice::sync::epoch`) où sortira le premier échantillon du prochain tirage.
+    pub fn set_output_time(&mut self, us: u64) {
+        self.out_at_us = us;
     }
 
     /// Garde dans la référence d'écho de l'`Engine` la fin du son joué (mono).
@@ -668,6 +708,14 @@ impl Engine {
 
     pub fn receive(&mut self, user_id: u64, seq: u16, timestamp: u32, opus: &[u8]) {
         self.play.receive(user_id, seq, timestamp, opus);
+    }
+
+    pub fn watch(&mut self, user_id: u64, clock: &Arc<Clock>) {
+        self.play.watch(user_id, clock);
+    }
+
+    pub fn set_output_time(&mut self, us: u64) {
+        self.play.set_output_time(us);
     }
 
     #[cfg(test)]

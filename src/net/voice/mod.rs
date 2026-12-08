@@ -103,6 +103,11 @@ pub enum VoiceEvent {
     UserLeft(u64),
     /// Aller-retour du dernier heartbeat, en ms.
     Ping(u32),
+    /// Rapport d'émetteur du son (`video` faux) ou de l'image d'un direct
+    /// regardé : l'instant NTP de l'émetteur et l'horodatage RTP du même
+    /// instant (`voice::sync`). `valid` faux : la connexion l'a refusé (SSRC
+    /// inconnue, NTP nul ou en arrière, saut RTP de plus de 10 s), seulement compté.
+    SenderReport { user_id: u64, video: bool, ntp: u64, rtp: u32, valid: bool },
     /// Image complète d'un autre participant, déchiffrée.
     Video { user_id: u64, frame: EncodedFrame },
     /// Un participant allume ou coupe sa vidéo (op 12).
