@@ -57,6 +57,11 @@ impl Rnn {
     /// de son contexte (le micro rouvert, parfois des minutes plus tard).
     pub fn forget(&mut self) {
         self.dry = [0.0; RNN_FRAME];
+        // Deux trames de silence chassent les 10 ms que garde `DenoiseState` (sans allocation).
+        self.input = [0.0; RNN_FRAME];
+        for _ in 0..2 {
+            self.state.process_frame(&mut self.output, &self.input);
+        }
     }
 
     /// Débruite `mono` sur place, par trames entières de 10 ms (un reste plus

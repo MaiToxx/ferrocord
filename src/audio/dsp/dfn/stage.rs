@@ -276,7 +276,7 @@ impl DfnStage {
     #[cfg(test)]
     pub(crate) fn settle(&self) {
         let until = Instant::now() + Duration::from_secs(60);
-        while self.shared.completed.load(Relaxed) < self.seq && Instant::now() < until {
+        while self.shared.completed.load(std::sync::atomic::Ordering::Acquire) < self.seq && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -330,8 +330,10 @@ fn run(work: Receiver<Block>, give: SyncSender<Block>, shared: Arc<Shared>, watc
                 shared.exceeded.store(true, Relaxed);
             }
         }
-        shared.completed.store(block.seq, Relaxed);
+        // Le bloc est dans la file avant que son numéro soit annoncé : `settle` ne rend la main qu'après.
+        let seq = block.seq;
         let _ = give.try_send(block);
+        shared.completed.store(seq, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -452,14 +454,19 @@ mod tests {
         let mut out = Vec::new();
         for (n, frame) in input.chunks(CHAIN_FRAME).enumerate() {
             let mut x = frame.to_vec();
-            stage.shared.hold.store(n == 15, Relaxed);
+            // Le fil se bloque sur le bloc n° 15 (envoyé à la trame 14) : à la trame 15, l'étage
+            // cherche ce bloc et ne le trouve pas. Aucun `settle` à la trame 14 : il attendrait en vain.
+            stage.shared.hold.store(n == 14 || n == 15, Relaxed);
             stage.process(&mut x);
             if n == 15 {
                 stage.shared.hold.store(false, Relaxed);
             }
-            stage.settle();
+            if n != 14 {
+                stage.settle();
+            }
             out.extend_from_slice(&x);
         }
+        assert_eq!(stage.missed, 1, "le manque a bien eu lieu");
         for (i, (got, want)) in out[DELAYED..].iter().zip(&input).enumerate() {
             assert!((got - want).abs() < 1e-4, "échantillon {i} : {got} au lieu de {want}");
         }

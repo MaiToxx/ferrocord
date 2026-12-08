@@ -105,12 +105,14 @@ pub struct VoiceChain {
     /// reprend avec 40 ms de retard de plus, pour que la voix continue au point où DeepFilterNet
     /// l'a laissée, sans trou ni échantillon perdu ; il les garde tant que ce flux dure.
     backlog: Option<Box<[[f32; dfn::stage::CHAIN_FRAME]; 2]>>,
+    /// `backlog` et RNNoise sont déjà remis à zéro : inutile de recommencer à chaque trame.
+    forgotten: bool,
     agc: agc::Agc,
 }
 
 impl VoiceChain {
     pub fn new(settings: DspSettings) -> Self {
-        let mut chain = VoiceChain { settings, high_pass: highpass::HighPass::voice(), echo: echo::EchoCanceller::new(), rnn: None, dfn: None, fell_back: false, backlog: None, agc: agc::Agc::new() };
+        let mut chain = VoiceChain { settings, high_pass: highpass::HighPass::voice(), echo: echo::EchoCanceller::new(), rnn: None, dfn: None, fell_back: false, backlog: None, forgotten: false, agc: agc::Agc::new() };
         chain.arrange_noise(true);
         chain
     }
@@ -165,6 +167,7 @@ impl VoiceChain {
         self.fell_back = true;
         let [old, older, newer] = dfn.history();
         self.backlog = Some(Box::new([*older, *newer]));
+        self.forgotten = false;
         self.rnn = Some(rnn::Rnn::continued_from(old.last_chunk::<{ rnn::RNN_FRAME }>().expect("trame de 20 ms")));
         dfn::stage::set_fell_back(true);
         // Le journal est un fichier : pas depuis le rappel audio.
@@ -191,7 +194,11 @@ impl VoiceChain {
     /// Micro ou étage coupé, en repli : ce que RNNoise tenait en attente (les deux trames de
     /// `backlog` et sa dernière demi-trame) est périmé et se remet à zéro, sans allocation.
     fn forget_backlog(&mut self) {
+        if self.forgotten {
+            return;
+        }
         if let Some(queue) = &mut self.backlog {
+            self.forgotten = true;
             queue.fill([0.0; dfn::stage::CHAIN_FRAME]);
             if let Some(rnn) = &mut self.rnn {
                 rnn.forget();
@@ -210,6 +217,7 @@ impl VoiceChain {
             let strength = if self.settings.rnnoise > 0 { self.settings.rnnoise } else { 100 };
             match &mut self.backlog {
                 Some(queue) if mono.len() == dfn::stage::CHAIN_FRAME => {
+                    self.forgotten = false;
                     let mut now = [0.0; dfn::stage::CHAIN_FRAME];
                     now.copy_from_slice(mono);
                     mono.copy_from_slice(&queue[0]);
