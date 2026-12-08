@@ -59,6 +59,10 @@ try {
     & cargo test --locked --no-fail-fast -- "--test-threads=$Fils"
     if ($LASTEXITCODE -ne 0) { Echec 'des essais échouent : pas de reçu.' }
 
+    Write-Host 'Essais de la vérification des licences…'
+    & (Join-Path $PSScriptRoot 'essais-licences.ps1')
+    if ($LASTEXITCODE -ne 0) { Echec 'les essais de licences échouent : pas de reçu.' }
+
     if ((EmpreinteArbre $racine) -ne $arbre) {
         Echec 'le contenu du dépôt a changé pendant la passe : pas de reçu. Relancez sans rien modifier.'
     }

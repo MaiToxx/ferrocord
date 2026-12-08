@@ -114,8 +114,9 @@ pub async fn manifest(client: &reqwest::Client, url: &str, key: &[u8; 32]) -> Re
 /// reçue, ramenée à cette échelle).
 pub async fn binary(client: &reqwest::Client, m: &Manifest, dest: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<(), String> {
     if let Some(d) = &m.deflate {
-        if deflated(client, m, d, dest, progress).await.is_ok() {
-            return Ok(());
+        match deflated(client, m, d, dest, progress).await {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("mise à jour compressée refusée ({e}) : repli sur l'exécutable brut"),
         }
         let _ = std::fs::remove_file(dest);
     }

@@ -96,15 +96,19 @@ function VerifierLicences {
     } else {
         # Date de la base : dernier avis enregistré (git), sinon date du dossier.
         $date = $null
-        $iso = & git -C $base log -1 --format=%cI 2>$null
-        if ($LASTEXITCODE -eq 0 -and $iso) { $date = [DateTime]::Parse(($iso | Select-Object -First 1).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+        $iso = $null
+        try {
+            $iso = & git -C $base log -1 --format=%cI 2>$null
+            if ($LASTEXITCODE -ne 0) { $iso = $null }
+        } catch { $iso = $null }
+        if ($iso) { $date = [DateTime]::Parse(($iso | Select-Object -First 1).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
         if (-not $date) { $date = (Get-Item -LiteralPath $base).LastWriteTime }
         $age = [int]((Get-Date) - $date).TotalDays
         Write-Host "Base RustSec du $($date.ToString('yyyy-MM-dd')) ($age jours)."
         if ($age -gt 30) { Write-Host 'Base de plus de 30 jours : mettez-la à jour (en ligne, à la main) par : cargo audit update-db' -ForegroundColor Yellow }
         # --no-yanked : la vérification des versions retirées interroge l'index en ligne.
         & cargo audit --db $base --no-fetch --stale --no-yanked --target-os windows --target-arch x86_64
-        if ($LASTEXITCODE -ne 0) { Echec "cargo audit signale une faille connue : voir ci-dessus. Mettez la dépendance à jour, ou, sans remplaçant, ignorez l'avis par une ligne commentée dans deny.toml ([advisories] ignore) ou un audit.toml." }
+        if ($LASTEXITCODE -ne 0) { Echec "cargo audit signale une faille connue : voir ci-dessus. Mettez la dépendance à jour, ou, sans remplaçant, ignorez l'avis dans .cargo\audit.toml, à la racine du dépôt : [advisories] puis ignore = [""RUSTSEC-AAAA-NNNN""], avec un commentaire qui donne la raison." }
     }
     try {
         & (Join-Path $PSScriptRoot 'licences.ps1') -Verifier

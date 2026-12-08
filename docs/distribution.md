@@ -182,9 +182,10 @@ envoyer ni télécharger (aucun accès réseau) :
   l'arrêter ; la date de la base est affichée, avec un avertissement au-delà
   de 30 jours. La base se crée et se met à jour **en ligne, à la main**, hors
   du script : `cargo audit update-db`. Sans elle, `cargo audit` est sauté
-  avec un message. Un avis sans remplaçant se met de côté par une ligne
-  commentée de `deny.toml` (`[advisories] ignore`) ou un `audit.toml`, jamais
-  par une option du script ;
+  avec un message. Un avis sans remplaçant se met de côté dans
+  `.cargo\audit.toml`, à la racine du dépôt (`[advisories]` puis
+  `ignore = ["RUSTSEC-AAAA-NNNN"]`, avec un commentaire qui donne la raison),
+  jamais par une option du script ; `cargo audit` ne lit pas `deny.toml` ;
 - `tools\licences.ps1 -Verifier`, **toujours** : la même liste blanche, lue dans
   `deny.toml` (une seule liste à tenir), plus les polices embarquées et les
   bibliothèques C liées, que `cargo deny` ne voit pas. Une licence hors liste

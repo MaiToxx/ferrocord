@@ -143,7 +143,7 @@ try {
     if ($MetaJson) {
         $json = Get-Content -LiteralPath $MetaJson -Raw -Encoding UTF8
     } else {
-        $json = cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc
+        $json = cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw 'cargo metadata a échoué' }
     }
 } finally {
