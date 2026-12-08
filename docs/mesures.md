@@ -1571,6 +1571,45 @@ prudence dès que la charge suit l'écran. Les durées d'image (`image`,
 Non vérifié : la fluidité à l'œil sur l'écran à 239 Hz, l'application réelle
 (mesures faites sur l'aperçu), le cas de plusieurs fenêtres.
 
+### Lot « copies » : la capture, l'encodeur et le décodeur (décembre 2026)
+
+Ce que fait la chaîne vidéo depuis ce lot, sans mesure chiffrée encore (les
+essais vérifient les valeurs produites et l'absence d'allocation en régime ;
+le gain en cycles reste à mesurer sur la machine) :
+
+- **Une seule réduction.** Le fil d'envoi dit à la capture la boîte de son
+  palier d'encodage (`CaptureHandle::fit_to`, un mot atomique lu à chaque
+  image) : un écran partagé à un palier abaissé, ou un écran large en
+  « Source » ramené dans 3840 × 2160, est réduit une fois, par moyenne de
+  zone, à la source. Le fil d'envoi ne réduit plus que l'image de la
+  transition. Les tampons de réduction viennent de la réserve de la capture
+  (`capture::spare`, six places, le plus juste d'abord) et y retournent.
+- **Cadence de la capture.** Quand la cadence voulue est un multiple entier
+  (à 2 % près) de la période de l'écran, Windows reçoit un intervalle minimal
+  de `k − ½` périodes : 14,6 ms pour 60 images par seconde sur un écran à
+  239 Hz, 31,4 ms pour 30, 12,5 ms à 120 Hz. Sinon (143 ou 144 Hz pour 60),
+  l'intervalle de Windows reste le sien et `keep` trie, ce qui garde une
+  cadence régulière.
+- **Caméra.** Les pixels sont lus droit dans le tampon verrouillé de l'image
+  (`IMemoryBufferByteAccess`), recopiés une fois dans des plans de la
+  réserve, et restent en NV12 jusqu'à l'encodeur matériel (`FrameData::Nv12`) :
+  plus de `CopyToBuffer`, de `DataReader`, de passage par l'I420 ni
+  d'entrelacement refait. L'aperçu local convertit depuis le NV12
+  (`nv12_to_rgba_into`) ; OpenH264 et VP8, qui veulent de l'I420, séparent
+  les plans à l'entrée. Une caméra hors du palier est réduite au plus proche
+  voisin par des tables d'indices gardées, dans des tampons recyclés.
+- **Entrée de l'encodeur matériel.** Trois échantillons d'entrée sont gardés
+  d'une image à l'autre (`SampleRing`) ; l'un n'est repris que si plus aucune
+  référence COM que la nôtre ne le tient (la transformée l'a rendu). Même
+  schéma pour l'entrée VP8. L'attente des événements de l'encodeur se fait par
+  pas d'une milliseconde au lieu de 250 µs.
+- **Décodeur.** L'échantillon de sortie est gardé tant que le type de sortie
+  ne change pas (remis à longueur nulle avant de resservir : sans cela la
+  transformée refuse avec 0x80004005), et les plans sont lus droit dans le
+  tampon verrouillé.
+- **VP8 et VP9.** Le verrou global n'est tenu que pendant les appels à la
+  transformée, pas pendant l'attente d'une image en retard (jusqu'à 100 ms).
+
 ### Taille sur disque
 
 | | Ferrocord | Discord | Discord / Ferrocord |

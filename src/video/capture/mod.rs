@@ -7,9 +7,11 @@
 //! quand on lâche le [`CaptureHandle`]. Les vignettes ([`thumbnail`]) ouvrent
 //! une capture le temps d'une image.
 //!
-//! Écrans et fenêtres sortent en BGRA, mis à la taille demandée ; les
-//! caméras en I420, au format de la caméra le plus proche de la qualité
-//! demandée (pas de mise à l'échelle : la caméra le fait mieux).
+//! Écrans et fenêtres sortent en BGRA, mis à la taille demandée (réduits une
+//! seule fois, à la source, à la taille que dit l'encodeur : voir
+//! [`CaptureHandle::fit_to`]) ; les caméras en NV12, au format de la caméra le
+//! plus proche de la qualité demandée (pas de mise à l'échelle : la caméra le
+//! fait mieux).
 
 #[cfg(windows)]
 mod camera;
@@ -23,7 +25,7 @@ pub mod sound;
 
 use super::Frame;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,13 +117,44 @@ pub struct CaptureHandle {
     /// Drapeau d'arrêt de la bibliothèque de capture : vrai aussi quand son fil
     /// s'arrête sur une erreur, sans que `on_closed` soit appelé.
     halt: Option<Arc<AtomicBool>>,
+    /// Boîte (largeur, hauteur) où l'encodeur veut les images, lue par la
+    /// capture à chaque image ; 0 : celle de la qualité demandée.
+    target: Arc<AtomicU64>,
+}
+
+/// Boîte d'encodage dite à la capture, en un seul mot atomique (largeur en haut, hauteur en bas).
+pub(crate) fn pack_box(w: u32, h: u32) -> u64 {
+    u64::from(w) << 32 | u64::from(h)
+}
+
+/// Qualité réellement visée par la capture : la boîte dite par l'encodeur
+/// (`packed`, voir [`pack_box`]) si elle en a dit une, la qualité demandée sinon.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn effective_quality(want: Quality, packed: u64) -> Quality {
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    if w == 0 || h == 0 { want } else { Quality { width: w, height: h, fps: want.fps } }
 }
 
 impl CaptureHandle {
     // Hors Windows, aucune capture ne démarre (phase 7 : Android sans partage d'écran).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn new(stop: Box<dyn FnOnce() + Send>, ended: Arc<AtomicBool>) -> Self {
-        CaptureHandle { stop: Some(stop), ended, failed: Arc::default(), halt: None }
+        CaptureHandle { stop: Some(stop), ended, failed: Arc::default(), halt: None, target: Arc::default() }
+    }
+
+    /// Partage avec la capture la boîte d'encodage que [`fit_to`](Self::fit_to) écrit.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn with_target(mut self, target: Arc<AtomicU64>) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// L'encodeur travaille dans la boîte `w` × `h` (son palier) : la
+    /// capture d'un écran ou d'une fenêtre y réduit chaque image d'un seul
+    /// coup, à la source, au lieu de la livrer en grand pour que le fil
+    /// d'envoi la réduise une seconde fois. Sans effet pour une caméra.
+    pub fn fit_to(&self, w: u32, h: u32) {
+        self.target.store(pack_box(w, h), Ordering::Relaxed);
     }
 
     /// Ajoute le drapeau d'échec (posé par la capture) et celui d'arrêt de la bibliothèque.
@@ -157,36 +190,44 @@ impl Drop for CaptureHandle {
 ///
 /// Une image d'écran en 4K pèse 33 Mo : en allouer une neuve soixante fois
 /// par seconde, c'est autant de mémoire demandée à Windows, mise à zéro puis
-/// rendue à chaque image. Deux tampons tournent à la place (celui que la
-/// capture remplit, celui que l'encodeur tient). Rien ne survit au partage :
+/// rendue à chaque image. Quelques tampons tournent à la place (celui que la
+/// capture remplit, celui que l'encodeur tient, ceux de la réduction à
+/// l'envoi). Une image de caméra en NV12 en prend deux (luminance et
+/// chrominance), d'où la place de six. Rien ne survit au partage :
 /// [`drop_spares`] les rend à sa fin.
 static SPARES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_SPARES: usize = 2;
+const MAX_SPARES: usize = 6;
 
-/// Rend le tampon d'une image qui ne servira plus.
+/// Rend les tampons d'une image qui ne servira plus.
 pub fn recycle(f: Frame) {
-    if let crate::video::FrameData::Bgra(v) = f.data {
-        let mut spares = SPARES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if spares.len() < MAX_SPARES {
+    use crate::video::FrameData;
+    let buffers = match f.data {
+        FrameData::Bgra(v) => [v, Vec::new(), Vec::new()],
+        FrameData::Nv12 { y, uv } => [y, uv, Vec::new()],
+        FrameData::I420 { y, u, v } => [y, u, v],
+    };
+    let mut spares = SPARES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for v in buffers {
+        if v.capacity() > 0 && spares.len() < MAX_SPARES {
             spares.push(v);
         }
     }
 }
 
-/// Tampon vide d'au moins `len` octets de capacité : un tampon rendu s'il
-/// convient, un neuf sinon.
+/// Tampon vide d'au moins `len` octets de capacité : le plus juste des
+/// tampons rendus s'il y en a un qui convient, un neuf sinon.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn spare(len: usize) -> Vec<u8> {
     let mut spares = SPARES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match spares.iter().position(|v| v.capacity() >= len) {
+    match spares.iter().enumerate().filter(|(_, v)| v.capacity() >= len).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i) {
         Some(i) => {
             let mut v = spares.swap_remove(i);
             v.clear();
             v
         }
         None => {
-            // Trop petits (la source a grandi) : ils ne serviront plus.
-            spares.clear();
+            // Les plus petits (la source a grandi) ne serviront plus.
+            spares.retain(|v| v.capacity() >= len);
             Vec::with_capacity(len)
         }
     }
@@ -486,12 +527,31 @@ mod tests {
         // Plus grand que ce qui attend : un neuf, et l'ancien est lâché.
         assert!(spare(5000).capacity() >= 5000);
         assert!(SPARES.lock().unwrap().is_empty());
-        for _ in 0..5 {
+        for _ in 0..MAX_SPARES + 3 {
             recycle(Frame { width: 1, height: 1, pts_us: 0, data: crate::video::FrameData::Bgra(vec![0; 16]) });
         }
         assert_eq!(SPARES.lock().unwrap().len(), MAX_SPARES);
         drop_spares();
         assert!(SPARES.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_encoder_box_replaces_the_wanted_quality() {
+        let want = Quality::SOURCE_60;
+        assert_eq!(effective_quality(want, 0), want, "rien de dit : la qualité demandée");
+        assert_eq!(effective_quality(want, pack_box(0, 720)), want, "boîte incomplète : ignorée");
+        let q = effective_quality(want, pack_box(1280, 720));
+        assert_eq!((q.width, q.height, q.fps), (1280, 720, 60));
+        // Un écran large est réduit une seule fois, directement à la taille de l'encodeur.
+        assert_eq!(fit(5120, 1440, q), (1280, 360));
+        assert_eq!(fit(2560, 1440, effective_quality(Quality::FHD_30, pack_box(1920, 1080))), (1920, 1080));
+        // Ce que dit `fit_to` arrive à la capture par le mot partagé.
+        let target = Arc::new(AtomicU64::new(0));
+        let handle = CaptureHandle::new(Box::new(|| {}), Arc::default()).with_target(target.clone());
+        handle.fit_to(1920, 1080);
+        assert_eq!(target.load(Ordering::Relaxed), pack_box(1920, 1080));
+        handle.fit_to(1280, 720);
+        assert_eq!(effective_quality(want, target.load(Ordering::Relaxed)).width, 1280);
     }
 
     #[test]

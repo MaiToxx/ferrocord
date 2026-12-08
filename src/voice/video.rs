@@ -33,6 +33,9 @@ pub trait Capturing: Send {
     fn failed(&self) -> bool {
         false
     }
+    /// L'encodeur travaille dans la boîte `w` × `h` (son palier) : une capture
+    /// qui sait réduire y met ses images d'un coup. Sans effet par défaut.
+    fn fit_to(&self, _w: u32, _h: u32) {}
 }
 
 impl Capturing for CaptureHandle {
@@ -41,6 +44,9 @@ impl Capturing for CaptureHandle {
     }
     fn failed(&self) -> bool {
         CaptureHandle::failed(self)
+    }
+    fn fit_to(&self, w: u32, h: u32) {
+        CaptureHandle::fit_to(self, w, h);
     }
 }
 
@@ -262,13 +268,68 @@ fn reframed(mut f: Frame, w: u32, h: u32) -> Option<Frame> {
     let ok = match &mut f.data {
         FrameData::Bgra(b) => reframe_plane(b, src, dst, 4),
         FrameData::I420 { y, u, v } => reframe_plane(y, src, dst, 1) && reframe_plane(u, half(src), half(dst), 1) && reframe_plane(v, half(src), half(dst), 1),
+        // Chrominance entrelacée : deux octets par point.
+        FrameData::Nv12 { y, uv } => reframe_plane(y, src, dst, 1) && reframe_plane(uv, half(src), half(dst), 2),
     };
     ok.then_some(Frame { width: w, height: h, pts_us: f.pts_us, data: f.data })
 }
 
-/// Image mise à `w`×`h` (plus proche voisin pour l'I420, bilinéaire pour le
-/// BGRA) ; à quelques pixels près, seulement recadrée ([`reframed`]).
-fn scaled(f: Frame, w: u32, h: u32, scaler: &mut crate::video::convert::Scaler) -> Option<Frame> {
+/// Colonnes et lignes source de chaque point d'un plan réduit au plus proche
+/// voisin, refaites seulement quand les tailles changent (une division par
+/// point et par image, c'était 1,4 million de divisions pour une caméra en 1080p).
+#[derive(Default)]
+struct Picks {
+    /// (largeur source, hauteur source, largeur de sortie, hauteur de sortie).
+    key: (usize, usize, usize, usize),
+    /// Colonne source de chaque colonne de sortie.
+    xs: Vec<u32>,
+    /// Début de la ligne source de chaque ligne de sortie.
+    rows: Vec<usize>,
+}
+
+impl Picks {
+    fn prepare(&mut self, (sw, sh): (usize, usize), (dw, dh): (usize, usize)) {
+        if self.key != (sw, sh, dw, dh) || self.xs.len() != dw || self.rows.len() != dh {
+            self.xs.clear();
+            self.xs.extend((0..dw).map(|ox| (ox * sw / dw) as u32));
+            self.rows.clear();
+            self.rows.extend((0..dh).map(|oy| (oy * sh / dh) * sw));
+            self.key = (sw, sh, dw, dh);
+        }
+    }
+
+    /// Plan de `src` (pixels de `N` octets) mis à la taille de sortie, écrit dans `out`
+    /// (un tampon recyclé : rien n'est alloué d'une image à l'autre).
+    fn plane<const N: usize>(&mut self, src: &[u8], from: (usize, usize), to: (usize, usize), out: &mut Vec<u8>) -> Option<()> {
+        if from.0 == 0 || from.1 == 0 || to.0 == 0 || to.1 == 0 || src.len() < from.0 * from.1 * N {
+            return None;
+        }
+        self.prepare(from, to);
+        out.clear();
+        out.reserve_exact(to.0 * to.1 * N);
+        for &row in &self.rows {
+            let line = &src[row * N..(row + from.0) * N];
+            for &x in &self.xs {
+                let x = x as usize * N;
+                out.extend_from_slice(&line[x..x + N]);
+            }
+        }
+        Some(())
+    }
+}
+
+/// Réduction des images du fil d'envoi : tables gardées d'une image à l'autre.
+#[derive(Default)]
+struct Reducer {
+    luma: Picks,
+    chroma: Picks,
+}
+
+/// Image mise à `w`×`h` : moyenne de zone pour le BGRA (une seule réduction,
+/// dans un tampon de la réserve), plus proche voisin par tables pour la
+/// caméra (NV12, I420) ; à quelques pixels près, seulement recadrée
+/// ([`reframed`]). Les tampons de l'image source sont rendus à la réserve de la capture.
+fn scaled(f: Frame, w: u32, h: u32, reducer: &mut Reducer) -> Option<Frame> {
     if (f.width, f.height) == (w, h) {
         return Some(f);
     }
@@ -276,24 +337,40 @@ fn scaled(f: Frame, w: u32, h: u32, scaler: &mut crate::video::convert::Scaler) 
         return reframed(f, w, h);
     }
     let (sw, sh, dw, dh) = (f.width as usize, f.height as usize, w as usize, h as usize);
+    let (scw, sch, dcw, dch) = (sw.div_ceil(2), sh.div_ceil(2), dw.div_ceil(2), dh.div_ceil(2));
     let data = match &f.data {
         FrameData::Bgra(b) => {
-            let mut out = Vec::new();
-            scaler.scale_rgba(b, sw, sh, &mut out, dw, dh).ok()?;
+            let mut out = capture::spare(4 * dw * dh);
+            if !crate::video::capture::pixels::scale_bgra(b, f.width, f.height, 4 * sw, w, h, &mut out) {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::Bgra(out) });
+                return None;
+            }
             FrameData::Bgra(out)
         }
         FrameData::I420 { y, u, v } => {
-            let plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Option<Vec<u8>> {
-                if src.len() < sw * sh {
-                    return None;
-                }
-                Some((0..dh).flat_map(|oy| (0..dw).map(move |ox| (oy * sh / dh) * sw + ox * sw / dw)).map(|i| src[i]).collect())
-            };
-            let (scw, sch, dcw, dch) = (sw.div_ceil(2), sh.div_ceil(2), dw.div_ceil(2), dh.div_ceil(2));
-            FrameData::I420 { y: plane(y, sw, sh, dw, dh)?, u: plane(u, scw, sch, dcw, dch)?, v: plane(v, scw, sch, dcw, dch)? }
+            let (mut oy, mut ou, mut ov) = (capture::spare(dw * dh), capture::spare(dcw * dch), capture::spare(dcw * dch));
+            let done = reducer.luma.plane::<1>(y, (sw, sh), (dw, dh), &mut oy).is_some()
+                && reducer.chroma.plane::<1>(u, (scw, sch), (dcw, dch), &mut ou).is_some()
+                && reducer.chroma.plane::<1>(v, (scw, sch), (dcw, dch), &mut ov).is_some();
+            if !done {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::I420 { y: oy, u: ou, v: ov } });
+                return None;
+            }
+            FrameData::I420 { y: oy, u: ou, v: ov }
+        }
+        FrameData::Nv12 { y, uv } => {
+            let (mut oy, mut ouv) = (capture::spare(dw * dh), capture::spare(2 * dcw * dch));
+            let done = reducer.luma.plane::<1>(y, (sw, sh), (dw, dh), &mut oy).is_some() && reducer.chroma.plane::<2>(uv, (scw, sch), (dcw, dch), &mut ouv).is_some();
+            if !done {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::Nv12 { y: oy, uv: ouv } });
+                return None;
+            }
+            FrameData::Nv12 { y: oy, uv: ouv }
         }
     };
-    Some(Frame { width: w, height: h, pts_us: f.pts_us, data })
+    let pts_us = f.pts_us;
+    capture::recycle(f);
+    Some(Frame { width: w, height: h, pts_us, data })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -726,7 +803,9 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
     let _spares = Spares;
     let fps = cfg.quality.fps.clamp(1, 60);
     let mut enc = Enc::new(cfg.codec, first_level(cfg.quality));
-    let mut scaler = crate::video::convert::Scaler::new();
+    let mut reducer = Reducer::default();
+    // Boîte d'encodage déjà dite à la capture (`None` : à redire, capture neuve).
+    let mut told_box: Option<(u32, u32)> = None;
     let mut announced = None;
     // Mesure de ce qui part vraiment : (début, images, octets, images perdues).
     let mut seen = (Instant::now(), 0u32, 0u64, 0u32);
@@ -783,7 +862,10 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                             crate::sharelog::line(format_args!("capture : réouverture après une erreur graphique"));
                             drop(capture);
                             match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
-                                Ok(c) => capture = c,
+                                Ok(c) => {
+                                    capture = c;
+                                    told_box = None;
+                                }
                                 Err(e) => {
                                     fail(capture_text(&e));
                                     return;
@@ -904,7 +986,14 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
             // L'image clé coûte cher : l'encodeur a besoin des images suivantes pour l'affiner.
             repeats = 0;
         }
-        let Some(img) = scaled(frame, size.0, size.1, &mut scaler) else { continue };
+        // Palier de l'encodeur dit à la capture : elle réduit d'un coup, à la
+        // source, les images suivantes (celle-ci, déjà arrivée, l'est ici).
+        let boxed = LEVELS[enc.level.min(LEVELS.len() - 1)];
+        if told_box != Some(boxed) {
+            capture.fit_to(boxed.0, boxed.1);
+            told_box = Some(boxed);
+        }
+        let Some(img) = scaled(frame, size.0, size.1, &mut reducer) else { continue };
         // L'image précédente ne servira plus : son tampon retourne à la capture.
         if let Some(old) = still.take() {
             capture::recycle(old);
@@ -1701,9 +1790,9 @@ mod tests {
         let bgra = |w: u32, h: u32| Frame { width: w, height: h, pts_us: 3, data: FrameData::Bgra((0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 0, 255])).collect()) };
         let at = |f: &Frame, x: u32, y: u32| match &f.data {
             FrameData::Bgra(b) => (b[((y * f.width + x) * 4) as usize], b[((y * f.width + x) * 4 + 1) as usize]),
-            FrameData::I420 { .. } => panic!("bgra attendu"),
+            FrameData::I420 { .. } | FrameData::Nv12 { .. } => panic!("bgra attendu"),
         };
-        let mut s = crate::video::convert::Scaler::new();
+        let mut s = Reducer::default();
         // Deux lignes de moins que l'encodeur : la dernière est répétée, rien n'est remis à l'échelle.
         let out = scaled(bgra(12, 6), 12, 8, &mut s).unwrap_or_else(|| panic!("bordée"));
         assert!(out.is_consistent() && out.pts_us == 3);
@@ -1728,7 +1817,7 @@ mod tests {
                 assert_eq!((&y[24..32], &y[32..40], &y[40..48]), (&y[24..32], &y[24..32], &y[24..32]));
                 assert_eq!((&u[..8], &u[8..12], &v[8..12]), (&(0..8).collect::<Vec<u8>>()[..], &[4u8, 5, 6, 7][..], &[12u8, 13, 14, 15][..]));
             }
-            FrameData::Bgra(_) => panic!("i420 attendu"),
+            FrameData::Bgra(_) | FrameData::Nv12 { .. } => panic!("i420 attendu"),
         }
         let short = Frame { width: 8, height: 4, pts_us: 0, data: FrameData::Bgra(vec![0; 8]) };
         assert!(scaled(short, 8, 6, &mut s).is_none());
@@ -1881,7 +1970,7 @@ mod tests {
 
     #[test]
     fn scaling_keeps_planes_consistent() {
-        let mut s = crate::video::convert::Scaler::new();
+        let mut s = Reducer::default();
         let i420 = Frame { width: 8, height: 4, pts_us: 7, data: FrameData::I420 { y: vec![9; 32], u: vec![1; 8], v: vec![2; 8] } };
         let out = scaled(i420, 4, 2, &mut s).unwrap_or_else(|| panic!("i420"));
         assert!(out.is_consistent() && out.pts_us == 7);
@@ -1890,6 +1979,175 @@ mod tests {
         assert!(out.is_consistent());
         let short = Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![], u: vec![], v: vec![] } };
         assert!(scaled(short, 4, 2, &mut s).is_none());
+    }
+
+    // ---- L14 : copies et allocations de la capture à l'encodeur ----
+
+    /// Réduction au plus proche voisin telle que l'écrivait l'ancienne version
+    /// (une division par point), pour comparer.
+    fn nearest(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), px: usize) -> Vec<u8> {
+        (0..dh).flat_map(|oy| (0..dw).map(move |ox| (oy * sh / dh) * sw + ox * sw / dw)).flat_map(|i| src[i * px..(i + 1) * px].to_vec()).collect()
+    }
+
+    /// Plan de `n` octets tous différents, pour suivre chaque point.
+    fn ramp(n: usize, seed: u8) -> Vec<u8> {
+        (0..n).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn the_camera_reduction_keeps_the_nearest_neighbour_planes() {
+        let (sw, sh, dw, dh) = (64usize, 36usize, 40usize, 22usize);
+        let (cw, ch, dcw, dch) = (sw / 2, sh / 2, dw / 2, dh / 2);
+        let mut r = Reducer::default();
+        // I420 : mêmes plans que le calcul d'origine.
+        let (y, u, v) = (ramp(sw * sh, 1), ramp(cw * ch, 2), ramp(cw * ch, 3));
+        let f = Frame { width: sw as u32, height: sh as u32, pts_us: 5, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+        let out = scaled(f, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("i420"));
+        assert!(out.is_consistent() && out.pts_us == 5);
+        match &out.data {
+            FrameData::I420 { y: oy, u: ou, v: ov } => {
+                assert_eq!(*oy, nearest(&y, (sw, sh), (dw, dh), 1));
+                assert_eq!(*ou, nearest(&u, (cw, ch), (dcw, dch), 1));
+                assert_eq!(*ov, nearest(&v, (cw, ch), (dcw, dch), 1));
+            }
+            _ => panic!("i420 attendu"),
+        }
+        // NV12 : la luminance comme avant, la chrominance par couples (U, V).
+        let uv = ramp(2 * cw * ch, 4);
+        let f = Frame { width: sw as u32, height: sh as u32, pts_us: 6, data: FrameData::Nv12 { y: y.clone(), uv: uv.clone() } };
+        let out = scaled(f, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+        assert!(out.is_consistent() && out.pts_us == 6);
+        match &out.data {
+            FrameData::Nv12 { y: oy, uv: ouv } => {
+                assert_eq!(*oy, nearest(&y, (sw, sh), (dw, dh), 1));
+                assert_eq!(*ouv, nearest(&uv, (cw, ch), (dcw, dch), 2));
+            }
+            _ => panic!("nv12 attendu"),
+        }
+        // Un plan trop court est refusé.
+        let short = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y: vec![0; 8], uv: vec![0; 8] } };
+        assert!(scaled(short, dw as u32, dh as u32, &mut r).is_none());
+    }
+
+    #[test]
+    fn the_reduction_allocates_nothing_once_running() {
+        // Cent images de caméra 1080p réduites en 720p, chacune rendue ensuite
+        // (comme le fait le fil d'envoi) : les mêmes quelques tampons tournent.
+        let (sw, sh, dw, dh) = (1920usize, 1080usize, 1280usize, 720usize);
+        let mut r = Reducer::default();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            // L'image de la caméra vient de la réserve, comme celles de la capture.
+            let (mut y, mut uv) = (capture::spare(sw * sh), capture::spare(sw * sh / 2));
+            y.resize(sw * sh, 9);
+            uv.resize(sw * sh / 2, 128);
+            let src = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y, uv } };
+            let out = scaled(src, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+            if let FrameData::Nv12 { y, uv } = &out.data {
+                seen.insert(y.as_ptr() as usize);
+                seen.insert(uv.as_ptr() as usize);
+            }
+            capture::recycle(out);
+        }
+        // Sans réserve, il y en aurait 400 ; les essais voisins se partagent la réserve, d'où la marge.
+        assert!(seen.len() <= 16, "{} tampons différents en cent images", seen.len());
+        capture::drop_spares();
+    }
+
+    #[test]
+    fn a_screen_frame_is_reduced_in_one_pass() {
+        capture::drop_spares();
+        let f = crate::state::video::test_pattern(128, 72, 0, 1);
+        let mut r = Reducer::default();
+        let out = scaled(f, 64, 36, &mut r).unwrap_or_else(|| panic!("bgra"));
+        assert!(out.is_consistent() && (out.width, out.height) == (64, 36));
+        capture::drop_spares();
+    }
+
+    /// Capture d'essai : note les boîtes d'encodage que le fil d'envoi lui dit.
+    struct Boxes(Arc<Mutex<Vec<(u32, u32)>>>);
+
+    impl Capturing for Boxes {
+        fn ended(&self) -> bool {
+            false
+        }
+        fn fit_to(&self, w: u32, h: u32) {
+            lock(&self.0).push((w, h));
+        }
+    }
+
+    /// Carte graphique qui refuse d'ouvrir au-delà de `max_w` de large.
+    struct Narrow {
+        max_w: u32,
+        feed: Mutex<Option<Feed>>,
+        boxes: Arc<Mutex<Vec<(u32, u32)>>>,
+        tries: Arc<Mutex<Vec<(u32, bool)>>>,
+    }
+
+    impl VideoBackend for Narrow {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            *lock(&self.feed) = Some(on_frame);
+            Ok(Box::new(Boxes(self.boxes.clone())))
+        }
+        fn encoder(&self, _: Codec, w: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            (w <= self.max_w).then(|| Box::new(FakeEnc { fail: false, soft: false, tries: self.tries.clone() }) as Box<dyn Encoder>)
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_lowered_level_is_told_to_the_capture() {
+        let (boxes, tries) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let backend = Arc::new(Narrow { max_w: 1300, feed: Mutex::new(None), boxes: boxes.clone(), tries: tries.clone() });
+        let report: Report = Arc::new(|_| {});
+        let (net, mut rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 60 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let wait = |ok: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le fil d'envoi ne suit pas");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| lock(&backend.feed).is_some());
+        let feed = |w: usize, h: usize| {
+            let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Bgra(vec![0; 4 * w * h]) };
+            if let Some(f) = lock(&backend.feed).as_mut() {
+                f(frame);
+            }
+        };
+        // Écran en 1440p : la carte refuse 1440p et 1080p, tient 720p.
+        feed(2560, 1440);
+        wait(&|| !lock(&tries).is_empty());
+        assert_eq!(*lock(&boxes), [(1280, 720)], "le palier retenu est dit à la capture, une seule fois");
+        // La capture livre désormais à cette taille : rien n'est remis à l'échelle, rien n'est redit.
+        feed(1280, 720);
+        wait(&|| lock(&tries).len() >= 2);
+        assert_eq!(*lock(&tries), [(1280, false), (1280, false)]);
+        assert_eq!(*lock(&boxes), [(1280, 720)]);
+        drop(sending);
+        while rx.try_recv().is_ok() {}
+        capture::drop_spares();
     }
 
     // ---- L07 : trous d'envoi, images clés différées, débit, repli, retard de décodage ----

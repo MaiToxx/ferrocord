@@ -100,6 +100,11 @@ impl Encoder for H264Encoder {
                 convert::bgra_to_i420(w, h, b, &mut self.y, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("BGRA incohérent"))?;
                 (&self.y, &self.u, &self.v)
             }
+            // Caméra en NV12 : le repli logiciel veut de l'I420.
+            FrameData::Nv12 { y, uv } => {
+                convert::nv12_planes(w, h, uv, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("NV12 incohérent"))?;
+                (y, &self.u, &self.v)
+            }
         };
         // H.264 en 4:2:0 veut des dimensions paires : on rogne la dernière
         // colonne ou ligne impaire en gardant le pas d'origine.

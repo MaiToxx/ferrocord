@@ -560,7 +560,7 @@ fn fit((sw, sh): (u32, u32), (mw, mh): (u32, u32)) -> (u32, u32) {
 /// chacun, prenait 22 ms pour une image de 1080p (57 % d'un cœur mesurés à
 /// 30 images par seconde) ; celles de `convert`, vectorisées, 0,3 ms.
 fn to_rgba(f: &Frame, w: u32, h: u32, out: &mut Vec<u32>) -> bool {
-    use crate::video::convert::{I420, bgra_to_rgba_into, i420_to_rgba_into, pixel_bytes};
+    use crate::video::convert::{I420, Nv12, bgra_to_rgba_into, i420_to_rgba_into, nv12_to_rgba_into, pixel_bytes};
     let (sw, sh) = (f.width as usize, f.height as usize);
     let (w, h) = (w as usize, h as usize);
     let bytes = pixel_bytes(out, w * h);
@@ -568,6 +568,8 @@ fn to_rgba(f: &Frame, w: u32, h: u32, out: &mut Vec<u32>) -> bool {
         FrameData::Bgra(b) => bgra_to_rgba_into(sw, sh, b, w, h, bytes).is_ok(),
         // BT.601, plage réduite (ce que donnent les décodeurs H.264 courants).
         FrameData::I420 { y, u, v } => i420_to_rgba_into(I420 { width: sw, height: sh, y, u, v }, w, h, bytes).is_ok(),
+        // Aperçu d'une caméra : lu tel quel, sans repasser par l'I420.
+        FrameData::Nv12 { y, uv } => nv12_to_rgba_into(Nv12 { width: sw, height: sh, y, uv }, w, h, bytes).is_ok(),
     }
 }
 

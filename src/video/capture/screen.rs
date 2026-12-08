@@ -8,9 +8,9 @@
 //! retirent quand Windows le permet, pour ne pas faire clignoter chaque fenêtre.
 
 use super::pixels::scale_bgra;
-use super::{fit, source_id, CaptureError, CaptureHandle, Options, Quality, Source, SourceKind, WindowInfo};
+use super::{effective_quality, fit, source_id, CaptureError, CaptureHandle, Options, Quality, Source, SourceKind, WindowInfo};
 use crate::video::{Frame, FrameData};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
@@ -105,6 +105,8 @@ struct Flags {
     sink: Sink,
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    /// Boîte d'encodage dite par le fil d'envoi (voir [`CaptureHandle::fit_to`]).
+    target: Arc<AtomicU64>,
 }
 
 /// Durée d'échecs de lecture de suite tolérée avant d'abandonner la capture.
@@ -128,6 +130,7 @@ struct Handler {
     sink: Sink,
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    target: Arc<AtomicU64>,
     /// Lectures ratées de suite.
     failures: u32,
     period: Duration,
@@ -181,6 +184,52 @@ impl Staging {
     }
 }
 
+/// Intervalle minimal à demander à Windows entre deux images, d'après la
+/// fréquence de l'écran `hz` et la cadence voulue `fps`. Windows livre sinon
+/// une image à chaque rafraîchissement (239 par seconde sur un écran à
+/// 239 Hz) pour qu'on en jette les trois quarts.
+///
+/// Seulement quand la cadence voulue tombe sur un multiple entier `k` de la
+/// période de l'écran (à 2 % près) : l'intervalle vaut alors `k − ½` périodes,
+/// et une image sur `k` passe, à intervalles réguliers. Un intervalle
+/// quelconque (les trois quarts d'une période, par exemple) livrerait des
+/// images irrégulières (12,6 et 25,1 ms en alternance à 239 Hz). Sinon (143 ou
+/// 144 Hz pour 60 images par seconde) : `None`, l'intervalle de Windows, et
+/// `keep` trie.
+///
+/// Exemples : 239 Hz → 14,6 ms pour 60 images par seconde, 31,4 ms pour 30 ;
+/// 120 Hz → 12,5 ms pour 60.
+fn min_interval(hz: u32, fps: u32) -> Option<Duration> {
+    if hz == 0 || fps == 0 {
+        return None;
+    }
+    // Rapport entre la période voulue et celle de l'écran : hz / fps.
+    let k = (u64::from(hz) * 2 + u64::from(fps)) / (2 * u64::from(fps));
+    // |k / hz − 1 / fps| ≤ 2 % de 1 / fps, soit |k × fps − hz| × 50 ≤ hz.
+    let off = (k * u64::from(fps)).abs_diff(u64::from(hz));
+    if k < 2 || off * 50 > u64::from(hz) {
+        return None;
+    }
+    // (k − ½) / hz, en microsecondes.
+    Some(Duration::from_micros((2 * k - 1) * 1_000_000 / (2 * u64::from(hz))))
+}
+
+/// Fréquence de l'écran visé (de celui qui porte la fenêtre partagée).
+fn refresh_hz(t: &Target) -> Option<u32> {
+    let monitor = match t {
+        Target::Screen(m) => m.refresh_rate().ok()?,
+        Target::Window(w) => {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            // SAFETY: la poignée vient d'une fenêtre que Windows a énumérée ;
+            // MonitorFromWindow la valide lui-même et rend l'écran le plus proche.
+            let hmon = unsafe { MonitorFromWindow(HWND(w.as_raw_hwnd()), MONITOR_DEFAULTTONEAREST) };
+            Monitor::from_raw_hmonitor(hmon.0).refresh_rate().ok()?
+        }
+    };
+    Some(monitor)
+}
+
 /// Faut-il garder l'image arrivée à `now` ? Rend alors la nouvelle échéance.
 /// L'échéance avance d'une période exacte à chaque image gardée : sur un
 /// écran plus rapide que la cadence voulue (144 Hz pour 60 images/s), la
@@ -201,9 +250,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Flags>) -> Result<Self, String> {
-        let Flags { want, sink, ended, failed } = ctx.flags;
+        let Flags { want, sink, ended, failed, target } = ctx.flags;
         let period = Duration::from_micros(1_000_000 / u64::from(want.fps.max(1)));
-        Ok(Handler { want, sink, ended, failed, failures: 0, period, start: Instant::now(), due: None, staging: None })
+        Ok(Handler { want, sink, ended, failed, target, failures: 0, period, start: Instant::now(), due: None, staging: None })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WgcFrame, control: InternalCaptureControl) -> Result<(), String> {
@@ -212,7 +261,9 @@ impl GraphicsCaptureApiHandler for Handler {
         let Some(due) = keep(self.due, now, self.period) else { return Ok(()) };
         self.due = Some(due);
         let (w, h) = (frame.width(), frame.height());
-        let (dw, dh) = fit(w, h, self.want);
+        // Réduite une seule fois, à la taille que veut l'encodeur (son palier) :
+        // le fil d'envoi n'a plus à la réduire de nouveau, ni à réallouer.
+        let (dw, dh) = fit(w, h, effective_quality(self.want, self.target.load(Ordering::Relaxed)));
         let mut out = super::spare(4 * dw as usize * dh as usize);
         let read = match Staging::read(&mut self.staging, frame, |src, stride| scale_bgra(src, w, h, stride, dw, dh, &mut out)) {
             Ok(r) => r,
@@ -256,34 +307,46 @@ impl GraphicsCaptureApiHandler for Handler {
 
 type Control = windows_capture::capture::CaptureControl<Handler, String>;
 
-fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawBorderSettings, sink: Sink, (ended, failed): (Arc<AtomicBool>, Arc<AtomicBool>)) -> Result<Control, CaptureError> {
+/// Ce que partagent le fil de capture et celui qui l'a ouverte.
+#[derive(Clone, Default)]
+struct Shared {
+    ended: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    target: Arc<AtomicU64>,
+    /// Partage suivi (et non vignette d'une image) : l'intervalle minimal d'images peut être demandé.
+    paced: bool,
+}
+
+fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawBorderSettings, sink: Sink, shared: Shared) -> Result<Control, CaptureError> {
     let item = target(kind, raw)?;
     let cursor = if cursor { CursorCaptureSettings::Default } else { CursorCaptureSettings::WithoutCursor };
+    // Une seule image sur `k` demandée à Windows quand la cadence voulue en est un multiple entier.
+    let interval = if shared.paced && GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) { refresh_hz(&item).and_then(|hz| min_interval(hz, want.fps)) } else { None };
+    let Shared { ended, failed, target, .. } = shared;
     let settings = Settings::new(
         item,
         cursor,
         border,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
+        interval.map_or(MinimumUpdateIntervalSettings::Default, MinimumUpdateIntervalSettings::Custom),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags { want, sink, ended, failed },
+        Flags { want, sink, ended, failed, target },
     );
     Handler::start_free_threaded(settings).map_err(backend)
 }
 
 pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on_frame: Box<dyn FnMut(Frame) + Send>) -> Result<CaptureHandle, CaptureError> {
-    let ended = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(AtomicBool::new(false));
+    let shared = Shared { paced: true, ..Shared::default() };
     // Sans le cadre jaune que Windows dessine autour de ce qui est capturé
     // (gênant pendant tout un partage, signalé par l'utilisateur, 0.1.15),
     // là où Windows le permet (Windows 11) ; refusé : avec, comme avant.
     // Le rappel est partagé pour pouvoir servir au second essai.
-    let shared = Arc::new(std::sync::Mutex::new(on_frame));
+    let callback = Arc::new(std::sync::Mutex::new(on_frame));
     let run = |border| {
-        let s = shared.clone();
+        let s = callback.clone();
         let sink: Box<dyn FnMut(Frame) + Send> = Box::new(move |f| (s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(f));
-        start(kind, raw, want, opts.cursor, border, Sink::Stream(sink), (ended.clone(), failed.clone()))
+        start(kind, raw, want, opts.cursor, border, Sink::Stream(sink), shared.clone())
     };
     let control = if borderless() { run(DrawBorderSettings::WithoutBorder).or_else(|_| run(DrawBorderSettings::Default))? } else { run(DrawBorderSettings::Default)? };
     let halt = control.halt_handle();
@@ -291,9 +354,10 @@ pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on
         Box::new(move || {
             let _ = control.stop();
         }),
-        ended,
+        shared.ended,
     )
-    .with_failure(failed, halt))
+    .with_failure(shared.failed, halt)
+    .with_target(shared.target))
 }
 
 /// Windows sait capturer sans dessiner son cadre jaune.
@@ -305,7 +369,7 @@ pub(super) fn snapshot(kind: SourceKind, raw: &str, max_w: u32) -> Result<Frame,
     let want = Quality { width: max_w.max(2), height: u32::MAX / 2, fps: 30 };
     let run = |border| {
         let (tx, rx) = mpsc::channel();
-        start(kind, raw, want, true, border, Sink::Once(tx), Default::default()).map(|c| (c, rx))
+        start(kind, raw, want, true, border, Sink::Once(tx), Shared::default()).map(|c| (c, rx))
     };
     let (control, rx) = if borderless() {
         // Sans bordure refusé par Windows : avec, comme un partage.
@@ -335,6 +399,43 @@ mod tests {
                 next.is_some()
             })
             .count()
+    }
+
+    fn ms(d: Option<Duration>) -> Option<f64> {
+        d.map(|d| (d.as_secs_f64() * 10_000.0).round() / 10.0)
+    }
+
+    #[test]
+    fn l_intervalle_minimal_ne_se_pose_que_sur_un_multiple_entier() {
+        // 239 Hz : une image sur quatre (60 i/s) ou sur huit (30 i/s), à (k − ½) périodes.
+        assert_eq!(ms(min_interval(239, 60)), Some(14.6));
+        assert_eq!(ms(min_interval(239, 30)), Some(31.4));
+        assert_eq!(ms(min_interval(120, 60)), Some(12.5));
+        assert_eq!(ms(min_interval(240, 60)), Some(14.6));
+        assert_eq!(ms(min_interval(144, 60)), None, "144 Hz : pas un multiple");
+        assert_eq!(ms(min_interval(143, 60)), None);
+        assert_eq!(ms(min_interval(144, 30)), None, "4,8 périodes : pas un multiple");
+        assert_eq!(ms(min_interval(60, 60)), None, "écran à la cadence voulue");
+        assert_eq!(ms(min_interval(60, 30)), Some(25.0));
+        assert_eq!(ms(min_interval(30, 60)), None, "écran plus lent");
+        assert_eq!(ms(min_interval(0, 60)), None);
+    }
+
+    #[test]
+    fn avec_l_intervalle_minimal_toutes_les_images_livrees_sont_gardees() {
+        // Windows livre une image sur quatre à 239 Hz : toutes les 16,74 ms.
+        let (t0, period) = (Instant::now(), Duration::from_micros(1_000_000 / 60));
+        let mut due = None;
+        let kept = (0..60u64)
+            .filter(|k| {
+                let next = keep(due, t0 + Duration::from_micros(k * 4 * 1_000_000 / 239), period);
+                if next.is_some() {
+                    due = next;
+                }
+                next.is_some()
+            })
+            .count();
+        assert_eq!(kept, 60);
     }
 
     #[test]

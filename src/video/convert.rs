@@ -40,6 +40,37 @@ impl I420<'_> {
     }
 }
 
+/// Plans NV12 contigus, dimensions comprises : la luminance, puis U et V entrelacés.
+#[derive(Debug, Clone, Copy)]
+pub struct Nv12<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub y: &'a [u8],
+    pub uv: &'a [u8],
+}
+
+impl Nv12<'_> {
+    fn check(&self) -> Result<(), BadSize> {
+        let c = 2 * self.width.div_ceil(2) * self.height.div_ceil(2);
+        if self.y.len() == self.width * self.height && self.uv.len() == c { Ok(()) } else { Err(BadSize) }
+    }
+}
+
+/// Sépare le plan UV entrelacé d'une image NV12 de `width` × `height` en
+/// deux plans U et V (leurs tampons sont réutilisés). Pour les encodeurs qui
+/// veulent de l'I420 (OpenH264, VP8) : rare, le chemin ordinaire garde le NV12.
+pub fn nv12_planes(width: usize, height: usize, uv: &[u8], u: &mut Vec<u8>, v: &mut Vec<u8>) -> Result<(), BadSize> {
+    let c = width.div_ceil(2) * height.div_ceil(2);
+    if uv.len() != 2 * c {
+        return Err(BadSize);
+    }
+    u.clear();
+    v.clear();
+    u.extend(uv.as_chunks::<2>().0.iter().map(|p| p[0]));
+    v.extend(uv.as_chunks::<2>().0.iter().map(|p| p[1]));
+    Ok(())
+}
+
 fn fit(buf: &mut Vec<u8>, len: usize) {
     if buf.capacity() < len {
         // Tampon neuf ou trop petit : demandé déjà à zéro au système, qui
@@ -158,6 +189,65 @@ fn i420_rows(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows)
 #[target_feature(enable = "avx2")]
 fn i420_rows_avx2(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
     i420_rows(src, w, h, out, rows)
+}
+
+/// [`i420_rows`] pour une source NV12 : la chrominance se lit entrelacée.
+#[inline(always)]
+fn nv12_to_rgba_rows(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    let (sw, sh) = (src.width, src.height);
+    let cw = sw.div_ceil(2);
+    let (ty, rest) = rows.yuv.split_at_mut(w);
+    let (tu, tv) = rest.split_at_mut(w);
+    for (oy, line) in out.chunks_exact_mut(w * 4).enumerate() {
+        let sy = oy * sh / h;
+        let ys = &src.y[sy * sw..sy * sw + sw];
+        let uvs = &src.uv[(sy / 2) * cw * 2..(sy / 2) * cw * 2 + cw * 2];
+        if sw == w {
+            for ((d, e), s) in tu.as_chunks_mut::<2>().0.iter_mut().zip(tv.as_chunks_mut::<2>().0.iter_mut()).zip(uvs.as_chunks::<2>().0) {
+                *d = [s[0], s[0]];
+                *e = [s[1], s[1]];
+            }
+            if !w.is_multiple_of(2) {
+                tu[w - 1] = uvs[cw * 2 - 2];
+                tv[w - 1] = uvs[cw * 2 - 1];
+            }
+            row444(ys, tu, tv, line);
+        } else {
+            for (((a, b), c), &x) in ty.iter_mut().zip(tu.iter_mut()).zip(tv.iter_mut()).zip(&rows.xs) {
+                let x = x as usize;
+                *a = ys[x];
+                *b = uvs[(x / 2) * 2];
+                *c = uvs[(x / 2) * 2 + 1];
+            }
+            row444(ty, tu, tv, line);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn nv12_to_rgba_rows_avx2(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    nv12_to_rgba_rows(src, w, h, out, rows)
+}
+
+/// NV12 → RGBA (alpha opaque) de `w` × `h`, au plus proche voisin, dans une
+/// tranche de `w * h * 4` octets : l'aperçu local d'une caméra, sans repasser par l'I420.
+pub fn nv12_to_rgba_into(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8]) -> Result<(), BadSize> {
+    let (sw, sh) = (src.width, src.height);
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || out.len() != w * h * 4 {
+        return Err(BadSize);
+    }
+    src.check()?;
+    ROWS.with_borrow_mut(|rows| {
+        rows.prepare(sw, w);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 vient d'être constaté sur ce processeur.
+            return unsafe { nv12_to_rgba_rows_avx2(src, w, h, out, rows) };
+        }
+        nv12_to_rgba_rows(src, w, h, out, rows)
+    });
+    Ok(())
 }
 
 /// Met `buf` à `pixels` pixels et rend ses octets : quatre par pixel, dans
@@ -284,6 +374,14 @@ pub fn frame_to_rgba(f: &Frame, out: &mut Vec<u8>) -> Result<(), BadSize> {
     let (w, h) = (f.width as usize, f.height as usize);
     match &f.data {
         FrameData::I420 { y, u, v } => i420_to_rgba(I420 { width: w, height: h, y, u, v }, out),
+        FrameData::Nv12 { y, uv } => {
+            if w == 0 || h == 0 {
+                out.clear();
+                return Ok(());
+            }
+            fit(out, w * h * 4);
+            nv12_to_rgba_into(Nv12 { width: w, height: h, y, uv }, w, h, out)
+        }
         FrameData::Bgra(b) => bgra_to_rgba(w, h, b, out),
     }
 }
@@ -298,6 +396,7 @@ pub fn frame_to_rgba_into(f: &Frame, out: &mut [u8]) -> Result<(), BadSize> {
             src.check()?;
             i420_to_rgba_into(src, w, h, out)
         }
+        FrameData::Nv12 { y, uv } => nv12_to_rgba_into(Nv12 { width: w, height: h, y, uv }, w, h, out),
         FrameData::Bgra(b) if b.len() == w * h * 4 => bgra_to_rgba_into(w, h, b, w, h, out),
         FrameData::Bgra(_) => Err(BadSize),
     }
@@ -877,5 +976,49 @@ mod direct_tests {
         assert!(bgra_to_nv12(8, &src, 7, 8, &mut [0; 84]).is_err());
         assert!(bgra_to_nv12(8, &src, 10, 8, &mut [0; 120]).is_err());
         assert!(bgra_to_nv12(8, &src, 8, 10, &mut [0; 120]).is_err());
+    }
+
+    #[test]
+    fn nv12_to_rgba_matches_the_i420_path() {
+        // Mêmes plans, entrelacés ou non : le même RGBA, à la taille de la source puis réduit.
+        for (sw, sh, dw, dh) in [(16usize, 8usize, 16usize, 8usize), (16, 8, 10, 6), (15, 9, 15, 9), (15, 9, 8, 4), (64, 36, 20, 12)] {
+            let (cw, ch) = (sw.div_ceil(2), sh.div_ceil(2));
+            let y: Vec<u8> = (0..sw * sh).map(|i| (i * 7 % 220) as u8 + 16).collect();
+            let u: Vec<u8> = (0..cw * ch).map(|i| (i * 13 % 200) as u8 + 20).collect();
+            let v: Vec<u8> = (0..cw * ch).map(|i| (i * 29 % 200) as u8 + 20).collect();
+            let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+            let (mut a, mut b) = (vec![0u8; dw * dh * 4], vec![0u8; dw * dh * 4]);
+            i420_to_rgba_into(I420 { width: sw, height: sh, y: &y, u: &u, v: &v }, dw, dh, &mut a).unwrap();
+            nv12_to_rgba_into(Nv12 { width: sw, height: sh, y: &y, uv: &uv }, dw, dh, &mut b).unwrap();
+            assert_eq!(a, b, "{sw}x{sh} vers {dw}x{dh}");
+        }
+        // Plans trop courts, taille nulle : refusés.
+        let mut out = vec![0u8; 16];
+        assert!(nv12_to_rgba_into(Nv12 { width: 2, height: 2, y: &[0; 3], uv: &[0; 2] }, 2, 2, &mut out).is_err());
+        assert!(nv12_to_rgba_into(Nv12 { width: 2, height: 2, y: &[0; 4], uv: &[0; 2] }, 0, 2, &mut out).is_err());
+    }
+
+    #[test]
+    fn nv12_frames_convert_like_i420_ones() {
+        let (w, h) = (6usize, 4usize);
+        let y: Vec<u8> = (0..w * h).map(|i| (i * 9) as u8 + 30).collect();
+        let (u, v): (Vec<u8>, Vec<u8>) = (vec![90, 100, 110, 120, 130, 140], vec![200, 190, 180, 170, 160, 150]);
+        let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+        let a = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+        let b = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Nv12 { y, uv: uv.clone() } };
+        assert!(b.is_consistent());
+        let (mut ra, mut rb) = (Vec::new(), Vec::new());
+        frame_to_rgba(&a, &mut ra).unwrap();
+        frame_to_rgba(&b, &mut rb).unwrap();
+        assert_eq!(ra, rb);
+        let (mut sa, mut sb) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        frame_to_rgba_into(&a, &mut sa).unwrap();
+        frame_to_rgba_into(&b, &mut sb).unwrap();
+        assert_eq!(sa, sb);
+        // Séparation du plan entrelacé.
+        let (mut pu, mut pv) = (Vec::new(), Vec::new());
+        nv12_planes(w, h, &uv, &mut pu, &mut pv).unwrap();
+        assert_eq!((pu, pv), (u, v));
+        assert!(nv12_planes(w, h, &uv[..5], &mut Vec::new(), &mut Vec::new()).is_err());
     }
 }

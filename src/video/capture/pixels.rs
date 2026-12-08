@@ -1,5 +1,5 @@
 //! Conversions de pixels de la capture, en Rust sûr : NV12 (caméras) vers
-//! I420, et réduction d'une image BGRA dont les lignes ont un pas quelconque
+//! des plans serrés (ou vers I420), et réduction d'une image BGRA dont les lignes ont un pas quelconque
 //! (textures D3D11, images de caméra) vers une image BGRA serrée.
 
 /// Un plan dans un tampon : début et pas (octets par ligne).
@@ -31,6 +31,31 @@ pub fn nv12_to_i420(src: &[u8], width: u32, height: u32, y_plane: Plane, uv_plan
         }
     }
     Some((y, u, v))
+}
+
+/// Plans d'un NV12 lu dans un tampon aux lignes espacées : la luminance
+/// (`width * height`) et la chrominance entrelacée (`2 * ceil(width / 2) *
+/// ceil(height / 2)`) sont recopiées, serrées, dans `y` et `uv` (leur contenu
+/// est remplacé, leur capacité gardée). `false` si le tampon est trop court
+/// pour les plans annoncés.
+pub fn nv12_split(src: &[u8], width: u32, height: u32, y_plane: Plane, uv_plane: Plane, y: &mut Vec<u8>, uv: &mut Vec<u8>) -> bool {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    if w == 0 || h == 0 || y_plane.stride < w || uv_plane.stride < 2 * cw {
+        return false;
+    }
+    let row = |p: Plane, r: usize, len: usize| src.get(p.offset + r * p.stride..p.offset + r * p.stride + len);
+    y.clear();
+    uv.clear();
+    for r in 0..h {
+        let Some(line) = row(y_plane, r, w) else { return false };
+        y.extend_from_slice(line);
+    }
+    for r in 0..ch {
+        let Some(line) = row(uv_plane, r, 2 * cw) else { return false };
+        uv.extend_from_slice(line);
+    }
+    true
 }
 
 /// Bornes [début, fin) des blocs de source, au moins un pixel chacun.
@@ -223,6 +248,28 @@ mod tests {
         assert_eq!(y, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(u, [10, 11]);
         assert_eq!(v, [20, 21]);
+    }
+
+    #[test]
+    fn nv12_split_keeps_the_planes_without_padding() {
+        // Même disposition que `nv12_with_padding_to_i420`, plans gardés tels quels.
+        let mut src = vec![0xEE; 6 * 2 + 6];
+        src[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        src[6..10].copy_from_slice(&[5, 6, 7, 8]);
+        src[12..16].copy_from_slice(&[10, 20, 11, 21]);
+        let (mut y, mut uv) = (vec![9; 100], Vec::new());
+        assert!(nv12_split(&src, 4, 2, Plane { offset: 0, stride: 6 }, Plane { offset: 12, stride: 6 }, &mut y, &mut uv));
+        assert_eq!(y, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(uv, [10, 20, 11, 21]);
+        assert!(y.capacity() >= 100, "le tampon rendu garde sa capacité");
+        // Tampon trop court, pas plus court que la ligne : refusés.
+        assert!(!nv12_split(&src[..10], 4, 2, Plane { offset: 0, stride: 6 }, Plane { offset: 12, stride: 6 }, &mut y, &mut uv));
+        assert!(!nv12_split(&src, 4, 2, Plane { offset: 0, stride: 2 }, Plane { offset: 12, stride: 6 }, &mut y, &mut uv));
+        // Côtés impairs : la chrominance arrondit au-dessus (3 × 3 : 2 × 2 couples).
+        let mut odd = vec![0u8; 12 + 8];
+        odd[12..20].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(nv12_split(&odd, 3, 3, Plane { offset: 0, stride: 4 }, Plane { offset: 12, stride: 4 }, &mut y, &mut uv));
+        assert_eq!((y.len(), uv.as_slice()), (9, &[1u8, 2, 3, 4, 5, 6, 7, 8][..]));
     }
 
     #[test]

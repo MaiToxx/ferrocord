@@ -63,7 +63,7 @@ pub(super) fn pattern(w: u32, h: u32, t: u32) -> Frame {
 pub(super) fn luma(f: &Frame) -> &[u8] {
     match &f.data {
         FrameData::I420 { y, .. } => y,
-        FrameData::Bgra(_) => panic!("I420 attendu"),
+        FrameData::Bgra(_) | FrameData::Nv12 { .. } => panic!("I420 attendu"),
     }
 }
 
