@@ -112,7 +112,7 @@ impl App {
         // Les dossiers d'images des comptes retirés suivent la liste des comptes,
         // avec ou sans historique hors ligne.
         let kept = self.kept_users();
-        if let Some(users) = sweep(&mut self.offline.images_known, &mut self.offline.images_swept, kept) {
+        if let Some(users) = sweep(&mut self.offline.images_known, &mut self.offline.images_swept, kept.clone()) {
             self.images.keep_only(users);
         }
         if !self.offline.attached {
@@ -127,7 +127,6 @@ impl App {
             self.offline.enabled = Some(enabled);
         }
         // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus d'historique.
-        let kept = self.kept_users();
         if let Some(users) = sweep(&mut self.offline.known, &mut self.offline.swept, kept) {
             self.offline.backend.keep_only(users);
         }

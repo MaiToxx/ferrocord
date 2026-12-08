@@ -175,8 +175,14 @@ pub fn keep_only(root: &Path, users: &[u64]) {
             None => (name, false),
         };
         let Ok(user) = id.parse::<u64>() else { continue };
-        if (leftover || !users.contains(&user)) && entry.metadata().is_ok_and(|m| m.is_dir()) {
-            let _ = fs::remove_dir_all(entry.path());
+        if !(leftover || !users.contains(&user)) || !entry.metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        // Un compte retiré est écarté avant d'être supprimé : rouvert entre-temps,
+        // il repart d'un dossier neuf (les restes sont supprimés tels quels).
+        match if leftover { None } else { detach(root, user) } {
+            Some(aside) => remove_detached(&aside),
+            None => remove_detached(&entry.path()),
         }
     }
 }
@@ -186,21 +192,26 @@ const LEFTOVER: &str = ".efface-";
 
 /// Écarte le dossier de `user` en le renommant (instantané, sans parcours) :
 /// une réouverture du même compte recrée un dossier neuf, sans attendre la
-/// suppression. Rend le dossier écarté, à supprimer en tâche de fond
-/// ([`remove_detached`]) ; `None` : absent, ou renommage refusé (le dossier
-/// est alors supprimé sur place).
+/// suppression. Rend le dossier à supprimer en tâche de fond
+/// ([`remove_detached`]) ; `None` : le compte n'a pas de dossier. Le nom écarté
+/// porte l'identifiant du processus : le reste d'un lancement interrompu en
+/// pleine suppression ne bloque pas le renommage. Si le renommage est refusé
+/// (fichier tenu par un antivirus ou une tâche en vol), rien n'est supprimé
+/// ici : le dossier du compte lui-même est rendu et l'appelant le supprime en
+/// tâche de fond, comme avant le renommage (dans ce seul cas rare, une
+/// réouverture immédiate du compte peut croiser la suppression).
 pub fn detach(root: &Path, user: u64) -> Option<PathBuf> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let from = account_dir(root, user);
     if !from.exists() {
         return None;
     }
-    let to = root.join(format!("{user}{LEFTOVER}{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let to = root.join(format!("{user}{LEFTOVER}{}-{n}", std::process::id()));
     if fs::rename(&from, &to).is_ok() {
         return Some(to);
     }
-    let _ = fs::remove_dir_all(&from);
-    None
+    Some(from)
 }
 
 /// Supprime un dossier écarté par [`detach`] (E/S bloquantes).
@@ -641,6 +652,21 @@ mod tests {
         assert!(layout.disk_for(&ImageRef::Media { owner: 1, slot: 0, rev: 1 }).is_none());
         assert_eq!(files(&root.join(COMMON_DIR)), 1, "la partie commune reste");
         assert!(detach(&root, 99).is_none());
+        // Restes non vides d'un lancement précédent (`<id>.efface-0`, et les
+        // noms que ce lancement-ci prendrait) : un chemin est rendu quand
+        // même, et une fois supprimé le dossier du compte n'existe plus.
+        let pid = std::process::id();
+        let mut olds = vec![root.join("2.efface-0")];
+        olds.extend((0..16).map(|n| root.join(format!("2{LEFTOVER}{pid}-{n}"))));
+        for old in &olds {
+            fs::create_dir_all(old).unwrap_or_else(|e| panic!("{e}"));
+            fs::write(old.join("f"), b"x").unwrap_or_else(|e| panic!("{e}"));
+        }
+        fs::create_dir_all(root.join("2")).unwrap_or_else(|e| panic!("{e}"));
+        remove_detached(&detach(&root, 2).unwrap_or_else(|| panic!("un chemin est rendu")));
+        assert!(!root.join("2").exists(), "le dossier du compte n'existe plus");
+        keep_only(&root, &layout.keep(&[1]));
+        assert!(olds.iter().all(|o| !o.exists()), "restes nettoyés");
         // Écarté puis rouvert : le compte repart d'un dossier neuf, l'écarté
         // (encore là) ne gêne pas et `keep_only` en nettoie les restes.
         let aside = detach(&root, 1).unwrap_or_else(|| panic!("dossier présent"));

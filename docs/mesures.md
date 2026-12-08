@@ -2078,7 +2078,7 @@ badges, décorations ; 64 Mo) et `images/<compte>/` (pièces jointes, embeds,
 avatars, bannières, icônes ; 256 Mo par compte, âge inchangé). Le dossier d'un
 compte est supprimé à la déconnexion et quand le compte quitte la liste
 (le balayage qui purge déjà l'historique hors ligne). L'ancien dossier à plat
-est supprimé au premier lancement. La clé d'une pièce jointe n'a plus ni `ex`,
+est supprimé au premier lancement, en tâche de fond. La clé d'une pièce jointe n'a plus ni `ex`,
 ni `is`, ni `hm` : la tête des fichiers ne les contient pas non plus.
 
 Essais : `images::disk` (aiguillage, comptes retirés, déconnexion, migration,
