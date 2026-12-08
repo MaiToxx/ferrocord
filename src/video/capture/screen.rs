@@ -107,6 +107,8 @@ struct Flags {
     failed: Arc<AtomicBool>,
     /// Boîte d'encodage dite par le fil d'envoi (voir [`CaptureHandle::fit_to`]).
     target: Arc<AtomicU64>,
+    /// Taille native de la source, écrite à chaque image (voir [`CaptureHandle::source_size`]).
+    source: Arc<AtomicU64>,
 }
 
 /// Durée d'échecs de lecture de suite tolérée avant d'abandonner la capture.
@@ -131,6 +133,7 @@ struct Handler {
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     target: Arc<AtomicU64>,
+    source: Arc<AtomicU64>,
     /// Lectures ratées de suite.
     failures: u32,
     period: Duration,
@@ -250,9 +253,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Flags>) -> Result<Self, String> {
-        let Flags { want, sink, ended, failed, target } = ctx.flags;
+        let Flags { want, sink, ended, failed, target, source } = ctx.flags;
         let period = Duration::from_micros(1_000_000 / u64::from(want.fps.max(1)));
-        Ok(Handler { want, sink, ended, failed, target, failures: 0, period, start: Instant::now(), due: None, staging: None })
+        Ok(Handler { want, sink, ended, failed, target, source, failures: 0, period, start: Instant::now(), due: None, staging: None })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WgcFrame, control: InternalCaptureControl) -> Result<(), String> {
@@ -261,6 +264,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let Some(due) = keep(self.due, now, self.period) else { return Ok(()) };
         self.due = Some(due);
         let (w, h) = (frame.width(), frame.height());
+        self.source.store(super::pack_box(w, h), Ordering::Relaxed);
         // Réduite une seule fois, à la taille que veut l'encodeur (son palier) :
         // le fil d'envoi n'a plus à la réduire de nouveau, ni à réallouer.
         let (dw, dh) = fit(w, h, effective_quality(self.want, self.target.load(Ordering::Relaxed)));
@@ -313,6 +317,7 @@ struct Shared {
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     target: Arc<AtomicU64>,
+    source: Arc<AtomicU64>,
     /// Partage suivi (et non vignette d'une image) : l'intervalle minimal d'images peut être demandé.
     paced: bool,
 }
@@ -322,7 +327,7 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
     let cursor = if cursor { CursorCaptureSettings::Default } else { CursorCaptureSettings::WithoutCursor };
     // Une seule image sur `k` demandée à Windows quand la cadence voulue en est un multiple entier.
     let interval = if shared.paced && GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) { refresh_hz(&item).and_then(|hz| min_interval(hz, want.fps)) } else { None };
-    let Shared { ended, failed, target, .. } = shared;
+    let Shared { ended, failed, target, source, .. } = shared;
     let settings = Settings::new(
         item,
         cursor,
@@ -331,7 +336,7 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
         interval.map_or(MinimumUpdateIntervalSettings::Default, MinimumUpdateIntervalSettings::Custom),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags { want, sink, ended, failed, target },
+        Flags { want, sink, ended, failed, target, source },
     );
     Handler::start_free_threaded(settings).map_err(backend)
 }
@@ -357,7 +362,8 @@ pub(super) fn open(kind: SourceKind, raw: &str, want: Quality, opts: Options, on
         shared.ended,
     )
     .with_failure(shared.failed, halt)
-    .with_target(shared.target))
+    .with_target(shared.target)
+    .with_source(shared.source))
 }
 
 /// Windows sait capturer sans dessiner son cadre jaune.

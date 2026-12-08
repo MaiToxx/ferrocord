@@ -36,6 +36,12 @@ pub trait Capturing: Send {
     /// L'encodeur travaille dans la boîte `w` × `h` (son palier) : une capture
     /// qui sait réduire y met ses images d'un coup. Sans effet par défaut.
     fn fit_to(&self, _w: u32, _h: u32) {}
+    /// Taille native de la source, avant la réduction à la boîte de `fit_to` :
+    /// sans elle, un palier qui remonte se calculerait sur l'image déjà
+    /// réduite, qui n'est jamais agrandie. `None` : caméra, ou pas d'image encore.
+    fn source_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 impl Capturing for CaptureHandle {
@@ -47,6 +53,9 @@ impl Capturing for CaptureHandle {
     }
     fn fit_to(&self, w: u32, h: u32) {
         CaptureHandle::fit_to(self, w, h);
+    }
+    fn source_size(&self) -> Option<(u32, u32)> {
+        CaptureHandle::source_size(self)
     }
 }
 
@@ -444,6 +453,8 @@ pub(super) struct Sending {
 
 impl Sending {
     pub fn start(cfg: SendCfg) -> Sending {
+        #[cfg(test)]
+        capture::hold_spares();
         let mail = Arc::new(Mailbox { slot: Mutex::new(Slot { keyframe: true, ..Default::default() }), ready: Condvar::new(), nacked: Default::default() });
         let m = mail.clone();
         let report = cfg.report.clone();
@@ -894,6 +905,9 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
         frame.pts_us = if repeat { last.0 + (last.1.elapsed().as_micros() as u64).max(1) } else { frame.pts_us.saturating_add(pts_shift).max(last.0 + 1) };
         last = (frame.pts_us, Instant::now());
         repeats = if repeat { repeats + 1 } else { 0 };
+        // Taille de la source : celle des paliers, même si la capture livre déjà
+        // l'image réduite à la boîte d'un palier plus bas (jamais agrandie).
+        let native = capture.source_size().unwrap_or((frame.width, frame.height));
         // L'encodeur logiciel sert faute d'avoir pu ouvrir celui de la carte
         // graphique : celle-ci est réessayée de loin en loin, et reprend la
         // main sur une image clé si elle s'ouvre.
@@ -901,7 +915,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
             && let Some((at, tries)) = enc.soft_retry
             && Instant::now() >= at
         {
-            let back = level_size(frame.width, frame.height, enc.restore);
+            let back = level_size(native.0, native.1, enc.restore);
             match cfg.backend.hardware_encoder(enc.codec, back.0, back.1, fps, bitrate(back.0, back.1, fps, cfg.screen)) {
                 Some(e) => {
                     crate::sharelog::line(format_args!("encodeur : {} rouvert en {}x{}, retour au matériel", e.name(), back.0, back.1));
@@ -921,7 +935,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                 None => enc.soft_retry = Some((Instant::now() + soft_retry_delay(tries + 1), tries + 1)),
             }
         }
-        let mut size = level_size(frame.width, frame.height, enc.level);
+        let mut size = level_size(native.0, native.1, enc.level);
         // À quelques pixels près : l'encodeur ouvert est gardé, l'image y est recadrée.
         if enc.enc.is_some() && close_enough(size, enc.size) {
             size = enc.size;
@@ -946,7 +960,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                         enc.told = enc.level;
                         crate::sharelog::line(format_args!("encodeur : logiciel dès l'ouverture, repli au palier {}", enc.level));
                         (cfg.report)(VideoUp::Problem(vf::soft_encoder(lang, vt::ENCODER_UNAVAILABLE.get(lang))));
-                        let reduced = level_size(frame.width, frame.height, enc.level);
+                        let reduced = level_size(native.0, native.1, enc.level);
                         if reduced != size {
                             // Rouvert à la définition que tient le logiciel.
                             size = reduced;
@@ -957,12 +971,12 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                     break;
                 }
                 // Refusé : palier suivant, s'il réduit vraiment l'image.
-                let Some(next) = (enc.level + 1..LEVELS.len()).find(|l| level_size(frame.width, frame.height, *l) != size) else {
+                let Some(next) = (enc.level + 1..LEVELS.len()).find(|l| level_size(native.0, native.1, *l) != size) else {
                     fail(vt::NO_ENCODER.get(lang).to_string());
                     return;
                 };
                 enc.level = next;
-                size = level_size(frame.width, frame.height, next);
+                size = level_size(native.0, native.1, next);
             }
             key = true;
             last_key = None;
@@ -1996,6 +2010,7 @@ mod tests {
 
     #[test]
     fn the_camera_reduction_keeps_the_nearest_neighbour_planes() {
+        capture::hold_spares();
         let (sw, sh, dw, dh) = (64usize, 36usize, 40usize, 22usize);
         let (cw, ch, dcw, dch) = (sw / 2, sh / 2, dw / 2, dh / 2);
         let mut r = Reducer::default();
@@ -2030,32 +2045,42 @@ mod tests {
     }
 
     #[test]
-    fn the_reduction_allocates_nothing_once_running() {
-        // Cent images de caméra 1080p réduites en 720p, chacune rendue ensuite
-        // (comme le fait le fil d'envoi) : les mêmes quelques tampons tournent.
+    fn the_reduction_draws_its_planes_from_the_reserve() {
+        capture::hold_spares();
+        capture::drop_spares();
+        // Réserve amorcée avec deux tampons connus, de la taille des plans de sortie
+        // (720p en NV12) : la réduction doit les reprendre, pas en allouer d'autres.
         let (sw, sh, dw, dh) = (1920usize, 1080usize, 1280usize, 720usize);
+        let (known_y, known_uv) = (Vec::<u8>::with_capacity(dw * dh), Vec::<u8>::with_capacity(dw * dh / 2));
+        let wanted = [known_y.as_ptr() as usize, known_uv.as_ptr() as usize];
+        capture::recycle(Frame { width: 0, height: 0, pts_us: 0, data: FrameData::Nv12 { y: known_y, uv: known_uv } });
         let mut r = Reducer::default();
-        let mut seen = std::collections::HashSet::new();
+        // Une image source, de tampons à part (la réserve est amorcée à l'identique).
+        let src = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y: vec![9; sw * sh], uv: vec![128; sw * sh / 2] } };
+        let out = scaled(src, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+        let FrameData::Nv12 { y, uv } = &out.data else { panic!("nv12 attendu") };
+        let mut got = [y.as_ptr() as usize, uv.as_ptr() as usize];
+        got.sort_unstable();
+        let mut wanted = wanted;
+        wanted.sort_unstable();
+        assert_eq!(got, wanted, "les plans de sortie viennent de la réserve");
+        // Rendus, ils resservent à l'image suivante : cent images sans nouveau tampon de sortie.
+        capture::recycle(out);
         for _ in 0..100 {
-            // L'image de la caméra vient de la réserve, comme celles de la capture.
             let (mut y, mut uv) = (capture::spare(sw * sh), capture::spare(sw * sh / 2));
             y.resize(sw * sh, 9);
             uv.resize(sw * sh / 2, 128);
             let src = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y, uv } };
             let out = scaled(src, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
-            if let FrameData::Nv12 { y, uv } = &out.data {
-                seen.insert(y.as_ptr() as usize);
-                seen.insert(uv.as_ptr() as usize);
-            }
             capture::recycle(out);
         }
-        // Sans réserve, il y en aurait 400 ; les essais voisins se partagent la réserve, d'où la marge.
-        assert!(seen.len() <= 16, "{} tampons différents en cent images", seen.len());
+        assert!(capture::spare_count() <= 6);
         capture::drop_spares();
     }
 
     #[test]
     fn a_screen_frame_is_reduced_in_one_pass() {
+        capture::hold_spares();
         capture::drop_spares();
         let f = crate::state::video::test_pattern(128, 72, 0, 1);
         let mut r = Reducer::default();
@@ -2410,6 +2435,101 @@ mod tests {
         let after: Vec<bool> = backend.coded()[n..].iter().map(|c| c.1).collect();
         assert!(after.contains(&true), "le matériel reprend sur une image clé : {after:?}");
         drop(sending);
+    }
+
+    /// Capture d'essai qui réduit vraiment à la boîte dite par `fit_to`, comme
+    /// celle de l'écran, et connaît la taille native de sa source.
+    struct Reducing {
+        boxed: Arc<Mutex<(u32, u32)>>,
+        native: (u32, u32),
+    }
+
+    impl Capturing for Reducing {
+        fn ended(&self) -> bool {
+            false
+        }
+        fn fit_to(&self, w: u32, h: u32) {
+            *lock(&self.boxed) = (w, h);
+        }
+        fn source_size(&self) -> Option<(u32, u32)> {
+            Some(self.native)
+        }
+    }
+
+    /// Fond dont la capture réduit vraiment ; les ouvertures sont notées (largeur, hauteur, logiciel).
+    struct Shrinking {
+        probe: Arc<Probe>,
+        boxed: Arc<Mutex<(u32, u32)>>,
+        native: (u32, u32),
+    }
+
+    impl VideoBackend for Shrinking {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, s: &Source, q: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            self.probe.open(s, q, on_frame)?;
+            Ok(Box::new(Reducing { boxed: self.boxed.clone(), native: self.native }))
+        }
+        fn encoder(&self, c: Codec, w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
+            self.probe.encoder(c, w, h, fps, bps)
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_hardware_comes_back_once_at_the_size_of_the_restored_level() {
+        // Écran 1080p, encodeur logiciel faute de matériel : palier ramené à 720p,
+        // et la capture, qui réduit à la boîte dite, livre du 720p.
+        let probe = Probe::new(false);
+        let boxed = Arc::new(Mutex::new((0, 0)));
+        let backend = Arc::new(Shrinking { probe: probe.clone(), boxed: boxed.clone(), native: (1920, 1080) });
+        let (net, _rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 30 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report: Arc::new(|_| {}),
+            fail: VideoUp::ShareFailed,
+        });
+        until("capture ouverte", 20, &|| lock(&probe.feed).is_some());
+        let feed = || {
+            let (bw, bh) = *lock(&boxed);
+            let (w, h) = if bw == 0 { (1920, 1080) } else { capture::fit(1920, 1080, Quality { width: bw, height: bh, fps: 30 }) };
+            probe.frame(w, h);
+        };
+        feed();
+        until("encodeur logiciel en 720p", 20, &|| lock(&probe.opened).contains(&(1280, 720, true)));
+        until("boîte du palier dite", 5, &|| *lock(&boxed) == (1280, 720));
+        // Le matériel revient : une seule ouverture matérielle, à la taille du palier restauré.
+        probe.hardware.store(true, Relaxed);
+        for _ in 0..100 {
+            feed();
+            std::thread::sleep(Duration::from_millis(20));
+            if lock(&probe.opened).iter().any(|o| !o.2) && *lock(&boxed) == (3840, 2160) {
+                break;
+            }
+        }
+        for _ in 0..10 {
+            feed();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hardware: Vec<_> = lock(&probe.opened).iter().filter(|o| !o.2).copied().collect();
+        assert_eq!(hardware, [(1920, 1080, false)], "une seule ouverture matérielle, en 1080p : {:?}", lock(&probe.opened));
+        assert_eq!(*lock(&boxed), (3840, 2160), "boîte du palier restauré");
+        drop(sending);
+        capture::drop_spares();
     }
 
     #[test]

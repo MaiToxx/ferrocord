@@ -132,8 +132,8 @@ pub(super) fn new_sample(len: usize, pts_hns: i64, fill: impl FnOnce(&mut [u8]))
     }
 }
 
-/// Références COM tenues sur l'échantillon, la nôtre comprise.
-fn refs(s: &IMFSample) -> u32 {
+/// Références COM tenues sur l'objet, la nôtre comprise.
+fn refs<T: windows::core::Interface>(s: &T) -> u32 {
     use windows::core::IUnknown_Vtbl;
     let raw = s.as_raw();
     // SAFETY: tout objet COM commence par un pointeur vers sa table
@@ -173,7 +173,13 @@ impl SampleRing {
             self.slots.clear();
             self.len = len;
         }
-        if let Some(s) = self.slots.iter().find(|s| refs(s) == 1) {
+        // Libre : ni l'échantillon ni son tampon ne sont tenus par la transformée
+        // (une transformée peut rendre l'échantillon et garder le tampon, qu'elle
+        // lirait alors pendant qu'on le réécrit). `GetBufferByIndex` ajoute une
+        // référence, la nôtre : le tampon n'en a que deux quand il est libre.
+        // SAFETY: échantillon valide, à un seul tampon (voir `new_sample`).
+        let free = |s: &&IMFSample| refs(*s) == 1 && unsafe { s.GetBufferByIndex(0) }.is_ok_and(|b| refs(&b) <= 2);
+        if let Some(s) = self.slots.iter().find(free) {
             // SAFETY: échantillon valide, à un seul tampon (voir `new_sample`).
             unsafe {
                 fill_buffer(&s.GetBufferByIndex(0)?, len, fill)?;
@@ -265,8 +271,8 @@ pub struct MfEncoder {
 /// Pas d'attente entre deux lectures des événements de l'encodeur : une
 /// milliseconde (le sommeil de Rust est à haute résolution sous Windows), au
 /// lieu de 250 µs, soit quatre fois moins de réveils pendant les 6 à 11 ms
-/// d'un encodage en 1080p ou 1440p, pour une image sortie 0,4 ms plus tard au
-/// plus.
+/// d'un encodage en 1080p ou 1440p, pour une image sortie en moyenne 0,375 ms
+/// plus tard (jusqu'à un pas entier, plus le jeu de la minuterie).
 const EVENT_POLL: Duration = Duration::from_millis(1);
 
 /// Dépassement toléré du débit après une baisse (trois demis) : au-delà,
@@ -1237,6 +1243,8 @@ impl MfDecoder {
                     last = Some(frame.ok_or_else(|| CodecError::Internal("image décodée plus courte qu'annoncé".into()))?);
                 }
                 Err(e) => {
+                    // Un tampon devenu trop petit n'est pas gardé : le prochain tour en refait un.
+                    self.out = None;
                     self.flush();
                     return Err(CodecError::Corrupt(format!("sortie {:#010x}", e.code().0)));
                 }

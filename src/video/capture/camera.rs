@@ -339,6 +339,7 @@ mod tests {
 
     #[test]
     fn a_nv12_bitmap_gives_its_planes_as_they_are() {
+        super::super::hold_spares();
         let (tx, rx) = mpsc::channel();
         let mut frames = Frames { sink: Some(Sink::Stream(Box::new(move |f| drop(tx.send(f))))), out: Out::Nv12, start: None };
         for (w, h) in [(64, 36), (48, 20)] {

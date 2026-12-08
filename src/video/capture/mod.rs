@@ -120,6 +120,9 @@ pub struct CaptureHandle {
     /// Boîte (largeur, hauteur) où l'encodeur veut les images, lue par la
     /// capture à chaque image ; 0 : celle de la qualité demandée.
     target: Arc<AtomicU64>,
+    /// Taille native de la source (largeur en haut, hauteur en bas), écrite par
+    /// la capture à chaque image ; 0 : pas encore connue, ou caméra.
+    source: Arc<AtomicU64>,
 }
 
 /// Boîte d'encodage dite à la capture, en un seul mot atomique (largeur en haut, hauteur en bas).
@@ -139,7 +142,7 @@ impl CaptureHandle {
     // Hors Windows, aucune capture ne démarre (phase 7 : Android sans partage d'écran).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn new(stop: Box<dyn FnOnce() + Send>, ended: Arc<AtomicBool>) -> Self {
-        CaptureHandle { stop: Some(stop), ended, failed: Arc::default(), halt: None, target: Arc::default() }
+        CaptureHandle { stop: Some(stop), ended, failed: Arc::default(), halt: None, target: Arc::default(), source: Arc::default() }
     }
 
     /// Partage avec la capture la boîte d'encodage que [`fit_to`](Self::fit_to) écrit.
@@ -147,6 +150,21 @@ impl CaptureHandle {
     pub(crate) fn with_target(mut self, target: Arc<AtomicU64>) -> Self {
         self.target = target;
         self
+    }
+
+    /// Partage avec la capture le mot où elle écrit la taille native de sa source.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn with_source(mut self, source: Arc<AtomicU64>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Taille native de la source, avant toute réduction, dès qu'une image
+    /// est arrivée ; `None` avant, et pour une caméra.
+    pub fn source_size(&self) -> Option<(u32, u32)> {
+        let packed = self.source.load(Ordering::Relaxed);
+        let (w, h) = ((packed >> 32) as u32, packed as u32);
+        (w > 0 && h > 0).then_some((w, h))
     }
 
     /// L'encodeur travaille dans la boîte `w` × `h` (son palier) : la
@@ -231,6 +249,32 @@ pub(crate) fn spare(len: usize) -> Vec<u8> {
             Vec::with_capacity(len)
         }
     }
+}
+
+/// Essais : verrou pris par tous ceux qui touchent la réserve statique ou qui
+/// lancent un fil d'envoi (qui la remplit), pour qu'ils ne se gênent pas.
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Prend le verrou des essais jusqu'à la fin du fil de l'essai qui l'appelle
+/// (un essai par fil) ; sans effet si ce fil le tient déjà.
+#[cfg(test)]
+pub(crate) fn hold_spares() {
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+    }
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.is_none() {
+            *h = Some(TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    });
+}
+
+/// Tampons en attente dans la réserve (pour les essais).
+#[cfg(test)]
+pub(crate) fn spare_count() -> usize {
+    SPARES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
 }
 
 /// Fin d'un partage : les tampons en attente sont libérés.
@@ -515,6 +559,7 @@ mod tests {
 
     #[test]
     fn spare_buffers_are_reused_then_dropped() {
+        hold_spares();
         drop_spares();
         let mut v = spare(1000);
         v.extend_from_slice(&[7; 1000]);
