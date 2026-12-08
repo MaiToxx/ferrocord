@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(Shown::from_settings(&Default::default()), Shown::default(), "réglages pas encore reçus : tout est montré");
         let doc = crate::state::markdown::Doc::default();
         let mut m = media_message();
-        m.meta.reactions.push(crate::state::social::Reaction { emoji: crate::state::social::Emoji::Unicode("👍".into()), normal: 2, burst: 0, me: false, me_burst: false });
+        m.meta.reactions.push(crate::state::social::Reaction { emoji: crate::state::social::Emoji::Unicode("👍".into()), normal: 2, burst: 0, me: false, me_burst: false, burst_colors: Vec::new() });
         assert!(m.embeds.iter().any(|e| e.is_bare_media()) && m.embeds.iter().any(|e| !e.is_bare_media()));
         let t = Tokens::default();
         let ctx = egui::Context::default();

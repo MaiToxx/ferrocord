@@ -46,6 +46,8 @@ pub struct Reaction {
     pub burst: u32,
     pub me: bool,
     pub me_burst: bool,
+    /// Couleurs des super-réactions (`burst_colors`, `#rrggbb`) : l'éclat de la pastille s'en teinte.
+    pub burst_colors: Vec<[u8; 3]>,
 }
 
 /// Message auquel un message répond (`message_reference` + `referenced_message`).

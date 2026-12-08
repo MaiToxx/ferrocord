@@ -92,7 +92,22 @@ pub(super) struct RawReaction {
     me: bool,
     #[serde(default)]
     me_burst: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    burst_colors: Option<Vec<String>>,
     emoji: RawEmoji,
+}
+
+/// Couleurs `#rrggbb` d'une super-réaction : les cinq premières lisibles, les autres sont ignorées.
+fn burst_colors(raw: Option<Vec<String>>) -> Vec<[u8; 3]> {
+    raw.unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            let hex = c.strip_prefix('#')?;
+            let v = if hex.len() == 6 { u32::from_str_radix(hex, 16).ok()? } else { return None };
+            Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+        })
+        .take(5)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -177,7 +192,7 @@ pub(super) fn meta(raw: RawMeta) -> MessageMeta {
         .filter_map(|r| {
             let d = r.count_details.unwrap_or(RawCountDetails { normal: r.count, burst: 0 });
             let emoji = r.emoji.emoji()?;
-            Some(Reaction { emoji, normal: d.normal, burst: d.burst, me: r.me, me_burst: r.me_burst })
+            Some(Reaction { emoji, normal: d.normal, burst: d.burst, me: r.me, me_burst: r.me_burst, burst_colors: burst_colors(r.burst_colors) })
         })
         .collect();
     let mut m = MessageMeta { reactions, pinned: raw.pinned.unwrap_or(false), ..MessageMeta::default() };
@@ -644,8 +659,8 @@ mod tests {
         assert_eq!(
             m.reactions,
             vec![
-                Reaction { emoji: Emoji::Unicode("🔥".into()), normal: 2, burst: 1, me: true, me_burst: false },
-                Reaction { emoji: Emoji::Custom { id: 77, name: "chat".into(), animated: true }, normal: 1, burst: 0, me: false, me_burst: false },
+                Reaction { emoji: Emoji::Unicode("🔥".into()), normal: 2, burst: 1, me: true, me_burst: false, burst_colors: vec![[255, 0, 0]] },
+                Reaction { emoji: Emoji::Custom { id: 77, name: "chat".into(), animated: true }, normal: 1, burst: 0, me: false, me_burst: false, burst_colors: Vec::new() },
             ]
         );
         // Réactions illisibles en bloc : message gardé, sans réactions.

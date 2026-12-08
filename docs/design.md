@@ -619,6 +619,26 @@ principal en premier. Dans les préréglages calqués : 442 de large, contenu à
 des côtés, pied de 40 de haut du même fond que la fenêtre, croix à icône de 24
 dans une boîte de 32 (opacité 0,5, puis 1 au survol en 0,2 s, sans fond).
 
+Sélecteur d'expressions (`ui/emoji_picker.rs`, `ui/gif_picker.rs`). Dans les
+préréglages calqués : cadre de 498 de large (contour compris), rayon 8, marge de
+16 en haut seulement (`picker_frame`) ; onglets en 14 demi-gras (30 de haut) et
+champ de recherche de 40, loupe à gauche, à 16 des bords, avec un filet discret
+dessous ; le rail des catégories (fond `bg2`, arrondi en bas à gauche, cases de
+32 au pas de 34, de 40 pour les serveurs, pastille de 4 × 24 pour la section
+choisie) et le bandeau de l'inspecteur (fond `bg2`, filet haut ordinaire, deux
+lignes : nom, puis origine) touchent les bords ; en-têtes de section en casse
+normale (14 demi-gras, icône à 8 et libellé à 28), 12 sous chaque section, grille
+décalée de 8 ; survol des cases par `picker_cell_hover`. L'onglet « Sons » (en
+vocal) montre la grille des sons du serveur puis ceux par défaut. Sélecteur de
+GIF : rayon 5 (4 pour les tuiles de catégorie), au survol un voile plus sombre
+et un contour fort de 1, l'anneau de 2 réservé au clavier. Les sections sont
+gardées d'une image à l'autre et ne sont refaites que si le salon, la requête,
+la langue, les emojis du compte (`Store::picker_stamp`), les favoris ou les
+récents changent. Super-réactions : le contour d'une pastille prend la première
+couleur reçue (`burst_colors`) et, au niveau de mouvement « complet », un court
+éclat part de la pastille quand le compte monte. Rouille, Minuit, Contraste
+élevé, Compact et Aéré gardent leur sélecteur d'avant.
+
 ### Boutons, champs, menus
 Bouton : hauteur 33 (14 de texte, marge 12 × 6), rayon 8. Champ : fond `bg0`,
 contour léger, contour `accent` quand il a le clavier. Curseur : partie

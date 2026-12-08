@@ -3270,7 +3270,8 @@ fn emojis_store(s: &mut Store) {
         if id.ends_with("950") {
             m["d"]["reactions"] = serde_json::json!([
                 { "emoji": { "id": null, "name": "🔥" }, "count": 3, "count_details": { "normal": 3, "burst": 0 }, "me": true, "me_burst": false },
-                { "emoji": { "id": "7000000000000000501", "name": "ferris" }, "count": 1, "count_details": { "normal": 1, "burst": 0 }, "me": false, "me_burst": false }
+                { "emoji": { "id": "7000000000000000501", "name": "ferris" }, "count": 1, "count_details": { "normal": 1, "burst": 0 }, "me": false, "me_burst": false },
+                { "emoji": { "id": null, "name": "🎉" }, "count": 2, "count_details": { "normal": 0, "burst": 2 }, "me": false, "me_burst": false, "burst_colors": ["#ff5a1f", "#ffd23f"] }
             ]);
         }
         for e in packet(&m) {

@@ -222,7 +222,7 @@ pub(super) mod tests {
         let mut messages = Vec::new();
         for (n, author) in [(1u64, 3u64), (2, 1)] {
             let mut m = Message { channel_id: 10, guild_id: Some(9), author_id: author, content: format!("bonjour {n}"), ..test_message(n << 22) };
-            m.meta.reactions.push(Reaction { emoji: Emoji::Unicode("🔥".into()), normal: 1, burst: 0, me: false, me_burst: false });
+            m.meta.reactions.push(Reaction { emoji: Emoji::Unicode("🔥".into()), normal: 1, burst: 0, me: false, me_burst: false, burst_colors: Vec::new() });
             messages.push(m);
         }
         a.store.apply(crate::state::Event::History { channel_id: 10, before: None, messages });
@@ -525,7 +525,7 @@ pub(super) mod tests {
         let doc = parse("salut ||secret|| toi", &R);
         let mut m = crate::state::model::Message { author: "Alice".into(), edited: true, ..crate::ui::keys::tests::test_message(1 << 22) };
         m.attachments.push(crate::state::model::Attachment { name: "photo.png".into(), ..Default::default() });
-        m.meta.reactions.push(Reaction { emoji: Emoji::Unicode("👍".into()), normal: 2, burst: 1, me: false, me_burst: false });
+        m.meta.reactions.push(Reaction { emoji: Emoji::Unicode("👍".into()), normal: 2, burst: 1, me: false, me_burst: false, burst_colors: Vec::new() });
         let s = message_label(Lang::Fr, &m, &doc, 0, true);
         assert!(s.starts_with("Alice, "), "{s}");
         assert!(s.contains("salut [spoiler] toi") && !s.contains("secret"), "{s}");

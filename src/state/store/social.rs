@@ -142,7 +142,7 @@ fn react_on(m: &mut Message, emoji: &Emoji, burst: bool, mine: bool, add: bool) 
     let i = match pos {
         Some(i) => i,
         None => {
-            list.push(Reaction { emoji: emoji.clone(), normal: 0, burst: 0, me: false, me_burst: false });
+            list.push(Reaction { emoji: emoji.clone(), normal: 0, burst: 0, me: false, me_burst: false, burst_colors: Vec::new() });
             list.len() - 1
         }
     };

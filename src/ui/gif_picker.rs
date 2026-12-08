@@ -63,7 +63,7 @@ fn masonry(sizes: impl Iterator<Item = (u32, u32)>, colw: f32, gap: f32) -> (Vec
 
 /// Dessine l'image `url` dans `rect`, recadrée au centre pour le remplir ;
 /// animée si `play`. `false` : pas encore là (le fond reste).
-fn paint_cover(ui: &egui::Ui, t: &Tokens, images: &Images, rect: Rect, url: &str, play: bool) -> bool {
+fn paint_cover(ui: &egui::Ui, radius: egui::CornerRadius, images: &Images, rect: Rect, url: &str, play: bool) -> bool {
     let image = image_ref(url);
     let got = if play { images.get_media_moving(image, url, rect.size(), true) } else { images.get_media(image, url, rect.size()) };
     let Image::Ready(tex) = got else { return false };
@@ -77,7 +77,7 @@ fn paint_cover(ui: &egui::Ui, t: &Tokens, images: &Images, rect: Rect, url: &str
             uv = uv.shrink2(egui::vec2(0.0, (1.0 - have / want) / 2.0));
         }
     }
-    ui.painter().add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, t.r_media(), egui::Color32::WHITE).with_texture(tex, uv)));
+    ui.painter().add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, radius, egui::Color32::WHITE).with_texture(tex, uv)));
     true
 }
 
@@ -86,9 +86,37 @@ fn plays(ui: &egui::Ui, hovered: bool) -> bool {
     hovered && super::motion::get(ui.ctx()).gifs.now(true)
 }
 
-/// Contour d'un élément survolé ou qui a le focus.
-fn outline(ui: &egui::Ui, t: &Tokens, rect: Rect) {
-    ui.painter().rect_stroke(rect, t.r_media(), egui::Stroke::new(t.shapes.focus.max(1.0), t.colors.focus), egui::StrokeKind::Inside);
+/// Rayon d'un GIF : 5 dans les préréglages calqués (valeur relevée sur le client), celui des médias ailleurs.
+fn gif_radius(t: &Tokens) -> egui::CornerRadius {
+    if t.calque() { egui::CornerRadius::same(5) } else { t.r_media() }
+}
+
+/// Rayon d'une tuile de catégorie au repos : 4 dans les préréglages calqués.
+fn tile_radius(t: &Tokens) -> egui::CornerRadius {
+    if t.calque() { egui::CornerRadius::same(4) } else { t.r_media() }
+}
+
+/// Contour d'un élément survolé ou qui a le focus. Calqué : le survol a un contour fort de 1, l'anneau
+/// de 2 est réservé au focus du clavier ; ailleurs, l'anneau de focus pour les deux.
+fn outline(ui: &egui::Ui, t: &Tokens, rect: Rect, hovered: bool, focused: bool) {
+    let stroke = if !t.calque() || focused {
+        egui::Stroke::new(t.shapes.focus.max(1.0), t.colors.focus)
+    } else if hovered {
+        egui::Stroke::new(1.0, t.edge_strong())
+    } else {
+        return;
+    };
+    ui.painter().rect_stroke(rect, gif_radius(t), stroke, egui::StrokeKind::Inside);
+}
+
+/// Opacité du voile d'une tuile de catégorie : au survol, plus opaque qu'au repos dans les calqués (la
+/// tuile s'assombrit, comme dans le client) ; ailleurs, plus clair.
+fn tile_scrim(t: &Tokens, hot: bool) -> f32 {
+    match (t.calque(), hot) {
+        (true, true) => 1.0,
+        (false, true) => 0.6,
+        (_, false) => 0.85,
+    }
 }
 
 /// Couleur lisible sur le voile sombre posé sur une image.
@@ -104,10 +132,10 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, images: &Images, rect: Rect, id: egui::Id
         return resp;
     }
     let hot = resp.hovered() || resp.has_focus();
-    ui.painter().rect_filled(rect, t.r_media(), t.colors.bg3);
-    let shown = src.is_some_and(|s| paint_cover(ui, t, images, rect, s, plays(ui, hot)));
+    ui.painter().rect_filled(rect, tile_radius(t), t.colors.bg3);
+    let shown = src.is_some_and(|s| paint_cover(ui, tile_radius(t), images, rect, s, plays(ui, hot)));
     if shown {
-        ui.painter().rect_filled(rect, t.r_media(), t.colors.scrim.linear_multiply(if hot { 0.6 } else { 0.85 }));
+        ui.painter().rect_filled(rect, tile_radius(t), t.colors.scrim.linear_multiply(tile_scrim(t, hot)));
     }
     let color = if shown { on_scrim(t) } else { t.colors.text_strong };
     let font = super::fonts::demi_font(t.typography.body);
@@ -124,7 +152,7 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, images: &Images, rect: Rect, id: egui::Id
     let clip = Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_left + width, rect.bottom()));
     ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(egui::pos2(text_left, rect.center().y - galley.size().y / 2.0), galley, color);
     if hot {
-        outline(ui, t, rect);
+        outline(ui, t, rect, resp.hovered(), resp.has_focus());
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -138,10 +166,10 @@ fn gif_cell(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Re
         return (false, false);
     }
     let hot = ui.rect_contains_pointer(rect) || resp.has_focus();
-    ui.painter().rect_filled(rect, t.r_media(), t.colors.bg3);
+    ui.painter().rect_filled(rect, gif_radius(t), t.colors.bg3);
     match src {
         Some(s) => {
-            paint_cover(ui, t, images, rect, s, plays(ui, hot));
+            paint_cover(ui, gif_radius(t), images, rect, s, plays(ui, hot));
         }
         // Favori vidéo : pas d'aperçu, un triangle de lecture et l'explication au survol.
         None => {
@@ -152,7 +180,7 @@ fn gif_cell(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, rect: Re
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, gt::SEND_GIF.get(lang)));
     let mut starred = false;
     if hot {
-        outline(ui, t, rect);
+        outline(ui, t, rect, ui.rect_contains_pointer(rect), resp.has_focus());
         if can_star {
             let side = Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y);
             let at = Rect::from_min_size(egui::pos2(rect.right() - side - t.spacing.item_x / 2.0, rect.top() + t.spacing.item_x / 2.0), egui::Vec2::splat(side));
@@ -383,6 +411,36 @@ mod tests {
         assert_eq!(r[4].height(), 360.0);
         assert_eq!(total, r.iter().map(|x| x.bottom()).fold(0.0, f32::max));
         assert_eq!(masonry(std::iter::empty(), 200.0, 8.0), (Vec::new(), 0.0));
+    }
+
+    /// Calqué : GIF au rayon 5, tuiles au rayon 4, voile plus opaque au survol, contour fort de 1 au survol
+    /// et anneau de 2 pour le clavier. Ailleurs : comme avant.
+    #[test]
+    fn calque_gif_tiles_darken_and_outline_by_state() {
+        use crate::theme::Preset;
+        let onyx = Preset::Onyx.tokens().scaled();
+        assert_eq!((gif_radius(&onyx), tile_radius(&onyx)), (egui::CornerRadius::same(5), egui::CornerRadius::same(4)));
+        assert!(tile_scrim(&onyx, true) > tile_scrim(&onyx, false), "la tuile s'assombrit au survol");
+        let rouille = Preset::Rouille.tokens().scaled();
+        assert_eq!(gif_radius(&rouille), rouille.r_media());
+        assert!(tile_scrim(&rouille, true) < tile_scrim(&rouille, false), "hors calque : comme avant");
+        let strokes = |t: &Tokens, hovered: bool, focused: bool| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
+            let mut found = None;
+            let mut out = ctx.run_ui(input, |ui| outline(ui, t, Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 50.0)), hovered, focused));
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &s.shape {
+                    found = Some((r.stroke.width, r.stroke.color));
+                }
+            }
+            found
+        };
+        assert_eq!(strokes(&onyx, true, false), Some((1.0, onyx.edge_strong())));
+        assert_eq!(strokes(&onyx, true, true), Some((onyx.shapes.focus.max(1.0), onyx.colors.focus)));
+        assert_eq!(strokes(&onyx, false, false), None);
+        assert_eq!(strokes(&rouille, true, false), Some((rouille.shapes.focus.max(1.0), rouille.colors.focus)));
     }
 
     #[test]

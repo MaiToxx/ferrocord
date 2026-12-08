@@ -46,7 +46,7 @@ fn pill_size(ui: &egui::Ui, t: &Tokens, p: &Pill) -> egui::Vec2 {
     egui::vec2((text + img + 2.0 * pad).round(), t.reaction_height())
 }
 
-fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool, burst: bool) {
+fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool, burst: bool, burst_colors: &[[u8; 3]]) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -61,6 +61,11 @@ fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool,
     let (fill, stroke, color) = t.reaction_ink(mine, burst, k);
     // Sans contour visible : il reste dans la mesure, la pastille ne bouge pas quand elle devient la mienne.
     let stroke = if stroke == egui::Color32::TRANSPARENT { fill } else { stroke };
+    // Super-réaction d'un autre : son contour prend la première couleur reçue (préréglages calqués seulement).
+    let stroke = match burst_colors.first() {
+        Some(c) if t.calque() && burst && !mine => egui::Color32::from_rgb(c[0], c[1], c[2]),
+        _ => stroke,
+    };
     let painter = ui.painter();
     painter.rect(rect, t.r_row(), fill, egui::Stroke::new(t.shapes.border.max(1.0), stroke), egui::StrokeKind::Inside);
     let (add_side, add_width) = t.reaction_add_box(pill_pad(t));
@@ -91,6 +96,37 @@ fn paint_pill(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, p: &Pill, mine: bool,
                 painter.text(pos, egui::Align2::LEFT_CENTER, &p.text, pill_font(t), color);
             }
         }
+    }
+}
+
+/// Éclats de l'animation d'une super-réaction : à l'avancement `k` (0 à 1), `SPARKS` points qui partent
+/// du centre de la pastille vers l'extérieur, rapetissent et s'effacent. Renvoie (position, rayon,
+/// opacité de 0 à 1, rang de la couleur) ; rien une fois l'animation finie.
+const SPARKS: usize = 12;
+
+fn burst_sparks(rect: egui::Rect, k: f32) -> Vec<(egui::Pos2, f32, f32, usize)> {
+    if !(0.0..1.0).contains(&k) {
+        return Vec::new();
+    }
+    let reach = rect.width().max(rect.height()) / 2.0 + 12.0;
+    (0..SPARKS)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / SPARKS as f32;
+            // Un point sur deux va un peu moins loin : l'éclat n'est pas un cercle parfait.
+            let far = if i % 2 == 0 { 1.0 } else { 0.7 };
+            let d = reach * far * k;
+            (rect.center() + egui::vec2(angle.cos() * d * 1.4, angle.sin() * d), 3.0 * (1.0 - k), 1.0 - k, i)
+        })
+        .collect()
+}
+
+/// Dessine l'éclat d'une super-réaction autour de sa pastille. Couleurs reçues avec la réaction, à défaut
+/// la couleur des liens du thème.
+fn paint_burst(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, k: f32, colors: &[[u8; 3]]) {
+    let painter = ui.painter().with_clip_rect(rect.expand(24.0).intersect(ui.clip_rect()));
+    for (pos, radius, alpha, i) in burst_sparks(rect, k) {
+        let color = colors.get(i % colors.len().max(1)).map_or(t.colors.link, |c| egui::Color32::from_rgb(c[0], c[1], c[2]));
+        painter.circle_filled(pos, radius, color.gamma_multiply(alpha));
     }
 }
 
@@ -127,8 +163,12 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
                     pill.slide = Some((text(before), k, count > before));
                 }
                 let span = super::motion::Span::begin(ui);
-                paint_pill(ui, t, rect, &pill, mine, burst);
+                paint_pill(ui, t, rect, &pill, mine, burst, &r.burst_colors);
                 span.end(ui, 1.0, super::motion::pop_scale(ui.ctx(), rect.center(), k));
+                // Une super-réaction qui vient de monter : un court éclat, au cran « complet » seulement.
+                if burst && k < 1.0 && count > before && t.calque() && super::motion::level(ui.ctx()) == super::motion::Level::Full {
+                    paint_burst(ui, t, rect, k, &r.burst_colors);
+                }
                 acts.hits.push((rect, Hit::Pill { emoji: r.emoji.clone(), burst }));
             }
         }
@@ -136,7 +176,7 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
             let plus = Pill { img: None, icon: Some(Icon::Smile), text: String::new(), slide: None };
             let (rect, _) = ui.allocate_exact_size(pill_size(ui, t, &plus), Sense::hover());
             if ghost {
-                paint_pill(ui, t, rect, &plus, false, false);
+                paint_pill(ui, t, rect, &plus, false, false, &[]);
             }
             acts.hits.push((rect, Hit::AddReaction));
         }
@@ -232,7 +272,7 @@ impl App {
         let tab = std::mem::replace(&mut emojis.tab, super::emoji_picker::Tab::Emojis);
         let shown = area.show(ui.ctx(), |ui| {
             crate::sonde!(ui, "emojis.carte", crate::ui::releve::sonde::carte(ui));
-            t.window_frame().inner_margin(t.embed_margin()).show(ui, |ui| {
+            t.picker_frame().show(ui, |ui| {
                 ui.set_width(super::emoji_picker::width(ui.ctx(), &t));
                 let src = super::emoji_picker::Sources::of(store, picker.channel_id, false);
                 chosen = super::emoji_picker::body(ui, &t, lang, emojis, &mut picker.query, &src, images);
@@ -268,6 +308,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_sparks_leave_the_pill_and_fade() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 30.0));
+        assert!(burst_sparks(rect, 1.0).is_empty(), "rien une fois l'animation finie");
+        let (early, late) = (burst_sparks(rect, 0.2), burst_sparks(rect, 0.8));
+        assert_eq!((early.len(), late.len()), (SPARKS, SPARKS));
+        let far = |v: &[(egui::Pos2, f32, f32, usize)]| v.iter().map(|s| (s.0 - rect.center()).length()).fold(0.0, f32::max);
+        assert!(far(&late) > far(&early), "les éclats s'éloignent");
+        assert!(late[0].1 < early[0].1 && late[0].2 < early[0].2, "ils rapetissent et s'effacent");
+    }
+
+    /// Calqué : le contour d'une super-réaction reçue prend sa première couleur ; sans couleur, celui du thème.
+    #[test]
+    fn burst_pill_outline_takes_the_received_colour() {
+        use crate::theme::Preset;
+        for (preset, tinted) in [(Preset::Onyx, true), (Preset::Rouille, false)] {
+            let ctx = egui::Context::default();
+            crate::ui::fonts::install_quiet(&ctx);
+            let t = preset.tokens().scaled();
+            t.apply(&ctx);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 100.0))), ..Default::default() };
+            let mut seen = Vec::new();
+            for colors in [vec![[255u8, 0, 0]], Vec::new()] {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    let pill = Pill { img: None, icon: None, text: "3".into(), slide: None };
+                    let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(60.0, 30.0));
+                    paint_pill(ui, &t, rect, &pill, false, true, &colors);
+                });
+                let red = egui::Color32::from_rgb(255, 0, 0);
+                let has = out.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Rect(r) if r.stroke.color == red));
+                out.textures_delta.clear();
+                seen.push(has);
+            }
+            assert_eq!(seen, [tinted, false], "{preset:?}");
+        }
+    }
 
     #[test]
     fn shortcodes() {
