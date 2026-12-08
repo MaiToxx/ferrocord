@@ -152,6 +152,8 @@ impl Composer {
         self.draft = self.drafts.take(channel);
         self.channel = Some(channel);
         self.cache = None;
+        // La mise en page du brouillon quitté ne sert plus : on ne la garde pas.
+        self.layout = Default::default();
         self.popup_open = false;
         self.recount();
     }

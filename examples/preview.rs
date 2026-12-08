@@ -81,7 +81,8 @@
 //!   essayer `--size 1400,2800`), `saisie` (zone de saisie :
 //!   « X et Y écrivent… », mode lent, autocomplétion de « @al », brouillon
 //!   dans #hors-sujet), `saisie-longue` (même chose, avec un long texte :
-//!   compteur de caractères et hauteur bornée), `fichiers` (plateau de trois
+//!   compteur de caractères et hauteur bornée), `saisie-forme` (brouillon mis en forme :
+//!   gras, code, mention, emoji), `fichiers` (plateau de trois
 //!   pièces jointes dans la carte de saisie, un envoi en cours et un envoi en
 //!   échec dans le fil), `fichier-details`
 //!   (fenêtre des détails d'une pièce jointe), `parcourir` (fenêtre
@@ -1824,6 +1825,7 @@ enum Scene {
     /// Comme `Saisie`, avec un long texte sur plusieurs lignes (compteur de
     /// caractères, hauteur bornée) au lieu de la liste de propositions.
     SaisieLongue,
+    SaisieForme,
     /// Comme `Saisie`, avec une réponse en préparation (bande collée à la carte, lot V3).
     Reponse,
     /// Envoi de fichiers (lot T8) : trois pièces jointes dans le plateau (image,
@@ -2502,7 +2504,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             }
         }
     }
-    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::Reponse)) {
+    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::Reponse)) {
         saisie_store(&mut s);
     }
     if let Some(Scene::Ecriture(n)) = scene {
@@ -4107,6 +4109,7 @@ fn args() -> Result<Args, String> {
                     Some("ecriture-plusieurs") => Scene::Ecriture(4),
                     Some("transitions") => Scene::Transitions,
                     Some("saisie-longue") => Scene::SaisieLongue,
+                    Some("saisie-forme") => Scene::SaisieForme,
                     Some("reponse") => Scene::Reponse,
                     Some("fichiers") => Scene::Fichiers,
                     Some("fichier-details") => Scene::FichierDetails,
@@ -5161,7 +5164,7 @@ fn main() -> eframe::Result {
             if args.panel {
                 app.open_appearance();
             }
-            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::Reponse)) {
+            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::Reponse)) {
                 app.open(Some(ALPHA), HORS_SUJET);
                 app.set_composer_text("Brouillon pour plus tard");
                 app.open(Some(ALPHA), GENERAL);
@@ -5171,6 +5174,8 @@ fn main() -> eframe::Result {
                     let line = "Compte rendu de la réunion, point par point, avec tous les détails utiles. ";
                     let text: Vec<String> = (0..26).map(|i| format!("{}. {line}", i + 1)).collect();
                     app.set_composer_text(&text.join("\n"));
+                } else if args.scene == Some(Scene::SaisieForme) {
+                    app.set_composer_text("Salut **gras**, `du code` et @alice :fire: voilà");
                 } else {
                     app.set_composer_text(if args.scene == Some(Scene::Reponse) { "Bien vu" } else { "Salut @al" });
                     if args.scene == Some(Scene::Reponse) {

@@ -1816,7 +1816,11 @@ pendant un partage de 2 min sans spectateur, avant et après.
   tombent pile entre deux pixels (engrenage, écrans) changent d'un pixel de
   frange au gré de l'arrondi, comme le tracé direct lui-même d'une position à
   l'autre. Essais : `cached_mesh_matches_direct_drawing`,
-  `scrolling_by_whole_pixels_reuses_the_mesh`.
+  `scrolling_by_whole_pixels_reuses_the_mesh`. Le maillage déjà translaté est
+  aussi gardé par position entière (borné comme le premier) : une image
+  immobile repose le même `Arc`, sans copie (`still_icon_reuses_the_placed_mesh`).
+  Les icônes dont le tracé direct varie d'un pixel de frange sont listées dans
+  l'essai ; toutes les autres sont identiques au tracé direct.
 - Saisie (`ui/composer_emoji.rs`, `ui/composer.rs`) : la mise en page du
   brouillon (balayage de mise en forme, repérage des emojis, `LayoutJob`,
   galerie) est gardée d'une image à l'autre et rendue tant que le texte, les

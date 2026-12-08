@@ -236,8 +236,10 @@ impl Icon {
 /// physique (quantifiée au 64e). Le maillage est enregistré près de l'origine,
 /// puis décalé d'un nombre ENTIER de pixels physiques : l'accroche aux pixels
 /// d'epaint commute avec une telle translation, le dessin reste celui du tracé
-/// direct. Une liste qui défile reprend donc ses icônes au lieu de les
-/// re-trianguler à chaque position.
+/// direct, à un pixel de frange près pour quelques tracés qui tombent pile
+/// entre deux pixels (`docs/mesures.md`, section L98). Le maillage déjà
+/// translaté est gardé par position entière : une image immobile repose le
+/// même `Arc` sans copie, et une liste qui défile ne re-triangule rien.
 pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
     let side = rect.width().min(rect.height());
     // Hors de la zone visible du peintre (ligne d'une liste sortie de la vue) :
@@ -253,27 +255,46 @@ pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
     };
     let key = Key { icon, size: [rect.width().to_bits(), rect.height().to_bits()], frac, color, ppp: ppp.to_bits() };
     let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<Meshes>>>(meshes_id()).clone());
+    let moved_px = [(whole.x * ppp).round() as i32, (whole.y * ppp).round() as i32];
     let found = cache.lock().ok().and_then(|mut c| {
         c.begin_pass(ctx);
-        if let Some(m) = c.map.get(&key) {
+        if moved_px == [0, 0] {
+            if let Some(m) = c.map.get(&key) {
+                return Some(m.clone());
+            }
+        } else if let Some(m) = c.placed.get(&(key, moved_px)) {
             return Some(m.clone());
         }
-        let near = Rect::from_min_size(pos2(frac[0] as f32 / (FRACTION * ppp), frac[1] as f32 / (FRACTION * ppp)), rect.size());
-        let m = record(ctx, icon, near, color, ppp)?;
-        if c.map.len() >= MAX_MESHES {
-            c.map.clear();
+        let base = match c.map.get(&key) {
+            Some(m) => m.clone(),
+            None => {
+                let near = Rect::from_min_size(pos2(frac[0] as f32 / (FRACTION * ppp), frac[1] as f32 / (FRACTION * ppp)), rect.size());
+                let m = record(ctx, icon, near, color, ppp)?;
+                if c.map.len() >= MAX_MESHES {
+                    c.map.clear();
+                    c.placed.clear();
+                }
+                c.map.insert(key, m.clone());
+                m
+            }
+        };
+        if moved_px == [0, 0] {
+            return Some(base);
         }
-        c.map.insert(key, m.clone());
-        Some(m)
+        // Copie translatée faite une seule fois par position entière : une
+        // image immobile repose le même Arc, sans copie ni triangulation.
+        let mut moved = (*base).clone();
+        moved.translate(whole);
+        let moved = std::sync::Arc::new(moved);
+        if c.placed.len() >= MAX_MESHES {
+            c.placed.clear();
+        }
+        c.placed.insert((key, moved_px), moved.clone());
+        Some(moved)
     });
     match found {
-        Some(m) if whole == Vec2::ZERO => {
-            painter.add(Shape::mesh(m));
-        }
         Some(m) => {
-            let mut moved = (*m).clone();
-            moved.translate(whole);
-            painter.add(Shape::mesh(std::sync::Arc::new(moved)));
+            painter.add(Shape::mesh(m));
         }
         // Tracé qui ne se réduit pas à un maillage simple : dessiné directement.
         None => draw(icon, painter, rect, color),
@@ -316,6 +337,8 @@ struct Key {
 #[derive(Default)]
 struct Meshes {
     map: std::collections::HashMap<Key, std::sync::Arc<Mesh>>,
+    /// Maillages déjà translatés, par clé et position entière en pixels physiques.
+    placed: std::collections::HashMap<(Key, [i32; 2]), std::sync::Arc<Mesh>>,
     pass: Option<u64>,
     atlas: [usize; 2],
     fill: f32,
@@ -331,6 +354,7 @@ impl Meshes {
         let (atlas, fill) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
         if atlas != self.atlas || fill < self.fill {
             self.map.clear();
+            self.placed.clear();
         }
         (self.atlas, self.fill) = (atlas, fill);
     }
@@ -1118,6 +1142,14 @@ mod tests {
         ctx.graphics(|g| g.get(layer).map_or(0, |l| l.all_entries().count()))
     }
 
+    /// Icônes dont le tracé direct change lui-même d'un pixel de frange ou de
+    /// triangulation selon la position (formes qui tombent pile entre deux
+    /// pixels, relevé à l'essai). Toutes les autres doivent être identiques.
+    const UNSTABLE: [Icon; 16] = [
+        Icon::ArrowDown, Icon::ArrowLeft, Icon::ArrowRight, Icon::Crown, Icon::Download, Icon::Folder, Icon::Forum, Icon::Gear,
+        Icon::HangUp, Icon::Hourglass, Icon::Logout, Icon::Mic, Icon::MicOff, Icon::Poll, Icon::Screen, Icon::ScreenOff,
+    ];
+
     /// Lots C10 et L98 : le maillage gardé donne les mêmes triangles que le
     /// tracé direct, au premier dessin comme aux suivants, à des positions
     /// décalées d'un nombre entier de pixels physiques et à des fractions de
@@ -1158,6 +1190,7 @@ mod tests {
                             // au gré des erreurs d'arrondi de la position. Le maillage gardé doit alors être
                             // celui du tracé direct à l'origine d'enregistrement, décalé d'un nombre entier de pixels.
                             noisy += 1;
+                            assert!(UNSTABLE.contains(&icon), "{icon:?} à {side}, {rect:?}, {ppp} : écart non admis avec le tracé direct");
                             let (whole, frac) = split(rect.min, ppp).unwrap();
                             let near = Rect::from_min_size(pos2(frac[0] as f32 / (FRACTION * ppp), frac[1] as f32 / (FRACTION * ppp)), rect.size());
                             let fc = count(&ctx, direct);
@@ -1182,6 +1215,32 @@ mod tests {
         let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<Meshes>>>(meshes_id()).clone());
         let n = cache.lock().map(|c| c.map.len()).unwrap_or(usize::MAX);
         assert!(n > 0 && n <= MAX_MESHES, "{n}");
+    }
+
+    /// Lot L98 : deux poses au même rect posent le même `Arc` (aucune copie),
+    /// et une position décalée d'un pixel entier n'ajoute rien à `map`.
+    #[test]
+    fn still_icon_reuses_the_placed_mesh() {
+        let ctx = Context::default();
+        let layer = LayerId::new(Order::Middle, Id::unique("immobile"));
+        let input = eframe::egui::RawInput { viewport_id: eframe::egui::ViewportId::ROOT, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            let p = ctx.layer_painter(layer);
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::splat(16.0));
+            paint(Icon::Hash, &p, rect, Color32::WHITE);
+            paint(Icon::Hash, &p, rect, Color32::WHITE);
+            let arcs: Vec<std::sync::Arc<Mesh>> = ctx.graphics(|g| {
+                g.get(layer).map(|l| l.all_entries().filter_map(|s| if let Shape::Mesh(m) = &s.shape { Some(m.clone()) } else { None }).collect()).unwrap_or_default()
+            });
+            assert_eq!(arcs.len(), 2);
+            assert!(std::sync::Arc::ptr_eq(&arcs[0], &arcs[1]), "même Arc");
+            let size = |ctx: &Context| ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<Meshes>>>(meshes_id()).clone()).lock().map(|c| c.map.len()).unwrap_or(usize::MAX);
+            let before = size(&ctx);
+            paint(Icon::Hash, &p, rect.translate(eframe::egui::vec2(0.0, 1.0)), Color32::WHITE);
+            assert_eq!(size(&ctx), before, "un pixel entier de plus : pas de nouveau maillage");
+        });
+        out.textures_delta.clear();
     }
 
     /// Lot L98 : une liste qui défile d'un nombre entier de pixels ne crée
