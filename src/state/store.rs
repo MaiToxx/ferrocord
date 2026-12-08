@@ -1244,6 +1244,10 @@ impl Store {
     }
 
     /// Permissions effectives en cache (`None` = inconnues).
+    ///
+    /// Pendant une passe (`begin_batch`), le recalcul d'un serveur dont les salons ont changé
+    /// est différé : cette lecture ne le force pas. La justesse tient à `poll_events`, qui
+    /// appelle `flush_batch` avant tout événement autre qu'un `ChannelUpsert`.
     pub fn channel_perms(&self, channel: u64) -> Option<Permissions> {
         let g = self.chan_guild.get(&channel)?;
         self.access.get(g)?.perms.get(&channel).copied()
@@ -3609,11 +3613,29 @@ mod tests {
         let guilds: Vec<Guild> = (1..=100).map(|g| owned_guild(g, 30)).collect();
         s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds, dms: vec![Dm::new(7, "Ami".into(), 0)] });
         let known = 77 * 1000 + 1;
+        // Chaque recherche d'un salon connu passe par `channel_of`, donc par un seul
+        // serveur : le compteur est remis à zéro avant chacune, puis doit avoir bougé
+        // sans dépasser la taille d'un serveur. Un parcours de tous les serveurs
+        // le ferait rester à 0 (non compté) ou dépasser 30.
+        let one_guild = |s: &Store, what: &str| {
+            let n = s.probes.visited.get();
+            assert!((1..=30).contains(&n), "{what} : {n} salons examinés");
+            s.probes.visited.set(0);
+        };
         s.probes.visited.set(0);
-        assert!(s.is_announcement(known) && !s.is_announcement(77 * 1000 + 2));
-        assert!(s.channel_exists(known) && s.channel_exists(7) && !s.channel_exists(999_999_999));
+        assert!(s.is_announcement(known));
+        one_guild(&s, "is_announcement");
+        assert!(!s.is_announcement(77 * 1000 + 2));
+        one_guild(&s, "is_announcement (texte)");
+        assert!(s.channel_exists(known));
         assert_eq!(s.channel_name(known), Some(format!("c{known}").as_str()));
-        assert!(s.lists_threads(known) && s.lists_threads(77 * 1000 + 2) && !s.lists_threads(7));
+        one_guild(&s, "channel_name");
+        assert!(s.lists_threads(known));
+        one_guild(&s, "lists_threads");
+        assert!(!s.is_forum(known));
+        one_guild(&s, "is_forum");
+        // MP et identifiant inconnu : réponses justes, jamais plus d'un serveur lu.
+        assert!(s.channel_exists(7) && !s.channel_exists(999_999_999) && !s.lists_threads(7));
         assert!(!s.is_announcement(7) && !s.is_announcement(999_999_999), "MP et identifiant inconnu");
         assert_eq!(s.channel_name(7), None);
         assert_eq!(s.channel_name(999_999_999), None);
@@ -3628,6 +3650,29 @@ mod tests {
         let burst = |batched: bool| {
             let mut s = Store::new();
             s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![owned_guild(1, 5), owned_guild(2, 5)], dms: Vec::new() });
+            // Une liste de membres du serveur 1 : la rafale ne doit pas refaire ses libellés.
+            use crate::state::members::{GroupId, ListItem, ListMember, ListOp, ListUpdate};
+            let member = ListMember {
+                user_id: 5,
+                name: "a".into(),
+                avatar: crate::state::model::Avatar::default_for(5),
+                roles: Vec::new(),
+                status: crate::state::members::MemberStatus::Online,
+                activity: None,
+                bot: false,
+                color: 0,
+                line: None,
+            };
+            s.apply(Event::MemberList(ListUpdate {
+                guild_id: 1,
+                id: "everyone".into(),
+                member_count: 1,
+                online_count: 1,
+                groups: vec![(GroupId::Online, 1)],
+                ops: vec![ListOp::Sync { range: (0, 99), items: vec![ListItem::Member(member)] }],
+            }));
+            let rev_before = s.members.list_for(1, 0).map(|l| l.rev);
+            assert!(rev_before.is_some());
             s.probes.recomputes.set(0);
             s.probes.unread_rebuilds.set(0);
             if batched {
@@ -3641,6 +3686,7 @@ mod tests {
             if batched {
                 s.end_batch();
             }
+            assert_eq!(s.members.list_for(1, 0).map(|l| l.rev), rev_before, "libellés des membres intacts (groupé : {batched})");
             s
         };
         let one_by_one = burst(false);

@@ -59,6 +59,44 @@ fn commands_are_collected_once_per_pass() {
     assert_eq!(app.store.probes.activity_calls.get(), 1);
 }
 
+/// Magasin dont l'historique du salon 50 vient d'échouer : au retour de la connexion,
+/// il redemande ce salon, et sa demande part dans l'ordre des événements.
+fn store_with_failed_history() -> Store {
+    use crate::state::Problem;
+    let chan = Channel { id: 50, name: "général".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: None, slowmode: 0 };
+    let mut guild = Guild::new(5, "Alpha".into(), vec![chan]);
+    guild.owner_id = Some(ME);
+    let mut store = Store::new();
+    store.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![guild], dms: Vec::new() });
+    store.select_channel(50);
+    store.take_commands();
+    store.apply(Event::HistoryError { channel_id: 50, before: None, after: None, error: Problem::Network("coupé".into()) });
+    store
+}
+
+/// Mêmes commandes, dans le même ordre : la passe vide la boîte une fois, après la boucle,
+/// comme un magasin jumeau dont on la vide après chaque événement.
+#[test]
+fn pass_sends_the_same_commands_in_the_same_order() {
+    use crate::state::Status;
+    let events = || vec![Event::Status(Status::Resuming), Event::ServerTime(0), Event::Status(Status::Connected), Event::ServerTime(0)];
+    let mut twin = store_with_failed_history();
+    let mut expected = Vec::new();
+    for e in events() {
+        twin.apply(e);
+        expected.extend(twin.take_commands());
+    }
+    assert!(expected.iter().any(|c| matches!(c, Cmd::History { channel_id: 50, before: None })), "{expected:?}");
+
+    let ctx = egui::Context::default();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let images = crate::images::Images::disabled(ctx.clone());
+    let mut app = App::with_context(ctx, offline_boot(Box::new(Scripted { events: events(), sent: sent.clone() }), store_with_failed_history(), images));
+    app.poll_events();
+    let got = std::mem::take(&mut *sent.lock().expect("verrou"));
+    assert_eq!(got, expected);
+}
+
 /// 50 CHANNEL_UPDATE d'une même passe : un seul recalcul du serveur et du compte des non-lus ;
 /// les salons sont tous connus ensuite.
 #[test]
