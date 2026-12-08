@@ -56,6 +56,9 @@
 //! - `--echelle <dpr>` : règle le zoom pour que l'écran donne `dpr` pixels par point (1,5 par
 //!   exemple), puis rend à la fenêtre sa taille en points (`--size`) ; l'écran doit pouvoir
 //!   contenir la fenêtre agrandie ;
+//! - `--compte-passes` : avec `--screenshot`, affiche le nombre de passes d'interface
+//!   faites entre 0,5 s et 1,5 s après le lancement (mesure des réveils des mires
+//!   d'une vue d'appel) ;
 //! - `--at <ms>` : avec `--screenshot`, capture à cet instant après le lancement sans
 //!   attendre une image stable (animations ; scènes `ecriture`, `ecriture-deux`,
 //!   `ecriture-plusieurs` : indicateur d'écriture et pastille qui écrit ; `transitions` :
@@ -3899,6 +3902,8 @@ struct Args {
     screenshot: Option<PathBuf>,
     /// Capture prise à cet instant après le lancement, sans attendre une image stable (animations).
     at: Option<Duration>,
+    /// Compte les passes d'interface entre 0,5 s et 1,5 s après le lancement (`--compte-passes`).
+    count_passes: bool,
     audit: bool,
     /// Audit limité à ces jetons (`section.clé`).
     only: Vec<String>,
@@ -3960,6 +3965,7 @@ fn args() -> Result<Args, String> {
         hover_none: false,
         screenshot: None,
         at: None,
+        count_passes: false,
         audit: false,
         only: Vec::new(),
         pointer: None,
@@ -4049,6 +4055,7 @@ fn args() -> Result<Args, String> {
             }
             "--right-click" => a.right_click = true,
             "--notice" => a.notice = true,
+            "--compte-passes" => a.count_passes = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--profile" => a.profile = true,
             "--profile-full" => a.profile_full = true,
@@ -4383,6 +4390,9 @@ struct Preview {
     shot: Option<PathBuf>,
     /// Instant de la capture (`--at`), sans attendre une image stable.
     at: Option<Duration>,
+    /// Passes d'interface comptées (`--compte-passes`) : actif, et nombre entre 0,5 s et 1,5 s.
+    count_passes: bool,
+    passes: u32,
     hover_none: bool,
     pointer: Option<egui::Pos2>,
     /// La position simulée a déjà été injectée.
@@ -4595,6 +4605,9 @@ impl Preview {
                 Err(e) => eprintln!("capture impossible ({}) : {e}", path.display()),
             }
         }
+        if self.count_passes {
+            eprintln!("passes d'interface en 1 s (de 0,5 s à 1,5 s) : {}", self.passes);
+        }
         self.done = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -4674,6 +4687,9 @@ impl eframe::App for Preview {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.count_passes && (Duration::from_millis(500)..Duration::from_millis(1500)).contains(&self.started.elapsed()) {
+            self.passes += 1;
+        }
         // Clic sur « Essayer le jeton du fichier » dès qu'il est proposé.
         if self.view == View::FileTry && self.app.offers_file_token() && self.app.login_error().is_some() {
             self.app.try_file_token();
@@ -5694,6 +5710,8 @@ fn main() -> eframe::Result {
                 _rt: rt,
                 shot: args.screenshot,
                 at: args.at,
+                count_passes: args.count_passes,
+                passes: 0,
                 hover_none: args.hover_none || args.audit,
                 pointer: args.pointer,
                 pointer_sent: false,

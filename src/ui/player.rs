@@ -187,15 +187,17 @@ pub fn preview(ctx: &egui::Context, attachment: u64, handle: Handle, video: bool
     ctx.data_mut(|d| d.insert_temp(id(), a));
 }
 
-/// La fenêtre principale n'est plus vue (réduite, ou cachée dans la zone de
-/// notification) ou l'est de nouveau ; appelé aux passages de logique, qui
-/// tournent même fenêtre réduite. Une vidéo muette et un GIF se mettent en
-/// pause (ce qu'eux seuls ont mis en pause repart au retour) ; une vidéo avec
-/// son continue d'être entendue, mais ne convertit plus aucune image.
-pub(super) fn window_hidden(ctx: &egui::Context, hidden: bool) {
+/// Le lecteur du fil n'est plus vu (ou l'est de nouveau) ; appelé aux
+/// changements de `hidden`, qui vaut « fenêtre réduite ou cachée dans la zone
+/// de notification » ou « fil non dessiné sous une page ou un plein écran ».
+/// `keep_full` : une vidéo agrandie (dessinée par-dessus tout) reste vue, la
+/// fenêtre l'étant elle-même. Une vidéo muette et un GIF se mettent en pause
+/// (ce qu'eux seuls ont mis en pause repart au retour) ; une vidéo avec son
+/// continue d'être entendue, mais ne convertit plus aucune image.
+pub(super) fn window_hidden(ctx: &egui::Context, hidden: bool, keep_full: bool) {
     let Some(mut a) = active(ctx) else { return };
     let Some(h) = a.handle.clone() else { return };
-    if hidden {
+    if hidden && !(keep_full && a.full) {
         if !a.video {
             return;
         }
@@ -211,11 +213,23 @@ pub(super) fn window_hidden(ctx: &egui::Context, hidden: bool) {
         if a.window_paused {
             h.play();
             a.window_paused = false;
-            // Rien n'a été dessiné pendant l'absence : la pause « hors de vue » attend.
-            a.drawn = ctx.cumulative_pass_nr();
         }
+        // Rien n'a été dessiné pendant l'absence : la pause « hors de vue » attend.
+        a.drawn = ctx.cumulative_pass_nr();
     }
     ctx.data_mut(|d| d.insert_temp(id(), a));
+}
+
+/// Marque la lecture posée comme un GIF (tests).
+#[cfg(test)]
+pub(super) fn mark_gif(ctx: &egui::Context) {
+    update(ctx, |a| a.gif = true);
+}
+
+/// Le lecteur est-il en lecture « silencieuse » (fenêtre non vue, le son continue) ? (tests)
+#[cfg(test)]
+pub(super) fn is_quiet(ctx: &egui::Context) -> bool {
+    active(ctx).and_then(|a| a.handle).is_some_and(|h| h.is_quiet())
 }
 
 /// Une fois par image, après le dessin : demandes à l'orchestrateur, image
@@ -253,7 +267,7 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
     }
     let snap = h.snapshot();
     if snap.phase == Phase::Playing {
-        if a.video && !a.full && ctx.cumulative_pass_nr().saturating_sub(a.drawn) > UNSEEN_PASSES {
+        if a.video && !a.full && !h.is_quiet() && ctx.cumulative_pass_nr().saturating_sub(a.drawn) > UNSEEN_PASSES {
             h.pause();
         } else if snap.info.video.is_none() {
             ctx.request_repaint_after(AUDIO_TICK);

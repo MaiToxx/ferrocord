@@ -344,8 +344,6 @@ impl Slot {
 /// Ce que `push` fait du réveil de l'interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WakePlan {
-    /// Rien : une passe est déjà prévue et prendra cette image.
-    Skip,
     /// Tout de suite.
     Now,
     /// À la fin de la fenêtre en cours.
@@ -353,8 +351,12 @@ enum WakePlan {
 }
 
 /// Regroupe les réveils : le premier suit l'image sans attendre, les autres
-/// attendent la fin d'une fenêtre égale à la période de la source la plus
-/// rapide, pour que quatre caméras déphasées ne fassent pas quatre passes.
+/// attendent la fin d'une fenêtre (les 7/8 de la période de la source la plus
+/// rapide, jamais sous 1/60 s), pour que quatre caméras déphasées ne fassent
+/// pas quatre passes. Aucune image ne reste sans demande de réveil : une image
+/// qui arrive pendant la fenêtre redemande la passe déjà prévue (l'interface
+/// ne garde que la plus proche, la demande ne coûte presque rien), car une
+/// passe plus précoce peut avoir servi la demande d'origine.
 #[derive(Default)]
 struct Pacer {
     /// Plus tôt qu'un nouveau réveil immédiat est permis.
@@ -368,8 +370,8 @@ impl Pacer {
         if self.scheduled.is_some_and(|s| now >= s) {
             self.scheduled = None;
         }
-        if self.scheduled.is_some() {
-            return WakePlan::Skip;
+        if let Some(s) = self.scheduled {
+            return WakePlan::After(s - now);
         }
         match self.due {
             Some(due) if now < due => {
@@ -395,6 +397,13 @@ struct SinkInner {
 }
 
 impl SinkInner {
+    /// Aucune autre tuile affichée n'a reçu d'image récemment : une source
+    /// seule n'est jamais retardée, l'arrivée en retard d'une image ne
+    /// décale pas celles qui suivent.
+    fn alone(&self, tile: &Tile, now: Instant) -> bool {
+        self.slots.iter().all(|(t, s)| t == tile || !s.visible || s.last_push.is_none_or(|l| now.saturating_duration_since(l) >= PERIOD_RESET))
+    }
+
     /// Fenêtre de regroupement : la période de la source la plus rapide parmi
     /// les tuiles affichées, jamais sous 1/60 s.
     fn window(&self) -> Duration {
@@ -453,14 +462,16 @@ impl VideoSink {
             if let Some(old) = slot.image.replace(Rgba { width: w, height: h, pixels: buf }) {
                 slot.spare = old.pixels;
             }
+            // Première image de la tuile : l'écran n'attend pas la fin d'une fenêtre.
+            let first = slot.generation == 0;
             slot.generation += 1;
             slot.note_arrival(now);
             let (wake, after) = (g.wake.clone(), g.wake_after.clone());
-            let plan = if after.is_some() {
+            let plan = if after.is_none() || first || g.alone(&tile, now) {
+                WakePlan::Now
+            } else {
                 let window = g.window();
                 g.pacer.plan(now, window)
-            } else {
-                WakePlan::Now
             };
             (wake, after, plan)
         };
@@ -761,8 +772,10 @@ mod tests {
         assert_eq!(ladder((641, 300)), (960, 540));
     }
 
-    /// Passes demandées (instants, en secondes) quand des images sont poussées
-    /// aux instants donnés (ms) ; les tuiles de `tiles` sont affichées.
+    /// Passes demandées (instants distincts, en secondes) quand des images sont
+    /// poussées aux instants donnés (ms) ; les tuiles de `tiles` sont affichées.
+    /// Chaque image doit avoir demandé un réveil, au plus tard à la fin de la
+    /// fenêtre en cours : aucune ne reste sans passe prévue.
     fn passes_of(pushes: &[(u64, Tile)], tiles: &[Tile]) -> Vec<f64> {
         let base = Instant::now();
         let sink = VideoSink::default();
@@ -774,10 +787,17 @@ mod tests {
         let mut out = Vec::new();
         for (ms, tile) in pushes {
             sink.push_at(tile.clone(), &test_pattern(64, 36, 1, 1), base + Duration::from_millis(*ms));
-            for delay in log.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
-                out.push(*ms as f64 / 1000.0 + delay.map_or(0.0, |d| d.as_secs_f64()));
+            let asked: Vec<Option<Duration>> = log.lock().unwrap_or_else(PoisonError::into_inner).drain(..).collect();
+            assert!(!asked.is_empty(), "l'image de {ms} ms n'a demandé aucun réveil");
+            for delay in asked {
+                let at = *ms as f64 / 1000.0 + delay.map_or(0.0, |d| d.as_secs_f64());
+                // L'interface ne garde qu'un instant de passe : les demandes au même instant n'en font qu'une.
+                if !out.iter().any(|p: &f64| (p - at).abs() < 1e-6) {
+                    out.push(at);
+                }
             }
         }
+        out.sort_by(f64::total_cmp);
         out
     }
 
@@ -821,14 +841,35 @@ mod tests {
         }
     }
 
+    /// Une source seule à 60 images par seconde, dont une image arrive en retard :
+    /// chaque image a sa passe à l'instant même, la grille n'est pas décalée.
     #[test]
-    fn four_images_in_one_window_ask_for_one_immediate_and_one_deferred_pass() {
+    fn a_late_image_of_a_lone_source_delays_none_after_it() {
+        let bob = Tile::Camera(BOB);
+        let mut pushes: Vec<(u64, Tile)> = (0..120u64).map(|i| (i * 1000 / 60, bob.clone())).collect();
+        pushes[40].0 += 9;
+        pushes[41].0 += 9;
+        let passes = passes_of(&pushes, std::slice::from_ref(&bob));
+        assert_eq!(passes.len(), pushes.len());
+        for (p, (ms, _)) in passes.iter().zip(&pushes) {
+            assert!((p - *ms as f64 / 1000.0).abs() < 1e-9, "image de {ms} ms retardée");
+        }
+    }
+
+    /// Le premier cliché d'une tuile apparaît tout de suite, même quand d'autres
+    /// sources tournent ; ensuite, quatre images dans une fenêtre font une passe
+    /// immédiate et une passe différée.
+    #[test]
+    fn a_new_tile_shows_at_once_then_four_images_share_two_passes() {
         let tiles: Vec<Tile> = (10..14).map(Tile::Camera).collect();
-        let pushes: Vec<(u64, Tile)> = tiles.iter().enumerate().map(|(k, t)| (k as u64 * 3, t.clone())).collect();
+        let mut pushes: Vec<(u64, Tile)> = tiles.iter().enumerate().map(|(k, t)| (k as u64, t.clone())).collect();
+        let first = passes_of(&pushes, &tiles);
+        assert_eq!(first.len(), 4, "première image de chaque tuile : aucune attente, {first:?}");
+        pushes.extend(tiles.iter().enumerate().map(|(k, t)| (33 + k as u64 * 3, t.clone())));
         let passes = passes_of(&pushes, &tiles);
-        assert_eq!(passes.len(), 2, "{passes:?}");
-        assert_eq!(passes[0], 0.0);
-        assert!(passes[1] > 0.0 && passes[1] <= 0.0167 + 1e-9, "la dernière image attend la fin de la fenêtre : {passes:?}");
+        assert_eq!(passes.len(), 4 + 2, "{passes:?}");
+        assert!((passes[4] - 0.033).abs() < 1e-9);
+        assert!(passes[5] > 0.033 && passes[5] <= 0.033 + 0.0290, "la dernière image attend la fin de la fenêtre : {passes:?}");
     }
 
     #[test]

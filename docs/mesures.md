@@ -1534,14 +1534,28 @@ tous couverts par des essais mais pas encore mesurés par cycles :
   une fois l'ouverture finie (0,15 s), les panneaux de l'interface dessous ne
   sont plus dessinés, donc ni tuiles vidéo, ni animations du fil, ni réveil ;
 - tuile en plein écran : les panneaux ne sont plus refaits à chaque image ;
-- réveils des images regroupés : le premier suit l'image, les suivants
-  attendent la fin d'une fenêtre égale à la période de la source la plus
-  rapide (au plus 60 passes par seconde), au lieu d'une passe par image de
-  chaque source.
+- réveils des images regroupés : la première image d'une tuile, et toute image
+  d'une source seule, réveillent tout de suite ; pour plusieurs sources, le
+  premier réveil suit l'image et les suivants attendent la fin d'une fenêtre
+  (les 7/8 de la période de la source la plus rapide, jamais sous 1/60 s, soit
+  au plus 60 passes par seconde), au lieu d'une passe par image de chaque
+  source. Aucune image ne reste sans demande de réveil : elle redemande la
+  passe déjà prévue, que l'interface ne garde qu'une fois.
+
+Le fil (GIF, vidéo muette) cesse d'être dessiné sous une page opaque ou une
+tuile en plein écran comme sous une fenêtre cachée : une seule cause pour le
+lecteur, qui met en pause ce qui est muet et ne touche ni le son ni une vidéo
+agrandie. Si la page se ferme pendant la passe qui sautait les panneaux, la
+passe est refaite pour ne pas montrer une fenêtre vide.
+
+Mesure hors ligne (aperçu `--view guild --scene appel-direct --compte-passes`,
+version de débogage, machine chargée, cinq mires poussées à 30 images par
+seconde) : 8 à 13 passes d'interface par seconde, bien sous les 60 permises ; la
+mesure d'avant le lot n'a pas été refaite.
 
 À mesurer sur la machine : cycles des fils de décodage fenêtre réduite 60 s
-pendant un direct, page Paramètres ouverte sur un appel, et passes par
-seconde de l'aperçu `appel-direct` à deux sources.
+pendant un direct et page Paramètres ouverte sur un appel, sur un vrai appel,
+et les passes par seconde en version optimisée.
 
 Méthode : le temps processeur par fil de Windows (`GetThreadTimes`,
 `TotalProcessorTime`) est échantillonné toutes les 15,6 ms. Pour un travail

@@ -109,9 +109,10 @@ pub(super) struct Screens {
     textures: HashMap<Tile, Shown>,
     /// Tuiles à vidéo dessinées à cette image, taille en pixels physiques.
     pub drawn: Vec<(Tile, (u32, u32))>,
-    /// Parmi elles, celles dessinées dans la fenêtre principale (les autres
-    /// sont dans une fenêtre détachée).
-    roots: Vec<Tile>,
+    /// Pour chaque tuile de `drawn` : dessinée dans la fenêtre principale
+    /// (sinon, seulement dans une fenêtre détachée). Les deux vecteurs gardent
+    /// leur capacité d'une image à l'autre.
+    in_root: Vec<bool>,
     /// Tuiles des fenêtres détachées à la dernière image : les seules qui
     /// restent affichées quand la fenêtre principale n'est plus vue.
     detached: Vec<(Tile, (u32, u32))>,
@@ -130,15 +131,19 @@ impl Screens {
             // Fenêtre principale non vue : ni inscription, ni image prise, la dernière texture reste.
             return self.textures.get(tile).map(|e| (e.tex.id(), e.tex.size_vec2()));
         }
-        if root && !self.roots.contains(tile) {
-            self.roots.push(tile.clone());
-        }
         let ppp = ctx.pixels_per_point();
         let px = ((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
-        match self.drawn.iter_mut().find(|(t, _)| t == tile) {
+        match self.drawn.iter().position(|(t, _)| t == tile) {
             // Dessinée deux fois (grille sous le plein écran) : la plus grande taille compte.
-            Some((_, s)) => *s = (s.0.max(px.0), s.1.max(px.1)),
-            None => self.drawn.push((tile.clone(), px)),
+            Some(i) => {
+                let s = &mut self.drawn[i].1;
+                *s = (s.0.max(px.0), s.1.max(px.1));
+                self.in_root[i] |= root;
+            }
+            None => {
+                self.drawn.push((tile.clone(), px));
+                self.in_root.push(root);
+            }
         }
         let seen = self.textures.get(tile).map_or(0, |e| e.generation);
         if let Some((generation, img)) = sink.take(tile, seen) {
@@ -164,26 +169,17 @@ impl Screens {
 
     /// Fin d'image : seules les tuiles dessinées gardent une texture et reçoivent des images.
     pub(super) fn end_frame(&mut self, sink: &VideoSink) {
-        let drawn = std::mem::take(&mut self.drawn);
-        let roots = std::mem::take(&mut self.roots);
-        self.detached.clear();
-        self.detached.extend(drawn.iter().filter(|(t, _)| !roots.contains(t)).cloned());
-        if self.keep || self.hidden {
-            self.rewind_unshown(&drawn);
+        let Self { textures, drawn, in_root, detached, keep, hidden, .. } = self;
+        detached.clear();
+        detached.extend(drawn.iter().zip(in_root.iter()).filter(|(_, root)| !**root).map(|(d, _)| d.clone()));
+        if *keep || *hidden {
+            rewind_unshown(textures, drawn);
         } else {
-            self.textures.retain(|t, _| drawn.iter().any(|(d, _)| d == t));
+            textures.retain(|t, _| drawn.iter().any(|(d, _)| d == t));
         }
-        sink.show(&drawn);
-    }
-
-    /// Les textures des tuiles qui ne sont plus affichées sont gardées, mais
-    /// leur file d'images repart de zéro au retour : la génération aussi.
-    fn rewind_unshown(&mut self, shown: &[(Tile, (u32, u32))]) {
-        for (t, e) in &mut self.textures {
-            if !shown.iter().any(|(d, _)| d == t) {
-                e.generation = 0;
-            }
-        }
+        sink.show(drawn);
+        drawn.clear();
+        in_root.clear();
     }
 
     /// La fenêtre principale n'est plus vue, ou l'est de nouveau. Quand elle
@@ -196,16 +192,24 @@ impl Screens {
         }
         self.hidden = hidden;
         if hidden {
-            let shown = std::mem::take(&mut self.detached);
-            self.rewind_unshown(&shown);
-            sink.show(&shown);
-            self.detached = shown;
+            rewind_unshown(&mut self.textures, &self.detached);
+            sink.show(&self.detached);
         }
     }
 
     #[cfg(test)]
     pub(super) fn textures(&self) -> usize {
         self.textures.len()
+    }
+}
+
+/// Les textures des tuiles qui ne sont plus affichées sont gardées, mais
+/// leur file d'images repart de zéro au retour : la génération aussi.
+fn rewind_unshown(textures: &mut HashMap<Tile, Shown>, shown: &[(Tile, (u32, u32))]) {
+    for (t, e) in textures {
+        if !shown.iter().any(|(d, _)| d == t) {
+            e.generation = 0;
+        }
     }
 }
 
