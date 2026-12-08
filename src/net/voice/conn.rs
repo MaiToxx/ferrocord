@@ -164,6 +164,9 @@ struct State {
     audio_sr: Option<Instant>,
     /// La ligne du journal sur le rapport du son est écrite (une par identification).
     audio_sr_logged: bool,
+    /// `audio_held` a décalé `last_audio` : la prochaine trame sort en rafale
+    /// avec les autres, elle n'est pas « à l'heure » pour le rapport du son.
+    audio_late: bool,
     video: video::Link,
     /// Vidéo annoncée par `VoiceCtl::VideoState` : (largeur, hauteur, images/s).
     want_video: Option<(u32, u32, u32)>,
@@ -214,6 +217,7 @@ impl State {
             && start.saturating_duration_since(*t) <= AUDIO_FRAME * 3
         {
             *t += busy;
+            self.audio_late = true;
         }
     }
 
@@ -1094,6 +1098,11 @@ impl Ctx<'_> {
             }
         }
         self.st.last_audio = Some(now);
+        // Première trame après une image étalée : sortie en rafale, refusée
+        // pour le rapport (l'écart réel a servi à la règle de saut ci-dessus).
+        if std::mem::take(&mut self.st.audio_late) {
+            gap = Duration::ZERO;
+        }
         let header = rtp::header(self.st.rtp_seq, self.st.rtp_ts, self.st.ssrc);
         let mut sent = None;
         if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce)
@@ -1402,9 +1411,11 @@ mod route_tests {
         let mut st = State { last_audio: Some(t0), ..State::default() };
         st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(150));
         assert_eq!(st.last_audio, Some(t0 + Duration::from_millis(150)));
+        assert!(st.audio_late, "la trame suivante sort en rafale");
         let mut st = State { last_audio: Some(t0), ..State::default() };
         st.audio_held(t0 + Duration::from_millis(100), Duration::from_millis(150));
         assert_eq!(st.last_audio, Some(t0), "le son était déjà arrêté");
+        assert!(!st.audio_late);
         st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(10));
         assert_eq!(st.last_audio, Some(t0));
         let mut st = State::default();
