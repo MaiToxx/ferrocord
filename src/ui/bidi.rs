@@ -93,6 +93,15 @@ enum Kind {
     Even(u8),
 }
 
+/// Caractères d'une séquence d'emoji que rien ne sépare de ce qui précède : joint, sélecteurs de
+/// variante, teintes, étiquettes, touche U+20E3.
+fn joins_emoji(ch: char) -> bool {
+    matches!(ch as u32, 0x200d | 0xfe0e | 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff | 0xe0020..=0xe007f)
+}
+
+/// Caractères d'un morceau seul au plus (une séquence d'emoji longue reste d'un bloc).
+const MAX_EMOJI: usize = 32;
+
 fn classify(ch: char, class: BidiClass, level: Level, prev: Option<Kind>) -> Kind {
     let rtl_letter = matches!(class, BidiClass::R | BidiClass::AL);
     if ch == '\n' {
@@ -125,6 +134,7 @@ pub fn split_sections(job: &LayoutJob) -> Option<LayoutJob> {
         let seg = job.text.get(a..b)?;
         let mut piece: Option<(usize, Kind, usize)> = None; // début, nature, caractères
         let mut first = true;
+        let mut prev_ch: Option<char> = None;
         let mut push = |from: usize, to: usize, first: &mut bool| {
             let leading_space = if std::mem::take(first) { s.leading_space } else { 0.0 };
             out.sections.push(LayoutSection { leading_space, byte_range: ByteIndex(from)..ByteIndex(to), format: s.format.clone() });
@@ -133,9 +143,14 @@ pub fn split_sections(job: &LayoutJob) -> Option<LayoutJob> {
             let i = a + off;
             let (class, level) = (*info.original_classes.get(i)?, *info.levels.get(i)?);
             let kind = classify(ch, class, level, piece.map(|p| p.1));
+            let before = prev_ch.replace(ch);
             let joins = match (piece, kind) {
                 (Some((_, Kind::Word(x), n)), Kind::Word(y)) => x == y && n < MAX_WORD,
                 (Some((_, Kind::Even(x), _)), Kind::Even(y)) => x == y,
+                // Une séquence d'emoji ne se coupe jamais : le joint, le sélecteur de variante, la
+                // teinte, l'étiquette, la touche (U+20E3) et le caractère qui suit un joint
+                // rejoignent le morceau précédent, qui reste d'un bloc de gauche à droite.
+                (Some((_, Kind::Single, n)), Kind::Single) => n < MAX_EMOJI && (joins_emoji(ch) || before == Some('\u{200d}')),
                 _ => false,
             };
             if joins {
@@ -282,7 +297,10 @@ pub fn reorder(galley: &Galley) -> Option<Galley> {
             } else {
                 let take = (sec.n - so).min(glyphs.len() - g);
                 for k in 0..take {
-                    if glyphs[g + k].chr != *chars.get(sec.c0 + so + k)? {
+                    // Une ligature d'emoji (famille à joints) laisse des glyphes de continuation
+                    // sans largeur ni pixels, dont le caractère est celui de la ligature.
+                    let gl = &glyphs[g + k];
+                    if gl.chr != *chars.get(sec.c0 + so + k)? && !(gl.advance_width == 0.0 && gl.uv_rect.is_nothing()) {
                         return None;
                     }
                 }
@@ -332,14 +350,16 @@ pub fn reorder(galley: &Galley) -> Option<Galley> {
         if extents.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
             return None;
         }
+        // La marge de tête de ligne (place de l'heure et du nom en mode compact, `leading_space`
+        // de la première section) reste au bord gauche : elle ne suit pas le premier morceau.
         let mut gaps = Vec::with_capacity(units.len());
-        let mut prev_end = 0.0f32;
+        let mut prev_end = extents[0].0;
         for &(x0, x1) in &extents {
             gaps.push(x0 - prev_end);
             prev_end = x1;
         }
         let mut shifts = vec![0.0f32; units.len()];
-        let mut cursor = 0.0f32;
+        let mut cursor = extents[0].0;
         for &k in &order {
             let new_start = ((cursor + gaps[k]) * ppp).round() / ppp;
             shifts[k] = new_start - extents[k].0;
@@ -517,8 +537,20 @@ fn rebuild_mesh(job: &LayoutJob, old: &Mesh, glyphs: &mut [Placed], ppp: f32) ->
 /// (lignes réordonnées) ; le côté du curseur suit la direction du glyphe touché : avant le
 /// caractère si `x` est du côté de son début de lecture.
 pub fn char_at(row: &Row, x: f32) -> usize {
-    let n = row.glyphs.len();
     let rtl = |g: &Glyph| matches!(bidi_class(g.chr), BidiClass::R | BidiClass::AL);
+    let Some(i) = glyph_at(row, x) else { return row.glyphs.len() };
+    let g = &row.glyphs[i];
+    let center = g.pos.x + g.advance_width * 0.5;
+    let before = (x < center) != rtl(g);
+    if before {
+        i
+    } else {
+        i + 1
+    }
+}
+
+/// Glyphe visible de la ligne le plus proche de l'abscisse `x` (relative à la ligne).
+fn glyph_at(row: &Row, x: f32) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
     for (i, g) in row.glyphs.iter().enumerate() {
         if g.advance_width <= 0.0 {
@@ -536,21 +568,12 @@ pub fn char_at(row: &Row, x: f32) -> usize {
             best = Some((i, dist));
         }
     }
-    let Some((i, _)) = best else { return n };
-    let g = &row.glyphs[i];
-    let center = g.pos.x + g.advance_width * 0.5;
-    let before = (x < center) != rtl(g);
-    if before {
-        i
-    } else {
-        i + 1
-    }
+    best.map(|(i, _)| i)
 }
 
-/// Caractère (indice dans le texte) sous le point `pos` d'une mise en page posée en `galley_pos`,
-/// si la ligne touchée a été réordonnée ; `None` pour une ligne ordinaire, que le test de
-/// position d'egui traite bien.
-pub fn cursor_at(galley: &Galley, galley_pos: Pos2, pos: Pos2) -> Option<usize> {
+/// Ligne touchée par le point `pos` d'une mise en page posée en `galley_pos`, si elle a été
+/// réordonnée : (caractères avant la ligne, ligne, abscisse relative à la ligne).
+fn locate(galley: &Galley, galley_pos: Pos2, pos: Pos2) -> Option<(usize, &PlacedRow, f32)> {
     let rel = pos - galley_pos;
     let mut before = 0;
     for (i, placed) in galley.rows.iter().enumerate() {
@@ -558,27 +581,97 @@ pub fn cursor_at(galley: &Galley, galley_pos: Pos2, pos: Pos2) -> Option<usize> 
             if !is_reordered(placed) {
                 return None;
             }
-            return Some(before + char_at(&placed.row, rel.x - placed.pos.x));
+            return Some((before, placed, rel.x - placed.pos.x));
         }
         before += placed.glyphs.len() + usize::from(placed.ends_with_newline);
     }
     None
 }
 
+/// Borne de curseur (indice entre les caractères) sous le point `pos` d'une mise en page posée en
+/// `galley_pos`, si la ligne touchée a été réordonnée ; `None` pour une ligne ordinaire, que le
+/// test de position d'egui traite bien.
+pub fn cursor_at(galley: &Galley, galley_pos: Pos2, pos: Pos2) -> Option<usize> {
+    let (before, placed, x) = locate(galley, galley_pos, pos)?;
+    Some(before + char_at(&placed.row, x))
+}
+
+/// Caractère (indice dans le texte) sous le point `pos`, dans une ligne réordonnée.
+fn char_under(galley: &Galley, galley_pos: Pos2, pos: Pos2) -> Option<usize> {
+    let (before, placed, x) = locate(galley, galley_pos, pos)?;
+    glyph_at(&placed.row, x).map(|i| before + i)
+}
+
+/// Bornes (en caractères) du mot autour du caractère `i` : la suite de lettres, chiffres, `_` et
+/// marques qui le porte ; à défaut, la suite d'espaces ou de signes identiques. Ne franchit jamais
+/// un retour à la ligne. (Celui d'egui n'est pas public.)
+pub fn word_bounds(chars: &[char], i: usize) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let i = i.min(chars.len() - 1);
+    let class = |c: char| -> u8 {
+        if c == '\n' {
+            3
+        } else if c.is_alphanumeric() || c == '_' || bidi_class(c) == BidiClass::NSM {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let k = class(chars[i]);
+    let mut a = i;
+    while a > 0 && class(chars[a - 1]) == k {
+        a -= 1;
+    }
+    let mut b = i + 1;
+    while b < chars.len() && class(chars[b]) == k {
+        b += 1;
+    }
+    (a, b)
+}
+
+/// Bornes (en caractères) de la ligne de texte (entre retours à la ligne) autour du caractère `i`.
+pub fn paragraph_bounds(chars: &[char], i: usize) -> (usize, usize) {
+    let i = i.min(chars.len());
+    let a = chars[..i].iter().rposition(|&c| c == '\n').map_or(0, |p| p + 1);
+    let b = chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| i + p);
+    (a, b)
+}
+
 /// Pose le curseur d'un champ de saisie là où le pointeur appuie ou glisse, dans une ligne
-/// réordonnée : `Row::char_at` d'egui suppose des abscisses croissantes. Appelé après le champ ;
-/// le curseur posé s'affiche à l'image suivante.
+/// réordonnée : `Row::char_at` d'egui suppose des abscisses croissantes. Le double clic prend le
+/// mot, le triple clic la ligne de texte ; avec Maj, l'ancre reste et seul le bout se déplace. Appelé
+/// après le champ ; le curseur posé s'affiche à l'image suivante.
 pub fn follow_pointer(ui: &egui::Ui, response: &egui::Response, galley: &Galley, galley_pos: Pos2) {
     use egui::text::{CCursor, CCursorRange};
-    let press = response.clicked() || response.drag_started_by(egui::PointerButton::Primary);
-    if !(press || response.dragged_by(egui::PointerButton::Primary)) || !galley.rows.iter().any(is_reordered) {
+    let primary = egui::PointerButton::Primary;
+    let started = response.drag_started_by(primary);
+    let (double, triple) = (response.double_clicked(), response.triple_clicked());
+    let press = response.clicked() || started;
+    if !(press || double || triple || response.dragged_by(primary)) || !galley.rows.iter().any(is_reordered) {
         return;
     }
-    let Some(index) = ui.input(|i| i.pointer.interact_pos()).and_then(|p| cursor_at(galley, galley_pos, p)) else { return };
+    // Au début d'un glissé, le point d'appui : le pointeur a déjà passé le seuil de glissé.
+    let (origin, now, shift) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos(), i.modifiers.shift));
+    let Some(pos) = (if started { origin.or(now) } else { now }) else { return };
+    let Some(index) = cursor_at(galley, galley_pos, pos) else { return };
     let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) else { return };
     let here = CCursor::new(index);
     let anchor = state.cursor.char_range().map_or(here, |r| r.secondary);
-    state.cursor.set_char_range(Some(if press { CCursorRange::one(here) } else { CCursorRange::two(anchor, here) }));
+    let range = if double || triple {
+        let Some(under) = char_under(galley, galley_pos, pos) else { return };
+        let chars: Vec<char> = galley.job.text.chars().collect();
+        let (a, b) = if triple { paragraph_bounds(&chars, under) } else { word_bounds(&chars, under) };
+        CCursorRange::two(CCursor::new(a), CCursor::new(b))
+    } else if press && !shift {
+        CCursorRange::one(here)
+    } else {
+        CCursorRange::two(anchor, here)
+    };
+    state.cursor.set_char_range(Some(range));
     state.store(ui.ctx(), response.id);
     ui.ctx().request_repaint();
 }
@@ -922,6 +1015,106 @@ mod tests {
         assert_eq!(copied, "hello שלום world");
         let part: String = g.job.text.chars().skip(4).take(8).collect();
         assert_eq!(part, "o שלום w");
+    }
+
+    /// Retouche : la marge de tête de ligne (place de l'heure et du nom en mode compact) reste au
+    /// bord gauche, même quand le premier mot logique passe à droite.
+    #[test]
+    fn leading_margin_stays_on_the_left() {
+        let ctx = ctx();
+        let mut j = job("שלום עולם", 400.0);
+        j.sections[0].leading_space = 60.0;
+        let g = laid(&ctx, j);
+        let row = &g.rows[0].row;
+        let min = row.glyphs.iter().filter(|g| g.advance_width > 0.0).map(|g| g.pos.x).fold(f32::INFINITY, f32::min);
+        assert!(min >= 60.0 - 0.01, "un glyphe est à x = {min}, sur la place réservée");
+        assert_eq!(row.glyphs.len(), 9);
+    }
+
+    /// Retouche : une séquence d'emoji au milieu d'un texte de droite à gauche reste d'un bloc, de
+    /// gauche à droite, ses glyphes contigus et sa largeur celle de la séquence mise en forme seule.
+    #[test]
+    fn emoji_sequences_are_never_split() {
+        let ctx = ctx();
+        for (text, seq) in [("مرحبا \u{1f44d}\u{1f3fd}", "\u{1f44d}\u{1f3fd}"), ("שלום \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"), ("مرحبا \u{1f441}\u{fe0f} שלום", "\u{1f441}\u{fe0f}")] {
+            let g = laid(&ctx, job(text, 400.0));
+            let row = &g.rows[0].row;
+            assert_eq!(row.glyphs.len(), text.chars().count(), "{text}");
+            let n = seq.chars().count();
+            let start = text.chars().position(|c| c == seq.chars().next().unwrap_or(' ')).expect("début de séquence");
+            let part = &row.glyphs[start..start + n];
+            assert_eq!(Some(part[0].chr), seq.chars().next(), "{text}");
+            // Une ligature d'emoji laisse des glyphes de continuation sans largeur : ils suivent.
+            for w in part.windows(2) {
+                assert!(w[1].pos.x >= w[0].pos.x - 0.01, "ordre logique de gauche à droite : {text}");
+                assert!(w[1].pos.x <= w[0].pos.x + w[0].advance_width + 0.05, "glyphes contigus : {text}");
+            }
+            let alone = plain(&ctx, job(seq, 400.0));
+            let (w1, w2): (f32, f32) = (part.iter().map(|g| g.advance_width).sum(), alone.rows[0].glyphs.iter().map(|g| g.advance_width).sum());
+            assert!((w1 - w2).abs() < 0.01, "largeur {w1} contre {w2} : {text}");
+        }
+    }
+
+    /// Retouche : les bornes d'un mot et d'une ligne de texte.
+    #[test]
+    fn word_and_paragraph_bounds() {
+        let c: Vec<char> = "hello שלום world\nabc".chars().collect();
+        assert_eq!(word_bounds(&c, 7), (6, 10));
+        assert_eq!(word_bounds(&c, 5), (5, 6));
+        assert_eq!(word_bounds(&c, 100), (17, 20));
+        assert_eq!(paragraph_bounds(&c, 3), (0, 16));
+        assert_eq!(paragraph_bounds(&c, 18), (17, 20));
+    }
+
+    /// Retouche : dans une vraie `TextEdit` à ligne réordonnée, le double clic prend le mot hébreu,
+    /// le triple clic la ligne, et Maj + clic garde l'ancre.
+    #[test]
+    fn real_text_edit_selects_word_on_double_click() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = ctx();
+        let id = egui::Id::unique("bidi-edit");
+        let mut text = String::from("hello שלום world");
+        let mut t = 0.0f64;
+        type Seen = (Option<(Arc<Galley>, Pos2)>, Option<egui::text::CCursorRange>);
+        let frame = |events: Vec<Event>, _modifiers: Modifiers, text: &mut String, t: &mut f64| -> Seen {
+            let (mut galley, mut range) = (None, None);
+            *t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))), time: Some(*t), events, ..Default::default() };
+            let mut f = ctx.run_ui(input, |ui| {
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                    let mut j = LayoutJob::simple(buf.as_str().to_owned(), FontId::proportional(14.0), Color32::WHITE, wrap);
+                    j.wrap.max_width = wrap;
+                    layout(ui, j)
+                };
+                let out = egui::TextEdit::multiline(text).id(id).layouter(&mut layouter).desired_width(300.0).show(ui);
+                follow_pointer(ui, &out.response, &out.galley, out.galley_pos);
+                galley = Some((out.galley.clone(), out.galley_pos));
+                range = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range());
+            });
+            f.textures_delta.clear();
+            (galley, range)
+        };
+        frame(vec![], Modifiers::NONE, &mut text, &mut t);
+        let (galley, _) = frame(vec![], Modifiers::NONE, &mut text, &mut t);
+        let (g, origin) = galley.expect("mise en page");
+        // Centre du 2e caractère de « שלום » (indice 7).
+        let gl = &g.rows[0].row.glyphs[7];
+        let at = origin + egui::vec2(gl.pos.x + gl.advance_width * 0.5, g.rows[0].pos.y + g.rows[0].size.y * 0.5);
+        let button = |pressed: bool, modifiers: Modifiers| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers };
+        frame(vec![Event::PointerMoved(at)], Modifiers::NONE, &mut text, &mut t);
+        let mut range = None;
+        for pressed in [true, false, true, false] {
+            range = frame(vec![button(pressed, Modifiers::NONE)], Modifiers::NONE, &mut text, &mut t).1;
+        }
+        let r = range.expect("curseur");
+        let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+        assert_eq!((a, b), (6, 10), "le double clic sélectionne le mot hébreu");
+        for pressed in [true, false] {
+            range = frame(vec![button(pressed, Modifiers::NONE)], Modifiers::NONE, &mut text, &mut t).1;
+        }
+        let r = range.expect("curseur");
+        let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+        assert_eq!((a, b), (0, 16), "le triple clic sélectionne la ligne");
     }
 
     /// Mesure du lot (à la main : `cargo test --lib bidi::tests::measure -- --ignored --nocapture`,

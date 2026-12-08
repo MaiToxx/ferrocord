@@ -370,6 +370,32 @@ mod tests {
         assert_eq!(queued, 2);
     }
 
+    /// Retouche L104 : une séquence d'emoji (teinte, famille à joints) dans un pseudo de droite à
+    /// gauche n'est jamais coupée : glyphes contigus, dans l'ordre logique, sur la largeur de
+    /// l'image, qui se pose sur le premier glyphe.
+    #[test]
+    fn name_galley_keeps_emoji_sequences_whole() {
+        let mut checked = 0;
+        run(|ui| {
+            for text in ["مرحبا \u{1f44d}\u{1f3fd}", "שלום \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"] {
+                let (galley, spots) = name_galley(ui, egui::WidgetText::from(text), 300.0);
+                assert_eq!(spots.len(), 1, "{text}");
+                let row = &galley.rows[0];
+                assert_eq!(row.glyphs.len(), galley.job.text.chars().count(), "{text}");
+                let spot = &spots[0];
+                let part = &row.glyphs[spot.chars.clone()];
+                for w in part.windows(2) {
+                    assert!(w[1].pos.x >= w[0].pos.x - 0.01, "ordre logique : {text}");
+                    assert!((w[1].pos.x - (w[0].pos.x + w[0].advance_width)).abs() < 0.05, "contigus : {text}");
+                }
+                let total: f32 = part.iter().map(|g| g.advance_width).sum();
+                assert!((total - spot.side).abs() < spot.side * 0.1, "largeur {total} contre {} : {text}", spot.side);
+                checked += 1;
+            }
+        });
+        assert!(checked >= 2);
+    }
+
     /// Lot L104 : un pseudo arabe suivi d'un emoji garde l'emoji à la fin du texte (un glyphe par
     /// caractère) et les mots dans l'ordre visuel de droite à gauche.
     #[test]
