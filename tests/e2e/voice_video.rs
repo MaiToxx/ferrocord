@@ -511,6 +511,86 @@ async fn nack_servi_pendant_l_etalement_d_une_image() {
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
 
+/// Un autre participant arrive avec sa vidéo annoncée (op 11 puis op 12).
+async fn other_with_video(c: &mut VoiceConn, rx: &mut mpsc::Receiver<VoiceEvent>) {
+    c.send(json!({"op": 11, "seq": 1, "d": {"user_ids": [OTHER.to_string()]}})).await;
+    assert_eq!(next(rx).await, VoiceEvent::UserJoined(OTHER));
+    c.send(json!({"op": 12, "seq": 2, "d": {
+        "user_id": OTHER.to_string(), "audio_ssrc": 777, "video_ssrc": OTHER_VIDEO,
+        "streams": [{"type": "video", "rid": "100", "ssrc": OTHER_VIDEO, "rtx_ssrc": OTHER_RTX, "active": true, "quality": 100}],
+    }})).await;
+    assert_eq!(next(rx).await, VoiceEvent::VideoState { user_id: OTHER, active: true });
+}
+
+/// RTCP de retour (RR, TWCC) reçus par le serveur pendant `d`, avec leur instant.
+async fn feedback_during(server: &FakeVoice, h: &Handshake, d: std::time::Duration) -> Vec<(std::time::Instant, Vec<u8>)> {
+    let end = tokio::time::Instant::now() + d;
+    let mut out = Vec::new();
+    while let Ok(m) = tokio::time::timeout_at(end, server.recv_media(&h.cipher)).await {
+        if let Media::Rtcp(plain) = m
+            && (plain[1] == 201 || plain[1] == 205)
+        {
+            out.push((std::time::Instant::now(), plain));
+        }
+    }
+    out
+}
+
+/// Pendant la réception d'une vidéo portant l'extension 5 : un rapport de
+/// réception par seconde (pour la bonne source) et des retours de transport
+/// espacés d'au moins 100 ms, qui décrivent les numéros reçus.
+#[tokio::test]
+async fn retours_du_spectateur_pendant_la_reception_d_une_video() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    other_with_video(&mut c, &mut rx).await;
+    let send = async {
+        for k in 0..65u16 {
+            let mut header = rtp::header_with(103, true, 500 + k, 90_000 + u32::from(k) * 1_800, OTHER_VIDEO);
+            header[0] |= 0x10;
+            let mut aad = header.to_vec();
+            aad.extend_from_slice(&[0xBE, 0xDE, 0, 1]);
+            let tw = 1_000 + k;
+            let mut body = vec![0x51, (tw >> 8) as u8, tw as u8, 0];
+            body.extend_from_slice(&[0x41, 0x9a, k as u8]);
+            server.send_sealed(&h, &aad, &body, 10 + u32::from(k)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let (got, ()) = tokio::join!(feedback_during(&server, &h, std::time::Duration::from_millis(1_700)), send);
+    let rr: Vec<_> = got.iter().filter(|(_, p)| p[1] == 201).collect();
+    let twcc: Vec<_> = got.iter().filter(|(_, p)| p[1] == 205).collect();
+    assert!((1..=2).contains(&rr.len()), "un RR par seconde : {}", rr.len());
+    let plain = &rr[0].1;
+    assert_eq!(plain[0] & 31, 1);
+    assert_eq!(u32::from_be_bytes([plain[8], plain[9], plain[10], plain[11]]), OTHER_VIDEO);
+    assert!(twcc.len() >= 8, "retours de transport : {}", twcc.len());
+    assert_eq!(twcc[0].1[0] & 31, 15);
+    assert_eq!(u16::from_be_bytes([twcc[0].1[12], twcc[0].1[13]]), 1_000, "premier numéro décrit");
+    for w in twcc.windows(2) {
+        let gap = w[1].0.duration_since(w[0].0);
+        assert!(gap >= std::time::Duration::from_millis(50), "deux retours de transport à {gap:?}");
+    }
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Rien reçu, rien envoyé : une vidéo annoncée mais muette ne déclenche ni RR ni TWCC.
+#[tokio::test]
+async fn aucun_retour_du_spectateur_quand_rien_n_est_recu() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    other_with_video(&mut c, &mut rx).await;
+    let got = feedback_during(&server, &h, std::time::Duration::from_millis(1_500)).await;
+    assert!(got.is_empty(), "retours sans rien reçu : {got:?}");
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
 /// Prochain PLI de `media` envoyé par le client (autres RTCP sautés).
 async fn next_pli(server: &FakeVoice, h: &Handshake, media: u32) {
     loop {

@@ -1309,10 +1309,16 @@ impl Ctx<'_> {
             self.st.heard.unknown += 1;
             return Ok(());
         };
-        let Some(frame) = p.open(cipher) else {
+        let Some((frame, transport)) = p.open_with_transport(cipher) else {
             self.st.heard.sealed += 1;
             return Ok(());
         };
+        // Le son partage le numéro de transport de la vidéo (retour de transport).
+        if let Some(seq) = transport
+            && self.st.video.receiving()
+        {
+            self.st.video.on_transport(seq, std::time::Instant::now());
+        }
         // La trame de silence n'est jamais chiffrée de bout en bout.
         let opus = if frame == rtp::SILENCE {
             frame
@@ -1631,7 +1637,8 @@ impl Ctx<'_> {
 
     /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo agissent ; le reste
     /// (rapports de réception, REMB, RTCP non authentifié) n'agit sur rien,
-    /// mais est compté pour le journal (`Census`).
+    /// mais est compté pour le journal (`Census`). Les rapports d'émetteur
+    /// des flux regardés servent aussi à nos propres rapports de réception.
     async fn on_rtcp(&mut self, pkt: &[u8]) -> Step {
         let now = Instant::now();
         self.st.rtcp_since.get_or_insert(now);
@@ -1685,11 +1692,21 @@ impl Ctx<'_> {
     }
 
     async fn on_video_rtp(&mut self, p: &rtp::Packet<'_>) -> Step {
+        let now = std::time::Instant::now();
         if !self.st.video.owns(p.ssrc) {
+            // Pas un flux regardé, mais il porte un numéro du retour de
+            // transport : sans lui, ce numéro passerait pour une perte.
+            if self.st.video.receiving()
+                && let Some((_, Some(seq))) = self.st.cipher.as_ref().and_then(|c| p.open_with_transport(c))
+            {
+                self.st.video.on_transport(seq, now);
+            }
             return Ok(());
         }
-        let Some(payload) = self.st.cipher.as_ref().and_then(|c| p.open(c)) else { return Ok(()) };
-        let now = std::time::Instant::now();
+        let Some((payload, transport)) = self.st.cipher.as_ref().and_then(|c| p.open_with_transport(c)) else { return Ok(()) };
+        if let Some(seq) = transport {
+            self.st.video.on_transport(seq, now);
+        }
         let Some(r) = self.st.video.on_rtp(video::RtpMeta { ssrc: p.ssrc, payload_type: p.payload_type, seq: p.seq, ts: p.timestamp, marker: p.marker }, &payload, now) else { return Ok(()) };
         self.deliver_video(r)
     }
