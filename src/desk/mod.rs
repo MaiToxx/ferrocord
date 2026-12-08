@@ -37,6 +37,8 @@ pub enum DeskEvent {
     /// Statut choisi dans le menu de l'icône (`online`, `idle`, `dnd`, `invisible`).
     TrayStatus(&'static str),
     TrayQuit,
+    /// Windows bloque les notifications de Ferrocord (réglages du système) ou non.
+    Blocked(bool),
 }
 
 /// Ce que montre l'icône de la zone de notification.
@@ -80,6 +82,11 @@ pub trait Desktop {
     /// Compte ouvert (`None` : aucun) : les avatars des notifications sont
     /// lus dans sa partie du cache d'images.
     fn set_account(&mut self, _user: Option<u64>) {}
+    /// Le salon est lu : retire ses notifications du centre de notifications.
+    fn retire(&mut self, _channel: u64) {}
+    /// Demande si le système bloque les notifications ; la réponse arrive par
+    /// [`DeskEvent::Blocked`].
+    fn check_blocked(&mut self) {}
     /// Met l'icône dans cet état (rien n'est fait s'il n'a pas changé).
     fn tray(&mut self, state: &TrayState);
     /// Événements arrivés depuis le dernier appel.
@@ -95,6 +102,8 @@ pub enum Call {
     Sound(Kind, u8),
     Silence(Kind),
     Tray(TrayState),
+    Retire(u64),
+    CheckBlocked,
 }
 
 /// Bureau sans système (tests, aperçu) : retient ce qu'on lui demande, et
@@ -146,6 +155,14 @@ impl Desktop for Recorder {
 
     fn tray(&mut self, state: &TrayState) {
         self.record(Call::Tray(state.clone()));
+    }
+
+    fn retire(&mut self, channel: u64) {
+        self.record(Call::Retire(channel));
+    }
+
+    fn check_blocked(&mut self) {
+        self.record(Call::CheckBlocked);
     }
 
     fn poll(&mut self) -> Vec<DeskEvent> {

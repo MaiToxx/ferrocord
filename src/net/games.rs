@@ -564,7 +564,9 @@ pub(super) fn op3(p: &OwnPresence) -> String {
     // notifications aller au téléphone ; « en ligne » devient « inactif »,
     // les autres statuts choisis restent ce qu'ils sont.
     let status = if p.idle_since.is_some() && p.status == "online" { "idle" } else { p.status.as_str() };
-    json!({ "op": 3, "d": { "since": p.idle_since.unwrap_or(0), "activities": activities, "status": status, "afk": p.idle_since.is_some() } }).to_string()
+    // `afk` dès le délai d'inactivité des notifications push du compte, avant le statut inactif ;
+    // inactif implique `afk`.
+    json!({ "op": 3, "d": { "since": p.idle_since.unwrap_or(0), "activities": activities, "status": status, "afk": p.afk || p.idle_since.is_some() } }).to_string()
 }
 
 /// Ma présence côté passerelle : la dernière voulue, la dernière envoyée,
@@ -795,7 +797,7 @@ mod tests {
         let got = round(&mut sc, &cfg, &procs, None, 1_000).unwrap_or_else(|| panic!("jeu annoncé"));
         assert_eq!(got, [RunningGame { app_id: Some(LOL), name: "League of Legends".into(), start_ms: 1_000 }]);
         // Activité telle qu'elle part : type 0, application, début.
-        let p = OwnPresence { status: "online".into(), game: got.first().cloned(), custom: None, rich: None, idle_since: None };
+        let p = OwnPresence { status: "online".into(), game: got.first().cloned(), custom: None, rich: None, idle_since: None, afk: false };
         let v: Value = serde_json::from_str(&op3(&p)).unwrap_or_default();
         assert_eq!(v["d"]["activities"], json!([{ "name": "League of Legends", "type": 0, "application_id": LOL.to_string(), "timestamps": { "start": 1_000 } }]));
         // Même résultat quand le chemin entier est connu.
@@ -918,7 +920,7 @@ mod tests {
     fn op3_shapes() {
         let game = RunningGame { app_id: Some(356873622985506820), name: "PUBG".into(), start_ms: 1_700_000_000_000 };
         let custom = OwnCustom { text: "Code".into(), emoji_name: "pain".into(), emoji_id: 7 };
-        let p = OwnPresence { status: "dnd".into(), game: Some(game.clone()), custom: Some(custom), rich: None, idle_since: None };
+        let p = OwnPresence { status: "dnd".into(), game: Some(game.clone()), custom: Some(custom), rich: None, idle_since: None, afk: false };
         let v: Value = serde_json::from_str(&op3(&p)).unwrap_or_default();
         assert_eq!(
             v,
@@ -927,21 +929,28 @@ mod tests {
                 { "name": "PUBG", "type": 0, "application_id": "356873622985506820", "timestamps": { "start": 1_700_000_000_000_i64 } }
             ] } })
         );
-        let manual = OwnPresence { status: "online".into(), game: Some(RunningGame { app_id: None, ..game.clone() }), custom: None, rich: None, idle_since: None };
+        let manual = OwnPresence { status: "online".into(), game: Some(RunningGame { app_id: None, ..game.clone() }), custom: None, rich: None, idle_since: None, afk: false };
         let v: Value = serde_json::from_str(&op3(&manual)).unwrap_or_default();
         assert_eq!(v["d"]["activities"], json!([{ "name": "PUBG", "type": 0, "timestamps": { "start": 1_700_000_000_000_i64 } }]));
         let rich = crate::state::rpc::RichOut { app_id: 6000000000000000040, activity: crate::state::rpc::RpcActivity { name: "Donjon".into(), details: Some("Menu".into()), ..Default::default() } };
-        let with_rich = OwnPresence { status: "online".into(), game: None, custom: None, rich: Some(Box::new(rich)), idle_since: None };
+        let with_rich = OwnPresence { status: "online".into(), game: None, custom: None, rich: Some(Box::new(rich)), idle_since: None, afk: false };
         // Inactif : « en ligne » devient « inactif », `afk` et `since` suivent ; un autre statut reste.
-        let away = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: Some(1_700_000_000_000) };
+        let away = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: Some(1_700_000_000_000), afk: false };
         assert!(away.has_game(), "part même sans jeu");
         let v: Value = serde_json::from_str(&op3(&away)).unwrap_or_default();
         assert_eq!(v["d"], json!({ "since": 1_700_000_000_000_i64, "status": "idle", "afk": true, "activities": [] }));
         let v: Value = serde_json::from_str(&op3(&OwnPresence { status: "dnd".into(), ..away })).unwrap_or_default();
         assert_eq!((v["d"]["status"].as_str(), v["d"]["afk"].as_bool()), (Some("dnd"), Some(true)));
+        // Absent seulement (premier seuil) : `afk` vrai, le statut reste « en ligne », pas de `since`.
+        let afk = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: None, afk: true };
+        assert!(afk.has_game(), "part même sans jeu : Discord ne devine pas l'absence");
+        let v: Value = serde_json::from_str(&op3(&afk)).unwrap_or_default();
+        assert_eq!(v["d"], json!({ "since": 0, "status": "online", "afk": true, "activities": [] }));
+        let v: Value = serde_json::from_str(&op3(&OwnPresence { status: "dnd".into(), ..afk })).unwrap_or_default();
+        assert_eq!((v["d"]["status"].as_str(), v["d"]["afk"].as_bool()), (Some("dnd"), Some(true)));
         let v: Value = serde_json::from_str(&op3(&with_rich)).unwrap_or_default();
         assert_eq!(v["d"]["activities"], json!([{ "name": "Donjon", "type": 0, "application_id": "6000000000000000040", "details": "Menu" }]));
-        let inv = OwnPresence { status: "invisible".into(), game: Some(game), custom: None, rich: None, idle_since: None };
+        let inv = OwnPresence { status: "invisible".into(), game: Some(game), custom: None, rich: None, idle_since: None, afk: false };
         let v: Value = serde_json::from_str(&op3(&inv)).unwrap_or_default();
         assert_eq!((v["d"]["status"].as_str(), v["d"]["activities"].as_array().map(Vec::len)), (Some("invisible"), Some(0)));
     }
@@ -950,7 +959,7 @@ mod tests {
     fn gate_sends_on_change_with_a_gap() {
         let t0 = Instant::now();
         let mut g = PresenceGate::default();
-        let idle = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: None };
+        let idle = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: None, afk: false };
         g.want(idle.clone());
         assert_eq!(g.due(), None, "sans jeu, rien n'est envoyé d'abord");
         let playing = OwnPresence { game: Some(RunningGame { app_id: None, name: "J".into(), start_ms: 1 }), ..idle.clone() };

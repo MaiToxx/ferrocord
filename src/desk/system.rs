@@ -28,10 +28,10 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory};
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager, ToastNotifier};
+use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier};
 
 /// Identifiant d'application des notifications (AppUserModelID).
-const AUMID: &str = "Ferrocord";
+const AUMID: &str = crate::state::notify::APP_USER_MODEL_ID;
 /// Toasts gardés en vie (leur clic doit encore arriver), au plus.
 const LIVE_TOASTS: usize = 8;
 /// Fichiers d'avatar des toasts, réutilisés en rond : le dossier reste borné.
@@ -47,6 +47,10 @@ enum Job {
     Silence(Kind),
     Mixer(Arc<dyn Mixer>),
     Account(Option<u64>),
+    /// Le salon est lu : ses toasts quittent le centre de notifications.
+    Retire(u64),
+    /// Lit le réglage de Windows sur les notifications de l'application.
+    Status,
 }
 
 /// Bureau de Windows.
@@ -102,6 +106,14 @@ impl Desktop for Desk {
 
     fn custom_sounds(&self) -> bool {
         true
+    }
+
+    fn retire(&mut self, channel: u64) {
+        let _ = self.jobs.send(Job::Retire(channel));
+    }
+
+    fn check_blocked(&mut self) {
+        let _ = self.jobs.send(Job::Status);
     }
 
     fn tray(&mut self, state: &TrayState) {
@@ -258,6 +270,11 @@ impl Worker {
                     self.account = u;
                     self.disk = None;
                 }
+                Job::Retire(channel) => retire_toasts(&WinHistory, channel),
+                Job::Status => {
+                    let blocked = self.notifier().map(|n| blocked_by(n.Setting())).unwrap_or(false);
+                    self.send(DeskEvent::Blocked(blocked));
+                }
             }
         }
     }
@@ -283,17 +300,23 @@ impl Worker {
         }
     }
 
-    fn show(&mut self, a: &Alert, accent: [u8; 3]) -> windows::core::Result<()> {
-        self.register(accent);
+    /// Émetteur de toasts de l'application, créé à la première demande.
+    fn notifier(&mut self) -> windows::core::Result<&ToastNotifier> {
         if self.notifier.is_none() {
             self.notifier = Some(ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?);
         }
+        self.notifier.as_ref().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    }
+
+    fn show(&mut self, a: &Alert, accent: [u8; 3]) -> windows::core::Result<()> {
+        self.register(accent);
+        self.notifier()?;
         let avatar = a.avatar.and_then(|r| self.avatar_file(&r)).map(|p| xml::file_uri(&p));
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml::toast(a, avatar.as_deref())))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
         // Même étiquette par salon : la nouvelle remplace l'ancienne dans le centre de notifications.
-        toast.SetTag(&HSTRING::from(a.channel.to_string()))?;
+        toast.SetTag(&HSTRING::from(toast_tag(a.channel)))?;
         toast.SetGroup(&HSTRING::from(AUMID))?;
         let (tx, wake, guild, channel) = (self.tx.clone(), self.wake.clone(), a.guild, a.channel);
         toast.Activated(&TypedEventHandler::new(move |_, _| {
@@ -384,6 +407,42 @@ impl Worker {
     }
 }
 
+/// Étiquette du toast d'un salon : un seul par salon dans le centre de notifications.
+fn toast_tag(channel: u64) -> String {
+    channel.to_string()
+}
+
+/// Historique du centre de notifications (double dans les essais).
+trait History {
+    /// Retire le toast `tag` du groupe `group` de l'application `app`.
+    fn remove(&self, tag: &str, group: &str, app: &str);
+}
+
+/// Historique de Windows.
+struct WinHistory;
+
+impl History for WinHistory {
+    fn remove(&self, tag: &str, group: &str, app: &str) {
+        // Erreurs ignorées : sans entrée d'historique (déjà lue, déjà fermée), il n'y a rien à retirer.
+        let _ = ToastNotificationManager::History().and_then(|h| h.RemoveGroupedTagWithId(&HSTRING::from(tag), &HSTRING::from(group), &HSTRING::from(app)));
+    }
+}
+
+/// Retire du centre de notifications le toast du salon `channel`, lu.
+fn retire_toasts(history: &dyn History, channel: u64) {
+    history.remove(&toast_tag(channel), AUMID, AUMID);
+}
+
+/// Windows bloque-t-il les notifications de l'application (réglages du
+/// système, stratégie de groupe, manifeste) ? Une erreur ne le dit pas : elle
+/// compte comme « non bloqué ». Une application de bureau sans entrée dans
+/// les réglages de Windows répond `0x80070490` (élément introuvable) : elle
+/// peut encore envoyer des toasts, qui créent l'entrée.
+fn blocked_by(setting: windows::core::Result<NotificationSetting>) -> bool {
+    // Adapté de Serein (crates/platform/src/notifications.rs), © 2026 Serein contributors, MIT OR Apache-2.0, repris sous MIT.
+    matches!(setting, Ok(s) if s != NotificationSetting::Enabled)
+}
+
 /// Numéro du son de `kind` dans la sortie d'un appel : loin de ceux des
 /// sons du tableau et des messages vocaux, qui comptent à partir de zéro.
 fn mixer_id(kind: Kind) -> u64 {
@@ -425,6 +484,38 @@ fn write_png(path: &Path, side: u32, rgba: Vec<u8>) -> image::ImageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// Double de l'historique : note les retraits demandés.
+    #[derive(Default)]
+    struct Recorded(RefCell<Vec<(String, String, String)>>);
+
+    impl History for Recorded {
+        fn remove(&self, tag: &str, group: &str, app: &str) {
+            self.0.borrow_mut().push((tag.into(), group.into(), app.into()));
+        }
+    }
+
+    /// Le salon lu retire le toast posé avec la même étiquette et le même groupe.
+    #[test]
+    fn a_read_channel_retires_the_toast_it_was_tagged_with() {
+        let h = Recorded::default();
+        retire_toasts(&h, 1234567890123456789);
+        assert_eq!(*h.0.borrow(), [("1234567890123456789".to_string(), AUMID.to_string(), AUMID.to_string())]);
+        assert_eq!(toast_tag(1234567890123456789), "1234567890123456789");
+    }
+
+    /// Seul un refus explicite de Windows est « bloqué » ; une entrée absente
+    /// (`0x80070490`) ou toute autre erreur ne l'est pas.
+    #[test]
+    fn only_an_explicit_refusal_is_blocked() {
+        assert!(!blocked_by(Ok(NotificationSetting::Enabled)));
+        for refused in [NotificationSetting::DisabledForApplication, NotificationSetting::DisabledForUser, NotificationSetting::DisabledByGroupPolicy, NotificationSetting::DisabledByManifest] {
+            assert!(blocked_by(Ok(refused)), "{refused:?}");
+        }
+        assert!(!blocked_by(Err(windows::core::Error::from(windows::core::HRESULT(0x80070490_u32 as i32)))));
+        assert!(!blocked_by(Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))));
+    }
 
     /// Windows sait ouvrir nos WAV depuis la mémoire et y lit la bonne durée.
     /// La source est seulement ouverte : aucun lecteur, aucune sortie audio.

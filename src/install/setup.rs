@@ -183,7 +183,7 @@ pub fn install(h: &mut dyn Hive, sh: &mut dyn Shell, places: &Places, source: &P
         }
     }
     remove_if_present(&places.programs.join(LEGACY_UNINSTALLER))?;
-    let shortcut = Shortcut { target: &target, dir: &places.programs, description: DESCRIPTION };
+    let shortcut = Shortcut { target: &target, dir: &places.programs, description: DESCRIPTION, app_id: crate::state::notify::APP_USER_MODEL_ID };
     std::fs::create_dir_all(&places.start_menu)?;
     sh.create(&places.start_menu.join(LINK), &shortcut)?;
     if let (true, Some(desktop)) = (o.desktop, &places.desktop) {
@@ -758,6 +758,8 @@ mod tests {
         assert!(!p.places.programs.join(COPY).exists());
         let menu = std::fs::read_to_string(p.places.start_menu.join(LINK)).unwrap();
         assert!(menu.starts_with(&target.display().to_string()), "{menu}");
+        // Le raccourci porte l'identité d'application des notifications et du processus.
+        assert_eq!(menu.lines().last(), Some(crate::state::notify::APP_USER_MODEL_ID), "{menu}");
         assert!(p.root.join("Bureau").join(LINK).exists());
         let q = format!("\"{}\"", target.display());
         assert_eq!(h.get(UNINSTALL_KEY, "DisplayName").as_deref(), Some("Ferrocord"));

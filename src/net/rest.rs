@@ -1029,7 +1029,7 @@ pub(super) async fn command_task(
                 tasks.spawn(super::games::assets(ctx.clone(), app_id));
             }
             // Passerelle et sondage : aiguillés avant d'arriver ici (`net::connect`).
-            Cmd::Activity(ActivityCmd::Presence(_) | ActivityCmd::Scan(_) | ActivityCmd::Rpc(_)) => {}
+            Cmd::Activity(ActivityCmd::Presence(_) | ActivityCmd::Scan(_) | ActivityCmd::Rpc(_) | ActivityCmd::Idle(_)) => {}
             // GIF, favoris du compte, super réaction (lot G), après un geste.
             Cmd::Gifs(c) => {
                 tasks.spawn(super::gifs::run(ctx.clone(), c));

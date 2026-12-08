@@ -49,7 +49,19 @@ pub(super) struct DeskUi {
     attached: bool,
     /// Sons par événement (lot FF) : appel sortant qui sonne.
     pub(super) watch: super::sounds::Watch,
+    /// Salons dont une notification de message est au centre de notifications,
+    /// avec le message qu'elle montre (les plus anciens d'abord).
+    toasted: Vec<(u64, u64)>,
+    /// Windows bloque les notifications de l'application (dernière réponse du bureau).
+    blocked: bool,
+    /// Dernière demande au bureau sur ce blocage (la page Notifications ouverte les espace).
+    blocked_asked: Option<Instant>,
 }
+
+/// Salons suivis pour retirer leur notification à la lecture, au plus.
+const TOASTED_MAX: usize = 32;
+/// Écart minimal entre deux lectures du réglage de Windows sur les notifications.
+const BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Default for DeskUi {
     fn default() -> Self {
@@ -65,6 +77,9 @@ impl Default for DeskUi {
             hidden: false,
             attached: false,
             watch: Default::default(),
+            toasted: Vec::new(),
+            blocked: false,
+            blocked_asked: None,
         }
     }
 }
@@ -72,6 +87,7 @@ impl Default for DeskUi {
 /// Ce qu'un message reçu demande, calculé avant que le magasin ne le range.
 pub(super) struct Pending {
     channel: u64,
+    message: u64,
     ping: bool,
     alert: Option<notify::Alert>,
 }
@@ -92,12 +108,38 @@ impl DeskUi {
     pub(super) fn set_account(&mut self, user: Option<u64>) {
         self.backend.set_account(user);
     }
+
+    /// Une notification montre le message `message` du salon `channel` : à
+    /// retirer du centre de notifications quand le salon sera lu jusque-là.
+    fn note_toast(&mut self, channel: u64, message: u64) {
+        self.toasted.retain(|(c, _)| *c != channel);
+        if self.toasted.len() >= TOASTED_MAX {
+            self.toasted.remove(0);
+        }
+        self.toasted.push((channel, message));
+    }
+
+    /// Retire du centre de notifications celles des salons lus jusqu'à leur
+    /// message (`acked` : dernier message lu d'un salon, s'il est connu).
+    fn retire_read(&mut self, acked: impl Fn(u64) -> Option<u64>) {
+        let backend = &mut self.backend;
+        self.toasted.retain(|&(channel, message)| {
+            let read = acked(channel) >= Some(message);
+            if read {
+                backend.retire(channel);
+            }
+            !read
+        });
+    }
 }
 
 impl App {
     /// Branche le vrai bureau (notifications, sons, icône) et lit `notify.toml`.
     pub fn attach_desktop(&mut self, mut d: Box<dyn Desktop>) {
         d.load_prefs();
+        // Windows bloque-t-il les notifications ? (dit dans la page Notifications)
+        d.check_blocked();
+        self.desk.blocked_asked = Some(Instant::now());
         self.desk.backend = d;
         self.desk.tray = None;
         self.desk.attached = true;
@@ -135,7 +177,7 @@ impl App {
         let facts = notify::facts(&self.store, m, self.window_focused());
         let ping = facts.author != facts.me && (m.guild_id.is_none() || notify::pings(&self.store.account.notifs, &facts));
         let alert = notify::alert(&self.store, m, self.window_focused(), self.lang, self.h24());
-        Pending { channel: m.channel_id, ping, alert }
+        Pending { channel: m.channel_id, message: m.id, ping, alert }
     }
 
     /// Après : mention comptée (si le magasin a marqué le salon), notification, son, clignotement.
@@ -144,6 +186,7 @@ impl App {
             self.desk.mentions.add(p.channel);
         }
         let Some(a) = p.alert else { return };
+        self.desk.note_toast(p.channel, p.message);
         self.desk_alert(a);
     }
 
@@ -277,8 +320,12 @@ impl App {
                     self.desk.quitting = true;
                     self.ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+                DeskEvent::Blocked(b) => self.desk.blocked = b,
             }
         }
+        // Salons lus (ici ou ailleurs) : leurs notifications quittent le centre de notifications.
+        let reads = &self.store.reads;
+        self.desk.retire_read(|c| reads.acked(c));
         let prefs = self.desk.prefs;
         if self.desk.attached && prefs.tray && prefs.close_to_tray && !self.desk.quitting && self.ctx.input(|i| i.viewport().close_requested()) {
             self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -321,6 +368,14 @@ impl App {
         let lang = self.lang;
         section(ui, t, nt::SECTION_DESKTOP.get(lang));
         note(ui, t, nt::DESKTOP_TIP.get(lang));
+        // Le réglage de Windows peut changer pendant que la page est ouverte : relu, au plus toutes les quelques secondes.
+        if self.desk.attached && self.desk.blocked_asked.is_none_or(|at| at.elapsed() >= BLOCKED_EVERY) {
+            self.desk.backend.check_blocked();
+            self.desk.blocked_asked = Some(Instant::now());
+        }
+        if self.desk.blocked {
+            ui.add(egui::Label::new(egui::RichText::new(nt::BLOCKED.get(lang)).color(t.colors.danger)).wrap());
+        }
         let mut p = self.desk.prefs;
         if let Some(v) = toggle(ui, nt::TOASTS.get(lang), nt::TOASTS_TIP.get(lang), Some(p.toasts), true) {
             p.toasts = v;
@@ -368,5 +423,63 @@ impl App {
         }
         // Un interrupteur par son, comme la page « Sons » de Discord (lot FF).
         self.sounds_settings(ui, t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desk::{Call, Recorder};
+
+    fn desk_with(r: &Recorder) -> DeskUi {
+        DeskUi { backend: Box::new(r.clone()), ..DeskUi::default() }
+    }
+
+    fn retired(r: &Recorder) -> Vec<u64> {
+        r.calls().into_iter().filter_map(|c| if let Call::Retire(ch) = c { Some(ch) } else { None }).collect()
+    }
+
+    /// Un salon lu jusqu'au message de sa notification la retire, une seule fois ; un salon pas
+    /// encore lu ou de lecture inconnue la garde.
+    #[test]
+    fn a_channel_read_up_to_its_toast_retires_it_once() {
+        let r = Recorder::default();
+        let mut d = desk_with(&r);
+        d.note_toast(5, 100);
+        d.note_toast(6, 200);
+        d.retire_read(|c| if c == 5 { Some(99) } else { None });
+        assert!(retired(&r).is_empty(), "pas encore lu jusque-là");
+        d.retire_read(|c| if c == 5 { Some(100) } else { None });
+        assert_eq!(retired(&r), [5]);
+        d.retire_read(|_| Some(1000));
+        assert_eq!(retired(&r), [5, 6]);
+        d.retire_read(|_| Some(1000));
+        assert_eq!(retired(&r), [5, 6], "une fois seulement");
+    }
+
+    /// Une nouvelle notification du même salon remplace l'ancienne : lue jusqu'à l'ancien
+    /// message seulement, elle reste.
+    #[test]
+    fn a_newer_toast_of_the_channel_replaces_the_older_one() {
+        let r = Recorder::default();
+        let mut d = desk_with(&r);
+        d.note_toast(5, 100);
+        d.note_toast(5, 150);
+        d.retire_read(|_| Some(120));
+        assert!(retired(&r).is_empty());
+        d.retire_read(|_| Some(150));
+        assert_eq!(retired(&r), [5]);
+    }
+
+    /// Le suivi est borné : au-delà, le plus ancien est oublié.
+    #[test]
+    fn the_followed_channels_are_bounded() {
+        let r = Recorder::default();
+        let mut d = desk_with(&r);
+        for c in 0..(TOASTED_MAX as u64 + 5) {
+            d.note_toast(c + 1, 10);
+        }
+        assert_eq!(d.toasted.len(), TOASTED_MAX);
+        assert_eq!(d.toasted[0].0, 6, "les plus anciens sont partis");
     }
 }

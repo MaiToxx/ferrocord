@@ -2,7 +2,7 @@
 //! `show_current_game`, statut personnalisé) → ma présence voulue, et clics
 //! sur les boutons d'activité des autres. Module enfant de `store`.
 
-use super::super::activity::{ActivityCmd, OwnCustom, OwnPresence};
+use super::super::activity::{ActivityCmd, IdleCfg, OwnCustom, OwnPresence, AFK_DEFAULT_S};
 use super::super::event::Cmd;
 use super::super::notice::Status;
 use super::super::usersettings::schema::{Key, SValue};
@@ -34,7 +34,22 @@ impl Store {
         let connected = self.status == Status::Connected && self.me.is_some();
         let show = self.account.bool(Key::ShowCurrentGame);
         let presence = if connected { self.own_presence() } else { None };
-        self.activity.commands(connected, show, presence)
+        let mut out = self.activity.commands(connected, show, presence);
+        if connected {
+            out.extend(self.activity.idle_command(self.idle_cfg()));
+        }
+        out
+    }
+
+    /// Délai du compte avant `afk` (plafonné à l'inactivité automatique) et appel en cours.
+    pub(super) fn idle_cfg(&self) -> IdleCfg {
+        let afk_after_s = match self.account.value(Key::AfkTimeout) {
+            Some(SValue::U32(s)) => (*s).min(AFK_DEFAULT_S),
+            _ => AFK_DEFAULT_S,
+        };
+        // Une voix connectée sur ce compte (serveur ou appel privé) : jamais absent ni inactif.
+        let in_call = self.me.as_ref().is_some_and(|u| self.voice.state(u.id).is_some());
+        IdleCfg { afk_after_s, in_call }
     }
 
     /// « Charger les images » d'une application Rich Presence branchée.
@@ -49,5 +64,53 @@ impl Store {
         if let Some(c) = self.activity.button(user_id, session_id, app_id, index) {
             self.outbox.push(Cmd::Activity(c));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::model::{Avatar, User};
+    use crate::state::usersettings::proto::Msg;
+    use crate::state::usersettings::{schema, AccountEvent};
+    use crate::state::voice::{VoiceEvent, VoiceState};
+    use crate::state::Event;
+
+    const ME: u64 = 1;
+
+    fn store() -> Store {
+        let mut s = Store::new();
+        s.apply(Event::Ready { me: User { id: ME, name: "moi".into(), avatar: Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
+        s
+    }
+
+    fn load_afk(s: &mut Store, seconds: u32) {
+        let mut root = Msg::default();
+        schema::write(&mut root, Key::AfkTimeout, &SValue::U32(seconds)).unwrap();
+        s.account.apply(AccountEvent::Proto { bytes: Some(root.encode()), partial: false });
+    }
+
+    /// Délai du compte repris tel quel sous les dix minutes, plafonné au-delà ; par défaut dix minutes.
+    #[test]
+    fn the_account_delay_feeds_the_thresholds() {
+        let mut s = store();
+        assert_eq!(s.idle_cfg(), IdleCfg { afk_after_s: AFK_DEFAULT_S, in_call: false }, "réglages inconnus");
+        load_afk(&mut s, 120);
+        assert_eq!(s.idle_cfg().afk_after_s, 120);
+        load_afk(&mut s, 7200);
+        assert_eq!(s.idle_cfg().afk_after_s, AFK_DEFAULT_S, "plafonné à l'inactivité automatique");
+    }
+
+    /// En appel (une voix connectée pour moi), le magasin le dit à la tâche d'inactivité.
+    #[test]
+    fn a_connected_voice_state_of_mine_is_a_call() {
+        let mut s = store();
+        assert!(!s.idle_cfg().in_call);
+        let other = VoiceState { user_id: ME + 1, guild_id: Some(7), channel_id: 9, ..Default::default() };
+        s.apply(Event::Voice(VoiceEvent::States(vec![other])));
+        assert!(!s.idle_cfg().in_call, "la voix d'un autre ne compte pas");
+        let mine = VoiceState { user_id: ME, guild_id: Some(7), channel_id: 9, ..Default::default() };
+        s.apply(Event::Voice(VoiceEvent::States(vec![mine])));
+        assert!(s.idle_cfg().in_call);
     }
 }

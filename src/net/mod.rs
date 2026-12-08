@@ -475,6 +475,8 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     let (scan_tx, scan_rx) = tokio::sync::watch::channel(crate::state::activity::ScanConfig::default());
     // Tube local de la Rich Presence (lot R) : fermé tant que le magasin ne l'ouvre pas.
     let (rpc_tx, rpc_rx) = tokio::sync::watch::channel(None::<String>);
+    // Seuils de l'inactivité (réglage du compte, appel en cours) pour la tâche `idle` (audit 2, lot L90).
+    let (idle_tx, idle_rx) = tokio::sync::watch::channel(crate::state::activity::IdleCfg::default());
     let bot = token.starts_with("Bot ");
     let health = health::Health::start();
     // Une identité par connexion, la même pour la passerelle et l'API.
@@ -550,6 +552,9 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
                     Cmd::Activity(crate::state::activity::ActivityCmd::Rpc(p)) => {
                         let _ = rpc_tx.send(p);
                     }
+                    Cmd::Activity(crate::state::activity::ActivityCmd::Idle(c)) => {
+                        let _ = idle_tx.send(c);
+                    }
                     other => {
                         let _ = rest_tx.send(other);
                     }
@@ -559,7 +564,7 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     ];
     if !bot {
         tasks.push(rt.spawn(games::scan_task(scan_rx, scan_out.clone(), crate::state::activity::SCAN_EVERY)));
-        tasks.push(rt.spawn(idle::idle_task(scan_out)));
+        tasks.push(rt.spawn(idle::idle_task(scan_out, idle_rx)));
         let sink: crate::rpc::Sink = Arc::new(move |e| rpc_out.send(Event::Activity(crate::state::activity::ActivityEvent::Rpc(e))));
         tasks.push(rt.spawn(crate::rpc::serve(rpc_rx, sink)));
     }

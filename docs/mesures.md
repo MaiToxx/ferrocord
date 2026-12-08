@@ -2091,3 +2091,28 @@ les signatures ont été renouvelées, le nombre de requêtes d'images vers
 `media.discordapp.net`, avant et après. Avant : une par pièce jointe visible ;
 après : seulement celles que le disque n'a jamais vues. Une icône de serveur
 vue par deux comptes est téléchargée deux fois (une par compte), acceptée.
+
+## Minuterie à 1 ms pendant un appel (audit 2, lot L90)
+
+Windows arrondit les attentes chronométrées à 15,6 ms, et Windows 11 ignore la
+demande de précision d'un processus dont toutes les fenêtres sont masquées
+(derrière un jeu). `platform::media_timer::Resolution` prend la résolution à
+1 ms et sort le processus de l'économie d'énergie (`timeBeginPeriod(1)`,
+exemption de la limitation d'énergie du processus), comptée par référence :
+rendue à la dernière libération.
+
+État : le module est écrit et essayé (comptage, libération, montée refusée),
+mais **pas branché** sur l'appel ni sur le partage. La fiche du lot exige une
+mesure avant de le garder, et elle ne peut pas se faire hors ligne.
+
+À relever, sur un vrai appel, fenêtre masquée derrière un jeu, 5 minutes
+chacun, avant et après (une ligne `Resolution::acquire()` au début de la tâche
+d'appel, `voice::call::run`) :
+
+- gigue d'envoi des paquets Opus : écart à 20 ms entre deux envois (plus
+  grand écart, écart type) ;
+- cycles du processus pendant l'appel (`QueryProcessCycleTime`), pour chiffrer
+  le surcoût de la résolution à 1 ms.
+
+Sans gain mesuré sur la gigue, on laisse le module non branché (ou on le
+retire). Résultat de la mesure : à noter ici.

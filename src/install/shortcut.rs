@@ -13,6 +13,9 @@ pub struct Shortcut<'a> {
     /// Dossier de travail (celui de l'exécutable).
     pub dir: &'a Path,
     pub description: &'a str,
+    /// Identité d'application de Windows (AppUserModelID) écrite dans le
+    /// raccourci : la même que celle du processus et des notifications.
+    pub app_id: &'a str,
 }
 
 pub trait Shell {
@@ -20,13 +23,13 @@ pub trait Shell {
     fn create(&mut self, lnk: &Path, s: &Shortcut<'_>) -> io::Result<()>;
 }
 
-/// Faux Shell (tests) : un fichier texte qui nomme la cible.
+/// Faux Shell (tests) : un fichier texte qui nomme la cible, le dossier, la description et l'identité d'application.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlainShell;
 
 impl Shell for PlainShell {
     fn create(&mut self, lnk: &Path, s: &Shortcut<'_>) -> io::Result<()> {
-        std::fs::write(lnk, format!("{}\n{}\n{}\n", s.target.display(), s.dir.display(), s.description))
+        std::fs::write(lnk, format!("{}\n{}\n{}\n{}\n", s.target.display(), s.dir.display(), s.description, s.app_id))
     }
 }
 
@@ -56,6 +59,9 @@ mod win {
     use std::path::Path;
     use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSCoerceToCanonicalValue};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
     /// Referme COM à la sortie, après les interfaces (déclaré avant elles).
@@ -84,6 +90,18 @@ mod win {
             link.SetIconLocation(&target, 0)?;
             link.SetDescription(&description)?;
         }
+        // Identité d'application : relie le raccourci, la fenêtre et les
+        // notifications (voir `platform::app_identity`).
+        let store: IPropertyStore = link.cast()?;
+        let mut id = PROPVARIANT::from(s.app_id);
+        // SAFETY: `id` est un PROPVARIANT valide ; la clé est une constante ;
+        // la valeur est convertie dans le type canonique de la propriété
+        // (chaîne large) et copiée par `SetValue` ; `id` se libère à sa chute.
+        unsafe {
+            PSCoerceToCanonicalValue(&PKEY_AppUserModel_ID, &mut id)?;
+            store.SetValue(&PKEY_AppUserModel_ID, &id)?;
+            store.Commit()?;
+        }
         let persist: IPersistFile = link.cast()?;
         // SAFETY: même garantie pour le chemin du fichier à écrire.
         unsafe { persist.Save(&file, true) }
@@ -103,7 +121,7 @@ mod tests {
         let target = dir.join("ferrocord.exe");
         std::fs::write(&target, b"MZ").unwrap();
         let lnk = dir.join("Ferrocord.lnk");
-        let s = Shortcut { target: &target, dir: &dir, description: "Client Discord natif et léger (non officiel)" };
+        let s = Shortcut { target: &target, dir: &dir, description: "Client Discord natif et léger (non officiel)", app_id: "Ferrocord.Essai" };
         WindowsShell.create(&lnk, &s).unwrap();
         // Remplacer un raccourci existant ne doit pas échouer.
         WindowsShell.create(&lnk, &s).unwrap();
@@ -117,6 +135,38 @@ mod tests {
         // l'octet 0x14) et index 0 (à l'octet 0x38), le groupe d'icônes de l'exécutable.
         assert_ne!(bytes[0x14] & 0x40, 0, "emplacement d'icône absent");
         assert_eq!(&bytes[0x38..0x3C], &[0, 0, 0, 0], "index de l'icône");
+        // L'identité d'application est dans le raccourci : relue par le Shell lui-même.
+        assert_eq!(read_app_id(&lnk), "Ferrocord.Essai");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Identité d'application d'un raccourci existant, lue par le Shell.
+    fn read_app_id(lnk: &Path) -> String {
+        use windows::core::{Interface, HSTRING};
+        use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        let lnk = lnk.to_path_buf();
+        // Un fil à part : COM y est ouvert puis refermé (comme pour l'écriture).
+        std::thread::spawn(move || {
+            // SAFETY: premier appel COM de ce fil ; refermé en fin de bloc, après les interfaces.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
+            let text = {
+                // SAFETY: COM est ouvert ; `ShellLink` implémente `IShellLinkW` ; le chemin est une chaîne terminée par zéro.
+                let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                unsafe { persist.Load(&HSTRING::from(lnk.as_path()), STGM_READ) }.unwrap();
+                let store: IPropertyStore = link.cast().unwrap();
+                // SAFETY: clé constante ; la valeur rendue se libère à sa chute.
+                let value = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.unwrap();
+                value.to_string()
+            };
+            // SAFETY: équilibre le `CoInitializeEx` réussi ci-dessus.
+            unsafe { CoUninitialize() };
+            text
+        })
+        .join()
+        .unwrap()
     }
 }

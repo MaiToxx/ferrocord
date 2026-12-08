@@ -104,7 +104,7 @@ lancé pour cet audit.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` |
+| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même |
 | Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) ; sans niveau choisi, le réglage par défaut du serveur s'applique (`default_message_notifications`, `notify::level`, 0.1.57) et il est montré coché |
 | Muet et niveau **par catégorie** | **fait** | menu de la ligne de catégorie et fenêtre des notifications du serveur (`ui/notif_settings.rs`, lot N) |
 | Fenêtre « Paramètres de notification » du serveur (tableau des exceptions par salon, mentions surlignées, événements muets, notifications mobiles) | partiel | fenêtre et exceptions par salon faites (lot N) ; mentions surlignées, événements muets et notifications mobiles absents |
@@ -279,7 +279,7 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 
 | Fonction | État |
 |---|---|
-| Statut en ligne, inactif, ne pas déranger, invisible | fait |
+| Statut en ligne, inactif, ne pas déranger, invisible | fait ; inactif après dix minutes sans geste ou au verrouillage de la session (jamais pendant un appel), et « absent » (`afk`, notifications vers le téléphone) au délai d'inactivité des notifications push du compte |
 | Statut personnalisé : texte, emoji, expiration (30 min, 1 h, 4 h, 24 h, jamais) | **fait** — `ui/settings/synced.rs`, emoji animé compris ; seul « effacer aujourd'hui » manque |
 | Menu du panneau utilisateur (clic sur l'avatar : statut, statut personnalisé, changer de compte, copier l'identifiant) | **fait** — clic : carte de mon compte ; clic droit : statut, statut personnalisé, compte, identifiant (`ui/quick_profile.rs`) |
 | Changement de compte, plusieurs comptes | fait (`ui/accounts.rs`) |
