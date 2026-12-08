@@ -1605,6 +1605,25 @@ le gain en cycles reste à mesurer sur la machine) :
   239 Hz, 31,4 ms pour 30, 12,5 ms à 120 Hz. Sinon (143 ou 144 Hz pour 60),
   l'intervalle de Windows reste le sien et `keep` trie, ce qui garde une
   cadence régulière.
+  Rien à changer de plus (audit 2, src-video-12) : le journal de partage
+  ne montre aucune cadence plafonnée par Windows sous celle demandée, et un
+  intervalle plus court (1 ms) ne ferait que livrer des images en trop.
+- **Pointeur dans les jeux (audit 2, src-video-11).** Windows Graphics
+  Capture ne dessine pas le pointeur des jeux en présentation indépendante.
+  Quand « montrer le pointeur » est actif, le pointeur de Windows est coupé et
+  Ferrocord compose le pointeur système dans chaque image gardée, après la
+  réduction (`capture/cursor.rs`) : position lue par `GetCursorInfo`, rapportée
+  à l'écran ou à la fenêtre partagés et à la taille réduite, forme rastérisée
+  une fois par poignée (et remise à l'échelle une fois par taille), rien quand
+  le jeu le cache. Les vignettes gardent le pointeur de Windows. Le coût par
+  image (une lecture de position, un mélange de quelques centaines de pixels)
+  est à mesurer en cycles sur le fil de capture en 1440p60.
+- **Autorisation de capture de Windows 11 (audit 2, src-video-10).** À
+  l'ouverture d'un partage (pas aux vignettes), Ferrocord demande à Windows
+  l'autorisation de capture programmatique ; un refus, ou une erreur
+  `E_ACCESSDENIED` au départ, donne un message qui indique les réglages
+  « Captures d'écran et enregistrement » de Windows. Windows sans cette
+  interface : la capture part comme avant.
 - **Caméra.** Les pixels sont lus droit dans le tampon verrouillé de l'image
   (`IMemoryBufferByteAccess`), recopiés une fois dans des plans de la
   réserve, et restent en NV12 jusqu'à l'encodeur matériel (`FrameData::Nv12`) :

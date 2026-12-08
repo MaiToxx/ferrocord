@@ -155,6 +155,7 @@ fn empty_label(lang: Lang, tab: ShareTab) -> &'static str {
 pub(in crate::ui) fn error_text(lang: Lang, e: &CaptureError) -> String {
     match e {
         CaptureError::CameraDenied => st::ERR_CAMERA_PRIVACY.get(lang).to_string(),
+        CaptureError::ScreenDenied => st::ERR_SCREEN_PRIVACY.get(lang).to_string(),
         CaptureError::NotFound => st::ERR_GONE.get(lang).to_string(),
         CaptureError::Unsupported => st::ERR_UNSUPPORTED.get(lang).to_string(),
         CaptureError::Backend(m) => sf::capture_error(lang, m),

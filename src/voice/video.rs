@@ -160,6 +160,7 @@ pub(super) fn capture_text(e: &CaptureError) -> String {
     let lang = crate::i18n::language();
     match e {
         CaptureError::CameraDenied => st::ERR_CAMERA_PRIVACY.get(lang).to_string(),
+        CaptureError::ScreenDenied => st::ERR_SCREEN_PRIVACY.get(lang).to_string(),
         CaptureError::NotFound => st::ERR_GONE.get(lang).to_string(),
         CaptureError::Unsupported => st::ERR_UNSUPPORTED.get(lang).to_string(),
         CaptureError::Backend(m) => sf::capture_error(lang, m),

@@ -37,6 +37,7 @@ pub mod t {
         BACK = "Retour", "Back";
         CAMERA_ON = "Allumer la caméra", "Turn on camera";
         ERR_CAMERA_PRIVACY = "Windows bloque l'accès à la caméra. Ouvrez Paramètres > Confidentialité et sécurité > Caméra, activez «\u{a0}Accès à la caméra\u{a0}» et «\u{a0}Autoriser les applications de bureau à accéder à votre caméra\u{a0}», puis réessayez.", "Windows is blocking camera access. Open Settings > Privacy & security > Camera, turn on “Camera access” and “Let desktop apps access your camera”, then try again.";
+        ERR_SCREEN_PRIVACY = "Windows bloque la capture d'écran pour Ferrocord. Ouvrez Paramètres > Confidentialité et sécurité > Captures d'écran et enregistrement, autorisez Ferrocord (ou les applications de bureau), puis réessayez.", "Windows is blocking screen capture for Ferrocord. Open Settings > Privacy & security > Screenshots and screen recording, allow Ferrocord (or desktop apps), then try again.";
         ERR_GONE = "Cette source n'existe plus (fenêtre fermée, écran ou caméra débranché).", "This source is gone (window closed, screen or camera unplugged).";
         ERR_UNSUPPORTED = "Ce Windows ne permet pas cette capture.", "This version of Windows can't capture this.";
     }
