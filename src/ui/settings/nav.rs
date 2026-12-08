@@ -207,15 +207,17 @@ struct Metrics {
     gap: f32,
     /// Marge au-dessus et au-dessous du texte d'une entrée sur plusieurs lignes.
     vpad: f32,
+    /// Idem pour une sous-entrée : 6 dans les calqués ((32 − 20) / 2), la même ailleurs.
+    sub_vpad: f32,
 }
 
 /// Géométrie de la colonne : valeurs relevées sur le client pour les quatre préréglages calqués
 /// (entrée de 36, sous-entrée de 32, marge de 8, icône de 20 à 8 du texte), celle d'avant ailleurs.
 fn metrics(t: &Tokens) -> Metrics {
     if t.calque() {
-        return Metrics { row: 36.0, sub_row: 32.0, pad: 8.0, icon: 20.0, gap: 8.0, vpad: 8.0 };
+        return Metrics { row: 36.0, sub_row: 32.0, pad: 8.0, icon: 20.0, gap: 8.0, vpad: 8.0, sub_vpad: 6.0 };
     }
-    Metrics { row: t.field_height(), sub_row: t.spacing.channel_row, pad: t.spacing.item_x + t.spacing.item_y, icon: Tokens::icon_side(t.typography.body * 1.2), gap: t.spacing.item_x + t.spacing.item_y, vpad: t.spacing.item_y }
+    Metrics { row: t.field_height(), sub_row: t.spacing.channel_row, pad: t.spacing.item_x + t.spacing.item_y, icon: Tokens::icon_side(t.typography.body * 1.2), gap: t.spacing.item_x + t.spacing.item_y, vpad: t.spacing.item_y, sub_vpad: t.spacing.item_y }
 }
 
 /// Préréglage Onyx : seul à porter les couleurs relevées sur le client.
@@ -239,8 +241,17 @@ fn rest_ink(t: &Tokens) -> Color32 {
 }
 
 /// Pas vertical entre deux lignes de la colonne : 4 pour les calqués, la moitié de l'écart ailleurs.
-pub(in crate::ui) fn row_gap(t: &Tokens) -> f32 {
+fn row_gap(t: &Tokens) -> f32 {
     if t.calque() { t.spacing.item_y } else { (t.spacing.item_y / 2.0).round() }
+}
+
+/// Marge de chaque côté du texte de la pastille « nouveau » dans les calqués.
+const CHIP_MARGIN: f32 = 8.0;
+
+/// Taille de la pastille autour d'un texte de taille `text` : 16 de haut dans les calqués,
+/// le texte et la marge verticale ordinaire ailleurs.
+fn chip_size(t: &Tokens, text: egui::Vec2, margin_x: f32) -> egui::Vec2 {
+    if t.calque() { egui::vec2(text.x + 2.0 * margin_x, 16.0) } else { text + egui::vec2(2.0 * margin_x, t.spacing.item_y) }
 }
 
 /// Ligne d'une entrée : icône, libellé (sur deux lignes s'il est long),
@@ -251,7 +262,7 @@ pub(in crate::ui) fn entry_row(ui: &mut egui::Ui, t: &Tokens, icon: Icon, label:
     let m = metrics(t);
     let width = ui.available_width();
     // Pastille : 12 en demi-gras, 16 de haut, 8 de marge de chaque côté pour les calqués.
-    let (chip_font, chip_px) = if t.calque() { (crate::ui::fonts::demi_font(t.typography.small), 8.0) } else { (crate::ui::fonts::demi_font((t.typography.small * 0.85).round()), t.spacing.item_y) };
+    let (chip_font, chip_px) = if t.calque() { (crate::ui::fonts::demi_font(t.typography.small), CHIP_MARGIN) } else { (crate::ui::fonts::demi_font((t.typography.small * 0.85).round()), t.spacing.item_y) };
     let chip = badge.map(|b| ui.painter().layout_no_wrap(b.to_uppercase(), chip_font, t.colors.on_accent));
     let chip_w = chip.as_ref().map_or(0.0, |g| g.size().x + 2.0 * chip_px + m.gap);
     let text_w = (width - 2.0 * m.pad - m.icon - m.gap - chip_w).max(1.0);
@@ -273,7 +284,7 @@ pub(in crate::ui) fn entry_row(ui: &mut egui::Ui, t: &Tokens, icon: Icon, label:
         icons::paint(icon, p, at, icon_color);
         p.galley(egui::pos2(at.right() + m.gap, rect.top() + Tokens::centered_top(height, galley.size().y)), galley, color);
         if let Some(g) = chip {
-            let size = if t.calque() { egui::vec2(g.size().x + 2.0 * chip_px, 16.0) } else { g.size() + egui::vec2(2.0 * chip_px, t.spacing.item_y) };
+            let size = chip_size(t, g.size(), chip_px);
             let pill = Rect::from_center_size(egui::pos2(rect.right() - m.pad - size.x / 2.0, rect.center().y), size);
             p.rect_filled(pill, size.y / 2.0, t.colors.accent);
             p.galley(pill.center() - g.size() / 2.0, g, t.colors.on_accent);
@@ -300,7 +311,7 @@ fn sub_row(ui: &mut egui::Ui, t: &Tokens, label: &str, current: bool, ends: SubE
     // Graisse normale pour les calqués (400), demi-gras ailleurs.
     let font = if t.calque() { egui::FontId::proportional(t.typography.body) } else { crate::ui::fonts::demi_font(t.typography.body) };
     let galley = ui.painter().layout(label.to_owned(), font, Color32::PLACEHOLDER, (width - left - m.pad).max(1.0));
-    let height = m.sub_row.max(galley.size().y + 2.0 * m.vpad);
+    let height = m.sub_row.max(galley.size().y + 2.0 * m.sub_vpad);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
@@ -309,9 +320,10 @@ fn sub_row(ui: &mut egui::Ui, t: &Tokens, label: &str, current: bool, ends: SubE
         let x = (rect.left() + m.pad + m.icon / 2.0).round();
         let gap = ui.spacing().item_spacing.y;
         if t.calque() {
-            // 2 de large ; du haut du premier libellé (boîte de 20) au bas du dernier : rentré
-            // de 6 aux deux bouts des lignes de 32.
-            let inset = ((height - 20.0) / 2.0).max(0.0);
+            // 2 de large ; du haut du premier libellé (boîte de 20 au moins) au bas du dernier :
+            // rentré de 6 aux deux bouts d'une ligne de 32, calé sur le libellé s'il est sur
+            // plusieurs lignes.
+            let inset = Tokens::centered_top(height, galley.size().y.max(20.0));
             let top = if ends.first { rect.top() + inset } else { rect.top() - gap };
             let bottom = if ends.last { rect.bottom() - inset } else { rect.bottom() };
             let ink = if onyx(t) { t.tint_subtle() } else { t.colors.border };
@@ -335,6 +347,14 @@ fn sub_row(ui: &mut egui::Ui, t: &Tokens, label: &str, current: bool, ends: SubE
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Filet de la recherche : gris à 24 % dans Onyx, posé sur les visuels du champ seul (les autres
+/// champs gardent le leur).
+fn search_visuals(t: &Tokens, visuals: &mut egui::Visuals) {
+    if onyx(t) {
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.edge_normal());
+    }
+}
+
 /// Champ de recherche : haut, arrondi, loupe à gauche.
 fn search_field(ui: &mut egui::Ui, t: &Tokens, text: &mut String, hint: &str) -> egui::Response {
     let m = metrics(t);
@@ -350,10 +370,7 @@ fn search_field(ui: &mut egui::Ui, t: &Tokens, text: &mut String, hint: &str) ->
         .align(egui::Align2::LEFT_CENTER);
     let resp = ui
         .scope(|ui| {
-            if onyx(t) {
-                // Filet du client : gris à 24 % (les autres champs gardent le leur).
-                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.edge_normal());
-            }
+            search_visuals(t, ui.visuals_mut());
             ui.add_sized(size, edit)
         })
         .inner;
@@ -371,6 +388,9 @@ fn version_line() -> &'static str {
     &LINE
 }
 
+/// Puce entre les liens du pied.
+const BULLET: &str = "\u{2022}";
+
 /// Lien du pied (petit, couleur des liens).
 fn foot_link(ui: &mut egui::Ui, t: &Tokens, text: &str, size: f32) -> bool {
     let resp = ui.add(egui::Label::new(RichText::new(text).size(size).color(t.colors.link)).selectable(false).sense(Sense::click()));
@@ -382,23 +402,69 @@ fn foot_link(ui: &mut egui::Ui, t: &Tokens, text: &str, size: f32) -> bool {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Géométrie de l'entrée du profil : côté de l'avatar, marge autour, écart avant le texte.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ProfileGeom {
+    side: f32,
+    pad: f32,
+    text_gap: f32,
+}
+
+/// Calqués : avatar de 48 à 8 du bord, 64 de haut, texte 12 après l'avatar. Ailleurs, la
+/// décoration déborde de l'avatar et la marge la contient.
+fn profile_geom(t: &Tokens) -> ProfileGeom {
+    if t.calque() {
+        let side = (t.layout.avatar_size * 1.2).round();
+        ProfileGeom { side, pad: metrics(t).pad, text_gap: t.spacing.item_x + t.spacing.item_y }
+    } else {
+        let side = (t.layout.avatar_size * 1.4).round();
+        ProfileGeom { side, pad: (side * 0.1).ceil(), text_gap: metrics(t).gap }
+    }
+}
+
+/// Pied de la colonne : la version, puis ce que la page « À propos » offre. Calqués : ni filet ni
+/// retrait, texte de 10, le milieu de la version à 42 sous le dernier lien. Renvoie la page
+/// demandée par un clic, et le rectangle de la ligne de version.
+fn nav_foot(ui: &mut egui::Ui, t: &Tokens, lang: Lang) -> (Option<(Page, Option<Text>)>, Rect) {
+    let m = metrics(t);
+    let mut go = None;
+    let calque = t.calque();
+    let (foot, foot_ink, indent) = if calque { (t.typography.small - 2.0, t.client_faint(t.colors.faint), 0.0) } else { (t.typography.small, t.colors.faint, m.pad) };
+    if calque {
+        ui.add_space(22.0);
+    } else {
+        shell::nav_divider(ui, t);
+    }
+    let mut version = Rect::NOTHING;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(t.spacing.item_y, 0.0);
+        ui.add_space(indent);
+        version = ui.add(egui::Label::new(RichText::new(version_line()).size(foot).color(foot_ink)).selectable(false)).rect;
+        ui.end_row();
+        ui.add_space(indent);
+        if foot_link(ui, t, s2::PAGE_ABOUT.get(lang), foot) {
+            go = Some((Page::About, None));
+        }
+        ui.label(RichText::new(BULLET).size(foot).color(foot_ink));
+        if foot_link(ui, t, st::FOOT_LICENSES.get(lang), foot) {
+            go = Some((Page::About, Some(s2::SEC_LICENSES)));
+        }
+    });
+    (go, version)
+}
+
 impl App {
     /// En-tête du compte : avatar et sa décoration, nom (au style de nom du
     /// profil), « Modifier les profils » et son crayon. `true` : cliqué.
     fn nav_account(&mut self, ui: &mut egui::Ui, t: &Tokens) -> bool {
         let Some(me) = self.store.me.clone() else { return false };
         let lang = self.lang;
-        let m = metrics(t);
         let shown = self.shown(me.id, None);
         let name = crate::ui::profile::name_of(&me.name, &shown);
         let worn = crate::ui::cosmetics::worn(ui.ctx(), None, me.id);
-        // Calqués : avatar de 48 à 8 du bord, 64 de haut, texte 12 après l'avatar.
         let calque = t.calque();
-        let side = (t.layout.avatar_size * if calque { 1.2 } else { 1.4 }).round();
+        let ProfileGeom { side, pad, text_gap } = profile_geom(t);
         let avatars = t.avatars_shown();
-        // La décoration déborde de l'avatar : la marge la contient.
-        let pad = if calque { m.pad } else { (side * 0.1).ceil() };
-        let text_gap = if calque { t.spacing.item_x + t.spacing.item_y } else { m.gap };
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), side + 2.0 * pad), Sense::click());
         let link = st::EDIT_PROFILES.get(lang);
         if ui.is_rect_visible(rect) {
@@ -507,29 +573,9 @@ impl App {
                 self.params.logout_asked = true;
                 self.params.open = false;
             }
-            // Pied : la version, puis ce que la page « À propos » offre.
-            // Calqués : ni filet ni retrait, texte de 10, le milieu de la version à 42 sous le dernier lien.
-            let calque = t.calque();
-            let (foot, foot_ink, indent) = if calque { (t.typography.small - 2.0, t.client_faint(t.colors.faint), 0.0) } else { (t.typography.small, t.colors.faint, m.pad) };
-            if calque {
-                ui.add_space(22.0);
-            } else {
-                shell::nav_divider(ui, t);
+            if let (Some(to), _) = nav_foot(ui, t, lang) {
+                go = Some(to);
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.spacing.item_y, 0.0);
-                ui.add_space(indent);
-                ui.add(egui::Label::new(RichText::new(version_line()).size(foot).color(foot_ink)).selectable(false));
-                ui.end_row();
-                ui.add_space(indent);
-                if foot_link(ui, t, s2::PAGE_ABOUT.get(lang), foot) {
-                    go = Some((Page::About, None));
-                }
-                ui.label(RichText::new("\u{2022}").size(foot).color(foot_ink));
-                if foot_link(ui, t, st::FOOT_LICENSES.get(lang), foot) {
-                    go = Some((Page::About, Some(s2::SEC_LICENSES)));
-                }
-            });
             ui.add_space(t.spacing.category_gap);
         });
         if let Some((page, anchor)) = go {
@@ -619,5 +665,95 @@ mod tests {
         let (ctx, t) = setup(Preset::Rouille);
         let row = size_of(&ctx, |ui| entry_row(ui, &t, Icon::User, "Compte", None, None, false).rect);
         assert_eq!(row.y, metrics(&t).row);
+    }
+
+    /// Pose `add` dans une colonne de 280 au pas de la colonne et rend ce qu'elle mesure.
+    fn column<R>(ctx: &egui::Context, t: &Tokens, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let mut add = Some(add);
+        let mut out = None;
+        let mut full = ctx.run_ui(RawInput::default(), |ui| {
+            ui.set_width(280.0);
+            ui.spacing_mut().item_spacing.y = row_gap(t);
+            if let Some(f) = add.take() {
+                out = Some(f(ui));
+            }
+        });
+        full.textures_delta.clear();
+        out.expect("colonne posée")
+    }
+
+    /// Une sous-entrée fait 32 de haut dans les quatre calqués, deux sous-entrées l'une sous
+    /// l'autre sont au pas de 36 ; Rouille garde sa hauteur d'avant.
+    #[test]
+    fn sub_rows_are_32_high_at_a_pitch_of_36() {
+        let ends = |first, last| SubEnds { first, last };
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let (ctx, t) = setup(p);
+            let (a, b) = column(&ctx, &t, |ui| (sub_row(ui, &t, "Infos du compte", false, ends(true, false)).rect, sub_row(ui, &t, "Profils", true, ends(false, true)).rect));
+            assert_eq!((a.height(), b.height()), (32.0, 32.0), "{}", p.key());
+            assert_eq!(b.top() - a.top(), 36.0, "{}", p.key());
+        }
+        let (ctx, t) = setup(Preset::Rouille);
+        let (a, b) = column(&ctx, &t, |ui| (sub_row(ui, &t, "Infos du compte", false, ends(true, false)).rect, sub_row(ui, &t, "Profils", true, ends(false, true)).rect));
+        assert_eq!(a.height(), t.spacing.channel_row);
+        assert_eq!(b.top() - a.top(), t.spacing.channel_row + row_gap(&t));
+    }
+
+    /// Onyx : le filet de la recherche vaut `#242426` sur noir, posé sur les visuels du champ ;
+    /// les autres préréglages gardent celui d'un champ ordinaire.
+    #[test]
+    fn search_edge_follows_the_client_in_onyx() {
+        let o = Preset::Onyx.tokens();
+        assert_eq!(over(o.edge_normal(), Color32::BLACK), Color32::from_rgb(0x24, 0x24, 0x26));
+        let mut v = egui::Visuals::dark();
+        let before = v.widgets.inactive.bg_stroke;
+        search_visuals(&o, &mut v);
+        assert_eq!(v.widgets.inactive.bg_stroke, egui::Stroke::new(1.0, o.edge_normal()));
+        for p in Preset::ALL.into_iter().filter(|p| *p != Preset::Onyx) {
+            let mut v = egui::Visuals::dark();
+            search_visuals(&p.tokens(), &mut v);
+            assert_eq!(v.widgets.inactive.bg_stroke, before, "{}", p.key());
+        }
+    }
+
+    /// Entrée du profil des calqués : avatar de 48 à 8 du bord, 12 avant le texte, donc 64 de haut
+    /// et le texte à 68 ; Rouille garde sa géométrie.
+    #[test]
+    fn profile_entry_geometry_follows_the_client() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let g = profile_geom(&t);
+            assert_eq!((g.side, g.pad, g.text_gap), (48.0, 8.0, 12.0), "{}", p.key());
+            assert_eq!(g.side + 2.0 * g.pad, 64.0, "{}", p.key());
+            assert_eq!(g.pad + g.side + g.text_gap, 68.0, "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        let side = (t.layout.avatar_size * 1.4).round();
+        assert_eq!(profile_geom(&t), ProfileGeom { side, pad: (side * 0.1).ceil(), text_gap: metrics(&t).gap });
+    }
+
+    /// Pastille « nouveau » : 16 de haut avec 8 de marge dans les calqués ; Rouille garde la sienne.
+    #[test]
+    fn badge_chip_is_16_high_with_an_8_margin() {
+        let text = egui::vec2(40.0, 15.0);
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!(chip_size(&t, text, CHIP_MARGIN), egui::vec2(56.0, 16.0), "{}", p.key());
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!(chip_size(&t, text, t.spacing.item_y), text + egui::vec2(2.0 * t.spacing.item_y, t.spacing.item_y));
+    }
+
+    /// Pied des calqués : le milieu de la ligne de version tombe à 42 sous le bas du dernier lien.
+    #[test]
+    fn foot_version_sits_42_below_the_last_link() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let (ctx, t) = setup(p);
+            let (row, version) = column(&ctx, &t, |ui| {
+                let row = entry_row(ui, &t, Icon::Logout, "Déconnexion", None, None, false).rect;
+                (row, nav_foot(ui, &t, Lang::Fr).1)
+            });
+            assert_eq!(version.center().y - row.bottom(), 42.0, "{}", p.key());
+        }
     }
 }
