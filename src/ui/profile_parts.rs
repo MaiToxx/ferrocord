@@ -534,13 +534,38 @@ fn round_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, id: Id, icon: Icon, t
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
-        let veil = t.media_veil();
         let p = ui.painter();
-        p.circle_filled(rect.center(), rect.width() / 2.0, if hot { mix(veil, Color32::WHITE, 0.18).gamma_multiply(1.0) } else { veil });
-        let side = Tokens::icon_side(t.typography.body);
-        icons::paint(icon, p, Rect::from_center_size(rect.center(), egui::Vec2::splat(side)), if hot { t.on_media() } else { t.on_media_dim() });
+        if let Some(b) = t.banner_button() {
+            // Calqués : noir à 56 % et liseré blanc ; le survol passe par le liseré, le fond reste le même ; icône blanche de 16.
+            let r = rect.width() / 2.0;
+            p.circle_filled(rect.center(), r, b.fill);
+            p.circle_stroke(rect.center(), r - b.stroke.width / 2.0, if hot { b.hover_stroke } else { b.stroke });
+            icons::paint(icon, p, Rect::from_center_size(rect.center(), egui::Vec2::splat(b.icon)), b.ink);
+        } else {
+            let veil = t.media_veil();
+            p.circle_filled(rect.center(), rect.width() / 2.0, if hot { mix(veil, Color32::WHITE, 0.18).gamma_multiply(1.0) } else { veil });
+            let side = Tokens::icon_side(t.typography.body);
+            icons::paint(icon, p, Rect::from_center_size(rect.center(), egui::Vec2::splat(side)), if hot { t.on_media() } else { t.on_media_dim() });
+        }
     }
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Côté d'un bouton rond de la bannière et son coin haut droit, pour un en-tête
+/// dont le coin haut gauche est `head` et la largeur `width` : calqués, 32 à 8
+/// du haut et 12 du bord droit (8 et 8 dans le panneau d'un MP) ; ailleurs, la
+/// marge de la carte.
+pub(super) fn header_button_place(t: &Tokens, head: Pos2, width: f32, panel: bool) -> (f32, Pos2) {
+    match t.banner_button() {
+        Some(b) => {
+            let (top, right) = if panel { b.inset_panel } else { b.inset_card };
+            (b.side, egui::pos2(head.x + width - right, head.y + top))
+        }
+        None => {
+            let pad = t.profile_pad();
+            (t.spacing.control_height.max(t.typography.icon), egui::pos2(head.x + width - pad, head.y + pad))
+        }
+    }
 }
 
 impl App {
@@ -561,9 +586,9 @@ impl App {
     /// Les deux boutons ronds de la bannière, alignés à droite sous
     /// `top_right` : état d'amitié (avec son menu) et « … » (menu de
     /// l'utilisateur). Hors du flux : ils ne déplacent rien.
-    pub(super) fn header_buttons(&self, ui: &mut egui::Ui, t: &Tokens, top_right: Pos2, user_id: u64) -> Option<HeadPick> {
+    pub(super) fn header_buttons(&self, ui: &mut egui::Ui, t: &Tokens, head: Pos2, width: f32, panel: bool, user_id: u64) -> Option<HeadPick> {
         let lang = self.lang;
-        let side = t.spacing.control_height.max(t.typography.icon);
+        let (side, top_right) = header_button_place(t, head, width, panel);
         let gap = t.spacing.item_x;
         let slot = |n: f32| Rect::from_min_size(egui::pos2(top_right.x - (n + 1.0) * side - n * gap, top_right.y), egui::Vec2::splat(side));
         let mut pick = None;
@@ -909,7 +934,8 @@ impl App {
 
     /// « avatars empilés + N amis en commun • N serveurs en commun », en
     /// gris : chaque partie ouvre l'onglet correspondant du profil complet.
-    pub(super) fn mutuals_ui(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown) -> Option<Tab> {
+    /// `lead` : écart posé avant, seulement s'il y a quelque chose à montrer.
+    pub(super) fn mutuals_ui(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown, lead: f32) -> Option<Tab> {
         let lang = self.lang;
         let p = s.profile.as_ref()?;
         let servers = p.mutual_guilds.as_ref().map(Vec::len).filter(|n| *n > 0);
@@ -917,6 +943,7 @@ impl App {
         if servers.is_none() && friends.is_none() {
             return None;
         }
+        ui.add_space(lead);
         let faces: Vec<(Avatar, String)> = {
             let people = self.store.people.lock();
             let ids = p.mutual_friends.as_deref().unwrap_or_default();
@@ -985,6 +1012,39 @@ mod tests {
 
     fn ms(y: i32, m: u32, d: u32) -> i64 {
         chrono::Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).single().map(|d| d.timestamp_millis()).unwrap_or_else(|| panic!("date"))
+    }
+
+    /// Boutons ronds de la bannière : 32 à 8 du haut et 12 du bord droit de la carte (8 et 8 dans
+    /// le panneau d'un MP), calqués ; la marge de la carte ailleurs. Icône blanche sur un disque
+    /// noir à 56 % : au moins 3:1 sur du blanc comme sur du noir.
+    #[test]
+    fn banner_buttons_sit_where_the_client_puts_them() {
+        use crate::theme::Preset;
+        let head = egui::pos2(100.0, 50.0);
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let (side, right_top) = header_button_place(&t, head, 300.0, false);
+            // Rectangle du bouton « ⋯ » : (300 − 12 − 32, 8) depuis le coin de la carte.
+            let rect = Rect::from_min_size(egui::pos2(right_top.x - side, right_top.y), egui::Vec2::splat(side));
+            assert_eq!((rect.min - head).to_pos2(), egui::pos2(256.0, 8.0), "{}", p.key());
+            assert_eq!(side, 32.0);
+            let (_, panel) = header_button_place(&t, head, 300.0, true);
+            assert_eq!(panel - head, egui::vec2(292.0, 8.0), "{}", p.key());
+            let b = t.banner_button().unwrap_or_else(|| panic!("{}", p.key()));
+            let over = |bg: Color32| {
+                let a = f32::from(b.fill.a()) / 255.0;
+                let mix = |f: u8, b: u8| (f32::from(f) * a + f32::from(b) * (1.0 - a)).round() as u8;
+                Color32::from_rgb(mix(b.fill.r(), bg.r()), mix(b.fill.g(), bg.g()), mix(b.fill.b(), bg.b()))
+            };
+            for bg in [Color32::WHITE, Color32::BLACK] {
+                let ratio = crate::theme::contrast_ratio(b.ink, over(bg));
+                assert!(ratio >= 3.0, "{} : icône sur {bg:?} : {ratio:.2}", p.key());
+            }
+        }
+        let rouille = Preset::Rouille.tokens();
+        let (side, at) = header_button_place(&rouille, head, 300.0, false);
+        assert_eq!(at - head, egui::vec2(300.0 - rouille.profile_pad(), rouille.profile_pad()));
+        assert_eq!(side, rouille.spacing.control_height.max(rouille.typography.icon));
     }
 
     fn badge(id: &str, description: &str) -> ProfileBadge {

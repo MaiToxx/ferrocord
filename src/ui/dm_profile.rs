@@ -83,7 +83,7 @@ impl App {
             }
             let head = ui.cursor().min;
             self.profile_header(ui, t, width, user, None, &shown, avatar, &name, Header { themed: themed.as_ref(), bubble: true, panel: true, ..Header::default() });
-            if let Some(p) = self.header_buttons(ui, t, egui::pos2(head.x + width - pad, head.y + pad), user) {
+            if let Some(p) = self.header_buttons(ui, t, head, width, true, user) {
                 action = Some(Action::Head(p));
             }
             // Le corps défile ; « Voir le profil complet » reste collé en bas.
@@ -91,7 +91,7 @@ impl App {
             egui::ScrollArea::vertical().id_salt("profil-mp").auto_shrink(false).max_height(body).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { top: 0, ..t.profile_margin() }).show(ui, |ui| {
                     ui.set_width(width - 2.0 * pad);
-                    self.card_body(ui, t, user, None, &name, &shown, false, &mut action);
+                    self.card_body(ui, t, user, None, &name, &shown, false, t.colors.bg1, &mut action);
                 });
             });
             if full_button(ui, t, lang, width) {

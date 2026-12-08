@@ -412,9 +412,9 @@ au clic droit), puis la manette ; micro, casque et engrenage ne sont jamais
 coupés. La déconnexion est en bas des paramètres.
 
 Un clic sur l'avatar ou le nom ouvre la **carte de mon compte**, ancrée
-au-dessus du panneau (largeur `profile_width`, ombre de fenêtre) : en-tête de
+au-dessus du panneau (largeur `profile_width`, à 8 de lui dans les préréglages calqués, ombre `profile_shadow` dans les préréglages relevés sur le client) : en-tête de
 profil (bannière, avatar, décoration), nom, identifiant, pronoms, statut
-personnalisé, bio (quatre lignes), puis deux blocs de lignes de menu pleine
+personnalisé, bio (trois rangées de 18, 55 au plus, dans les préréglages calqués), puis deux blocs de lignes de menu pleine
 largeur (`menu::line` : icône ou pastille à gauche, hauteur d'un contrôle),
 chacun dans une carte arrondie (`r_embed`) dont le fond est la couleur du texte
 à 6 % : il se détache du fond de la carte, clair, foncé ou aux couleurs du thème
@@ -551,24 +551,28 @@ Niveau 2 : surface haute, rayon 8 (bande de bannière comprise), ombre de
 menu (Sombre, Onyx, Clair) et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
 recadrée au centre (jamais déformée), coins du haut arrondis ; à défaut la
 couleur d'accent du compte, de la même hauteur (0,35 fois la largeur de la carte, soit 105
-pour 300) dans les préréglages calqués. Dans le profil complet, bannière de 0,35 fois la
-largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière, cerclé du fond de
+pour 300) dans les préréglages calqués, page « Mon compte » comprise. Dans le profil complet, bannière de 0,35 fois la
+largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière (à 61 du haut de la carte dans les préréglages calqués, 59 et à 14 du bord avec un thème de profil), cerclé du fond de
 la carte, avec sa décoration (1,2 fois le côté de l'avatar). Thème du profil :
 fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
 contour de la couleur claire du thème, jetons de texte recalculés pour
 garder le contraste (4,5 pour le texte, 3 pour le texte secondaire) ; les blocs
 (rangée de badges, bulle de statut) sont translucides (couleur du texte à 7 %).
-Deux boutons ronds sur la bannière, en haut à droite (voile `media_veil`) :
+Deux boutons ronds sur la bannière, en haut à droite (calqués : 32, noir à 56 % avec un liseré blanc, icône blanche de 16, à 8 du haut et 12 du bord ; 8 et 8 dans le panneau d'un MP ; ailleurs voile `media_veil`) :
 l'amitié (menu) et « … ». Statut personnalisé en bulle de pensée à droite de
 l'avatar (deux petits ronds, trois lignes au plus). Nom en 20 demi-gras au
 style du profil (couleur ou dégradé, lueur, contour ou ombre, police du style :
-§ 3, « Polices de nom »), ligne « identifiant • pronoms » et pastille du tag de serveur,
+§ 3, « Polices de nom » ; lisible sur le fond réel de la carte), ligne « identifiant • pronoms » et pastille du tag de serveur
+(calqués : le nom sans style en texte courant, l'identifiant en texte fort),
 rangée de badges dans une pastille arrondie (le téléphone d'abord quand la
 personne est sur mobile ; infobulle à grande image, catégorie grise, palier en
 capitales, ancienneté). Suivent « avatars empilés, N amis en commun • N serveurs
-en commun », la bio sans titre, « Membre depuis » (petit titre demi-gras, sans
-capitales), les rôles, les comptes connectés en pastilles rondes. « Voir le
-profil complet » est collé en bas, sur toute la largeur ; la hauteur de la carte
+en commun », la bio sans titre, les rôles sans titre (rien quand il n'y en a pas),
+les comptes connectés en pastilles rondes, avec 12 entre deux parties dans les
+préréglages calqués. Ni « Membre depuis », ni identifiant, ni liens de rôles et de
+modération, ni bouton « Voir le profil complet » : l'avatar et le nom, cliquables et
+nommés, ouvrent le profil complet, et « ⋯ » porte le reste ; le panneau d'un MP et le
+profil complet gardent la date. La carte finit 20 sous son dernier bloc ; sa hauteur
 suit son contenu, bornée à la fenêtre (le corps défile).
 sections en en-têtes de groupe, rôles et badges en étiquettes de rayon 6.
 Bannière, avatar et décoration ne s'animent que dans un profil ouvert, selon
@@ -893,7 +897,7 @@ de durée ni de courbe.
   (coins hauts arrondis, coins bas droits) ; mode lent sous la carte, à
   droite de la ligne d’écriture ; bouton émoji gris au repos.
 - **Profils.** Carte : anneau `profile_ring`, bannière `profile_banner`,
-  une ligne « Membre depuis », champ « Envoyer un message à @nom ». Fenêtre
+  champ « Envoyer un message à @nom » (« Membre depuis » dans le profil complet). Fenêtre
   complète : avatar `profile_full_avatar()`, croix sur la bannière, onglets
   soulignés `widgets::tab`, connexions en cartes sur deux colonnes.
 - **Mon compte.** Carte extérieure (en-tête de profil, « Modifier le
