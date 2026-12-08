@@ -2262,3 +2262,24 @@ Gestionnaire des tâches que « Video Decode » est actif et que le processeur d
 Mémoire du processus d'essai (débogage) avant et après la création du gestionnaire : ensemble de travail
 de 18,8 à 45,6 Mio, mémoire privée de 4,2 à 58 Mio. Ce coût comprend le chargement des bibliothèques
 Direct3D et du pilote graphique, payé une fois par processus à la première vidéo décodée.
+
+## gg sans installée par l'utilisateur (audit 2, lot L105)
+
+Détection sur le fil « polices » (jamais sur celui de l'interface) : lecture des valeurs
+« gg sans » des deux clés du registre des polices, puis, à défaut, des fichiers du dossier des
+polices de l'utilisateur ; chaque fichier est projeté en mémoire (jamais copié), vérifié par ses
+tables `name`, `OS/2`, `head` et `hhea` (collections ignorées, fichiers tronqués refusés). Rien
+n'est écrit, envoyé ni consigné, hors la ligne « gg sans : trouvée, N faces » ou « absente ».
+
+Le décalage de ligne de base se déduit des tables : une page place la ligne de base d'une ligne
+de hauteur L à `(L - (A + D)) / 2 + A` (métriques Win, ou typographiques si le bit 7 de
+`fsSelection` est posé), egui à `a + (L - (a + d + g)) / 2` (métriques d'epaint) ; la hauteur L
+s'élimine et l'écart vaut `((A - D) - (a - d - g)) / 2`, divisé par le corps de la police. Le même
+calcul, appliqué à Figtree, Segoe UI et Consolas, redonne les constantes du code en ligne
+(0,19 et 0,25) à une fraction de millième près : 0,193 et 0,257 sur les fichiers de ce PC.
+
+À relever sur un PC qui a gg sans : temps de la détection en cycles (`QueryThreadCycleTime`) sur
+le fil « polices » (attendu : quelques millisecondes, le registre et quelques en-têtes), mémoire
+privée avant et après (fichiers projetés : pas de hausse notable attendue), et, à l'écran, texte
+courant, code en ligne, mention et emoji dans une même ligne, avec et sans gg sans. Ces mesures
+n'ont pas pu être faites ici : la police n'est pas installée sur la machine de développement.

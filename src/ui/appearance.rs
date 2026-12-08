@@ -333,6 +333,11 @@ fn field_row(ui: &mut egui::Ui, lang: Lang, f: &mut Field<'_>) {
     let key = f.key;
     let name = f.text.label(lang);
     row(ui, name, f.text.detail(lang), |ui| field_ui(ui, lang, key, name, &mut f.value));
+    // La police de l'interface : gg sans, trouvée parmi les polices de Windows, prend la place de Figtree.
+    if f.section == "typographie" && key == "family" && super::fonts::gg_sans_found() {
+        let muted = ui.visuals().weak_text_color();
+        ui.add(egui::Label::new(RichText::new(t::GG_SANS_USED.get(lang)).small().color(muted)).wrap());
+    }
 }
 
 /// `name` : libellé de la ligne, nom des réglages pour les lecteurs d'écran (lot C5).

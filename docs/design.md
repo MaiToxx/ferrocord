@@ -107,6 +107,19 @@ le jeton `typographie.family = "systeme"` (Paramètres › Apparence › Police 
 couleur `text_strong`. Code : Consolas, redescendue d'une fraction de sa taille
 (`ui/fonts.rs`) pour rester sur la ligne de base du texte.
 
+**gg sans de l'utilisateur.** Ferrocord ne livre pas gg sans (police non libre) :
+elle n'est ni embarquée, ni téléchargée, ni copiée. Si l'utilisateur l'a lui-même
+installée dans Windows (valeurs du registre des polices, sinon dossier des polices
+de l'utilisateur), Ferrocord la lit en place au lancement, sur le fil « polices »,
+et la met devant Figtree quand le thème demande Figtree (graisses 400, 500, 600 et
+700, italiques si le fichier en a ; Figtree reste derrière pour les caractères
+absents). Le choix « Segoe UI » et la police choisie par l'utilisateur ne changent
+pas. La ligne de base et l'interligne se calculent sur les tables du fichier, sans
+aucune métrique codée en dur : décalage vertical des faces, du code en ligne
+(Consolas) et interligne « normal » du texte courant quand le thème n'en impose
+pas. Installée pendant que Ferrocord tourne, elle n'est prise en compte qu'au
+lancement suivant.
+
 **Rendu du texte.** Le texte clair sur fond sombre garde la fonction de transfert
 d'egui (`2c - c²`) ; le texte sombre des thèmes clairs reçoit un gamma
 (`alpha = couverture^gamma`, `Tokens::text_transfer`) qui l'épaissit un peu. Les
