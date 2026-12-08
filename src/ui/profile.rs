@@ -451,7 +451,7 @@ impl App {
             let used = ui.cursor().top() - top;
             let max_height = (screen.height() - used - 2.0 * pad).max(t.layout.profile_avatar);
             room(ui, max_height, |ui| egui::ScrollArea::vertical().id_salt("profil-carte").max_height(max_height).show(ui, |ui| {
-                // Bas de carte : 20 sous le dernier bloc (8 + 8 + 4 dans le client).
+                // Bas de carte : 20 sous le dernier bloc (8 + 8 + 4, valeur relevée sur le client).
                 egui::Frame::new().inner_margin(egui::Margin { top: 0, bottom: CARD_BOTTOM, ..t.profile_margin() }).show(ui, |ui| {
                     ui.set_width(width - 2.0 * pad);
                     self.card_body(ui, t, card.user_id, card.guild_id, &name, s, true, fill, &mut action);
@@ -512,7 +512,7 @@ impl App {
             if card {
                 self.bio_folded(ui, t, user_id, guild_id, bio);
             } else {
-                self.bio_ui(ui, t, user_id, guild_id, bio);
+                self.bio_ui_small(ui, t, user_id, guild_id, bio);
             }
         }
         if !card {
@@ -653,15 +653,12 @@ impl App {
             }
         }
         ui.add_space(below + after);
-        // Avatar cliquable : ouvre le profil complet (focalisable au clavier, nommé, anneau de focus).
+        // Avatar cliquable : ouvre le profil complet (focalisable au clavier, nommé ; l'anneau de focus est celui de a11y::focus_ring).
         let mut open = false;
         if h.link {
             let label = pt::FULL_PROFILE.get(self.lang);
             let resp = ui.interact(avatar_rect, ui.scope_id().with(("ferrocord.profils.avatar", user_id)), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-            if resp.has_focus() {
-                ui.painter().rect_stroke(avatar_rect.expand(1.0), t.r_avatar(side + 2.0), egui::Stroke::new(2.0, c.text_strong), egui::StrokeKind::Outside);
-            }
             open = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         }
         open
@@ -694,16 +691,15 @@ impl App {
         let mut open = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // Nom en grand (20), comme dans le client ; sans style : texte courant dans les calqués, texte fort ailleurs.
+            // Nom en grand (20, valeur relevée sur le client) ; sans style : texte courant dans les calqués, texte fort ailleurs.
             let size = (t.typography.title * 1.25).round();
             let resp = cosmetics::styled_name(ui, name, size, look.name_style(), bg, if calque { c.text } else { c.text_strong });
             if link {
-                let label = pt::FULL_PROFILE.get(lang);
+                // Le lecteur d'écran entend le nom de la personne, puis l'action.
+                let label = format!("{name}, {}", pt::FULL_PROFILE.get(lang));
                 let resp = resp.interact(Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(resp.rect.expand(2.0), t.r_row(), egui::Stroke::new(2.0, c.text_strong), egui::StrokeKind::Outside);
-                } else if resp.hovered() {
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                if resp.hovered() {
                     ui.painter().hline(resp.rect.x_range(), resp.rect.bottom() - 1.0, egui::Stroke::new(1.0, c.text));
                 }
                 open = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
@@ -777,9 +773,20 @@ impl App {
     }
 
     /// Bio mise en forme, analysée une fois (puis à chaque changement de
-    /// texte ou de langue), gardée par egui pour cet utilisateur. Dans les
-    /// préréglages calqués : 14 sur 18, comme le client (`Tokens::embed_text`).
+    /// texte ou de langue), gardée par egui pour cet utilisateur, au corps du
+    /// thème (sujet de salon, événements, profil complet).
     pub(super) fn bio_ui(&self, ui: &mut egui::Ui, t: &Tokens, user_id: u64, guild_id: Option<u64>, bio: &str) {
+        self.bio_ui_look(ui, t, user_id, guild_id, bio, false);
+    }
+
+    /// Comme `bio_ui`, mais en 14 sur 18 dans les préréglages calqués (valeur
+    /// relevée sur le client, `Tokens::embed_text`) : bio de la carte et du
+    /// panneau d'un MP.
+    pub(super) fn bio_ui_small(&self, ui: &mut egui::Ui, t: &Tokens, user_id: u64, guild_id: Option<u64>, bio: &str) {
+        self.bio_ui_look(ui, t, user_id, guild_id, bio, true);
+    }
+
+    fn bio_ui_look(&self, ui: &mut egui::Ui, t: &Tokens, user_id: u64, guild_id: Option<u64>, bio: &str, small: bool) {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         let key = (guild_id, self.lang, BuildHasherDefault::<DefaultHasher>::default().hash_one(bio));
         let id = Id::unique(("ferrocord.profils.bio", user_id));
@@ -793,13 +800,13 @@ impl App {
             }
         };
         let mut zones = super::markdown::Zones::new();
-        let look = super::markdown::Look { embed: t.embed_text(), ..Default::default() };
+        let look = super::markdown::Look { embed: if small { t.embed_text() } else { None }, ..Default::default() };
         super::markdown::doc_ui_look(ui, t, self.lang, user_id, &doc, &[], false, false, look, &mut zones);
         // Mention dans une bio : sa carte et son menu valent pour le serveur de ce profil.
         super::markdown::zones_ui(ui, t, user_id, Seen::Guild(guild_id), zones);
     }
 
-    /// Bio d'une carte, repliée comme dans le client ; « Afficher la bio
+    /// Bio d'une carte, repliée (valeur relevée sur le client) ; « Afficher la bio
     /// complète » la déplie (et la replie), sans rien demander : l'état reste
     /// dans egui, par utilisateur. Calqués : trois rangées et 55 au plus,
     /// coupées au bas d'une rangée du texte (jamais au milieu d'une) ; lien à 8.
@@ -809,20 +816,27 @@ impl App {
         let cut_id = Id::unique(("ferrocord.profils.bio-coupe", user_id));
         let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let exact = t.calque();
-        // Hauteur gardée : celle mesurée à l'image d'avant, jamais plus de 55 dans les calqués.
-        let folded = if exact { ui.data(|d| d.get_temp::<f32>(cut_id)).unwrap_or(BIO_MAX).min(BIO_MAX) } else { BIO_ROWS * ui.text_style_height(&egui::TextStyle::Body) };
+        // Clé de la coupe gardée : texte, serveur et largeur. Une bio qui change (ou une
+        // bio de serveur après la globale) repart de BIO_MAX au lieu de rester coincée
+        // sous une coupe mesurée sur un autre texte.
+        let cut_key: (u64, i32) = {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            (BuildHasherDefault::<DefaultHasher>::default().hash_one((bio, guild_id)), ui.available_width().round() as i32)
+        };
+        // Hauteur gardée : celle mesurée à l'image d'avant pour cette clé, jamais plus de 55 dans les calqués.
+        let folded = if exact { ui.data(|d| d.get_temp::<((u64, i32), f32)>(cut_id)).filter(|c| c.0 == cut_key).map_or(BIO_MAX, |c| c.1).min(BIO_MAX) } else { BIO_ROWS * ui.text_style_height(&egui::TextStyle::Body) };
         let full = if open {
-            self.bio_ui(ui, t, user_id, guild_id, bio);
+            self.bio_ui_small(ui, t, user_id, guild_id, bio);
             f32::INFINITY
         } else {
             let first = ui.painter().add(egui::Shape::Noop);
             let top = ui.cursor().top();
-            let out = egui::ScrollArea::vertical().id_salt(("bio-repliée", user_id)).max_height(folded).min_scrolled_height(folded).scroll_source(egui::scroll_area::ScrollSource::NONE).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.bio_ui(ui, t, user_id, guild_id, bio));
+            let out = egui::ScrollArea::vertical().id_salt(("bio-repliée", user_id)).max_height(folded).min_scrolled_height(folded).scroll_source(egui::scroll_area::ScrollSource::NONE).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.bio_ui_small(ui, t, user_id, guild_id, bio));
             if exact {
                 // Bas de la dernière rangée entière qui tient dans 55 : la coupe de l'image suivante.
                 let cut = row_cut(ui, first.0, top, BIO_MAX);
-                if ui.data(|d| d.get_temp::<f32>(cut_id)) != Some(cut) {
-                    ui.data_mut(|d| d.insert_temp(cut_id, cut));
+                if ui.data(|d| d.get_temp::<((u64, i32), f32)>(cut_id)) != Some((cut_key, cut)) {
+                    ui.data_mut(|d| d.insert_temp(cut_id, (cut_key, cut)));
                     ui.ctx().request_repaint();
                 }
             }
@@ -1867,6 +1881,85 @@ mod tests {
         }
     }
 
+
+    /// Une bio qui grandit pour le même utilisateur (une ligne, puis plusieurs
+    /// paragraphes) se replie bien à trois rangées : la coupe gardée suit le texte.
+    #[test]
+    fn card_bio_cut_follows_the_text() {
+        let mut app = app();
+        app.store.people.lock().upsert_user(alice());
+        with_long_bio(&mut app, "Ligne 1");
+        settled_card(&mut app);
+        for _ in 0..4 {
+            frame(&mut app, Vec::new());
+        }
+        let shown = |app: &mut App| visible_rows(app, "Ligne").iter().filter(|r| r.2 > 0.5).count();
+        assert_eq!(shown(&mut app), 1);
+        with_long_bio(&mut app, "Ligne 1\nLigne 2\nLigne 3\nLigne 4\nLigne 5\nLigne 6\nLigne 7");
+        settled_card(&mut app);
+        for _ in 0..4 {
+            frame(&mut app, Vec::new());
+        }
+        assert_eq!(shown(&mut app), 3, "trois rangées après une bio plus longue");
+        assert!(find_top(&mut app, "Afficher la bio complète").is_some(), "lien présent");
+    }
+
+    /// Le corps de la bio : 14 sur 18 pour la carte et le panneau d'un MP
+    /// (`bio_ui_small`), mais la taille du corps du thème ailleurs (sujet d'un
+    /// salon, événements, profil complet), dans Sombre.
+    #[test]
+    fn bio_ui_keeps_body_size_except_in_small_variant() {
+        let app = app();
+        let t = app.theme.clone();
+        assert!(t.embed_text().is_some(), "Sombre est calqué");
+        let size_of = |small: bool| -> f32 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1600.0))), ..Default::default() };
+            let mut out = app.ctx.run_ui(input, |ui| {
+                if small {
+                    app.bio_ui_small(ui, &t, ALICE, Some(GUILD), "Sujet du salon");
+                } else {
+                    app.bio_ui(ui, &t, ALICE, Some(GUILD), "Sujet du salon");
+                }
+            });
+            out.textures_delta.clear();
+            let mut size = None;
+            for c in &out.shapes {
+                if let egui::Shape::Text(s) = &c.shape
+                    && s.galley.job.text.starts_with("Sujet")
+                {
+                    size = s.galley.job.sections.first().map(|x| x.format.font_id.size);
+                }
+            }
+            size.unwrap_or_else(|| panic!("texte peint"))
+        };
+        assert_eq!(size_of(true), 14.0);
+        assert_eq!(size_of(false), t.typography.body);
+        assert_ne!(t.typography.body, 14.0);
+    }
+
+    /// Arbre AccessKit de la carte d'un autre : l'avatar est un bouton « Voir le
+    /// profil complet », le nom un bouton qui commence par le nom de la personne.
+    #[test]
+    fn card_avatar_is_a_named_button_in_the_accessibility_tree() {
+        use eframe::egui::accesskit::Role as AkRole;
+        let mut app = app();
+        app.ctx.enable_accesskit();
+        app.store.people.lock().upsert_user(alice());
+        settled_card(&mut app);
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            install(ui.ctx(), &app.store.people);
+            app.profile_ui(ui);
+            app.store.people.lock().end_frame();
+        });
+        out.textures_delta.clear();
+        let nodes = super::super::a11y::tests::nodes(&out);
+        let full = pt::FULL_PROFILE.get(Lang::Fr);
+        assert!(nodes.iter().any(|n| n.role() == AkRole::Button && n.label() == Some(full)), "avatar : bouton « {full} » absent");
+        let named = format!("Alice, {full}");
+        assert!(nodes.iter().any(|n| n.role() == AkRole::Button && n.label() == Some(named.as_str())), "nom : bouton « {named} » absent");
+    }
 
     /// Nom stylé : lisible (3:1 au moins) sur le fond réel de la carte, et non sur le fond de la fenêtre.
     #[test]

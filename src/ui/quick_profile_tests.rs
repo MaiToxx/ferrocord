@@ -380,6 +380,29 @@ fn rows_are_readable_on_every_card_background() {
     }
 }
 
+/// L'avatar de la carte de mon compte n'ouvre pas le profil complet : aucun
+/// bouton « Voir le profil complet » dans l'arbre AccessKit.
+#[test]
+fn account_card_has_no_full_profile_button() {
+    use eframe::egui::accesskit::Role;
+    let mut app = app();
+    app.ctx.enable_accesskit();
+    app.open_account_card();
+    frame(&mut app, Vec::new());
+    let ctx = app.ctx.clone();
+    let input = egui::RawInput { time: Some(ctx.cumulative_frame_nr() as f64 / 10.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1600.0))), ..Default::default() };
+    let mut out = ctx.run_ui(input, |ui| {
+        super::super::profile::install(ui.ctx(), &app.store.people);
+        app.account_card_ui(ui, PANEL);
+        app.store.people.lock().end_frame();
+    });
+    out.textures_delta.clear();
+    let nodes = crate::ui::a11y::tests::nodes(&out);
+    assert!(!nodes.is_empty(), "arbre AccessKit vide");
+    let full = crate::i18n::table::profile::t::FULL_PROFILE.get(Lang::Fr);
+    assert!(!nodes.iter().any(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.contains(full))), "bouton « {full} » sur la carte de mon compte");
+}
+
 #[test]
 fn own_presence_follows_my_settings() {
     let mut app = app();

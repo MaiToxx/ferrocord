@@ -558,7 +558,7 @@ fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
 contour de la couleur claire du thème, jetons de texte recalculés pour
 garder le contraste (4,5 pour le texte, 3 pour le texte secondaire) ; les blocs
 (rangée de badges, bulle de statut) sont translucides (couleur du texte à 7 %).
-Deux boutons ronds sur la bannière, en haut à droite (calqués : 32, noir à 56 % avec un liseré blanc, icône blanche de 16, à 8 du haut et 12 du bord ; 8 et 8 dans le panneau d'un MP ; ailleurs voile `media_veil`) :
+Deux boutons ronds sur la bannière, en haut à droite (calqués : 32, noir à 56 % avec un liseré blanc, icône blanche de 16, à 8 du haut et 12 du bord ; 8 et 8 dans le panneau d'un MP ; le survol ne change ni le fond ni le liseré, le clavier est montré par l'anneau de focus ; ailleurs voile `media_veil`) :
 l'amitié (menu) et « … ». Statut personnalisé en bulle de pensée à droite de
 l'avatar (deux petits ronds, trois lignes au plus). Nom en 20 demi-gras au
 style du profil (couleur ou dégradé, lueur, contour ou ombre, police du style :

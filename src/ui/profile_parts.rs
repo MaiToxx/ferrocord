@@ -536,10 +536,10 @@ fn round_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, id: Id, icon: Icon, t
         let hot = resp.hovered() || resp.has_focus();
         let p = ui.painter();
         if let Some(b) = t.banner_button() {
-            // Calqués : noir à 56 % et liseré blanc ; le survol passe par le liseré, le fond reste le même ; icône blanche de 16.
+            // Calqués : noir à 56 % et liseré blanc ; le survol ne change ni le fond ni le liseré (relevé sur le client), le focus clavier est montré par a11y::focus_ring ; icône blanche de 16.
             let r = rect.width() / 2.0;
             p.circle_filled(rect.center(), r, b.fill);
-            p.circle_stroke(rect.center(), r - b.stroke.width / 2.0, if hot { b.hover_stroke } else { b.stroke });
+            p.circle_stroke(rect.center(), r - b.stroke.width / 2.0, b.stroke);
             icons::paint(icon, p, Rect::from_center_size(rect.center(), egui::Vec2::splat(b.icon)), b.ink);
         } else {
             let veil = t.media_veil();

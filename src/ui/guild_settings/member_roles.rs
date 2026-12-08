@@ -45,7 +45,7 @@ impl App {
         out
     }
 
-    /// Bouton « Gérer les rôles » de la carte de profil.
+    /// Vrai si je peux changer les rôles ou le pseudo de ce membre (entrée « Gérer les rôles » du menu « ⋯ » du profil).
     pub(in crate::ui) fn card_offers_roles(&self, guild_id: Option<u64>, user_id: u64) -> bool {
         guild_id.is_some_and(|g| (self.can_change_roles(g) && member_roles(self, g, user_id).is_some()) || self.store.can_set_nick(g, user_id))
     }
