@@ -5,7 +5,7 @@
 //! (la valeur `before` ou la branche `else`). Les géométries valent pour les quatre
 //! préréglages calqués ; les couleurs relevées, pour Onyx seulement.
 
-use super::{over, Preset, Tokens, Weight};
+use super::{client_grey, over, Preset, Tokens, Weight};
 use eframe::egui::{Color32, CornerRadius, Margin, Shadow, Stroke};
 
 /// Mesures de la carte de la colonne « En ligne » : rayon, marge intérieure, écart entre cartes.
@@ -22,11 +22,6 @@ impl Tokens {
     /// ailleurs, et dans un Onyx dont `faint` a été réglé à la main.
     pub fn client_faint(&self, before: Color32) -> Color32 {
         if self.base == Preset::Onyx && self.colors.faint == Color32::from_rgb(0x8b, 0x8c, 0x94) { Color32::from_rgb(0x81, 0x82, 0x8a) } else { before }
-    }
-
-    /// Le gris du client (`#97979f`) à l'opacité `alpha` sur 255.
-    fn client_grey(alpha: u8) -> Color32 {
-        Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, alpha)
     }
 
     /// Préréglage d'Onyx, dont seules les couleurs relevées changent.
@@ -188,12 +183,12 @@ impl Tokens {
 
     /// Fond de la tête d'une carte : le gris du client à 8 % sur le fond pour Onyx, `bg1` ailleurs.
     pub fn active_head_fill(&self) -> Color32 {
-        if self.onyx() { over(Self::client_grey(20), self.colors.bg2) } else { self.colors.bg1 }
+        if self.onyx() { over(client_grey(20), self.colors.bg2) } else { self.colors.bg1 }
     }
 
     /// Ombre d'une carte : `0 1 4` noir à 14 % pour Onyx, aucune ailleurs.
     pub fn active_card_shadow(&self) -> Shadow {
-        if self.onyx() { Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(36) } } else { Shadow::NONE }
+        if self.onyx() { self.shadow_low() } else { Shadow::NONE }
     }
 
     /// Nom dans la tête d'une carte : texte pour Onyx, texte fort ailleurs.
@@ -297,6 +292,12 @@ impl Tokens {
         if self.calque() { CornerRadius::same(2) } else { self.r_row().at_most(4) }
     }
 
+    /// Rayon du fond d'une ligne posée sur une carte (carte du compte, encarts du profil) : 8 dans le
+    /// client, celui des lignes de menu ailleurs.
+    pub fn card_row_radius(&self) -> CornerRadius {
+        if self.calque() { CornerRadius::same(8) } else { self.menu_row_radius() }
+    }
+
     /// Contour du cadre d'un menu : le gris du client à 20 % (celui des filets) pour Onyx, le contour ordinaire ailleurs.
     pub fn menu_stroke(&self) -> Stroke {
         if self.onyx() { Stroke::new(self.shapes.border, self.colors.panel_border) } else { self.border() }
@@ -392,6 +393,19 @@ mod tests {
 
     const CALQUES: [Preset; 4] = [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair];
     const AUTRES: [Preset; 5] = [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere];
+
+    /// Ligne posée sur une carte : rayon 8 dans les calqués (les menus restent à 2), celui des menus ailleurs.
+    #[test]
+    fn card_rows_are_rounded_at_8_in_calque_presets() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.card_row_radius(), t.menu_row_radius()), (CornerRadius::same(8), CornerRadius::same(2)), "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!(t.card_row_radius(), t.menu_row_radius(), "{}", p.key());
+        }
+    }
 
     fn grey(a: u8) -> Color32 {
         Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, a)

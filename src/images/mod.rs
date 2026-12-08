@@ -291,6 +291,11 @@ enum Arrived {
 
 pub struct Images {
     ctx: egui::Context,
+    /// Le réseau est revenu (ou l'ordinateur sorti de veille) depuis la
+    /// dernière image : les échecs en attente sont redemandés sans attendre
+    /// leur échéance (`begin_frame`).
+    net_back: Arc<AtomicBool>,
+    _net: Option<crate::platform::netwatch::Listener>,
     /// Où lancer un téléchargement à la demande ([`Images::fetch_raw`]).
     rt: Option<Handle>,
     source: Arc<dyn Source>,
@@ -316,7 +321,24 @@ impl Images {
         rt.spawn(worker::run(cfg.worker, source.clone(), disk, shared.clone(), worker_rx, reply));
         let mut images = Self::with(ctx, source, Some(tx), rx, woken, shared, cfg.memory);
         images.rt = Some(rt.clone());
+        // Retour du réseau : l'ordonnanceur oublie ses attentes, l'interface
+        // redemande ses échecs à l'image suivante (un réveil, une seule fois).
+        if let Some(tx) = images.tx.clone() {
+            let (flag, ctx) = (images.net_back.clone(), images.ctx.clone());
+            images._net = Some(crate::platform::netwatch::listen(move || {
+                Self::network_back(&tx, &flag);
+                ctx.request_repaint();
+            }));
+        }
         images
+    }
+
+    /// Le réseau est revenu : d'abord l'oubli des attentes de l'ordonnanceur,
+    /// ensuite le drapeau de l'interface : une image qui commence entre les
+    /// deux ne doit pas retomber sur l'ancienne échéance.
+    fn network_back(tx: &tmpsc::UnboundedSender<ToWorker>, flag: &AtomicBool) {
+        let _ = tx.send(ToWorker::NetworkBack);
+        flag.store(true, Ordering::Release);
     }
 
     /// Télécharge `url` tel quel (les octets du fichier, sans cache ni
@@ -361,7 +383,7 @@ impl Images {
             next_wake: None,
             tints: HashMap::new(),
         };
-        Images { ctx, rt: None, source, tx, rx, woken, shared, memory, inner: RefCell::new(inner) }
+        Images { ctx, net_back: Arc::new(AtomicBool::new(false)), _net: None, rt: None, source, tx, rx, woken, shared, memory, inner: RefCell::new(inner) }
     }
 
     /// Image `image` affichée en carré de `points` points de côté (taille
@@ -666,6 +688,13 @@ impl Images {
         inner.visible.clear();
         inner.next_wake = None;
         let (frame, now) = (inner.frame, inner.now);
+        if self.net_back.swap(false, Ordering::AcqRel) {
+            for e in inner.entries.values_mut() {
+                if let Entry::Failed { retry_at: retry_at @ Some(_), .. } = e {
+                    *retry_at = Some(now);
+                }
+            }
+        }
         let mut uploads = 0;
         // Celles qui attendent depuis l'image précédente d'abord.
         while uploads < self.memory.uploads_per_frame
@@ -1384,6 +1413,25 @@ mod tests {
         assert_eq!(b.source.fetches(), 1);
     }
 
+    /// Le réseau revient pendant une attente d'une heure : l'image est
+    /// redemandée tout de suite, côté interface comme côté ordonnanceur.
+    #[test]
+    fn the_network_coming_back_retries_failed_images_at_once() {
+        let cfg = Config { worker: WorkerConfig { retry_base: Duration::from_secs(3600), ..WorkerConfig::default() }, ..Config::default() };
+        let b = bench(false, cfg);
+        b.source.answer(Err(FetchError::Network("coupure".into())));
+        frames(&b.images, &[(avatar(1), 32.0)], |g| g[0] == Image::Failed);
+        assert_eq!(b.source.fetches(), 1);
+        assert_eq!(frame(&b.images, &[(avatar(1), 32.0)]), vec![Image::Failed], "en attente");
+        // Le signal du système, sans réveiller les autres bancs d'essai (il est global).
+        if let Some(tx) = &b.images.tx {
+            Images::network_back(tx, &b.images.net_back);
+        }
+        b.source.answer(Ok(()));
+        frames(&b.images, &[(avatar(1), 32.0)], all_ready);
+        assert_eq!(b.source.fetches(), 2);
+    }
+
     /// Attente échue (ici nulle) : l'image est redemandée au dessin suivant,
     /// sans réveil programmé, et se charge.
     #[test]
@@ -1415,6 +1463,22 @@ mod tests {
         assert_eq!(m.waiting("u", t0 + max), None, "échue");
         m.succeeded("u");
         assert_eq!(m.failed("u".into(), t0, base, max), base, "remise à zéro");
+    }
+
+    /// Retour du réseau : les attentes après erreur réseau sont oubliées, pas
+    /// les adresses disparues.
+    #[test]
+    fn network_back_forgets_backoff_but_not_gone() {
+        let (base, max) = (Duration::from_secs(5), Duration::from_secs(600));
+        let mut m = worker::Memo::new(100, max);
+        let t0 = tokio::time::Instant::now();
+        m.failed("u".into(), t0, base, max);
+        m.mark_gone("morte".into());
+        assert_eq!(m.waiting("u", t0), Some(base));
+        m.network_back();
+        assert_eq!(m.waiting("u", t0), None);
+        assert!(m.is_gone("morte"));
+        assert_eq!(m.failed("u".into(), t0, base, max), base, "compteur d'échecs remis à zéro");
     }
 
     /// Mémoire des échecs bornée : au plafond, les attentes échues depuis

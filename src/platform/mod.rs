@@ -46,6 +46,8 @@ mod prefs_desk;
 pub mod speech;
 // Horloge de dernière entrée, pour le statut inactif automatique (lot FF).
 pub mod idle;
+// Retour du réseau et sortie de veille (audit 2, lot L06).
+pub mod netwatch;
 
 // Raccourcis globaux (micro, casque) hors de la fenêtre.
 pub mod hotkeys;

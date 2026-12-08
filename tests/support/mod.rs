@@ -69,6 +69,9 @@ pub fn fixture(name: &str) -> Value {
 /// Délais courts pour que la suite soit rapide (les valeurs de production
 /// restent celles d'`Endpoints::default()`).
 pub fn endpoints(gw: &FakeGateway, http: &FakeHttp) -> Endpoints {
+    // Pas de vrais signaux de Windows pendant la suite (changement d'adresse,
+    // veille) : ils fausseraient le recul et les décomptes d'envois.
+    ferrocord::platform::netwatch::silence_system();
     Endpoints {
         gateway: gw.url("/gw"),
         api: http.api(),
@@ -781,6 +784,11 @@ impl Client {
         let nonce = NEXT.fetch_add(1, Ordering::SeqCst);
         self.send(Cmd::Send { channel_id, content: text.into(), nonce });
         nonce
+    }
+
+    /// Le réseau vient de revenir (signal du système, simulé).
+    pub fn network_changed(&self) {
+        self.conn.network_changed();
     }
 
     /// Compteurs de la connexion (lot « fiable »).

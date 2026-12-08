@@ -107,6 +107,7 @@ impl Store {
                     }
                 }
             }
+            RelationsEvent::AckFailed { channel_id, message_id } => self.reads.on_ack_failed(channel_id, message_id),
             RelationsEvent::DmOpened { channel_id, user_id } => {
                 // Seul le MP que l'utilisateur vient de demander est ouvert.
                 if user_id.is_none() || self.relations.opening == user_id {
@@ -182,6 +183,20 @@ impl Store {
             self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id, message_id }));
         }
         self.reads.next_due()
+    }
+
+    /// La connexion est revenue : les accusés perdus repartent tout de suite,
+    /// groupés (un seul `Ack`, sinon des `AckBulk` par lots de `ACK_BULK_MAX`),
+    /// jamais une requête par salon.
+    pub(super) fn retry_lost_acks(&mut self) {
+        let acks = self.reads.retry_failed();
+        if let [(channel_id, message_id)] = acks[..] {
+            self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id, message_id }));
+            return;
+        }
+        for chunk in acks.chunks(ACK_BULK_MAX) {
+            self.outbox.push(Cmd::Relations(RelationsCmd::AckBulk(chunk.to_vec())));
+        }
     }
 
     /// « Marquer comme lu » sur un salon ou un MP.
@@ -539,6 +554,166 @@ mod tests {
         s.note_reading(A, t0 + crate::state::reads::ACK_DELAY * 2);
         assert_eq!(s.flush_acks(t0 + crate::state::reads::ACK_DELAY * 4), None);
         assert!(acks(&mut s).is_empty());
+    }
+
+    /// Accusé perdu (connexion impossible) : renvoyé au retour de la
+    /// connexion, une fois, sans reculer un accusé plus récent.
+    #[test]
+    fn a_lost_ack_is_sent_again_when_the_connection_returns() {
+        use crate::state::notice::Status;
+        let t0 = Instant::now();
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(20, A, FRIEND)] });
+        s.take_commands();
+        s.note_reading(A, t0);
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        // Perdu : rien ne repart tant que la connexion n'est pas revenue.
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Status(Status::Resuming));
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY * 4);
+        assert!(acks(&mut s).is_empty());
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        // Une seule fois : une nouvelle transition ne le renvoie pas.
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+        // Accusé plus récent passé entre-temps (autre appareil) : rien à renvoyer.
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Relations(RelationsEvent::Ack { channel_id: A, message_id: 25, mentions: None }));
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+    }
+
+    /// Un « Tout marquer comme lu » perdu sur une coupure (un `AckFailed` par
+    /// salon) repart au retour de la connexion en un seul `AckBulk`, jamais en
+    /// une requête par salon.
+    #[test]
+    fn lost_acks_are_sent_again_grouped() {
+        use crate::state::notice::Status;
+        let mut s = ready(Some(vec![
+            ReadState { channel_id: A, last_acked: 10, mentions: 0 },
+            ReadState { channel_id: B, last_acked: 10, mentions: 0 },
+            ReadState { channel_id: DM, last_acked: 10, mentions: 0 },
+        ]));
+        s.take_commands();
+        for (c, m) in [(A, 20), (B, 30), (DM, 50)] {
+            s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: c, message_id: m }));
+        }
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        let sent = acks(&mut s);
+        assert_eq!(sent.len(), 1, "un seul envoi groupé : {sent:?}");
+        match &sent[0] {
+            RelationsCmd::AckBulk(list) => {
+                let mut list = list.clone();
+                list.sort_unstable();
+                assert_eq!(list, vec![(A, 20), (B, 30), (DM, 50)]);
+            }
+            other => panic!("AckBulk attendu : {other:?}"),
+        }
+    }
+
+    /// L'accusé perdu survit au READY d'une session neuve : renvoyé si le
+    /// serveur est resté en arrière, abandonné s'il l'a dépassé.
+    #[test]
+    fn a_lost_ack_survives_a_new_session_ready() {
+        use crate::state::notice::Status;
+        let lost = |server_acked: u64| {
+            let t0 = Instant::now();
+            let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+            s.select_guild(G);
+            s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(20, A, FRIEND)] });
+            s.take_commands();
+            s.note_reading(A, t0);
+            s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+            assert_eq!(acks(&mut s).len(), 1);
+            s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+            // Session expirée : READY (état du serveur), puis Connected.
+            s.apply(Event::Status(Status::Resuming));
+            s.apply(Event::Relations(RelationsEvent::Ready {
+                relations: vec![],
+                people: vec![],
+                dms: vec![],
+                reads: Some(vec![ReadState { channel_id: A, last_acked: server_acked, mentions: 0 }]),
+                heads: vec![(A, 20), (B, 30), (DM, 50)],
+            }));
+            s.apply(Event::Status(Status::Connected));
+            s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY);
+            acks(&mut s)
+        };
+        assert_eq!(lost(10), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        assert!(lost(25).is_empty());
+    }
+
+    /// « Marquer comme non lu » après un accusé perdu : le geste le plus
+    /// récent prime, rien ne repart au retour de la connexion.
+    #[test]
+    fn a_lost_ack_does_not_undo_a_later_mark_unread() {
+        use crate::state::notice::Status;
+        let t0 = Instant::now();
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(18, A, FRIEND), msg(20, A, FRIEND)] });
+        s.take_commands();
+        s.note_reading(A, t0);
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s).len(), 1);
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        assert!(s.mark_message_unread(A, 18));
+        s.take_commands();
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+    }
+
+    /// Dans l'autre ordre : l'accusé échoue après le « Marquer comme non lu ».
+    #[test]
+    fn a_lost_ack_arriving_after_a_mark_unread_is_not_resent() {
+        use crate::state::notice::Status;
+        let t0 = Instant::now();
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(18, A, FRIEND), msg(20, A, FRIEND)] });
+        s.take_commands();
+        s.note_reading(A, t0);
+        s.flush_acks(t0 + crate::state::reads::ACK_DELAY);
+        assert_eq!(acks(&mut s).len(), 1);
+        assert!(s.mark_message_unread(A, 18));
+        s.take_commands();
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now() + crate::state::reads::ACK_DELAY * 2);
+        assert!(acks(&mut s).is_empty());
+    }
+
+    /// « Marquer comme lu » fait après le « Marquer comme non lu » : si son
+    /// accusé échoue, il est renvoyé au retour de la connexion.
+    #[test]
+    fn a_failed_mark_read_after_a_mark_unread_is_resent() {
+        use crate::state::notice::Status;
+        let mut s = ready(Some(vec![ReadState { channel_id: A, last_acked: 10, mentions: 0 }]));
+        s.select_guild(G);
+        s.apply(Event::History { channel_id: A, before: None, messages: vec![msg(18, A, FRIEND), msg(20, A, FRIEND)] });
+        s.take_commands();
+        assert!(s.mark_message_unread(A, 18));
+        s.take_commands();
+        s.mark_read(A);
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
+        s.apply(Event::Relations(RelationsEvent::AckFailed { channel_id: A, message_id: 20 }));
+        s.apply(Event::Status(Status::Resuming));
+        s.apply(Event::Status(Status::Connected));
+        s.flush_acks(Instant::now());
+        assert_eq!(acks(&mut s), vec![RelationsCmd::Ack { channel_id: A, message_id: 20 }]);
     }
 
     /// Mode discret (lot E3) : aucun accusé ne part tout seul, le salon

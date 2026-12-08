@@ -146,9 +146,39 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
             _ => {}
         },
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
-        // Accusé refusé : rien à montrer (il sera refait à la prochaine lecture).
-        Err(ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Unknown(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Forbidden) if action == RelationsAction::Ack => {}
-        Err(e) => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
+        // Accusé perdu ou refusé : voir `ack_failure`.
+        Err(e) => match ack_failure(&cmd, &e) {
+            Some(events) => {
+                for event in events {
+                    ctx.out.send(event);
+                }
+            }
+            None => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
+        },
+    }
+}
+
+/// Sort d'un accusé de lecture qui échoue : `Some(événements)` quand l'échec
+/// reste muet (aucune notification), `None` pour les autres commandes et
+/// erreurs. Perdu en route (toute erreur sauf 401, 403, 404 et annulation :
+/// connexion impossible, issue inconnue, pare-feu, 429, 5xx) :
+/// `Ack` et `AckBulk` signalent chaque salon au magasin, qui renverra l'accusé
+/// au retour de la connexion (sans cela, salons lus ici et non lus sur
+/// Discord) ; `Unack` se tait, le geste se refait à la main. Refusé pour de
+/// bon (salon disparu, accès retiré) : rien.
+fn ack_failure(cmd: &RelationsCmd, err: &ApiError) -> Option<Vec<Event>> {
+    if cmd.action() != RelationsAction::Ack {
+        return None;
+    }
+    let lost = |list: &[(u64, u64)]| list.iter().map(|&(channel_id, message_id)| Event::Relations(RelationsEvent::AckFailed { channel_id, message_id })).collect::<Vec<_>>();
+    match err {
+        ApiError::Blocked(_) | ApiError::Unknown(_) | ApiError::Other(_) => Some(match cmd {
+            RelationsCmd::Ack { channel_id, message_id } => lost(&[(*channel_id, *message_id)]),
+            RelationsCmd::AckBulk(list) => lost(list),
+            _ => Vec::new(),
+        }),
+        ApiError::Cancelled | ApiError::NotFound(_) | ApiError::Forbidden => Some(Vec::new()),
+        _ => None,
     }
 }
 
@@ -199,6 +229,31 @@ fn opened(ctx: &Ctx, body: &str, user_id: Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Problem;
+
+    #[test]
+    fn a_lost_ack_is_reported_per_channel_or_stays_silent() {
+        let failed = |events: Option<Vec<Event>>| events.map(|v| v.into_iter().map(|e| matches!(e, Event::Relations(RelationsEvent::AckFailed { .. }))).collect::<Vec<_>>());
+        let blocked = ApiError::Blocked(std::time::Instant::now());
+        let unknown = ApiError::Unknown(Problem::Forbidden);
+        let ack = RelationsCmd::Ack { channel_id: 3, message_id: 5 };
+        let unack = RelationsCmd::Unack { channel_id: 3, message_id: 5, mentions: 0 };
+        let bulk = RelationsCmd::AckBulk(vec![(3, 5), (4, 6)]);
+        assert_eq!(failed(ack_failure(&ack, &blocked)), Some(vec![true]));
+        assert_eq!(failed(ack_failure(&ack, &unknown)), Some(vec![true]));
+        assert_eq!(failed(ack_failure(&ack, &ApiError::Other(Problem::Forbidden))), Some(vec![true]));
+        assert_eq!(failed(ack_failure(&bulk, &blocked)), Some(vec![true, true]));
+        // « Marquer comme non lu » : silence, pas de notification d'échec.
+        assert_eq!(failed(ack_failure(&unack, &blocked)), Some(Vec::new()));
+        assert_eq!(failed(ack_failure(&unack, &unknown)), Some(Vec::new()));
+        // Refus définitif : silence aussi.
+        assert_eq!(failed(ack_failure(&bulk, &ApiError::Forbidden)), Some(Vec::new()));
+        assert_eq!(failed(ack_failure(&ack, &ApiError::Cancelled)), Some(Vec::new()));
+        // Jeton mort : pas muet.
+        assert!(ack_failure(&ack, &ApiError::Unauthorized).is_none());
+        // Autres commandes : jamais muettes.
+        assert!(ack_failure(&RelationsCmd::Block { user_id: 7 }, &blocked).is_none());
+    }
 
     #[test]
     fn request_shapes() {

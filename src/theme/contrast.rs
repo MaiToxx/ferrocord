@@ -78,7 +78,11 @@ mod tests {
             check("muted/menu_bg".into(), c.muted, c.menu_bg, MIN_TEXT);
             check("menu_hover".into(), t.menu_hover().1, t.menu_hover().0, MIN_TEXT);
             // Surface haute (fenêtres, infobulles, carte de profil) et texte fort des lignes de menu.
-            for (bg_name, bg) in [("window_fill", t.window_fill()), ("tip_fill", t.tip_fill()), ("profile_fill", t.profile_fill())] {
+            let mut high = vec![("window_fill", t.window_fill()), ("tip_fill", t.tip_fill()), ("profile_fill", t.profile_fill())];
+            if c.highest_bg.a() > 0 {
+                high.push(("highest_bg", c.highest_bg));
+            }
+            for (bg_name, bg) in high {
                 check(format!("text/{bg_name}"), c.text, bg, MIN_TEXT);
                 check(format!("text_strong/{bg_name}"), c.text_strong, bg, MIN_TEXT);
                 check(format!("muted/{bg_name}"), c.muted, bg, MIN_TEXT);

@@ -183,8 +183,8 @@ documentation de Discord.
 
 | Méthode et chemin | Corps | Quand | Source |
 |---|---|---|---|
-| `POST /channels/{id}/messages/{id}/ack` | `token`: null, `last_viewed` (jours depuis 2015) | salon réellement lu (fenêtre active, bas de la liste visible), au plus un envoi par salon toutes les 3 s (`reads::ACK_DELAY`) ; « Marquer comme lu » | userdoccers, Acknowledge Message |
-| `POST /read-states/ack-bulk` | `read_states`: [{ `channel_id`, `message_id`, `read_state_type`: 0 }] (100 au plus) | « Marquer le serveur comme lu » | userdoccers, Bulk Update Read States |
+| `POST /channels/{id}/messages/{id}/ack` | `token`: null, `last_viewed` (jours depuis 2015) | salon réellement lu (fenêtre active, bas de la liste visible), au plus un envoi par salon toutes les 3 s (`reads::ACK_DELAY`) ; « Marquer comme lu » ; un accusé perdu sur une coupure (connexion impossible, pare-feu, 429, issue inconnue) est renvoyé une fois au retour de la connexion, groupé avec les autres accusés perdus (seul, il repart par cette route ; sinon par `ack-bulk`) | userdoccers, Acknowledge Message |
+| `POST /read-states/ack-bulk` | `read_states`: [{ `channel_id`, `message_id`, `read_state_type`: 0 }] (100 au plus) | « Marquer le serveur comme lu » ; au retour de la connexion, les accusés perdus sur une coupure repartent ici, une seule fois, par lots de 100 | userdoccers, Bulk Update Read States |
 | `POST /channels/{id}/messages/{id − 1}/ack` | `manual`: true, `mention_count` (mentions de moi dans les messages chargés à partir du message choisi) | « Marquer comme non lu » du menu d'un message (lot M) ; l'identifiant est celui qui précède le message, les accusés automatiques du salon sont retenus jusqu'à ce qu'il soit rouvert | docs.discord.food, Read State, Acknowledge Message (`manual`, `mention_count` « Requires manual to be true ») |
 | `PATCH /channels/{id}/messages/{id}` | `flags` seul : indicateurs déjà posés + SUPPRESS_EMBEDS (1 << 2) | « Supprimer les intégrations » du menu d'un message (le mien, ou avec « gérer les messages ») | officiel (Edit Message) ; docs.discord.food, Edit Message |
 | `POST /users/@me/relationships` | `username` | « Envoyer la demande » | discord.food, Send Friend Request |
@@ -937,7 +937,9 @@ de direct). Jeux d'essai : `stream_create.json`, `stream_update.json`,
 Tout part après un geste (bouton Caméra, sélecteur de partage, « Regarder »,
 « Arrêter »), par le limiteur de la passerelle (`GwSink`), sans champ propre
 au client officiel. Avant READY/RESUMED, l'op 4 de la caméra est gardée ; les
-ops 18 à 20 sont abandonnées (une session neuve n'a aucun direct).
+ops 18, 19, 20 et 22 sont gardées aussi (seize au plus, dans l'ordre), envoyées
+au RESUMED (la session continue, le magasin aussi) et jetées au READY (une
+session neuve n'a aucun direct, le magasin est remis à zéro).
 
 | Opcode | Quand | Champs de `d` |
 |---|---|---|
@@ -945,6 +947,7 @@ ops 18 à 20 sont abandonnées (une session neuve n'a aucun direct).
 | 18 Create Stream (**non documenté**) | partage choisi dans le sélecteur ; un partage en cours est d'abord supprimé (op 19) | `type` (`guild` ou `call`), `guild_id` (nul pour un appel), `channel_id`, `preferred_region`: `null` |
 | 19 Delete Stream (**non documenté**) | « Arrêter » le partage (ma clé), « Arrêter de regarder » (clé du direct) | `stream_key` |
 | 20 Watch Stream (**non documenté**) | « Regarder » sur la tuile d'un direct de mon salon | `stream_key` |
+| 22 Pause du direct (**non documenté**) | juste après l'op 18, à chaque partage : le direct est annoncé « en cours » (sans elle, il peut rester en pause pour ceux qui le regardent) | `stream_key`, `paused`: `false` |
 
 Clé de direct : `guild:<serveur>:<salon>:<propriétaire>` ou
 `call:<salon>:<propriétaire>`. Reçu : STREAM_CREATE et STREAM_UPDATE
@@ -953,7 +956,7 @@ Clé de direct : `guild:<serveur>:<salon>:<propriétaire>` ou
 réattribution, `token` : secret, jamais journalisé ni affiché), STREAM_DELETE
 (`stream_key`, `reason` : `user_requested`, `stream_ended`, `stream_full`,
 `unauthorized`, `safety_guild_rate_limited`… ; `unavailable`). Les fins
-anormales sont annoncées une fois. Pas envoyé : op 22 (pause du direct), op 21.
+anormales sont annoncées une fois. Pas envoyé : op 21.
 
 La connexion vidéo elle-même (passerelle vocale du direct, `rtc_server_id`
 et jeton) est l'affaire du câblage M5 : `state::stream::StreamConnState::Connecting`.
@@ -2475,9 +2478,10 @@ nouveau n'est envoyé à Discord par ce lot.
 | Op 9 (Invalid Session) | attente aléatoire de **1 à 5 s**, puis fermeture 4000 et RESUME si `d: true`, fermeture **1000** et Identify neuf sinon |
 | Codes 4008 (trop de commandes) et 4015 | session gardée, attente d'une fenêtre entière (60 s) avant de revenir |
 | Codes 4004, 4010 à 4014 | arrêt définitif, aucune reconnexion (inchangé) |
-| Reconnexion | recul exponentiel (1 s, 2 s, 4 s… plafond 60 s) avec gigue (entre la moitié et la totalité du délai) ; le compteur ne revient à zéro qu'après 30 s de session établie, plus à chaque READY |
-| RESUME refusé 3 fois de suite | Identify neuf (plus de reprise en boucle) |
-| Adresse de reprise injoignable 3 fois de suite | retour à l'adresse de passerelle par défaut |
+| Reconnexion | recul exponentiel (1 s, 2 s, 4 s… plafond 60 s) avec gigue (entre la moitié et la totalité du délai) ; le compteur ne revient à zéro qu'après 30 s de session établie, ou au signal de retour du réseau hors fenêtre 4008/4015 (voir ci-dessous) (et non plus à chaque READY) |
+| RESUME refusé 3 fois de suite (le serveur répond par une trame de fermeture ou une op 9 après l'ouverture de la connexion, y compris pendant l'attente du Hello) | Identify neuf (plus de reprise en boucle) |
+| Adresse de reprise injoignable 3 fois de suite (coupure du transport, Hello absent, fin de flux, connexion zombie) | retour à l'adresse de passerelle par défaut, session gardée |
+| Retour du réseau et sortie de veille (signal de Windows) | attente de reconnexion écourtée (gigue de 1 s au plus) et recul remis à zéro : un essai raté juste après le signal (adresse encore provisoire, route ou DNS pas prêts) repart en 1 à 2 s au lieu de reprendre le recul accumulé ; l'attente d'une fenêtre entière après 4008 ou 4015 n'écoute pas le signal et n'est ni écourtée ni allongée ; en session, un battement hors rythme part aussitôt (un envoi de plus vers Discord) et son accusé est exigé sous 5 s, sinon fermeture 4000 et RESUME |
 | Connexion, attente du Hello, envoi d'une trame | 20 s au plus chacun |
 | Identify | toujours par `gwlimit` : 5 s entre deux, 1000 par jour (inchangé) |
 
@@ -2490,8 +2494,12 @@ Codes de fermeture **envoyés** par Ferrocord : 1000 (session abandonnée) et
   coupure réseau (pas un dépassement de délai) ou un 500, 502, 503, 504 ;
   deux au plus, après 0,5 s puis 1 s environ (gigue, plafond 4 s),
   annulables. Une écriture n'est **jamais** renvoyée d'elle-même (l'envoi de
-  message garde son propre mécanisme à `nonce`, voir plus haut). 401, 403 et
-  404 ne sont jamais retentés.
+  message garde son propre mécanisme à `nonce`, voir plus haut), à une
+  exception : un accusé de lecture perdu sur une coupure est renvoyé une fois
+  au retour de la connexion (groupé, voir « Rythme »). La page d'historique
+  d'un salon ratée pendant une coupure (erreur réseau, 429 ou 5xx) est de même
+  redemandée une fois au retour de la connexion : 8 salons en cache au plus,
+  le salon affiché en dernier. 401, 403 et 404 ne sont jamais retentés.
 - **Mémoire des refus** : un GET qui a reçu 403 ou 404 n'est pas renvoyé au
   serveur avant 10 s, puis 20 s, 40 s… jusqu'à 5 min (oubli au bout de
   15 min sans nouvelle demande, 128 adresses au plus) ; la réponse gardée
@@ -2592,6 +2600,9 @@ candidate au retrait au profit des seules valeurs embarquées.
   par 100 salons, serveurs et conversations confondus (avant : un `ack-bulk`
   par serveur et un `/ack` par conversation, lancés ensemble). De même pour
   « Marquer comme lu » sur un dossier de serveurs : un seul `ack-bulk`.
+  Les accusés perdus sur une coupure repartent de la même façon au retour de
+  la connexion : un seul `/ack` s'il n'y en a qu'un, sinon un `ack-bulk` par
+  100 salons, jamais une requête par salon.
 - Présence (op 3) : l'écart entre deux envois est tiré entre 4 et 7 s
   (avant : 4 s fixes).
 - `GET /games/detectable` : 60 à 90 s après la connexion (avant : 60 s

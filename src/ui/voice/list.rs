@@ -87,7 +87,7 @@ impl App {
         let hovered = resp.contains_pointer();
         let open = self.store.channel == Some(c.id);
         let occupied = self.store.voice.count(c.id) > 0;
-        let look = t.voice_row_look(mine, open, hovered, occupied);
+        let look = t.voice_row_look(mine, open, hovered, occupied, false);
         let p = ui.painter();
         if let Some(fill) = look.fill {
             p.rect_filled(rect, t.r_row(), fill);

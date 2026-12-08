@@ -7,8 +7,19 @@
 //! `else` de chaque fonction).
 
 use super::shell::lerp_color;
-use super::{contrast_ratio, over, Preset, Tokens, Weight, MIN_TEXT};
-use eframe::egui::{Color32, CornerRadius, Stroke};
+use super::{client_grey_pct, contrast_ratio, over, Preset, Tokens, Weight, MIN_MUTED, MIN_TEXT};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
+
+/// Couleurs d'un sondage dans le client (réponses, barres, contours de ma réponse et de la gagnante).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PollLook {
+    pub answer_fill: Color32,
+    pub bar: Color32,
+    pub bar_mine: Color32,
+    pub stroke_mine: Color32,
+    pub bar_winner: Color32,
+    pub stroke_winner: Color32,
+}
 
 /// Fond arrondi peint sous un passage de texte, un rectangle par ligne du passage.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +90,17 @@ impl Tokens {
     /// Corps et interligne d'un bloc de code : 14 et 18 dans le client (le corps du message ailleurs).
     pub fn code_block_text(&self) -> Option<(f32, f32)> {
         self.chat().then_some((14.0, 18.0))
+    }
+
+    /// Corps et interligne du sous-texte (`-#`) : 14 et 19 dans le client ; `None` ailleurs (le petit corps d'avant).
+    pub fn subtext_text(&self) -> Option<(f32, f32)> {
+        self.chat().then_some((14.0, 19.0))
+    }
+
+    /// Largeur d'une citation dans `avail` : au plus 90 % de celle du message dans le client, pleine largeur ailleurs.
+    /// (À ne pas confondre avec `markdown.quote_width`, la largeur de la barre.)
+    pub fn quote_block_width(&self, avail: f32) -> f32 {
+        if self.chat() { (avail * 0.9).floor() } else { avail }
     }
 
     /// Largeur d'un bloc de code dans `avail` : au plus 90 % de celle du message dans le client.
@@ -340,6 +362,40 @@ impl Tokens {
         if self.exact() { self.window_fill() } else { self.card_fill() }
     }
 
+    /// Fond d'une carte de contenu (fichier, sondage, invitation) : la surface des embeds
+    /// (`embed_fill`) dans Sombre, Onyx et Clair, le fond des cartes (`card_fill`) ailleurs.
+    pub fn content_card_fill(&self) -> Color32 {
+        if self.exact() { self.embed_fill() } else { self.card_fill() }
+    }
+
+    /// Cadre d'une carte de contenu : celui de `card_frame()`, au fond de `content_card_fill()`.
+    /// `card_frame()` reste celui des autres cartes (commandes, demandes, comptes, profil).
+    pub fn content_card_frame(&self) -> egui::Frame {
+        self.card_frame().fill(self.content_card_fill())
+    }
+
+    /// Couleurs d'un sondage : réponse au gris du client à 8 %, barre à 20 %, ma réponse en `accent` à
+    /// 20 % cernée de `#8ca0fd` (de `accent` en Clair), la gagnante en `online` à 20 % cernée de `online` ;
+    /// les deux contours sont ramenés si besoin à `MIN_MUTED` sur la carte. `None` hors calque.
+    pub fn poll_look(&self) -> Option<PollLook> {
+        if !self.chat() {
+            return None;
+        }
+        let (c, card) = (&self.colors, self.content_card_fill());
+        // Valeur relevée sur le client ; l'accent lui-même dans Clair ou dès qu'il est réglé.
+        let mine = if self.base == Preset::Clair || !self.accent_is_preset() { c.accent } else { Color32::from_rgb(0x8c, 0xa0, 0xfd) };
+        let tint = |k: Color32| Color32::from_rgba_unmultiplied(k.r(), k.g(), k.b(), 51);
+        let reach = |want: Color32| self.reach(want, &[card], MIN_MUTED);
+        Some(PollLook {
+            answer_fill: self.tint_muted(),
+            bar: client_grey_pct(20),
+            bar_mine: tint(c.accent),
+            stroke_mine: reach(mine),
+            bar_winner: tint(c.online),
+            stroke_winner: reach(c.online),
+        })
+    }
+
     /// Pied d'un embed : graisse et couleur (500 et `text` dans le client).
     pub fn embed_footer(&self) -> (Weight, Color32) {
         if self.chat() { (Weight::Medium, self.colors.text) } else { (Weight::Regular, self.colors.faint) }
@@ -464,6 +520,46 @@ mod tests {
 
     const CALQUES: [Preset; 4] = [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair];
     const OTHERS: [Preset; 5] = [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere];
+
+    /// Sous-texte 14 / 19 et citation à 90 % de large dans les calqués ; le rendu d'avant ailleurs.
+    #[test]
+    fn subtext_and_quotes_follow_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!((t.subtext_text(), t.quote_block_width(500.0)), (Some((14.0, 19.0)), 450.0), "{}", p.key());
+        }
+        for p in OTHERS {
+            let t = p.tokens();
+            assert_eq!((t.subtext_text(), t.quote_block_width(500.0)), (None, 500.0), "{}", p.key());
+        }
+    }
+
+    /// Cartes de contenu sur la surface des embeds (Sombre, Onyx, Clair), le fond des cartes ailleurs ;
+    /// couleurs du sondage lisibles sur la carte.
+    #[test]
+    fn content_cards_and_polls_follow_the_client() {
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!((t.content_card_frame().fill, t.embed_fill(), t.colors.window_bg), (t.colors.window_bg, t.colors.window_bg, t.colors.window_bg), "{}", p.key());
+            assert_eq!(t.content_card_frame().stroke, t.card_frame().stroke, "{}", p.key());
+        }
+        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!(t.content_card_frame(), t.card_frame(), "{}", p.key());
+        }
+        for p in CALQUES {
+            let t = p.tokens();
+            let look = t.poll_look().unwrap_or_else(|| panic!("{}", p.key()));
+            let card = t.content_card_fill();
+            assert!(contrast_ratio(look.stroke_mine, card) >= MIN_MUTED, "{} ma réponse", p.key());
+            assert!(contrast_ratio(look.stroke_winner, card) >= MIN_MUTED, "{} gagnante", p.key());
+            assert_eq!((look.answer_fill.a(), look.bar, look.bar_mine.a(), look.bar_winner.a()), (20, client_grey_pct(20), 51, 51), "{}", p.key());
+        }
+        assert_eq!(Preset::Sombre.tokens().poll_look().map(|l| l.stroke_mine), Some(Color32::from_rgb(0x8c, 0xa0, 0xfd)));
+        for p in OTHERS {
+            assert_eq!(p.tokens().poll_look(), None, "{}", p.key());
+        }
+    }
 
     /// Bloc de code 14 / 18, au plus 90 % de large ; code en ligne à 85 %, fond arrondi de 4 avec contour.
     #[test]

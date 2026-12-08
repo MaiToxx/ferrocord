@@ -312,6 +312,9 @@ fn store_dm_users(p: &mut People, c: &RawChannel) {
 /// lui-même réveille l'interface.
 pub(super) fn ready(r: &RawReady, hub: &PeopleHub) {
     let mut p = hub.lock();
+    // Session neuve dans la même connexion : les présences de l'ancienne
+    // seront purgées une fois les amis reçus (READY_SUPPLEMENTAL).
+    p.begin_presences(std::time::Instant::now());
     for u in std::iter::once(&r.user).chain(&r.users).filter_map(user_info) {
         p.upsert_user(u);
     }
@@ -408,6 +411,8 @@ pub(super) fn supplemental(d: &str, out: &Out) {
         for f in friends.iter().filter_map(|f| f.0.as_ref()) {
             redraw |= f.store(&mut p);
         }
+        // Les présences annoncées par la session neuve sont toutes là.
+        redraw |= p.purge_stale_presences();
     }
     if redraw {
         out.poke();
@@ -656,6 +661,63 @@ mod tests {
         member_update(&m, &out);
         assert_eq!(wakes.load(SeqCst), 2);
         assert_eq!(rx.try_iter().count(), 0, "aucun événement");
+    }
+
+    /// Session neuve dans la même connexion : l'ami absent du second READY
+    /// (ni du second READY_SUPPLEMENTAL) n'est plus « en ligne » ; celui que
+    /// la session neuve annonce garde son statut, sans passage « hors ligne ».
+    #[test]
+    fn a_fresh_session_drops_presences_it_does_not_announce() {
+        const X: u64 = 1000000000000000007;
+        const Y: u64 = 1000000000000000008;
+        let ready_json = |presences: serde_json::Value| {
+            let mut v = fixture("ready_user_classic");
+            v["d"]["presences"] = presences;
+            serde_json::from_value::<RawReady>(v["d"].clone()).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let on = |id: u64| json!({ "user": { "id": id.to_string() }, "status": "online" });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let out = Out { tx, wake: Arc::new(|| {}), people: PeopleHub::default(), watch: Default::default(), interest: Default::default() };
+        // Première session : X et Y en ligne (X dans le READY, Y dans le supplément).
+        ready(&ready_json(json!([on(X)])), &out.people);
+        supplemental(&json!({ "merged_presences": { "friends": [{ "user_id": Y.to_string(), "status": "online" }] } }).to_string(), &out);
+        let (sx, sy, rev) = {
+            let p = out.people.lock();
+            (p.peek_status(X), p.peek_status(Y), p.presence_rev())
+        };
+        assert_eq!((sx, sy), (Some(Status::Online), Some(Status::Online)));
+        // Session neuve : X est parti, Y revient dans le supplément.
+        ready(&ready_json(json!([])), &out.people);
+        {
+            let p = out.people.lock();
+            assert_eq!(p.peek_status(X), Some(Status::Online), "pas de clignotement avant la fin de l'annonce");
+            assert_eq!(p.peek_status(Y), Some(Status::Online));
+        }
+        supplemental(&json!({ "merged_presences": { "friends": [{ "user_id": Y.to_string(), "status": "idle" }] } }).to_string(), &out);
+        let mut p = out.people.lock();
+        assert_eq!(p.peek_status(X), None, "X n'est plus annoncé : plus en ligne");
+        assert_eq!(p.peek_status(Y), Some(Status::Idle));
+        assert_ne!(p.presence_rev(), rev);
+        // Purge faite : une présence tardive reste, rien n'est suivi.
+        p.set_presence(X, Presence { status: Status::Online, client: Default::default(), activities: Vec::new() });
+        assert!(!p.purge_stale_presences());
+        assert_eq!(p.peek_status(X), Some(Status::Online));
+    }
+
+    /// Sans READY_SUPPLEMENTAL (compte sans amis annoncés, paquet perdu), les
+    /// présences de l'ancienne session partent quand même, à la fin d'une image.
+    #[test]
+    fn stale_presences_are_purged_even_without_a_supplemental() {
+        let mut p = People::default();
+        let online = Presence { status: Status::Online, client: Default::default(), activities: Vec::new() };
+        p.set_presence(1, online.clone());
+        p.begin_presences(std::time::Instant::now());
+        p.set_presence(2, online);
+        p.end_frame();
+        assert_eq!(p.peek_status(1), Some(Status::Online), "délai de grâce");
+        p.begin_presences(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        p.end_frame();
+        assert_eq!((p.peek_status(1), p.peek_status(2)), (None, None));
     }
 
     #[test]

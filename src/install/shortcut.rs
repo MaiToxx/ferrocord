@@ -40,7 +40,13 @@ impl Shell for WindowsShell {
     fn create(&mut self, lnk: &Path, s: &Shortcut<'_>) -> io::Result<()> {
         // Dans un fil à part : COM y est ouvert puis refermé sans rien
         // changer à celui du fil appelant (la fenêtre a le sien).
-        std::thread::scope(|scope| scope.spawn(|| win::create(lnk, s)).join()).map_err(|_| io::Error::other("raccourci : fil interrompu"))?.map_err(|e| io::Error::other(format!("raccourci : {e}")))
+        // `contain` : une panique dans l'appel COM (aucun verrou n'y est pris)
+        // devient un échec du raccourci, pas l'arrêt de l'application.
+        std::thread::scope(|scope| scope.spawn(|| crate::panics::contain(|| win::create(lnk, s))).join())
+            .ok()
+            .flatten()
+            .ok_or_else(|| io::Error::other("raccourci : fil interrompu"))?
+            .map_err(|e| io::Error::other(format!("raccourci : {e}")))
     }
 }
 

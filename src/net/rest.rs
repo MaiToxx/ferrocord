@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc as tmpsc, watch};
+use tokio::task::JoinSet;
 
 // Écritures sociales et accusés : module enfant pour passer par `api` (même
 // limiteur, mêmes erreurs) sans l'exposer ailleurs.
@@ -531,11 +532,11 @@ enum Job {
     Upload(upload::Job),
 }
 
-fn spawn_send_queue(ctx: Arc<Ctx>, channel_id: u64, cancels: upload::Cancels) -> SendQueue {
+fn spawn_send_queue(tasks: &mut JoinSet<()>, ctx: Arc<Ctx>, channel_id: u64, cancels: upload::Cancels) -> SendQueue {
     let (tx, mut rx) = tmpsc::unbounded_channel::<Job>();
     let pending = Arc::new(AtomicUsize::new(0));
     let p = pending.clone();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         while let Some(job) = rx.recv().await {
             match job {
                 Job::Text(content, nonce, kind) => send(&ctx, channel_id, content, nonce, kind).await,
@@ -548,7 +549,7 @@ fn spawn_send_queue(ctx: Arc<Ctx>, channel_id: u64, cancels: upload::Cancels) ->
 }
 
 /// Met un envoi dans la file de son salon ; rendu s'il y a trop de files.
-fn enqueue(ctx: &Arc<Ctx>, queues: &mut HashMap<u64, SendQueue>, cancels: &upload::Cancels, channel_id: u64, job: Job) -> Result<(), Job> {
+fn enqueue(tasks: &mut JoinSet<()>, ctx: &Arc<Ctx>, queues: &mut HashMap<u64, SendQueue>, cancels: &upload::Cancels, channel_id: u64, job: Job) -> Result<(), Job> {
     if !queues.contains_key(&channel_id) && queues.len() >= MAX_SEND_QUEUES {
         // Une file vide se termine dès que son émetteur disparaît.
         queues.retain(|_, q| q.pending.load(Ordering::SeqCst) > 0);
@@ -556,11 +557,11 @@ fn enqueue(ctx: &Arc<Ctx>, queues: &mut HashMap<u64, SendQueue>, cancels: &uploa
     if !queues.contains_key(&channel_id) && queues.len() >= MAX_SEND_QUEUES {
         return Err(job);
     }
-    let q = queues.entry(channel_id).or_insert_with(|| spawn_send_queue(ctx.clone(), channel_id, cancels.clone()));
+    let q = queues.entry(channel_id).or_insert_with(|| spawn_send_queue(tasks, ctx.clone(), channel_id, cancels.clone()));
     q.pending.fetch_add(1, Ordering::SeqCst);
     if let Err(e) = q.tx.send(job) {
         // La tâche de la file s'est arrêtée (ne devrait pas arriver) : nouvelle file.
-        let fresh = spawn_send_queue(ctx.clone(), channel_id, cancels.clone());
+        let fresh = spawn_send_queue(tasks, ctx.clone(), channel_id, cancels.clone());
         fresh.pending.fetch_add(1, Ordering::SeqCst);
         let _ = fresh.tx.send(e.0);
         queues.insert(channel_id, fresh);
@@ -581,7 +582,14 @@ pub(super) async fn command_task(
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
     let cancels = upload::Cancels::default();
+    // Toutes les tâches filles (requêtes, files d'envoi, téléversements) vivent
+    // dans cet ensemble : quand la connexion est détruite (déconnexion,
+    // changement de compte), `command_task` s'arrête et l'ensemble, en
+    // tombant, les arrête toutes. Rien ne continue avec l'ancien jeton.
+    let mut tasks = JoinSet::<()>::new();
     while let Some(cmd) = rx.recv().await {
+        // Tâches terminées : récoltées au passage, l'ensemble reste petit.
+        while tasks.try_join_next().is_some() {}
         // Réponses et transferts passent par la même file d'envoi que les messages.
         let (cmd, kind) = match cmd {
             Cmd::Social(SocialCmd::Send { channel_id, content, nonce, kind }) => (Cmd::Send { channel_id, content, nonce }, Some(kind)),
@@ -589,36 +597,36 @@ pub(super) async fn command_task(
         };
         match cmd {
             Cmd::Social(c) => {
-                tokio::spawn(super::social::run(ctx.clone(), c));
+                tasks.spawn(super::social::run(ctx.clone(), c));
             }
             // Pages vers le passé (`before`) et vers le présent (`after`) : même
             // limiteur, même annulation quand le salon est quitté.
             Cmd::History { channel_id, before } => {
                 focus.send_replace(Some(channel_id));
                 let cancel = left_channel(focus.subscribe(), channel_id);
-                tokio::spawn(history(ctx.clone(), channel_id, Page { before, after: None }, cancel));
+                tasks.spawn(history(ctx.clone(), channel_id, Page { before, after: None }, cancel));
             }
             Cmd::HistoryAfter { channel_id, after } => {
                 focus.send_replace(Some(channel_id));
                 let cancel = left_channel(focus.subscribe(), channel_id);
-                tokio::spawn(history(ctx.clone(), channel_id, Page { before: None, after: Some(after) }, cancel));
+                tasks.spawn(history(ctx.clone(), channel_id, Page { before: None, after: Some(after) }, cancel));
             }
             Cmd::Typing { channel_id } => {
-                tokio::spawn(typing(ctx.clone(), channel_id));
+                tasks.spawn(typing(ctx.clone(), channel_id));
             }
             // Carte de profil : seulement sur un geste de l'utilisateur (le magasin dédoublonne).
             Cmd::OpenDm { user_id } => {
-                tokio::spawn(super::people::open_dm(ctx.clone(), user_id));
+                tasks.spawn(super::people::open_dm(ctx.clone(), user_id));
             }
             Cmd::Profile(c) => {
-                tokio::spawn(super::profile::run(ctx.clone(), c));
+                tasks.spawn(super::profile::run(ctx.clone(), c));
             }
             // Une écriture à la fois par réglage : le magasin y veille.
             Cmd::Account(c) => {
-                tokio::spawn(super::account::run(ctx.clone(), c));
+                tasks.spawn(super::account::run(ctx.clone(), c));
             }
             Cmd::Send { channel_id, content, nonce } => {
-                if let Err(Job::Text(content, nonce, _)) = enqueue(&ctx, &mut queues, &cancels, channel_id, Job::Text(content, nonce, kind)) {
+                if let Err(Job::Text(content, nonce, _)) = enqueue(&mut tasks, &ctx, &mut queues, &cancels, channel_id, Job::Text(content, nonce, kind)) {
                     // Le texte revient à l'utilisateur.
                     ctx.out.send(Event::SendError { channel_id, nonce, content, error: Problem::TooManyQueues, forbidden: false });
                 }
@@ -626,7 +634,7 @@ pub(super) async fn command_task(
             Cmd::Upload(UploadCmd::Send { channel_id, nonce, content, files, kind }) => {
                 let cancel = cancels.register(nonce);
                 let job = Job::Upload(upload::Job { channel_id, nonce, content, files, kind, cancel });
-                if enqueue(&ctx, &mut queues, &cancels, channel_id, job).is_err() {
+                if enqueue(&mut tasks, &ctx, &mut queues, &cancels, channel_id, job).is_err() {
                     cancels.forget(nonce);
                     let failure = crate::state::upload::Failure::Problem(Problem::TooManyQueues);
                     ctx.out.send(Event::Upload(crate::state::upload::UploadEvent::Failed { channel_id, nonce, failure }));
@@ -636,126 +644,126 @@ pub(super) async fn command_task(
             // Passerelle, pas REST : aiguillée avant d'arriver ici (`net::connect`).
             Cmd::Subscribe(_) | Cmd::CallConnect { .. } => {}
             Cmd::Relations(c) => {
-                tokio::spawn(relations::run(ctx.clone(), c));
+                tasks.spawn(relations::run(ctx.clone(), c));
             }
             Cmd::Threads(c) => {
-                tokio::spawn(super::threads::run(ctx.clone(), c));
+                tasks.spawn(super::threads::run(ctx.clone(), c));
             }
             Cmd::Servers(c) => {
-                tokio::spawn(super::guilds::run(ctx.clone(), c));
+                tasks.spawn(super::guilds::run(ctx.clone(), c));
             }
             // Recherche (après un geste) et page autour d'un message (saut).
             Cmd::Search(c) => {
-                tokio::spawn(super::search::run(ctx.clone(), c));
+                tasks.spawn(super::search::run(ctx.clone(), c));
             }
             Cmd::Inbox(c) => {
-                tokio::spawn(super::inbox::run(ctx.clone(), c));
+                tasks.spawn(super::inbox::run(ctx.clone(), c));
             }
             Cmd::Interactions(c) => {
-                tokio::spawn(super::interactions::run(ctx.clone(), c));
+                tasks.spawn(super::interactions::run(ctx.clone(), c));
             }
             Cmd::Polls(c) => {
-                tokio::spawn(super::polls::run(ctx.clone(), c));
+                tasks.spawn(super::polls::run(ctx.clone(), c));
             }
             Cmd::Invites(c) => {
-                tokio::spawn(super::announce::run_invite(ctx.clone(), c));
+                tasks.spawn(super::announce::run_invite(ctx.clone(), c));
             }
             Cmd::Announce(c) => {
-                tokio::spawn(super::announce::run(ctx.clone(), c));
+                tasks.spawn(super::announce::run(ctx.clone(), c));
             }
             Cmd::GuildAdmin(c) => {
-                tokio::spawn(super::admin::guild::run(ctx.clone(), c));
+                tasks.spawn(super::admin::guild::run(ctx.clone(), c));
             }
             Cmd::ChannelAdmin(c) => {
-                tokio::spawn(super::admin::channels::run(ctx.clone(), c));
+                tasks.spawn(super::admin::channels::run(ctx.clone(), c));
             }
             // Rôles et membres d'un serveur (lot A3), après un geste.
             Cmd::Roles(c) => {
-                tokio::spawn(super::admin::roles::run(ctx.clone(), c));
+                tasks.spawn(super::admin::roles::run(ctx.clone(), c));
             }
             Cmd::Moderation(c) => {
-                tokio::spawn(super::admin::moderation::run(ctx.clone(), c));
+                tasks.spawn(super::admin::moderation::run(ctx.clone(), c));
             }
             // Événements programmés, accueil des nouveaux membres (lot A7).
             Cmd::GuildEvents(c) => {
-                tokio::spawn(super::admin::events::run(ctx.clone(), c));
+                tasks.spawn(super::admin::events::run(ctx.clone(), c));
             }
             Cmd::Community(c) => {
-                tokio::spawn(super::admin::community::run(ctx.clone(), c));
+                tasks.spawn(super::admin::community::run(ctx.clone(), c));
             }
             Cmd::Expressions(c) => {
-                tokio::spawn(super::admin::expressions::run(ctx.clone(), c));
+                tasks.spawn(super::admin::expressions::run(ctx.clone(), c));
             }
             // Modération vocale (phase 4) ; l'op 4 part par la passerelle, le reste est local.
             Cmd::Voice(c @ crate::state::voice::VoiceCmd::Moderate { .. }) => {
-                tokio::spawn(super::voicegw::run(ctx.clone(), c));
+                tasks.spawn(super::voicegw::run(ctx.clone(), c));
             }
             Cmd::Voice(_) => {}
             // Appels, conférences, tableau de sons (lot V6), après un geste.
             Cmd::Calls(c) => {
-                tokio::spawn(super::calls::run_call(ctx.clone(), c));
+                tasks.spawn(super::calls::run_call(ctx.clone(), c));
             }
             Cmd::Stage(c) => {
-                tokio::spawn(super::calls::run_stage(ctx.clone(), c));
+                tasks.spawn(super::calls::run_stage(ctx.clone(), c));
             }
             // Vidéo (phase 5) : tout part par la passerelle ; tuiles locales.
             Cmd::Video(_) => {}
             // Activité (lot C3) : liste des jeux (à la connexion, une fois par
             // jour au plus) et adresse d'un bouton (après un clic).
             Cmd::Activity(ActivityCmd::LoadDetectable { cache, delay }) => {
-                tokio::spawn(super::games::load(ctx.clone(), cache, delay));
+                tasks.spawn(super::games::load(ctx.clone(), cache, delay));
             }
             Cmd::Activity(ActivityCmd::Button { user_id, session_id, app_id, index }) => {
-                tokio::spawn(super::games::button(ctx.clone(), user_id, session_id, app_id, index));
+                tasks.spawn(super::games::button(ctx.clone(), user_id, session_id, app_id, index));
             }
             Cmd::Activity(ActivityCmd::Assets { app_id }) => {
-                tokio::spawn(super::games::assets(ctx.clone(), app_id));
+                tasks.spawn(super::games::assets(ctx.clone(), app_id));
             }
             // Passerelle et sondage : aiguillés avant d'arriver ici (`net::connect`).
             Cmd::Activity(ActivityCmd::Presence(_) | ActivityCmd::Scan(_) | ActivityCmd::Rpc(_)) => {}
             // GIF, favoris du compte, super réaction (lot G), après un geste.
             Cmd::Gifs(c) => {
-                tokio::spawn(super::gifs::run(ctx.clone(), c));
+                tasks.spawn(super::gifs::run(ctx.clone(), c));
             }
             // Effets de profil et quêtes (lot ND), après un geste.
             Cmd::Discovery(c) => {
-                tokio::spawn(super::discovery::run(ctx.clone(), c));
+                tasks.spawn(super::discovery::run(ctx.clone(), c));
             }
             Cmd::Summaries(c) => {
-                tokio::spawn(super::summaries::run(ctx.clone(), c));
+                tasks.spawn(super::summaries::run(ctx.clone(), c));
             }
             Cmd::Verification(c) => {
-                tokio::spawn(super::verification::run(ctx.clone(), c));
+                tasks.spawn(super::verification::run(ctx.clone(), c));
             }
             Cmd::AppDir(c) => {
-                tokio::spawn(super::appdir::run(ctx.clone(), c));
+                tasks.spawn(super::appdir::run(ctx.clone(), c));
             }
             Cmd::SafetyHub(c) => {
-                tokio::spawn(super::safety::run(ctx.clone(), c));
+                tasks.spawn(super::safety::run(ctx.clone(), c));
             }
             Cmd::Saved(c) => {
-                tokio::spawn(super::saved::run(ctx.clone(), c));
+                tasks.spawn(super::saved::run(ctx.clone(), c));
             }
             Cmd::Suggestions(c) => {
-                tokio::spawn(super::suggestions::run(ctx.clone(), c));
+                tasks.spawn(super::suggestions::run(ctx.clone(), c));
             }
             Cmd::Inventory(c) => {
-                tokio::spawn(super::inventory::run(ctx.clone(), c));
+                tasks.spawn(super::inventory::run(ctx.clone(), c));
             }
             Cmd::Shop(c) => {
-                tokio::spawn(super::shop::run(ctx.clone(), c));
+                tasks.spawn(super::shop::run(ctx.clone(), c));
             }
             Cmd::Tags(c) => {
-                tokio::spawn(super::tags::run(ctx.clone(), c));
+                tasks.spawn(super::tags::run(ctx.clone(), c));
             }
             Cmd::Widgets(c) => {
-                tokio::spawn(super::widgets::run(ctx.clone(), c));
+                tasks.spawn(super::widgets::run(ctx.clone(), c));
             }
             Cmd::Effects(c) => {
-                tokio::spawn(super::effects::run(ctx.clone(), c));
+                tasks.spawn(super::effects::run(ctx.clone(), c));
             }
             Cmd::Quests(c) => {
-                tokio::spawn(super::quests::run(ctx.clone(), c));
+                tasks.spawn(super::quests::run(ctx.clone(), c));
             }
         }
     }

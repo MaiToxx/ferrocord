@@ -342,6 +342,13 @@ impl<K: Copy + Eq + Hash, V> Lru<K, V> {
     pub(super) fn clear(&mut self) {
         self.map.clear();
     }
+
+    /// Retire les entrées que `keep` refuse ; vrai si au moins une est partie.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) -> bool {
+        let before = self.map.len();
+        self.map.retain(|k, _| keep(k));
+        self.map.len() != before
+    }
 }
 
 /// Ce qu'on sait des autres utilisateurs. Accès par [`PeopleHub::lock`].
@@ -365,7 +372,18 @@ pub struct People {
     kept: HashSet<u64>,
     /// Change à chaque présence modifiée (la page Amis refait son filtre).
     presence_rev: u64,
+    /// Session neuve (READY) dont les présences n'ont pas encore remplacé
+    /// celles de l'ancienne : l'instant du READY. Tant que c'est `Some`,
+    /// `fresh` liste les utilisateurs réécrits depuis.
+    stale_since: Option<std::time::Instant>,
+    fresh: HashSet<u64>,
 }
+
+/// Une session neuve annonce ses présences en quelques centaines de
+/// millisecondes (READY, READY_SUPPLEMENTAL) ; au-delà (compte sans
+/// READY_SUPPLEMENTAL, paquet perdu), celles de l'ancienne sont purgées
+/// quand même, à la fin de l'image suivante.
+const STALE_PRESENCE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl Default for People {
     fn default() -> Self {
@@ -380,6 +398,8 @@ impl Default for People {
             watched: HashSet::new(),
             kept: HashSet::new(),
             presence_rev: 0,
+            stale_since: None,
+            fresh: HashSet::new(),
         }
     }
 }
@@ -453,7 +473,41 @@ impl People {
         if changed {
             self.presence_rev = self.presence_rev.wrapping_add(1);
         }
+        if self.stale_since.is_some() {
+            self.fresh.insert(user_id);
+        }
         changed && self.watched.contains(&user_id)
+    }
+
+    /// Début d'un READY : une session neuve ne connaît que les présences
+    /// qu'elle va annoncer (les amis partis ne sont jamais dits « hors
+    /// ligne »). Celles de l'ancienne session restent affichées, sans
+    /// clignotement, jusqu'à [`People::purge_stale_presences`] ; `kept`,
+    /// utilisateurs, membres, profils et `watched` ne bougent pas.
+    pub fn begin_presences(&mut self, now: std::time::Instant) {
+        self.stale_since = Some(now);
+        self.fresh.clear();
+    }
+
+    /// Fin de l'annonce des présences (READY_SUPPLEMENTAL traité) : retire
+    /// celles que la session neuve n'a pas réécrites. Vrai si un utilisateur
+    /// affiché perd sa présence (l'interface doit se redessiner).
+    pub fn purge_stale_presences(&mut self) -> bool {
+        if self.stale_since.take().is_none() {
+            return false;
+        }
+        let fresh = std::mem::take(&mut self.fresh);
+        let mut redraw = false;
+        let watched = &self.watched;
+        let gone = self.presences.retain(|k| {
+            let keep = fresh.contains(k);
+            redraw |= !keep && watched.contains(k);
+            keep
+        });
+        if gone {
+            self.presence_rev = self.presence_rev.wrapping_add(1);
+        }
+        redraw
     }
 
     /// MP à deux avec `user_id`.
@@ -517,8 +571,18 @@ impl People {
         self.dm_peer.get(&channel_id).copied()
     }
 
+    /// Temps restant avant la purge de secours des présences de l'ancienne
+    /// session (`None` : aucune en attente), pour programmer un réveil.
+    pub fn stale_wake(&self) -> Option<std::time::Duration> {
+        self.stale_since.map(|t| STALE_PRESENCE_GRACE.saturating_sub(t.elapsed()))
+    }
+
     /// Fin d'une image : ce qui a été lu devient ce qui est affiché.
     pub fn end_frame(&mut self) {
+        // Purge de secours : l'annonce des présences n'est jamais venue.
+        if self.stale_since.is_some_and(|t| t.elapsed() >= STALE_PRESENCE_GRACE) {
+            self.purge_stale_presences();
+        }
         if self.seen != self.watched {
             std::mem::swap(&mut self.seen, &mut self.watched);
         }
@@ -558,6 +622,8 @@ impl People {
         self.seen.clear();
         self.watched.clear();
         self.kept.clear();
+        self.stale_since = None;
+        self.fresh.clear();
     }
 }
 

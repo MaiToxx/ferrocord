@@ -173,6 +173,9 @@ pub enum RelationsEvent {
     RecipientRemove { channel_id: u64, user_id: u64 },
     /// MESSAGE_ACK (cet appareil ou un autre). `mentions` : `None` = inchangé.
     Ack { channel_id: u64, message_id: u64, mentions: Option<u32> },
+    /// L'accusé n'est pas arrivé (connexion impossible, issue inconnue) :
+    /// renvoyé quand la connexion revient, sauf accusé plus récent entre-temps.
+    AckFailed { channel_id: u64, message_id: u64 },
     /// Le MP avec `user_id` demandé par l'utilisateur existe : il est ouvert.
     DmOpened { channel_id: u64, user_id: Option<u64> },
     /// Demande d'ami partie (204).

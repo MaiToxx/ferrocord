@@ -111,11 +111,31 @@ impl Preset {
         t
     }
 
-    /// Ce que valait ce préréglage dans un fichier de version 12 : celui d'aujourd'hui, avec les
+    /// Ce que valait ce préréglage dans un fichier de version 13 : celui d'aujourd'hui, avec les
+    /// valeurs d'avant le gabarit commun des préréglages calqués (lot L00) : aplat critique de
+    /// Clair calculé, texte des boutons secondaires d'Onyx à `#fbfbfb` et barre de ses citations (de `discord()`),
+    /// surface la plus haute absente (transparente) de Sombre, Onyx et Clair.
+    pub(super) fn tokens_v13(self) -> Tokens {
+        let mut t = self.tokens();
+        if self.exact() {
+            t.colors.highest_bg = Color32::TRANSPARENT;
+        }
+        match self {
+            Preset::Clair => t.colors.danger_bg = Color32::TRANSPARENT,
+            Preset::Onyx => {
+                t.colors.button_text = rgb(0xfbfbfb);
+                t.markdown.quote_bar = rgb(0x4e5058);
+            }
+            _ => {}
+        }
+        t
+    }
+
+    /// Ce que valait ce préréglage dans un fichier de version 12 : celui de la version 13, avec les
     /// valeurs d'avant les écarts du banc de comparaison (passe 1) : marges du panneau utilisateur
     /// de 10 dans les préréglages calqués.
     pub(super) fn tokens_v12(self) -> Tokens {
-        let mut t = self.tokens();
+        let mut t = self.tokens_v13();
         if self.calque() {
             (t.spacing.user_bar_x, t.spacing.user_bar_y) = (10.0, 10.0);
         }
@@ -350,6 +370,8 @@ impl Preset {
                 c.panel_bg = rgb(0x202024);
                 c.danger_bg = rgb(0xd22d39);
                 c.window_bg = rgb(0x242429);
+                // Surface la plus haute (valeur relevée sur le client).
+                c.highest_bg = rgb(0x2c2d32);
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x1f202f);
                 m.mention_bg = Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61);
@@ -380,7 +402,8 @@ impl Preset {
                 c.hover = Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, 31);
                 c.widget_text = rgb(0xaaaab1);
                 c.button_bg = rgb(0x222226);
-                c.button_text = rgb(0xfbfbfb);
+                // Texte des boutons secondaires (valeur relevée sur le client).
+                c.button_text = rgb(0xdcdcdf);
                 c.control_bg = rgb(0x2e2e33);
                 c.separator = rgb(0x1e1e1f);
                 c.scrim = Color32::from_black_alpha(217);
@@ -392,12 +415,16 @@ impl Preset {
                 c.panel_bg = rgb(0x000000);
                 c.danger_bg = rgb(0xd22d39);
                 c.window_bg = rgb(0x0a0a0c);
+                // Surface la plus haute (valeur relevée sur le client).
+                c.highest_bg = rgb(0x17181b);
                 // Pastilles de statut relevées sur le client (Onyx n'avait que celles de Rouille).
                 (c.online, c.idle, c.dnd, c.offline) = (rgb(0x45a366), rgb(0xffc04e), rgb(0xda3e44), rgb(0x84858d));
                 let m = &mut t.markdown;
                 m.code_bg = rgb(0x131416);
                 m.mention_text = rgb(0xc9cdfb);
                 m.spoiler = rgb(0x26262b);
+                // Barre des citations (valeur relevée sur le client).
+                m.quote_bar = rgb(0x383940);
             }
             Preset::Cendre => {
                 // Les fonds d'« Ash » ne tiennent pas le contraste AA (accent et
@@ -519,6 +546,9 @@ impl Preset {
                 c.channel_idle = rgb(0x666770);
                 c.panel_bg = rgb(0xfbfbfb);
                 c.window_bg = rgb(0xffffff);
+                // Surface la plus haute et aplat critique (valeurs relevées sur le client).
+                c.highest_bg = rgb(0xffffff);
+                c.danger_bg = rgb(0xd22d39);
                 c.authors = [
                     rgb(0xb24a16),
                     rgb(0x1b7a4b),
@@ -719,6 +749,7 @@ fn rouille() -> Tokens {
             panel_bg: Color32::TRANSPARENT,
             danger_bg: Color32::TRANSPARENT,
             window_bg: Color32::TRANSPARENT,
+            highest_bg: Color32::TRANSPARENT,
         },
         typography: Typography { body: 15.0, small: 12.0, button: 14.0, title: 16.0, icon: 20.0, rail: 15.0, logo: 30.0, line_height: 0.0, family: FontFace::Figtree },
         shapes: Shapes {
@@ -968,6 +999,8 @@ mod tests {
         assert_eq!((c.panel_bg, c.danger_bg, c.panel_border), (rgb(0x202024), rgb(0xd22d39), grey(31)));
         // Menus et fenêtres : surface haute, fond des boutons secondaires, ombre à 24 %.
         assert_eq!((c.window_bg, c.button_bg, c.shadow), (rgb(0x242429), rgb(0x323237), Color32::from_black_alpha(61)));
+        // Surface la plus haute (valeur relevée sur le client).
+        assert_eq!(c.highest_bg, rgb(0x2c2d32));
         let m = &s.markdown;
         assert_eq!(m.mention_bg, Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 61));
         assert_eq!((m.mention_text, m.mention_row, m.spoiler), (rgb(0xa9bbff), Color32::from_rgba_unmultiplied(0xf8, 0xa3, 0x00, 20), rgb(0x666770)));
@@ -984,6 +1017,8 @@ mod tests {
         assert_eq!((c.online, c.idle, c.dnd, c.offline), (rgb(0x45a366), rgb(0xffc04e), rgb(0xda3e44), rgb(0x84858d)));
         assert!(contrast_ratio(rgb(0x81828a), c.selected) < 4.5, "la raison de garder faint : la valeur relevée casserait la règle");
         assert_eq!((c.window_bg, c.shadow), (rgb(0x0a0a0c), Color32::from_black_alpha(61)));
+        // Surface la plus haute, texte des boutons secondaires et barre des citations (valeurs relevées sur le client).
+        assert_eq!((c.highest_bg, c.button_text, o.markdown.quote_bar), (rgb(0x17181b), rgb(0xdcdcdf), rgb(0x383940)));
 
         let l = Preset::Clair.tokens();
         let c = &l.colors;
@@ -991,7 +1026,9 @@ mod tests {
         assert_eq!((c.selected, c.row_hover, c.menu_hover, c.border), (rgb(0xdddde0), rgb(0xe8e8ea), rgb(0xf2f2f3), rgb(0xdfdfe1)));
         assert_eq!((c.text, c.text_strong, c.muted, c.channel_idle), (rgb(0x2e2e34), rgb(0x28282d), rgb(0x595a63), rgb(0x666770)));
         assert_eq!((c.link, c.danger, c.online, c.dnd, c.offline), (rgb(0x006dd4), rgb(0xb92733), rgb(0x01783e), rgb(0xd22d39), rgb(0x5f606a)));
-        assert_eq!((c.scrim, c.panel_bg, c.danger_bg), (Color32::from_black_alpha(133), rgb(0xfbfbfb), Color32::TRANSPARENT));
+        assert_eq!((c.scrim, c.panel_bg, c.danger_bg), (Color32::from_black_alpha(133), rgb(0xfbfbfb), rgb(0xd22d39)));
+        assert_eq!(c.highest_bg, rgb(0xffffff));
+        assert_eq!(l.danger_fill(), rgb(0xd22d39));
         assert_eq!((c.faint, c.idle), (rgb(0x5c5e66), rgb(0xa87708)), "faint et idle : le contraste les garde");
         assert_eq!((c.window_bg, c.shadow), (rgb(0xffffff), Color32::from_black_alpha(31)));
 
@@ -999,6 +1036,10 @@ mod tests {
         let a = Preset::Cendre.tokens();
         assert_eq!((a.colors.panel_bg, a.colors.danger_bg, a.colors.bg2), (Color32::TRANSPARENT, rgb(0xd22d39), rgb(0x2b2d31)));
         assert_eq!((a.colors.window_bg, a.colors.shadow), (Color32::TRANSPARENT, Color32::from_black_alpha(110)));
+        // Cendre et les préréglages non calqués n'ont pas de surface la plus haute : chaque usage garde son fond.
+        for p in [Preset::Cendre, Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(p.tokens().colors.highest_bg, Color32::TRANSPARENT, "{}", p.key());
+        }
 
         // Largeurs et marge des messages : toute la géométrie calquée ; les autres gardent les leurs.
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
@@ -1077,6 +1118,20 @@ mod tests {
             check("muted/selected", c.muted, c.selected, 3.0);
             for (i, a) in c.authors.iter().enumerate() {
                 check(&format!("authors[{i}]/bg2"), *a, c.bg2, 4.5);
+            }
+            // Surface la plus haute (notifications, bulles, encarts) : texte et texte discret y restent lisibles.
+            if c.highest_bg.a() > 0 {
+                check("text/highest_bg", c.text, c.highest_bg, 4.5);
+                check("muted/highest_bg", c.muted, c.highest_bg, 4.5);
+            }
+            // Fenêtre d'autocomplétion de la saisie : texte et texte discret sur la fenêtre, sur le survol
+            // du jeton et sur le survol du gris du client à 12 %.
+            if p.calque() {
+                let window = t.window_fill();
+                for (name, ground) in [("window_fill", window), ("hover", super::super::over(c.hover, window)), ("tint_subtle", super::super::over(t.tint_subtle(), window))] {
+                    check(&format!("text/{name}"), c.text, ground, 4.5);
+                    check(&format!("muted/{name}"), c.muted, ground, 4.5);
+                }
             }
             // Pastilles de statut sur le fond de la liste des membres (élément graphique : 3:1).
             for (name, s) in [("online", c.online), ("idle", c.idle), ("dnd", c.dnd), ("offline", c.offline)] {

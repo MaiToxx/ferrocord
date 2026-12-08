@@ -31,6 +31,10 @@ pub struct Reads {
     heads: HashMap<u64, u64>,
     /// Accusés à envoyer : salon -> message.
     pending: HashMap<u64, u64>,
+    /// Accusés partis puis perdus (connexion impossible) : renvoyés au
+    /// retour de la connexion (`retry_failed`). Accuser deux fois le même
+    /// identifiant est sans effet : le nouvel essai est sans risque.
+    failed: HashMap<u64, u64>,
     /// Échéance du prochain envoi groupé.
     due: Option<Instant>,
     /// Salon marqué non lu à la main (lot M) : plus aucun accusé automatique
@@ -44,6 +48,9 @@ pub struct Reads {
 
 impl Reads {
     pub(super) fn reset(&mut self, states: Option<Vec<ReadState>>, heads: Vec<(u64, u64)>) {
+        // `failed` survit au READY : `retry_failed` le compare à l'`acked` que
+        // celui-ci vient de poser (un accusé dépassé sur le serveur n'est pas
+        // renvoyé), et le READY d'une session neuve précède `Connected`.
         self.pending.clear();
         self.due = None;
         self.heads = heads.into_iter().collect();
@@ -60,6 +67,7 @@ impl Reads {
         if on {
             self.pending.clear();
             self.due = None;
+            self.failed.clear();
         }
         self.manual = on;
     }
@@ -102,6 +110,7 @@ impl Reads {
         self.heads.remove(&channel);
         self.acked.remove(&channel);
         self.pending.remove(&channel);
+        self.failed.remove(&channel);
     }
 
     /// Nouveau message ; le mien vaut lecture (Discord ne marque pas ses
@@ -122,6 +131,9 @@ impl Reads {
     /// lu » ailleurs peut la faire reculer).
     pub(super) fn on_ack(&mut self, channel: u64, id: u64) {
         self.acked.insert(channel, id);
+        if self.failed.get(&channel).is_some_and(|f| *f <= id) {
+            self.failed.remove(&channel);
+        }
         if self.pending.get(&channel).is_some_and(|p| *p <= id) {
             self.pending.remove(&channel);
         }
@@ -155,6 +167,42 @@ impl Reads {
         out
     }
 
+    /// L'accusé jusqu'à `id` n'est pas arrivé (connexion impossible, issue
+    /// inconnue) : à renvoyer au retour de la connexion. Sans effet si un
+    /// accusé plus récent est passé entre-temps, ou si le salon est retenu par
+    /// un « Marquer comme non lu » postérieur à cet accusé (le geste le plus
+    /// récent prime : un « Marquer comme lu » fait après le non-lu est renvoyé).
+    pub(super) fn on_ack_failed(&mut self, channel: u64, id: u64) {
+        if !self.synced || (self.held == Some(channel) && self.acked.get(&channel).is_some_and(|a| *a < id)) || self.acked.get(&channel).is_some_and(|a| *a > id) {
+            return;
+        }
+        let f = self.failed.entry(channel).or_insert(0);
+        *f = (*f).max(id);
+    }
+
+    /// La connexion est revenue : les accusés perdus sont rendus pour être
+    /// renvoyés tout de suite, par le magasin, en un seul groupe. Un accusé
+    /// plus récent, passé ou déjà attendu, rend le renvoi inutile. Chaque
+    /// accusé rendu est tenu pour fait, et l'attente plus ancienne du même
+    /// salon est retirée. Non soumis au mode discret ni au salon retenu :
+    /// l'accusé avait été demandé, par un geste ou par la lecture.
+    pub(super) fn retry_failed(&mut self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for (channel, id) in std::mem::take(&mut self.failed) {
+            if self.acked.get(&channel).is_some_and(|a| *a > id) || self.pending.get(&channel).is_some_and(|p| *p >= id) {
+                continue;
+            }
+            self.pending.remove(&channel);
+            self.acked.insert(channel, id);
+            out.push((channel, id));
+        }
+        if self.pending.is_empty() {
+            self.due = None;
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// « Marquer comme lu » : accusé immédiat jusqu'au dernier message
     /// connu ; `None` s'il n'y a rien à accuser.
     pub(super) fn take_now(&mut self, channel: u64) -> Option<u64> {
@@ -184,6 +232,9 @@ impl Reads {
         if self.pending.is_empty() {
             self.due = None;
         }
+        // Le geste le plus récent prime : un accusé perdu plus tôt ne doit pas
+        // le défaire au retour de la connexion.
+        self.failed.remove(&channel);
         self.acked.insert(channel, id - 1);
         let head = self.heads.entry(channel).or_insert(0);
         *head = (*head).max(id);

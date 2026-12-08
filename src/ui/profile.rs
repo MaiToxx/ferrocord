@@ -1717,11 +1717,13 @@ mod tests {
         let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(36.0, 36.0));
         let mut app = app();
         app.store.people.lock().upsert_user(alice());
-        open(&app.ctx, ALICE, None, anchor, "Ali", Avatar::default_for(ALICE));
+        open(&app.ctx, ALICE, Some(GUILD), anchor, "Ali", Avatar::default_for(ALICE));
         let (bare, _) = height(&mut app, 1600.0);
         with_full_profile(&mut app);
         let (full, _) = height(&mut app, 1600.0);
-        assert!(full.height() > bare.height() + 20.0, "profil fourni : {} contre {}", full.height(), bare.height());
+        // La bande de bannière a la même hauteur (105) avec ou sans image dans les préréglages calqués :
+        // la carte ouverte dans un serveur ne grandit donc que par son contenu (rôles, bio, note).
+        assert!(full.height() > bare.height(), "profil fourni : {} contre {}", full.height(), bare.height());
         assert!(full.height() < 1000.0, "pas de hauteur fixe : {}", full.height());
         // Fenêtre basse : la carte y tient, « Voir le profil complet » reste peint.
         let (small, text) = height(&mut app, 300.0);
