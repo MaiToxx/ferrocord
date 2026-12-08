@@ -1164,6 +1164,21 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
             }
             continue;
         }
+        // File vers la connexion pleine : pas d'encodage (idée de Serein, crate
+        // discord-voice, fil de partage). L'encodeur ne référence ainsi jamais
+        // une image que le destinataire n'aurait pas reçue, et aucune image clé
+        // n'est forcée sur une liaison déjà saturée. Une image clé attendue reste attendue.
+        if cfg.net.capacity() == 0 {
+            seen.3 += 1;
+            if key {
+                lock(&mail.slot).keyframe = true;
+                last_key = None;
+            }
+            if !repeat {
+                cfg.sink.push(cfg.tile.clone(), img);
+            }
+            continue;
+        }
         let Some(e) = enc.enc.as_mut() else { continue };
         let (software, encoder) = (e.software(), e.name());
         match e.encode(img, key) {
@@ -2102,6 +2117,64 @@ mod tests {
         assert_eq!(tries[0], (3840, false));
         let (tries, _) = share_still(10);
         assert!(tries.len() >= 10 && tries.iter().all(|t| *t == (3840, false)), "{tries:?}");
+    }
+
+    #[test]
+    fn nothing_is_encoded_while_the_send_queue_is_full() {
+        // File d'une place, déjà occupée : l'encodeur ne reçoit aucune image
+        // (ni image clé forcée) ; la place libérée, il reprend par une image clé.
+        let tries = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(Fake { hard_max: 3840, feed: Mutex::new(None), tries: tries.clone() });
+        let report: Report = Arc::new(|_| {});
+        let (net, mut rx) = tmpsc::channel(1);
+        net.try_send(VoiceCtl::RequestKeyframe(1)).unwrap();
+        // L'annonce de la taille passe par son propre canal, pas par la file pleine.
+        let (ann, _ann_rx) = tmpsc::unbounded_channel();
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 60 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: Some(ann),
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let wait = |ok: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le fil d'envoi ne suit pas");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| lock(&backend.feed).is_some());
+        let (w, h) = (3840usize, 2160usize);
+        let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] } };
+        let feed = |n: usize| {
+            for _ in 0..n {
+                if let Some(f) = lock(&backend.feed).as_mut() {
+                    f(frame.clone());
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        feed(4);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(lock(&tries).is_empty(), "image encodée malgré la file pleine : {:?}", lock(&tries));
+        assert!(matches!(rx.try_recv(), Ok(VoiceCtl::RequestKeyframe(1))));
+        feed(2);
+        wait(&|| !lock(&tries).is_empty());
+        let first = loop {
+            if let Ok(VoiceCtl::Video(f)) = rx.try_recv() {
+                break f;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(first.keyframe, "la première image encodée est une image clé");
+        drop(sending);
     }
 
     #[test]

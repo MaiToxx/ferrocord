@@ -2021,3 +2021,26 @@ fois par seconde pendant le blocage, toutes les 5 s sinon). À relever sur un
 direct regardé dix minutes : PLI et op 15 par minute (quelques paquets par
 seconde au plus) et processeur du fil de connexion, en cycles
 (`QueryThreadCycleTime`), moins de 1 % d'un cœur de plus.
+
+## Envoi vidéo : étalement hors de la boucle de connexion
+
+Les paquets d'une image vidéo n'attendent plus dans la boucle de la connexion
+vocale : ils vont dans une file d'étalement (`net::voice::video::pacer`). Une
+avance de 48 Ko part tout de suite, le reste suit au débit d'étalement
+(`Link::pace_rate`), à chaque échéance de la file ; entre deux échéances la
+boucle lit l'UDP (NACK, son reçu) et le WebSocket (battement). Un réveil
+tardif rattrape au plus 100 ms de débit.
+
+Les paquets redemandés (plafonnés à 256 par demande) passent par la même
+file, sur une part réservée de 20 % du débit : ils ne partent plus d'un trait.
+Une nouvelle image attend derrière la précédente ; une file qui n'a rien laissé
+partir depuis 500 ms, ou qui retient plus d'une seconde d'envoi, est
+abandonnée, et l'image clé suivante est demandée à l'encodeur.
+
+Côté encodeur, quand la file vers la connexion est pleine, l'image est comptée
+« file pleine » et sautée avant l'encodage : aucune image clé n'est forcée sur
+une liaison saturée.
+
+À relever sur un partage 1440p60 pendant un jeu : « pire durée de traitement
+d'un tour (ms) » de la ligne de santé, et images clés par minute, avant et
+après ; processeur du fil de connexion en cycles (`QueryThreadCycleTime`).

@@ -437,7 +437,7 @@ async fn direct_rapport_d_emetteur_du_son() {
 }
 
 /// L'envoi étalé d'une image ne fait pas avancer l'horloge du son : la file du
-/// son n'est pas lue pendant ce temps, les trames sortent ensuite en rafale.
+/// son est lue pendant l'étalement, les trames ne sont ni retenues ni en rafale.
 #[tokio::test]
 async fn direct_horloge_du_son_pendant_une_image_etalee() {
     let mut server = FakeVoice::start().await;
@@ -464,6 +464,41 @@ async fn direct_horloge_du_son_pendant_une_image_etalee() {
     }
     assert_eq!(audio[0], 0);
     assert!(audio[1] < 5 * 960, "horloge du son avancée par l'envoi étalé : {}", audio[1]);
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Pendant l'étalement d'une image d'un mégaoctet, la boucle de connexion
+/// continue de lire l'UDP : un NACK reçu au début est servi (paquet RTX) avant
+/// la fin de l'image, et la perte est dite à l'encodeur sans attendre.
+#[tokio::test]
+async fn nack_servi_pendant_l_etalement_d_une_image() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    let video_ssrc = MY_SSRC + 1;
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 90_000, data: image(5, 1_000_000, true) })).await;
+    let (pt, marker, first, _, ssrc, _) = next_rtp(&server, &h).await;
+    assert_eq!((pt, marker, ssrc), (103, false, video_ssrc));
+    server.send_rtcp_sealed(&h, &rtcp::nack(1, video_ssrc, &[first]), 1).await;
+    // La perte arrive à l'encodeur avant que l'image soit finie d'envoyer.
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoLoss(1));
+    let (mut repaired_before_end, mut count) = (false, 1);
+    loop {
+        let (pt, marker, _, _, _, _) = next_rtp(&server, &h).await;
+        count += 1;
+        if pt == 104 {
+            repaired_before_end = true;
+        }
+        if pt == 103 && marker {
+            break;
+        }
+    }
+    assert!(count > 800, "image d'un mégaoctet : {count} paquets");
+    assert!(repaired_before_end, "le renvoi est parti après la fin de l'image : la boucle n'a pas lu le NACK pendant l'étalement");
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
 
