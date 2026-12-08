@@ -388,9 +388,12 @@ fn traitement_avant_la_porte_avec_reference_d_echo() {
 fn qui_parle_et_purge() {
     let pk = packets(300.0, 0.3, 5);
     let mut e = Engine::new();
+    // Sourdine : la voix n'est pas décodée, seule la taille du paquet renseigne.
+    e.set_deafened(true);
     let t0 = Instant::now();
     e.receive_at(1, 0, 0, &pk[0], t0);
     e.receive_at(2, 0, 0, &SILENCE, t0);
+    e.pull_playback(&mut vec![0.0; FRAME * 2]);
     assert_eq!(e.speaking_users_at(t0 + Duration::from_millis(100)), vec![1]);
     assert!(e.speaking_users_at(t0 + Duration::from_millis(400)).is_empty());
 
@@ -455,4 +458,179 @@ fn bench_temps_par_trame() {
     let per = t.elapsed() / FRAMES as u32;
     println!("moteur : {per:?} par trame de 20 ms (capture + {USERS} personnes)");
     assert!(per < Duration::from_millis(10), "{per:?}");
+}
+
+/// Paquets Opus d'un bruit pseudo-aléatoire de niveau efficace `db` (dBFS).
+fn noise_packets(db: f32, frames: usize) -> Vec<Vec<u8>> {
+    let amp = 10f32.powf(db / 20.0) * 3f32.sqrt();
+    let mut seed = 12345u32;
+    let mut enc = VoiceEncoder::new().unwrap();
+    (0..frames)
+        .map(|_| {
+            let pcm: Vec<f32> = (0..FRAME)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    amp * ((seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0)
+                })
+                .collect();
+            enc.encode(&pcm).unwrap()
+        })
+        .collect()
+}
+
+/// Joue `pk` à raison d'un paquet par trame, puis `after` trames sans paquet ;
+/// rend, par trame, si la personne 1 « parle ».
+fn speaking_per_frame(pk: &[Vec<u8>], after: usize) -> Vec<bool> {
+    let mut e = Engine::new();
+    let mut buf = vec![0.0; FRAME * 2];
+    (0..pk.len() + after)
+        .map(|i| {
+            if let Some(p) = pk.get(i) {
+                e.receive(1, i as u16, 0, p);
+            }
+            e.pull_playback(&mut buf);
+            e.speaking_users() == vec![1]
+        })
+        .collect()
+}
+
+/// L'anneau « parle » suit l'énergie du son décodé : un paquet de bruit à
+/// -60 dBFS (plus de 3 octets) n'allume rien ; une voix à -20 dBFS oui, et le
+/// maintien dure 200 ms au-delà de la dernière trame sonore.
+#[test]
+fn parle_suit_le_son_decode_pas_la_taille_du_paquet() {
+    let quiet = noise_packets(-60.0, 40);
+    assert!(quiet.iter().all(|p| p.len() > SILENCE.len()), "le test veut des paquets de plus de 3 octets");
+    assert!(speaking_per_frame(&quiet, 5).iter().all(|s| !s), "un souffle à -60 dBFS ne fait pas parler");
+
+    let voice: Vec<Vec<u8>> = {
+        let mut enc = VoiceEncoder::new().unwrap();
+        (0..30).map(|i| enc.encode(&sine(300.0, 0.14, i * FRAME, FRAME)).unwrap()).collect()
+    };
+    let flags = speaking_per_frame(&voice, 40);
+    assert!(flags[10..30].iter().all(|s| *s), "la voix à -20 dBFS fait parler");
+    // La dernière trame décodée est la 30e (plus la gigue) : le maintien s'éteint ensuite.
+    let off = flags[30..].iter().position(|s| !s).expect("le maintien s'éteint");
+    assert!((3..=22).contains(&off), "extinction {off} trames après le dernier paquet");
+    assert!(flags[30 + off..].iter().all(|s| !s));
+}
+
+/// Un volume changé en cours de route glisse sur 20 ms : pas de marche.
+#[test]
+fn le_volume_d_une_personne_glisse_sans_marche() {
+    let pk = packets(300.0, 0.3, 40);
+    let mut e = Engine::new();
+    let mut out = Vec::new();
+    let mut buf = vec![0.0; FRAME * 2];
+    for (i, p) in pk.iter().enumerate() {
+        if i == 20 {
+            e.set_user_volume(1, 0.0);
+        }
+        e.receive(1, i as u16, 0, p);
+        e.pull_playback(&mut buf);
+        out.extend(buf.chunks(2).map(|s| s[0]));
+    }
+    let around = &out[FRAME * 20 - 40..FRAME * 21 + 40];
+    let step = around.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
+    // Un sinus de 300 Hz à 0,3 varie d'au plus 0,012 par échantillon ; une marche ferait 0,3.
+    assert!(step < 0.02, "marche de {step}");
+    assert!(out[FRAME * 21..FRAME * 22].iter().all(|x| x.abs() < 1e-6), "la voix est coupée après la rampe");
+    assert!(rms(&out[FRAME * 20..FRAME * 20 + 480]) > rms(&out[FRAME * 20 + 480..FRAME * 21]), "la rampe descend");
+}
+
+/// Voix pleine, son court plein et volume de sortie 200 % : tout passe par un
+/// seul limiteur, sans valeur hors de ±1 ni crête aplatie.
+#[test]
+fn le_limiteur_final_tient_voix_sons_et_volume_de_sortie() {
+    let pk = packets(300.0, 0.95, 60);
+    let mut e = Engine::new();
+    let mut all = Vec::new();
+    let mut buf = vec![0.0; FRAME * 2];
+    for (i, p) in pk.iter().enumerate() {
+        e.receive(1, i as u16, 0, p);
+        e.play.pull_playback(&mut buf);
+        // Un son court plein échelle tombe sur la voix.
+        for (k, lr) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let v = 0.95 * ((i * FRAME + k) as f32 * 0.09).sin();
+            lr[0] += v;
+            lr[1] += v;
+        }
+        e.play.finish(&mut buf, 2.0);
+        all.extend_from_slice(&buf);
+    }
+    assert!(all.iter().all(|x| x.abs() < 1.0), "crête {}", all.iter().fold(0.0f32, |m, x| m.max(x.abs())));
+    assert!(rms(&all[FRAME * 2 * 20..]) > 0.3, "le son n'est pas écrasé");
+    let top = all[FRAME * 2 * 20..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let flat = all[FRAME * 2 * 20..].windows(3).filter(|w| w.iter().all(|x| x.abs() >= top - 1e-6)).count();
+    assert_eq!(flat, 0, "crête plate sur {flat} échantillons");
+}
+
+/// Une voix à -6 dBFS, volume 100 % : ni limiteur ni rampe, le son passe tel quel.
+#[test]
+fn a_cent_pour_cent_une_voix_moyenne_n_est_pas_touchee() {
+    let pk = packets(300.0, 0.5, 40);
+    let mut a = Engine::new();
+    let direct = play(&mut a, &[(1, &pk)], 40);
+    // Le même décodage, sans passer par `finish` : le mixage seul.
+    let mut b = Engine::new();
+    let mut raw = vec![0.0; 40 * FRAME * 2];
+    for (i, chunk) in raw.chunks_mut(FRAME * 2).enumerate() {
+        b.receive(1, i as u16, 0, &pk[i]);
+        b.play.pull_playback(chunk);
+    }
+    assert_eq!(direct, raw);
+}
+
+/// Un paquet perdu au milieu du flux est compté comme masqué ou reconstruit.
+#[test]
+fn les_pertes_masquees_sont_comptees() {
+    let pk = packets(300.0, 0.3, 30);
+    let mut e = Engine::new();
+    let mut buf = vec![0.0; FRAME * 2];
+    for (i, p) in pk.iter().enumerate() {
+        if i != 12 {
+            e.receive(1, i as u16, 0, p);
+        }
+        e.pull_playback(&mut buf);
+    }
+    let st = e.take_stats();
+    assert!(st.concealed >= 1, "{st:?}");
+    assert_eq!(e.take_stats(), PlayStats::default(), "relevé vidé");
+}
+
+/// En retard, des trames presque muettes sont jetées après décodage ; la
+/// parole, non.
+#[test]
+fn le_rattrapage_jette_le_presque_muet_et_garde_la_parole() {
+    let burst = |pk: &[Vec<u8>]| {
+        let mut e = Engine::new();
+        for (i, p) in pk.iter().take(8).enumerate() {
+            e.receive(1, i as u16, 0, p);
+        }
+        e.pull_playback(&mut vec![0.0; FRAME * 2]);
+        e.take_stats().trimmed
+    };
+    assert!(burst(&noise_packets(-60.0, 8)) >= 1, "un souffle en retard est rogné");
+    let voice: Vec<Vec<u8>> = {
+        let mut enc = VoiceEncoder::new().unwrap();
+        (0..8).map(|i| enc.encode(&sine(300.0, 0.3, i * FRAME, FRAME)).unwrap()).collect()
+    };
+    assert_eq!(burst(&voice), 0, "la parole en retard est gardée");
+}
+
+/// Un appel simulé fait travailler les étages du mixage, du décodage et de l'encodage.
+#[cfg(windows)]
+#[test]
+fn les_etages_du_son_coutent_des_cycles() {
+    use crate::voice::sante::{Etage, SANTE};
+    let stages = [Etage::Encodage, Etage::Decodage, Etage::Mixage];
+    let before: Vec<u64> = stages.iter().map(|e| SANTE.etages.cumul(*e)).collect();
+    let mut e = Engine::new();
+    e.set_gate(Gate::PushToTalk { pressed: true });
+    let sent = e.push_capture(&sine(300.0, 0.3, 0, FRAME * 30));
+    assert_eq!(sent.len(), 30);
+    play(&mut e, &[(1, &sent)], 30);
+    for (stage, was) in stages.iter().zip(before) {
+        assert!(SANTE.etages.cumul(*stage) > was, "{stage:?} n'a rien coûté");
+    }
 }

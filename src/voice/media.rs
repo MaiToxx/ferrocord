@@ -17,6 +17,7 @@ use crate::audio::Processor;
 use crate::i18n::table::audio::{f as af, t as at};
 use crate::net::voice::VoiceCtl;
 use crate::state::audio_prefs::{AudioPrefs, InputMode};
+use super::sante::{Compteurs, SANTE};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -275,8 +276,13 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
     let mut spoke = false;
     let mut buf = vec![0.0f32; CAP_CHUNK];
     let mut rec_seen = 0u32;
+    let mut last_call: Option<std::time::Instant> = None;
     let s = shared;
     Box::new(move |mono: &[f32]| {
+        let started = std::time::Instant::now();
+        if let Some(t) = last_call.replace(started) {
+            SANTE.ecart_rappel(started.saturating_duration_since(t));
+        }
         if let Some(tx) = s.rec_changed(&mut rec_seen) {
             eng.set_tap(tx.map(|tx| {
                 Box::new(move |pcm: &[f32]| {
@@ -316,7 +322,9 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
                 // Les silences de fin partent avec l'arrêt de l'émission (connexion vocale).
                 if f.as_slice() != SILENCE {
                     // File pleine (réseau en retard) : la trame est perdue plutôt que d'attendre.
-                    let _ = net.try_send(VoiceCtl::Opus(f));
+                    if net.try_send(VoiceCtl::Opus(f)).is_err() {
+                        Compteurs::incr(&SANTE.micro_perdues);
+                    }
                 }
             }
         }
@@ -331,6 +339,10 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
             }
             let _ = up.send(AudioUp::Me(now));
         }
+        // Un rappel qui prend plus de la moitié de sa période laisse peu de marge au suivant.
+        if started.elapsed().as_micros() * 2 > mono.len() as u128 * 1_000_000 / 48_000 {
+            Compteurs::incr(&SANTE.rappels_capture_longs);
+        }
     })
 }
 
@@ -343,8 +355,13 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
     let mut clips: Vec<Playing> = Vec::with_capacity(MAX_CLIPS);
     let mut eq = 0u32;
     let mut rec_seen = 0u32;
+    let mut last_call: Option<std::time::Instant> = None;
     let s = shared;
     Box::new(move |out: &mut [f32]| {
+        let started = std::time::Instant::now();
+        if let Some(t) = last_call.replace(started) {
+            SANTE.ecart_rappel(started.saturating_duration_since(t));
+        }
         if let Some(tx) = s.rec_changed(&mut rec_seen) {
             eng.set_tap(tx.map(|tx| {
                 Box::new(move |who: Option<u64>, stereo: &[f32]| {
@@ -376,18 +393,25 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
         }
         let deafened = s.deafened.load(Relaxed);
         eng.set_deafened(deafened);
+        // Voix, sons courts, fichier joué, puis le volume de sortie et le limiteur
+        // unique : plus aucun écrêtage dur après lui.
         eng.pull_playback(out);
         mix_clips(&mut clips, out, deafened);
         super::player::mix(out);
-        let gain = load(&s.output_gain);
-        for chunk in out.chunks_mut(2 * PLAY_CHUNK) {
+        eng.finish(out, load(&s.output_gain));
+        let st = eng.take_stats();
+        Compteurs::ajoute(&SANTE.pertes_masquees, st.concealed);
+        Compteurs::ajoute(&SANTE.gigue_reinitialisee, st.restarts);
+        Compteurs::ajoute(&SANTE.rognages, st.trimmed);
+        // La référence d'écho est le son réellement joué, en mono.
+        for chunk in out.chunks(2 * PLAY_CHUNK) {
             let frames = chunk.len() / 2;
-            for (m, lr) in mono.iter_mut().zip(chunk.as_chunks_mut::<2>().0) {
-                lr[0] = (lr[0] * gain).clamp(-1.0, 1.0);
-                lr[1] = (lr[1] * gain).clamp(-1.0, 1.0);
+            for (m, lr) in mono.iter_mut().zip(chunk.as_chunks::<2>().0) {
                 *m = (lr[0] + lr[1]) * 0.5;
             }
-            far.push(&mono[..frames]);
+            if far.push(&mono[..frames]) < frames {
+                Compteurs::incr(&SANTE.debordements_lecture);
+            }
         }
         since += out.len() / 2;
         if since >= SPEAKING_EVERY {
@@ -653,6 +677,33 @@ mod tests {
         let _ = tx.send(PlayMsg::StopClip(3));
         play(&mut out);
         assert!(out.iter().all(|x| *x == 0.0));
+    }
+
+    /// Un son court plein échelle à volume de sortie 200 % : le limiteur unique
+    /// le garde sous 1 (plus d'écrêtage dur après lui), et la référence
+    /// d'écho reçoit ce qui est vraiment joué.
+    #[test]
+    fn a_full_scale_clip_at_double_output_volume_is_limited_not_clipped() {
+        let s = settings(|p| p.output_volume = 200);
+        let shared = Arc::new(Shared::new(&s, false));
+        let (tx, rx) = mpsc::channel();
+        let (utx, _up) = tmpsc::unbounded_channel();
+        let far = Arc::new(Ring::new(48_000));
+        let mut play = playback_fn(shared, rx, utx, far.clone());
+        let wave: Vec<i16> = (0..FRAME * 20).map(|i| (30_000.0 * (i as f32 * 0.09).sin()) as i16).collect();
+        let _ = tx.send(PlayMsg::Clip { id: 1, pcm: Pcm { channels: 1, data: wave.into() }, pos: 0, volume: 1.0, deafen: false });
+        let mut all = Vec::new();
+        let mut out = vec![0.0f32; FRAME * 2];
+        for _ in 0..20 {
+            play(&mut out);
+            all.extend_from_slice(&out);
+        }
+        let top = all.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(top < 1.0 && top > 0.5, "crête {top}");
+        let flat = all.windows(3).filter(|w| w.iter().all(|x| x.abs() >= top - 1e-6)).count();
+        assert_eq!(flat, 0, "crête plate sur {flat} échantillons");
+        let mut heard = vec![0.0f32; 2 * FRAME];
+        assert!(far.pop(&mut heard) > 0 && heard.iter().all(|x| x.abs() < 1.0), "la référence d'écho est le son limité");
     }
 
     /// Enregistrement local, de bout en bout sans périphérique : les deux

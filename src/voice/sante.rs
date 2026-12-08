@@ -10,7 +10,7 @@
 //! connexions vocales (appel et directs regardés) : seule la connexion d'appel
 //! les vide. Rien ne part sur le réseau.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Intervalle entre deux lignes du journal (si un compteur a bougé).
@@ -22,11 +22,13 @@ macro_rules! compteurs {
         /// Les compteurs d'un appel (voir [`SANTE`] pour le jeu partagé).
         pub struct Compteurs {
             $( $(#[$doc])* pub $nom: AtomicU32, )+
+            /// Temps par étage du son, en cycles du processeur.
+            pub etages: Etages,
         }
 
         impl Compteurs {
             pub const fn new() -> Self {
-                Self { $( $nom: AtomicU32::new(0), )+ }
+                Self { $( $nom: AtomicU32::new(0), )+ etages: Etages::new() }
             }
 
             /// Vide tous les compteurs d'un coup et rend un résumé d'une
@@ -39,6 +41,9 @@ macro_rules! compteurs {
                         parts.push(format!("{} {}", $libelle, v));
                     }
                 )+
+                if let Some(e) = self.etages.vider() {
+                    parts.push(e);
+                }
                 (!parts.is_empty()).then(|| parts.join(", "))
             }
         }
@@ -60,6 +65,22 @@ compteurs! {
     paquets_recus: "paquets reçus",
     /// Pire durée de traitement (en millisecondes) d'un tour de la boucle de connexion.
     retard_tour_ms: "pire durée de traitement d'un tour (ms)",
+    /// Trames perdues que le décodeur a dû masquer ou reconstruire.
+    pertes_masquees: "pertes masquées",
+    /// Tampons de gigue remis à zéro (le flux d'une personne a recommencé).
+    gigue_reinitialisee: "réinitialisations de gigue",
+    /// Trames de voix jetées pour rattraper un retard (silences d'abord).
+    rognages: "trames rognées",
+    /// Rappels de lecture du périphérique rendus en silence (verrou pris).
+    manques_lecture: "manques de lecture",
+    /// Échantillons joués que la référence d'écho n'a pas pu garder.
+    debordements_lecture: "débordements de lecture",
+    /// Trames de micro perdues : file vers le réseau pleine, ou rappel de capture manqué.
+    micro_perdues: "trames de micro perdues",
+    /// Pire écart (en millisecondes) entre deux rappels d'un même périphérique.
+    ecart_rappel_ms: "pire écart entre deux rappels (ms)",
+    /// Rappels de capture qui ont pris plus de la moitié de leur période.
+    rappels_capture_longs: "rappels de capture au-delà de la moitié de leur période",
 }
 
 /// Le jeu de compteurs de l'appel en cours.
@@ -75,6 +96,152 @@ impl Compteurs {
     pub fn incr(c: &AtomicU32) {
         c.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Ajoute `n` au compteur (rien si `n` est nul).
+    pub fn ajoute(c: &AtomicU32, n: u32) {
+        if n > 0 {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Garde le plus grand écart vu entre deux rappels d'un périphérique.
+    pub fn ecart_rappel(&self, d: Duration) {
+        self.ecart_rappel_ms.fetch_max(u32::try_from(d.as_millis()).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Les étages du son dont on mesure le coût.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Etage {
+    Echo,
+    Bruit,
+    Gain,
+    Encodage,
+    Mixage,
+    Decodage,
+}
+
+impl Etage {
+    pub const TOUS: [Etage; 6] = [Etage::Echo, Etage::Bruit, Etage::Gain, Etage::Encodage, Etage::Mixage, Etage::Decodage];
+
+    pub fn libelle(self) -> &'static str {
+        match self {
+            Etage::Echo => "écho",
+            Etage::Bruit => "bruit",
+            Etage::Gain => "gain automatique",
+            Etage::Encodage => "encodage",
+            Etage::Mixage => "mixage",
+            Etage::Decodage => "décodage",
+        }
+    }
+
+    /// Clé du journal `FERROCORD_PERF` (`audio.mcycles.<étage>`).
+    pub fn cle(self) -> &'static str {
+        match self {
+            Etage::Echo => "audio.mcycles.echo",
+            Etage::Bruit => "audio.mcycles.bruit",
+            Etage::Gain => "audio.mcycles.gain",
+            Etage::Encodage => "audio.mcycles.encodage",
+            Etage::Mixage => "audio.mcycles.mixage",
+            Etage::Decodage => "audio.mcycles.decodage",
+        }
+    }
+}
+
+pub const NB_ETAGES: usize = Etage::TOUS.len();
+
+/// Cycles du processeur dépensés par chaque étage, sur le fil qui l'exécute
+/// (`QueryThreadCycleTime`, jamais le temps de fil de Windows : il sous-estime
+/// le travail calé sur l'horloge de l'écran). Les cumuls ne sont jamais remis
+/// à zéro : chaque lecteur (ligne de santé, journal de performance) garde le
+/// point où il s'est arrêté.
+pub struct Etages {
+    total: [AtomicU64; NB_ETAGES],
+    /// Plus grand coût d'un seul passage depuis la dernière ligne.
+    pire: [AtomicU64; NB_ETAGES],
+    /// Cumul déjà dit par la ligne de santé.
+    dit: [AtomicU64; NB_ETAGES],
+}
+
+impl Etages {
+    pub const fn new() -> Self {
+        Self { total: [const { AtomicU64::new(0) }; NB_ETAGES], pire: [const { AtomicU64::new(0) }; NB_ETAGES], dit: [const { AtomicU64::new(0) }; NB_ETAGES] }
+    }
+
+    /// Note un passage de l'étage, qui a coûté `cycles`.
+    pub fn noter(&self, e: Etage, cycles: u64) {
+        self.total[e as usize].fetch_add(cycles, Ordering::Relaxed);
+        self.pire[e as usize].fetch_max(cycles, Ordering::Relaxed);
+    }
+
+    /// Cumul des cycles de l'étage depuis le début du processus.
+    pub fn cumul(&self, e: Etage) -> u64 {
+        self.total[e as usize].load(Ordering::Relaxed)
+    }
+
+    /// Dit le coût depuis la dernière ligne, en millions de cycles, avec le
+    /// pire passage ; `None` si aucun étage n'a travaillé.
+    pub fn vider(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for e in Etage::TOUS {
+            let i = e as usize;
+            let total = self.total[i].load(Ordering::Relaxed);
+            let delta = total.saturating_sub(self.dit[i].swap(total, Ordering::Relaxed));
+            let pire = self.pire[i].swap(0, Ordering::Relaxed);
+            if delta > 0 {
+                parts.push(format!("{} {:.1} M (pire {:.2} M)", e.libelle(), delta as f64 / 1e6, pire as f64 / 1e6));
+            }
+        }
+        (!parts.is_empty()).then(|| format!("cycles par étage : {}", parts.join(" ; ")))
+    }
+
+    /// Pour le journal de performance : le cumul de chaque étage depuis le
+    /// relevé précédent (`vu`, tenu par l'appelant), en millions de cycles.
+    pub fn releve(&self, vu: &mut [u64; NB_ETAGES]) -> Vec<(&'static str, f64)> {
+        let mut out = Vec::new();
+        for e in Etage::TOUS {
+            let total = self.cumul(e);
+            let delta = total.saturating_sub(std::mem::replace(&mut vu[e as usize], total));
+            if delta > 0 {
+                out.push((e.cle(), delta as f64 / 1e6));
+            }
+        }
+        out
+    }
+}
+
+impl Default for Etages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cycles consommés par le fil courant depuis son démarrage (0 si le système
+/// ne les donne pas).
+#[cfg(windows)]
+pub fn cycles() -> u64 {
+    use windows::Win32::System::Threading::GetCurrentThread;
+    use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    // SAFETY : le pseudo-descripteur du fil courant est toujours valide et
+    // `c` est une variable locale.
+    let _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
+#[cfg(not(windows))]
+pub fn cycles() -> u64 {
+    0
+}
+
+/// Point de départ d'une mesure de cycles (voir [`noter`]).
+pub fn chronometre() -> u64 {
+    cycles()
+}
+
+/// Note dans [`SANTE`] ce que l'étage a coûté depuis `depuis`.
+pub fn noter(e: Etage, depuis: u64) {
+    SANTE.etages.noter(e, cycles().saturating_sub(depuis));
 }
 
 /// Écrit au journal la ligne de santé, toutes les [`INTERVALLE`].
@@ -147,6 +314,49 @@ mod tests {
         assert!(l.contains("pire durée de traitement d'un tour (ms) 40"), "{l}");
         assert!(!l.contains("WebSocket"), "un compteur nul n'est pas dit : {l}");
         assert_eq!(c.vider(), None, "tout est remis à zéro");
+    }
+
+    #[test]
+    fn les_compteurs_du_son_sont_dits_dans_la_meme_ligne() {
+        let c = Compteurs::new();
+        Compteurs::ajoute(&c.pertes_masquees, 3);
+        Compteurs::ajoute(&c.rognages, 2);
+        Compteurs::ajoute(&c.manques_lecture, 0);
+        Compteurs::incr(&c.micro_perdues);
+        c.ecart_rappel(Duration::from_millis(35));
+        c.ecart_rappel(Duration::from_millis(12));
+        c.etages.noter(Etage::Mixage, 2_500_000);
+        c.etages.noter(Etage::Mixage, 500_000);
+        let l = c.vider().expect("des compteurs ont bougé");
+        for attendu in ["pertes masquées 3", "trames rognées 2", "trames de micro perdues 1", "pire écart entre deux rappels (ms) 35", "mixage 3.0 M (pire 2.50 M)"] {
+            assert!(l.contains(attendu), "{attendu} manque : {l}");
+        }
+        assert!(!l.contains("manques de lecture") && !l.contains("décodage"), "un compteur nul n'est pas dit : {l}");
+        assert_eq!(c.vider(), None, "tout est remis à zéro, étages compris");
+    }
+
+    #[test]
+    fn le_releve_de_performance_garde_son_propre_point() {
+        let e = Etages::new();
+        e.noter(Etage::Echo, 4_000_000);
+        let mut vu = [0; NB_ETAGES];
+        assert_eq!(e.releve(&mut vu), vec![("audio.mcycles.echo", 4.0)]);
+        assert!(e.releve(&mut vu).is_empty());
+        // La ligne de santé n'a pas touché au cumul.
+        assert_eq!(e.cumul(Etage::Echo), 4_000_000);
+        e.noter(Etage::Echo, 1_000_000);
+        assert_eq!(e.releve(&mut vu), vec![("audio.mcycles.echo", 1.0)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn les_cycles_du_fil_avancent_avec_le_travail() {
+        let t = chronometre();
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = std::hint::black_box(x.wrapping_add(i * i));
+        }
+        assert!(x > 0 && cycles() > t, "les cycles n'ont pas avancé");
     }
 
     #[test]

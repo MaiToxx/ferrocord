@@ -1924,6 +1924,21 @@ donc l'écrire lui-même :
   ont bougé d'au moins 1 Mo) et `mem.carte.<poste>` (répartition de la
   mémoire privée à 10, 30 et 60 s puis toutes les 5 minutes : `tas`,
   `tas_alloue`, `autre`, `piles`, `module.<dll>`).
+  Depuis le lot « son reçu » : `audio.mcycles.<étage>` (`echo`, `bruit`,
+  `gain`, `encodage`, `mixage`, `decodage`) : millions de cycles du
+  processeur dépensés par l'étage depuis le relevé précédent, sur le fil
+  audio qui l'exécute (`QueryThreadCycleTime`, pas le temps de fil de Windows,
+  qui sous-estime le travail calé sur l'horloge de l'écran). Les mêmes
+  cycles, avec le pire passage de chaque étage, sont dits dans la ligne de
+  santé de l'appel (journal technique, toutes les 30 s), à côté des
+  compteurs du son : pertes masquées, réinitialisations de gigue, trames
+  rognées, manques et débordements de lecture, trames de micro perdues, pire
+  écart entre deux rappels du périphérique et rappels de capture dépassant la
+  moitié de leur période. `mixage` couvre la somme des voix, l'égaliseur, le
+  volume de sortie et le limiteur, sans le décodage, compté à part.
+  Pour comparer avant et après un changement du chemin de lecture : quatre
+  voix et un son court, `FERROCORD_PERF=1`, puis la médiane de
+  `audio.mcycles.mixage` par relevé.
   Rien d'autre : ni nom de personne, ni identifiant, ni texte, ni jeton ;
 - désactivé, l'application tourne sans l'enveloppe de mesure : la seule
   dépense est la lecture de la variable au démarrage. Activé, l'écriture se

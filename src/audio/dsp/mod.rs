@@ -124,7 +124,9 @@ impl Processor for VoiceChain {
             self.high_pass.process(mono);
         }
         if s.echo_cancellation {
+            let t = crate::voice::sante::chronometre();
             self.echo.process(mono, far_end);
+            crate::voice::sante::noter(crate::voice::sante::Etage::Echo, t);
         }
         // Suppression de bruit : RNNoise seulement (plugin). L'étage spectral
         // d'origine a été retiré à la demande de l'utilisateur (0.1.13) : il
@@ -132,11 +134,15 @@ impl Processor for VoiceChain {
         if s.noise_suppression
             && let Some(rnn) = &mut self.rnn
         {
+            let t = crate::voice::sante::chronometre();
             rnn.process(mono, s.rnnoise);
+            crate::voice::sante::noter(crate::voice::sante::Etage::Bruit, t);
         }
         let level = level::rms_db(mono);
         if s.auto_gain {
+            let t = crate::voice::sante::chronometre();
             self.agc.apply(mono, level);
+            crate::voice::sante::noter(crate::voice::sante::Etage::Gain, t);
         }
         level
     }
@@ -159,6 +165,21 @@ mod tests {
             assert_eq!(DspSettings::from_bits(b).bits(), b);
         }
         assert_eq!(DspSettings::from_bits(DspSettings::default().bits()), DspSettings::default());
+    }
+
+    /// La chaîne par défaut dépense des cycles dans l'écho et le gain automatique.
+    #[cfg(windows)]
+    #[test]
+    fn the_default_chain_reports_its_cycles_per_stage() {
+        use crate::voice::sante::{Etage, SANTE};
+        let (echo, gain) = (SANTE.etages.cumul(Etage::Echo), SANTE.etages.cumul(Etage::Gain));
+        let mut chain = VoiceChain::new(DspSettings::default());
+        let far = vec![0.0f32; 960];
+        for _ in 0..10 {
+            let mut x: Vec<f32> = (0..960).map(|i| (i as f32 * 0.01).sin() * 0.1).collect();
+            chain.process(&mut x, &far);
+        }
+        assert!(SANTE.etages.cumul(Etage::Echo) > echo && SANTE.etages.cumul(Etage::Gain) > gain);
     }
 
     #[test]
