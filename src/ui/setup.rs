@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn both_screens_fit_in_the_window() {
         let root = std::env::temp_dir().join("ferrocord-fenetre-installation-jamais-cree");
-        let places = Places { programs: PathBuf::from(r"C:\Users\un-nom-d-utilisateur-plutot-long\AppData\Local\Programs\Ferrocord"), start_menu: root.join("menu"), desktop: None, data: Vec::new() };
+        let places = Places { programs: PathBuf::from(r"C:\Users\un-nom-d-utilisateur-plutot-long\AppData\Local\Programs\Ferrocord"), start_menu: root.join("menu"), desktop: None, pinned: None, data: Vec::new() };
         for mode in [Mode::Offer, Mode::Uninstall] {
             for lang in Lang::ALL {
                 let ctx = egui::Context::default();

@@ -101,6 +101,18 @@ fn mention_notifies_once_per_channel_and_click_opens_it() {
     }
     assert_eq!(toasts(&desk).len(), 1);
 
+    // Le salon est lu ailleurs (accusé de lecture venu de la passerelle) : le toast quitte le
+    // centre de notifications, par le suivi de l'interface jusqu'au bureau, une seule fois.
+    let retires = |r: &Recorder| r.calls().into_iter().filter(|c| matches!(c, Call::Retire(_))).count();
+    assert_eq!(retires(&desk), 0, "rien n'est retiré tant que le salon n'est pas lu");
+    rt.block_on(conn.dispatch("MESSAGE_ACK", 5, json!({ "channel_id": HORS_SUJET.to_string(), "message_id": "5000000000000000304" })));
+    until(&mut app, "toast retiré", |_| retires(&desk) > 0);
+    assert!(desk.calls().contains(&Call::Retire(HORS_SUJET)));
+    for _ in 0..20 {
+        app.step();
+    }
+    assert_eq!(retires(&desk), 1, "une seule fois");
+
     // Clic sur la notification : le salon s'ouvre, la pastille s'éteint.
     desk.push(DeskEvent::Open { guild: Some(ALPHA), channel: HORS_SUJET });
     until(&mut app, "salon ouvert", |a| a.store().channel == Some(HORS_SUJET));

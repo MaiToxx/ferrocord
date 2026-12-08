@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 /// Délai d'inactivité du client de bureau de Discord (dix minutes).
 pub const IDLE_AFTER: Duration = Duration::from_secs(600);
+/// Plus petit délai d'absence admis : le client officiel ne propose rien en dessous d'une minute.
+const AFK_MIN: Duration = Duration::from_secs(60);
 /// Rythme de lecture de l'horloge de dernière entrée.
 pub(super) const POLL_EVERY: Duration = Duration::from_secs(20);
 
@@ -50,9 +52,10 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    /// Seuils pour la configuration du magasin : le délai du compte ne dépasse jamais l'inactivité.
+    /// Seuils pour la configuration du magasin : le délai du compte reste entre une minute
+    /// (une valeur nulle rendrait « absent » 20 s après chaque geste) et l'inactivité.
     pub(super) fn of(cfg: IdleCfg) -> Limits {
-        Limits { afk_after: Duration::from_secs(u64::from(cfg.afk_after_s)).min(IDLE_AFTER), idle_after: IDLE_AFTER, in_call: cfg.in_call }
+        Limits { afk_after: Duration::from_secs(u64::from(cfg.afk_after_s)).clamp(AFK_MIN, IDLE_AFTER), idle_after: IDLE_AFTER, in_call: cfg.in_call }
     }
 }
 
@@ -264,12 +267,14 @@ mod tests {
         assert_eq!(w.step(2, false, t0 + S(910), limits(120, true)), away(false));
     }
 
-    /// Le délai du compte ne dépasse jamais l'inactivité automatique.
+    /// Le délai du compte reste entre une minute et l'inactivité automatique.
     #[test]
     fn the_account_delay_is_capped_at_the_idle_delay() {
         let of = |s| Limits::of(IdleCfg { afk_after_s: s, in_call: false });
         assert_eq!(of(60).afk_after, S(60));
         assert_eq!(of(3600).afk_after, IDLE_AFTER);
+        assert_eq!(of(0).afk_after, AFK_MIN, "une valeur nulle du compte ne rend pas absent aussitôt");
+        assert_eq!(of(30).afk_after, AFK_MIN);
         assert_eq!(of(60).idle_after, IDLE_AFTER);
     }
 }

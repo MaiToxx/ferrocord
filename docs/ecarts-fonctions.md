@@ -104,7 +104,7 @@ lancé pour cet audit.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même |
+| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même, et les raccourcis posés par une version antérieure (menu Démarrer, bureau, barre des tâches) la reçoivent au premier lancement de chaque version installée |
 | Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) ; sans niveau choisi, le réglage par défaut du serveur s'applique (`default_message_notifications`, `notify::level`, 0.1.57) et il est montré coché |
 | Muet et niveau **par catégorie** | **fait** | menu de la ligne de catégorie et fenêtre des notifications du serveur (`ui/notif_settings.rs`, lot N) |
 | Fenêtre « Paramètres de notification » du serveur (tableau des exceptions par salon, mentions surlignées, événements muets, notifications mobiles) | partiel | fenêtre et exceptions par salon faites (lot N) ; mentions surlignées, événements muets et notifications mobiles absents |

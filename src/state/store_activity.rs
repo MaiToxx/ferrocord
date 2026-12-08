@@ -47,8 +47,9 @@ impl Store {
             Some(SValue::U32(s)) => (*s).min(AFK_DEFAULT_S),
             _ => AFK_DEFAULT_S,
         };
-        // Une voix connectée sur ce compte (serveur ou appel privé) : jamais absent ni inactif.
-        let in_call = self.me.as_ref().is_some_and(|u| self.voice.state(u.id).is_some());
+        // Un appel tenu par Ferrocord (serveur ou appel privé) : jamais absent ni inactif.
+        // Un appel en cours sur un autre appareil du compte ne compte pas : ce PC n'y est pas.
+        let in_call = self.voice.me.is_some();
         IdleCfg { afk_after_s, in_call }
     }
 
@@ -101,9 +102,9 @@ mod tests {
         assert_eq!(s.idle_cfg().afk_after_s, AFK_DEFAULT_S, "plafonné à l'inactivité automatique");
     }
 
-    /// En appel (une voix connectée pour moi), le magasin le dit à la tâche d'inactivité.
+    /// En appel (un salon vocal tenu par ce Ferrocord), le magasin le dit à la tâche d'inactivité.
     #[test]
-    fn a_connected_voice_state_of_mine_is_a_call() {
+    fn a_call_held_by_this_client_is_a_call() {
         let mut s = store();
         assert!(!s.idle_cfg().in_call);
         let other = VoiceState { user_id: ME + 1, guild_id: Some(7), channel_id: 9, ..Default::default() };
@@ -111,6 +112,8 @@ mod tests {
         assert!(!s.idle_cfg().in_call, "la voix d'un autre ne compte pas");
         let mine = VoiceState { user_id: ME, guild_id: Some(7), channel_id: 9, ..Default::default() };
         s.apply(Event::Voice(VoiceEvent::States(vec![mine])));
+        assert!(!s.idle_cfg().in_call, "un appel d'un autre appareil du compte ne retient pas ce PC");
+        s.voice.me = Some(crate::state::voice::MyVoice { guild_id: Some(7), channel_id: 9 });
         assert!(s.idle_cfg().in_call);
     }
 }
