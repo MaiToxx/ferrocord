@@ -301,9 +301,12 @@ impl App {
     fn stream_hover(&self, ui: &egui::Ui, row: &egui::Response, s: &VoiceState, name: &str, game: Option<&Game>, acts: &mut Vec<VoiceAct>) {
         let ctx = ui.ctx();
         let id = egui::Id::unique("ferrocord.vocal.apercu-direct");
+        // Vrai à l'image où la carte s'ouvre : la demande d'aperçu ne part qu'après le dessin.
+        let mut opened = false;
         if row.hovered() && !ctx.input(|i| i.pointer.any_down()) {
             // La carte s'ouvre pour cette personne : une demande d'aperçu, une seule par ouverture.
             if ctx.data(|d| d.get_temp::<u64>(id)) != Some(s.user_id) {
+                opened = true;
                 acts.push(VoiceAct::Preview(crate::state::stream::stream_key(s.guild_id, s.channel_id, s.user_id)));
             }
             ctx.data_mut(|d| d.insert_temp(id, s.user_id));
@@ -311,7 +314,10 @@ impl App {
         if ctx.data(|d| d.get_temp::<u64>(id)) != Some(s.user_id) {
             return;
         }
-        let (card, watch) = self.stream_card(ctx, id, row.rect, s, name, game);
+        let (card, watch) = {
+            ctx.data_mut(|d| d.insert_temp(id.with("ouverte"), opened));
+            self.stream_card(ctx, id, row.rect, s, name, game)
+        };
         // Pont entre la ligne et la carte : le pointeur peut passer de l'une à l'autre.
         let bridge = Rect::from_min_max(egui::pos2(row.rect.right(), card.top().min(row.rect.top())), egui::pos2(card.left(), card.bottom().max(row.rect.bottom())));
         let inside = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| row.rect.contains(p) || bridge.contains(p) || card.expand(4.0).contains(p));
@@ -326,28 +332,31 @@ impl App {
 
     /// Image d'aperçu du direct de `s`, en 16:9 dans la largeur de la carte.
     /// Sa place est réservée tant que l'adresse est attendue ou l'image en
-    /// chargement (la carte ne saute pas) ; rien si Discord n'en donne pas.
-    fn stream_preview_image(&self, ui: &mut egui::Ui, s: &VoiceState) {
+    /// chargement, et à l'image d'ouverture quand une demande va partir (la
+    /// carte ne saute pas) ; rien si Discord n'en donne pas ou si l'image échoue.
+    fn stream_preview_image(&self, ui: &mut egui::Ui, s: &VoiceState, opened: bool) {
         use crate::images::Image;
         let key = crate::state::stream::stream_key(s.guild_id, s.channel_id, s.user_id);
-        let waiting = self.store.stream.preview_waiting(&key);
+        let size = egui::vec2(ui.available_width(), ui.available_width() / super::GUILD_BANNER_ASPECT);
+        let radius = self.theme.r_card();
         let Some(url) = self.store.stream.preview(&key) else {
-            if waiting {
-                let rect = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.available_width() / super::GUILD_BANNER_ASPECT), Sense::hover()).0;
-                ui.painter().rect_filled(rect, self.theme.r_card(), self.theme.colors.bg3);
+            let coming = opened && !self.store.stream.preview_known(&key) && self.store.stream_preview_possible(&key);
+            if self.store.stream.preview_waiting(&key) || coming {
+                let rect = ui.allocate_exact_size(size, Sense::hover()).0;
+                ui.painter().rect_filled(rect, radius, self.theme.colors.bg3);
             }
             return;
         };
-        let size = egui::vec2(ui.available_width(), ui.available_width() / super::GUILD_BANNER_ASPECT);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let hash = key.bytes().chain(url.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         let image = crate::state::model::ImageRef::Media { owner: hash, slot: 0xD1, rev: (hash >> 32) as u32 };
-        let radius = self.theme.r_card();
+        // Interrogé avant de réserver la place : en cas d'échec, la carte n'a pas de trou.
         match self.images.get_asset(image, url, size) {
             Image::Ready(tex) => {
+                let rect = ui.allocate_exact_size(size, Sense::hover()).0;
                 ui.painter().add(crate::images::textured(rect, radius, tex));
             }
             Image::Pending => {
+                let rect = ui.allocate_exact_size(size, Sense::hover()).0;
                 ui.painter().rect_filled(rect, radius, self.theme.colors.bg3);
             }
             Image::Failed => {}
@@ -364,6 +373,7 @@ impl App {
         let lang = self.lang;
         let pad = t.spacing.item_x * 2.0;
         let mut watch = false;
+        let opened = ctx.data(|d| d.get_temp::<bool>(id.with("ouverte"))).unwrap_or(false);
         let screen = ctx.content_rect();
         // Hauteur de l'image d'avant, pour ne pas sortir de la fenêtre par le bas.
         let last_h = ctx.data(|d| d.get_temp::<f32>(id.with("hauteur"))).unwrap_or(CARD_WIDTH * 0.5);
@@ -379,7 +389,7 @@ impl App {
                 let (head, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), head_h), Sense::hover());
                 ui.painter().text(head.left_center(), Align2::LEFT_CENTER, vt::STREAMING.get(lang), FontId::proportional(t.typography.body - 2.0), col.muted);
                 live_pill(ui, t, lang, head.right(), head.center().y);
-                self.stream_preview_image(ui, s);
+                self.stream_preview_image(ui, s, opened);
                 // Le jeu : icône, nom, manette verte et chrono.
                 if let Some(g) = game {
                     let side = t.layout.small_avatar;

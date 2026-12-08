@@ -189,14 +189,20 @@ impl Store {
         true
     }
 
+    /// Un aperçu peut être demandé pour `key` : direct de serveur, salon vu et
+    /// joignable, compte chargé et pas d'historique hors ligne affiché.
+    pub fn stream_preview_possible(&self, key: &str) -> bool {
+        let Some(parts) = parse_key(key).filter(|p| p.guild_id.is_some()) else { return false };
+        let seen = self.voice.can(parts.channel_id, Permissions::VIEW_CHANNEL) && self.voice.can(parts.channel_id, Permissions::CONNECT);
+        seen && self.me.is_some() && self.offline_shown().is_none()
+    }
+
     /// Demande l'image d'aperçu du direct `key` (carte ouverte au survol). Rien
     /// ne part pour un appel privé (pas d'aperçu public), hors ligne, sans
     /// VIEW_CHANNEL et CONNECT connus sur le salon, ni quand une demande est déjà
     /// en vol ou que la dernière date de moins de 60 s. Rend vrai si la requête part.
     pub fn stream_preview_ask(&mut self, key: &str) -> bool {
-        let Some(parts) = parse_key(key).filter(|p| p.guild_id.is_some()) else { return false };
-        let seen = self.voice.can(parts.channel_id, Permissions::VIEW_CHANNEL) && self.voice.can(parts.channel_id, Permissions::CONNECT);
-        if !seen || self.me.is_none() || self.offline_shown().is_some() || !self.stream.want_preview(key, self.now()) {
+        if !self.stream_preview_possible(key) || !self.stream.want_preview(key, self.now()) {
             return false;
         }
         self.push_command(Cmd::Stream(super::stream::StreamCmd::Preview { key: key.to_string() }));

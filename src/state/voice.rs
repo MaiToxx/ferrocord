@@ -968,8 +968,10 @@ impl Store {
             // `Connecting` ferait rouvrir l'appel par `voice_want`), le panneau
             // lit `link_down`.
             VoiceEvent::Reconnecting => {
-                if v.me.is_some() && matches!(v.conn, VoiceConnState::Connected { .. }) {
+                if let (Some(_), VoiceConnState::Connected { ping_ms }) = (v.me, &mut v.conn) {
                     v.link_down = true;
+                    // Pas d'ancienne latence après la reprise, ni texte sans courbe.
+                    *ping_ms = None;
                     v.pings.clear();
                 }
             }
@@ -1461,7 +1463,7 @@ mod tests {
         assert!(!s.voice.link_down);
         s.apply(Event::Voice(VoiceEvent::Reconnecting));
         assert!(s.voice.link_down);
-        assert!(matches!(s.voice.conn, VoiceConnState::Connected { ping_ms: Some(31) }));
+        assert!(matches!(s.voice.conn, VoiceConnState::Connected { ping_ms: None }), "l'ancienne latence est oubliée");
         assert_eq!(s.voice_want(&audio).call, CallWant::Keep, "la tâche d'appel n'est pas rouverte");
         s.apply(Event::Voice(VoiceEvent::Resumed));
         assert!(!s.voice.link_down);
@@ -1794,6 +1796,10 @@ mod tests {
         assert!(!s.stream_preview_ask(&stream_key(None, VOC, BOB)));
         assert!(!s.stream_preview_ask(&stream_key(Some(G), LOCKED, BOB)));
         assert!(!s.stream_preview_ask("n'importe quoi"));
+        // Sans compte chargé (ou avec l'historique hors ligne affiché), rien ne part non plus.
+        let mut s = store(vec![]);
+        s.me = None;
+        assert!(!s.stream_preview_possible(&key) && !s.stream_preview_ask(&key));
         assert_eq!(asked(&mut s), 0);
     }
 

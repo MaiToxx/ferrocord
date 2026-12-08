@@ -178,6 +178,11 @@ impl Streams {
         self.previews.get(key)?.url.as_deref()
     }
 
+    /// Une demande d'aperçu a déjà été faite pour ce direct (réponse ou attente).
+    pub fn preview_known(&self, key: &str) -> bool {
+        self.previews.contains_key(key)
+    }
+
     /// L'adresse de l'aperçu de ce direct est attendue (demande partie, sans réponse).
     pub fn preview_waiting(&self, key: &str) -> bool {
         self.previews.get(key).is_some_and(|s| s.loading)

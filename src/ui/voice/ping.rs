@@ -56,14 +56,14 @@ pub(in crate::ui) fn label(ui: &mut Ui, t: &Tokens, lang: Lang, text: String, hi
 fn graph(ui: &mut Ui, t: &Tokens, samples: &[u16]) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), GRAPH_HEIGHT), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4, t.colors.bg3);
+    painter.rect_filled(rect, t.r_control(), t.colors.bg3);
     let plot = rect.shrink(8.0);
     let right = plot.right() - 36.0;
     let max = axis_max(samples);
     for (fraction, value) in [(0.0, max), (0.5, max / 2), (1.0, 0)] {
         let y = egui::lerp(plot.top()..=plot.bottom(), fraction);
         painter.hline(plot.left()..=right, y, Stroke::new(1.0, t.colors.muted.gamma_multiply(0.3)));
-        painter.text(Pos2::new(plot.right(), y), Align2::RIGHT_CENTER, value.to_string(), FontId::proportional(10.0), t.colors.muted);
+        painter.text(Pos2::new(plot.right(), y), Align2::RIGHT_CENTER, value.to_string(), FontId::proportional(t.typography.small), t.colors.muted);
     }
     let points: Vec<Pos2> = samples
         .iter()

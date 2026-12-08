@@ -16,6 +16,24 @@ const ALICE: u64 = 7;
 
 struct Quiet;
 
+/// Garde les commandes envoyées à la passerelle, pour les relire.
+struct Spy(std::sync::Arc<std::sync::Mutex<Vec<crate::state::Cmd>>>);
+
+impl super::super::Backend for Spy {
+    fn set_wake(&mut self, _: crate::net::Wake) {}
+    fn connect(&mut self, _: crate::account::Token) {}
+    fn disconnect(&mut self) {}
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn poll(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    fn send(&mut self, cmds: Vec<crate::state::Cmd>) {
+        self.0.lock().unwrap().extend(cmds);
+    }
+}
+
 impl super::super::Backend for Quiet {
     fn set_wake(&mut self, _: crate::net::Wake) {}
     fn connect(&mut self, _: crate::account::Token) {}
@@ -31,6 +49,10 @@ impl super::super::Backend for Quiet {
 
 /// MP avec Alice ouvert, un message dans l'historique.
 fn app_in_dm() -> App {
+    app_in_dm_with(Box::new(Quiet))
+}
+
+fn app_in_dm_with(backend: Box<dyn super::super::Backend>) -> App {
     let ctx = egui::Context::default();
     let mut store = Store::new();
     let dm = Dm { id: MP, name: "Alice".into(), last_message: 0, avatar: Avatar::default_for(ALICE), recipients: vec![(ALICE, "Alice".into())] };
@@ -40,7 +62,7 @@ fn app_in_dm() -> App {
     let said = Message { channel_id: MP, author_id: ALICE, author: "Alice".into(), content: "Bonjour du MP".into(), ..crate::ui::keys::tests::test_message(1 << 22) };
     store.apply(Event::History { channel_id: MP, before: None, messages: vec![said] });
     let images = crate::images::Images::disabled(ctx.clone());
-    let mut app = App::with_context(ctx, offline_boot(Box::new(Quiet), store, images));
+    let mut app = App::with_context(ctx, offline_boot(backend, store, images));
     app.lang = Lang::Fr;
     app
 }
@@ -244,4 +266,98 @@ fn group_band_shows_present_ringing_and_absent_people() {
     store.apply(Event::Calls(CallEvent::Done { action: crate::state::calls::CallAction::StopRinging, key: MP }));
     assert!(store.ring(MP, Some(CAROL)));
     assert_eq!(store.take_commands().into_iter().filter(|c| matches!(c, Cmd::Calls(_))).collect::<Vec<_>>(), [Cmd::Calls(CallCmd::Ring { channel_id: MP, recipients: Some(vec![CAROL]) })]);
+}
+
+/// Centre du premier texte peint qui contient `text` (les étiquettes simples
+/// n'ont pas de nœud d'accessibilité).
+fn painted(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(text) => Some(t.pos + t.galley.rect.center().to_vec2()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|c| walk(&c.shape, text))
+}
+
+/// Le panneau vocal dessine chaque étape de la connexion et sa latence en
+/// menu graphique ; le bandeau d'un groupe, le menu de sonnerie d'une personne.
+#[test]
+fn the_voice_panel_and_the_ring_menu_are_drawn() {
+    use crate::i18n::table::calls::f as cf;
+    use crate::i18n::table::voice::{f as vf, t as vt};
+    use crate::state::calls::CallCmd;
+    use crate::state::voice::{ConnStep, E2ee, Secret, VoiceConnState};
+    use crate::state::Cmd;
+    const BOB: u64 = 8;
+    const CAROL: u64 = 9;
+    let fr = Lang::Fr;
+    // Les noms ne sont pas connus des personnes : le bandeau écrit « utilisateur ».
+    let unknown = crate::i18n::t::UNKNOWN_USER.get(fr);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut app = app_in_dm_with(Box::new(Spy(sent.clone())));
+    let dm = Dm { id: MP, name: "Groupe".into(), last_message: 0, avatar: Avatar::default_for(ALICE), recipients: vec![(ALICE, "Alice".into()), (BOB, "Bob".into()), (CAROL, "Carol".into())] };
+    app.store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+    app.store.select_dms();
+    app.store.select_channel(MP);
+    app.store.voice_join_call(MP);
+    // (a) Chaque étape : son libellé est à l'écran.
+    let shows = |app: &mut App, text: &str| {
+        let out = settle(app);
+        assert!(painted(&out, text).is_some(), "« {text} » absent de l'écran");
+    };
+    app.store.voice.conn = VoiceConnState::Joining;
+    shows(&mut app, vt::STEP_DISCORD.get(fr));
+    app.store.voice.awaiting_server = true;
+    shows(&mut app, vt::STEP_ASSIGN.get(fr));
+    app.store.voice.awaiting_server = false;
+    app.store.voice.conn = VoiceConnState::Connecting { endpoint: "v.example.invalid".into(), token: Secret::new("t".into()), session_id: "s".into() };
+    app.store.voice.step = Some(ConnStep::Network(3));
+    shows(&mut app, &vf::step_network(fr, 3));
+    app.store.voice.conn = VoiceConnState::Connected { ping_ms: None };
+    app.store.voice.step = Some(ConnStep::Devices);
+    shows(&mut app, vt::STEP_DEVICES.get(fr));
+    app.store.voice.step = None;
+    app.store.apply(call(vec![BOB], vec![state(1)]));
+    shows(&mut app, vt::RINGING_OTHERS.get(fr));
+    app.store.apply(call(Vec::new(), vec![state(1)]));
+    shows(&mut app, vt::ALONE.get(fr));
+    app.store.apply(call(Vec::new(), vec![state(1), state(ALICE)]));
+    app.store.voice.e2ee = E2ee::Pending;
+    shows(&mut app, vt::STEP_E2EE.get(fr));
+    app.store.voice.e2ee = E2ee::Off;
+    shows(&mut app, vt::CONNECTED.get(fr));
+    // (b) La latence : un clic ouvre la moyenne et la dernière mesure.
+    for ms in [20, 40, 30] {
+        app.store.apply(Event::Voice(VoiceEvent::Ping(ms)));
+    }
+    let label = vf::ping(fr, 30);
+    shows(&mut app, &label);
+    let at = painted(&settle(&mut app), &label).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+    frame(&mut app, vec![button(false)]);
+    let out = settle(&mut app);
+    assert!(painted(&out, &vf::ping_average(fr, 30)).is_some() && painted(&out, &vf::ping_last(fr, 30)).is_some(), "moyenne et dernière mesure");
+    click(&mut app, &crate::i18n::f::message_dm(fr, "Groupe"));
+    // (c) Sonnerie par personne : cliquer sur l'avatar de Carol, absente, propose de la faire sonner.
+    app.store.apply(call(Vec::new(), vec![state(1), state(ALICE), state(BOB)]));
+    app.store.take_commands();
+    sent.lock().unwrap().clear();
+    let absent = cf::person_absent(fr, unknown);
+    assert!(find(&settle(&mut app), &absent).is_some(), "avatar de la personne absente");
+    click(&mut app, &absent);
+    let out = settle(&mut app);
+    let ring = cf::ring_user(fr, unknown);
+    assert!(find(&out, &ring).is_some(), "menu « {ring} »");
+    click(&mut app, &ring);
+    let cmds: Vec<Cmd> = sent.lock().unwrap().drain(..).filter(|c| matches!(c, Cmd::Calls(_))).collect();
+    assert_eq!(cmds, [Cmd::Calls(CallCmd::Ring { channel_id: MP, recipients: Some(vec![CAROL]) })]);
+    // Hors de cet appel, rien n'est proposé : pas de menu au clic.
+    app.store.voice_leave();
+    app.store.take_commands();
+    settle(&mut app);
+    click(&mut app, &absent);
+    assert!(find(&settle(&mut app), &ring).is_none(), "pas de menu hors de l'appel");
 }

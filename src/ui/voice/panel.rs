@@ -156,9 +156,9 @@ pub(in crate::ui) fn status_text(store: &crate::state::Store, lang: crate::i18n:
             Some(ConnStep::Gateway) => connecting(vt::STEP_DISCORD.get(lang)),
             Some(ConnStep::Server) => connecting(vt::STEP_ASSIGN.get(lang)),
             Some(ConnStep::Network(tries)) if tries > 2 => (vf::step_network(lang, tries), VoiceStatus::Connecting),
-            Some(ConnStep::Network(_)) => connecting(vt::STEP_NETWORK.get(lang)),
+            Some(ConnStep::Network(_) | ConnStep::Media) => connecting(vt::STEP_NETWORK.get(lang)),
             Some(ConnStep::Devices) => connecting(vt::STEP_DEVICES.get(lang)),
-            Some(ConnStep::Signaling | ConnStep::Media) | None => connecting(vt::STEP_SERVER.get(lang)),
+            Some(ConnStep::Signaling) | None => connecting(vt::STEP_SERVER.get(lang)),
         },
     }
 }
@@ -401,10 +401,10 @@ mod tests {
         s.voice.awaiting_server = false;
         s.voice.conn = conn();
         assert_eq!(text(&s), connecting(vt::STEP_SERVER.get(fr)), "avant toute étape reçue");
-        for step in [ConnStep::Signaling, ConnStep::Media] {
-            s.voice.step = Some(step);
-            assert_eq!(text(&s), connecting(vt::STEP_SERVER.get(fr)));
-        }
+        s.voice.step = Some(ConnStep::Signaling);
+        assert_eq!(text(&s), connecting(vt::STEP_SERVER.get(fr)));
+        s.voice.step = Some(ConnStep::Media);
+        assert_eq!(text(&s), connecting(vt::STEP_NETWORK.get(fr)), "pas de retour en arrière");
         s.voice.step = Some(ConnStep::Network(1));
         assert_eq!(text(&s), connecting(vt::STEP_NETWORK.get(fr)));
         s.voice.step = Some(ConnStep::Network(2));
