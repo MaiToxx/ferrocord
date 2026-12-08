@@ -32,8 +32,9 @@ aussi montré dans Paramètres > À propos.
 | `src/net/external_assets.rs`, `src/state/rpc.rs` (`valid_external_url`, cache des images par adresse) | Serein, `crates/discord-api/src/external_assets.rs` et `apps/desktop/src/game_activity.rs` | Règles de l'adresse d'image (`https://`, 1 024 octets, ni contrôle, ni espace, ni `@`, chemin non vide), `POST /applications/{id}/external-assets` et petit cache de huit entrées (application, adresse → chemin `mp:`) ; réponse bornée à 8 Kio, résultat rangé dans le magasin, essais réécrits. |
 | `src/game_pick.rs` (`proposable`) | Serein, `apps/desktop/src/registered_games.rs` | Idée seule : programmes en cours sans doublon, sans assistants du système, triés par nom ; liste d'exclusion et code réécrits. |
 | `src/rpc/proto.rs` (`SUBSCRIBE`, `UNSUBSCRIBE`) | RustCord | Idée seule : accusé de réception sans effet pour les abonnements aux événements d'activité. Aucun code ni valeur repris. |
+| `src/audio/dsp/dfn/` (`mod.rs`, `net.rs`, `dsp.rs`, `weights.rs`, `dfn3.f16`, `tests/fixtures/dfn_reference.f32`), `src/audio/dsp/dfn/stage.rs` (`Budget`) | Serein, `crates/deepfilternet` (réseau DeepFilterNet3 en Rust pur, poids, essai de référence) et `crates/discord-voice/src/audio/echo.rs` (`Budget`) | Portage repris : passe avant, trames et gains spectraux, essai de la sortie de référence. Poids arrondis en demi-précision (4,27 Mo au lieu de 8,5 Mo) et convertis en `f32` à l'activation du plugin ; réseau qui possède ses poids au lieu de les lire dans l'exécutable ; `Budget` repris tel quel, branché sur un fil de traitement propre à Ferrocord (file bornée, repli sur RNNoise sans trou). Commentaires et essais réécrits. |
 
-Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
+Ces projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
 elles le sont ici sous la licence MIT, dont le texte suit.
 
 ## Serein
@@ -57,6 +58,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## DeepFilterNet (modèle DeepFilterNet3)
+
+Copyright (c) 2021 Hendrik Schröter (DeepFilterNet, https://github.com/Rikorose/DeepFilterNet,
+commit d375b2d8309e0935d165700c91da9de862a99c31, licence MIT OR Apache-2.0, reprise sous MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Les poids de `src/audio/dsp/dfn/dfn3.f16` (4 267 742 octets, SHA-256
+`a40de27692a3fb372f9cf895d26dcedcdef2c59e6f7c09293baffbc940ff0ce7`) sont l'arrondi en
+demi-précision (IEEE 754, au plus proche) du fichier de poids `f32` de Serein
+(`crates/deepfilternet/src/dfn3.weights`, 8 535 484 octets, SHA-256
+`7a66ac8f2dc465839070037cc2487bcad1854c974188df4a3046cd0940dcfc22`), lui-même tiré du modèle
+DeepFilterNet3 de ce commit ; l'essai `regenerate_the_half_precision_weights` le vérifie. Le
+texte Apache-2.0 de la double licence est dans le dépôt de DeepFilterNet, au même commit.
 
 ## RustCord, crates/voice
 

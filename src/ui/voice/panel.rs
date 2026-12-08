@@ -265,15 +265,20 @@ impl App {
                     let ui = &mut inner;
                     // Enregistrement en cours : bandeau rouge, toujours visible.
                     self.voice_rec_banner(ui);
+                    // DeepFilterNet a cédé la place à RNNoise : processeur trop occupé.
+                    if crate::audio::dsp::dfn::stage::fell_back() && crate::plugins::on(crate::plugins::Id::NoiseDfn) {
+                        crate::ui::settings::note(ui, &t, crate::i18n::table::e4::t::DFN_FELL_BACK.get(lang));
+                        ui.add_space(t.spacing.item_y);
+                    }
                     ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = t.voice_button_gap();
                         if button(ui, &t, VIcon::Hangup, vt::LEAVE.get(lang), false).clicked() {
                             act = Some(Act::Leave);
                         }
-                        // Suppression de bruit : seulement avec le plugin RNNoise (0.1.13).
+                        // Suppression de bruit : seulement avec un plugin RNNoise ou DeepFilterNet (0.1.13).
                         let tip = if noise { lt::NOISE_ON } else { lt::NOISE_OFF }.get(lang);
-                        if crate::plugins::on(crate::plugins::Id::NoiseRnn) && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
+                        if crate::plugins::noise_on() && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
                             act = Some(Act::Noise);
                         }
                         if rec_shown {

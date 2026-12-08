@@ -1793,7 +1793,7 @@ enum Scene {
     VocalCodes,
     /// `Vocal` et un plugin vocal (lot E4, `App::voice_e4_preview`) :
     /// `enregistrement` (0), `enregistrement-demarrer` (1), `incrustation` (2),
-    /// `rnnoise` (3).
+    /// `rnnoise` (3), `deepfilternet` (4), `deepfilternet-repli` (5), `deepfilternet-plugin` (6).
     VoixE4(u8),
     /// Vue d'appel (phase 5, lot M4) : salon de « Serveur Vocal », 4 personnes
     /// dont 2 en caméra (Dana et moi), mires animées à la place des images.
@@ -4274,6 +4274,9 @@ fn args() -> Result<Args, String> {
                     Some("enregistrement-demarrer") => Scene::VoixE4(1),
                     Some("incrustation") => Scene::VoixE4(2),
                     Some("rnnoise") => Scene::VoixE4(3),
+                    Some("deepfilternet") => Scene::VoixE4(4),
+                    Some("deepfilternet-repli") => Scene::VoixE4(5),
+                    Some("deepfilternet-plugin") => Scene::VoixE4(6),
                     Some("appel") => Scene::Appel,
                     Some("appel-direct") => Scene::AppelDirect,
                     Some("appel-partage") => Scene::AppelPartage,

@@ -86,6 +86,8 @@ pub enum Id {
     DetachedWindows,
     /// Commande locale pour le Stream Deck d'Elgato (`deck.rs`, 0.1.14).
     StreamDeck,
+    /// Suppression de bruit DeepFilterNet sur le micro, repli sur RNNoise (lot L113).
+    NoiseDfn,
 }
 
 /// Catégorie d'un plugin : filtre de la page.
@@ -193,6 +195,13 @@ pub const LOG_FILES: &str = "garder_pieces_jointes";
 pub const LOG_BOTS: &str = "ignorer_bots";
 /// Réglage de [`Id::NoiseRnn`] : intensité (10 à 100).
 pub const RNN_STRENGTH: &str = "intensite";
+/// Réglages de [`Id::NoiseDfn`] : intensité (quatre crans) et repli automatique sur RNNoise.
+pub const DFN_LEVEL: &str = "intensite";
+pub const DFN_AUTO: &str = "repli_automatique";
+/// Clés des quatre crans d'intensité, du plus doux au plus fort : plafond d'atténuation de 12 dB,
+/// de 24 dB, modèle entier, modèle entier et post-filtre.
+pub const DFN_LEVELS: [&str; 4] = ["faible", "moyen", "fort", "tres_fort"];
+const DFN_LEVEL_CHOICES: &[(&str, Text)] = &[(DFN_LEVELS[0], vx::DFN_LOW), (DFN_LEVELS[1], vx::DFN_MEDIUM), (DFN_LEVELS[2], vx::DFN_HIGH), (DFN_LEVELS[3], vx::DFN_VERY_HIGH)];
 /// Réglages de [`Id::VoiceEq`] : préréglage, puis les trois bandes de « Personnalisé » (dB).
 pub const EQ_PRESET: &str = "prereglage";
 pub const EQ_LOW: &str = "grave";
@@ -323,7 +332,17 @@ pub static ALL: &[Plugin] = &[
     Plugin::new(Id::SplitView, "vue_scindee", wx::SPLIT, wx::SPLIT_ABOUT, Category::Navigation),
     Plugin::new(Id::DetachedWindows, "fenetres_detachees", wx::DETACH, wx::DETACH_ABOUT, Category::Navigation),
     Plugin::new(Id::StreamDeck, "stream_deck", wx::DECK, wx::DECK_ABOUT, Category::Voice).off_by_default(),
+    Plugin::new(Id::NoiseDfn, "suppression_bruit_deepfilternet", vx::DFN, vx::DFN_ABOUT, Category::Voice).off_by_default().with_settings(&[
+        Setting { key: DFN_LEVEL, label: vx::DFN_LEVEL, detail: vx::DFN_LEVEL_TIP, kind: Kind::Choice(DFN_LEVEL_CHOICES, DFN_LEVELS[2]) },
+        Setting { key: DFN_AUTO, label: vx::DFN_AUTO, detail: vx::DFN_AUTO_TIP, kind: Kind::Bool(true) },
+    ]),
 ];
+
+/// Une suppression de bruit par réseau de neurones est en place : RNNoise ou DeepFilterNet. C'est
+/// elle qui donne son sens à « Suppression du bruit » (l'étage d'origine a été retiré en 0.1.13).
+pub fn noise_on() -> bool {
+    on(Id::NoiseRnn) || on(Id::NoiseDfn)
+}
 
 // L'état tient dans un mot : le dernier bit dit « publié ».
 const _: () = assert!(ALL.len() < 63);

@@ -2164,3 +2164,28 @@ boucle n'est pas monomorphisée par matrice et plage.
 À relever sur un vrai appel (non mesuré ici) : mémoire privée (`perf::memory`)
 et délai jusqu'à la première image pour une vidéo de 200 Mio ; pour une vidéo de
 50 Mio, comparer le chemin en mémoire et le chemin par plages.
+
+### Lot L113 : suppression de bruit DeepFilterNet (8 décembre 2026)
+
+Plugin coupé par défaut (`audio/dsp/dfn/`). Mesures faites hors ligne, sans version optimisée
+(aucune compilation de release dans ce lot) :
+
+- **Poids** : 2 133 871 nombres ; `dfn3.f16` 4 267 742 octets au lieu de 8 535 484 en `f32`
+  (+4,27 Mo sur l'exécutable). Conversion en `f32` à l'activation du plugin : 8,5 Mio de mémoire
+  de plus, rendus à la coupure ; plugin coupé, aucune allocation (compteur
+  `dfn::weights::conversions` inchangé, essai `nothing_is_converted_while_the_dfn_plugin_is_off`).
+- **Exactitude** : la sortie de référence de libDF (20 trames) est retrouvée avec un rapport
+  signal-écart de **63,8 dB** avec les poids en demi-précision (barrière du lot : 30 dB ; Serein,
+  en `f32` : plus de 90 dB). Les poids `f32` ne sont donc pas versionnés.
+- **Retard** : 30 ms du modèle (essai `the_output_trails_the_input_by_thirty_milliseconds`) plus
+  20 ms de la file vers le fil de traitement : 50 ms.
+- **Coût d'un pas de 10 ms** : essai `measure_the_cost_of_a_step` (`#[ignore]`), 1 000 pas (bruit,
+  voix d'essai, silence), en cycles du fil. En débogage, mesuré : médiane 16,2 ms (50,7 millions de
+  cycles), 99e centile 21,8 ms : le réseau n'est pas optimisé dans ce profil, et le repli
+  automatique le renvoie à RNNoise. **À relever en version optimisée** sur le PC de l'utilisateur,
+  au repos puis chargé :
+  `cargo test --release --lib measure_the_cost_of_a_step -- --ignored --nocapture` ; barrière :
+  médiane sous 1 ms et 99e centile sous 3 ms par pas, sinon le plugin n'est pas intégré. Référence
+  de Serein : 0,18 ms par pas (médiane) sur un Apple M5 Pro.
+- **Taille de l'exécutable** : à relever avant et après sur une version optimisée ; attendu :
+  +4,3 Mo.

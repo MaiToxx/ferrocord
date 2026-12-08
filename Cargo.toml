@@ -91,6 +91,9 @@ opus = "0.4.0"
 # (ni outil en ligne de commande, ni lecture de fichiers) : s'ajoutent easyfft,
 # realfft, rustfft et leurs petites dépendances, toutes en Rust pur.
 nnnoiseless = { version = "0.5.2", default-features = false }
+# Transformée de Fourier du plugin DeepFilterNet (audio/dsp/dfn) : déjà dans Cargo.lock (tirée par
+# nnnoiseless), seulement rendue directe, à la version verrouillée ; aucune crate en plus.
+realfft = "=3.5.1"
 # Codec H.264 de la vidéo (lot M2), REPLI LOGICIEL : OpenH264 de Cisco (C++,
 # BSD-2), compilé depuis ses sources et lié statiquement, derrière une
 # interface sûre. Sert quand Windows n'a ni encodeur matériel ni décodeur

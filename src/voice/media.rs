@@ -164,8 +164,10 @@ impl Shared {
         self.voice_mode.store(p.mode == InputMode::Voice, Relaxed);
         self.auto.store(p.auto_threshold, Relaxed);
         self.threshold.store(f32::from(p.threshold_db).to_bits(), Relaxed);
-        self.release_ms.store(u32::from(p.ptt_release_ms), Relaxed);
-        self.dsp.store(p.dsp().with(s.extras).bits(), Relaxed);
+        let dsp = p.dsp().with(s.extras);
+        // DeepFilterNet retarde la voix de 50 ms : la fin des phrases n'est pas coupée au relâchement.
+        self.release_ms.store(u32::from(p.ptt_release_ms) + dsp.voice_delay_ms(), Relaxed);
+        self.dsp.store(dsp.bits(), Relaxed);
         self.eq.store(crate::audio::dsp::eq::pack(s.extras.eq), Relaxed);
     }
 
@@ -656,6 +658,22 @@ mod tests {
         }
         assert!((4..=6).contains(&opus), "{opus}");
         assert!(stopped);
+    }
+
+    /// DeepFilterNet retarde la voix de 50 ms : le relâchement de l'appui-pour-parler dure d'autant de plus.
+    #[test]
+    fn the_dfn_delay_extends_the_push_to_talk_release() {
+        let release = |dfn: u8, noise: bool| {
+            let mut s = settings(|p| {
+                p.ptt_release_ms = 100;
+                p.noise_suppression = noise;
+            });
+            s.extras.dfn = dfn;
+            Shared::new(&s, false).release_ms.load(Relaxed)
+        };
+        assert_eq!(release(0, true), 100);
+        assert_eq!(release(3, true), 150);
+        assert_eq!(release(3, false), 100, "étage coupé : pas de retard");
     }
 
     #[test]

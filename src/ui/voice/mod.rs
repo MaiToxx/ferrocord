@@ -125,7 +125,8 @@ impl App {
 
     /// Aperçu hors ligne des plugins vocaux (lot E4) : 0 enregistrement en
     /// cours, 1 fenêtre de démarrage d'un enregistrement, 2 incrustation
-    /// « qui parle », 3 ligne RNNoise de la page Voix et vidéo.
+    /// « qui parle », 3 ligne RNNoise de la page Voix et vidéo, 4 ligne DeepFilterNet, 5 mention
+    /// du repli sur RNNoise dans le panneau vocal, 6 page des plugins.
     #[doc(hidden)]
     pub fn voice_e4_preview(&mut self, scene: u8) {
         use crate::plugins::{Id, Value, REC_FOLDER};
@@ -154,6 +155,22 @@ impl App {
             3 => {
                 self.set_plugin(Id::NoiseRnn, true);
                 self.show_settings(crate::ui::settings::Page::Voice);
+            }
+            // DeepFilterNet (lot L113) : sa ligne de la page Voix et vidéo, RNNoise activé aussi.
+            4 => {
+                self.set_plugin(Id::NoiseRnn, true);
+                self.set_plugin(Id::NoiseDfn, true);
+                self.show_settings(crate::ui::settings::Page::Voice);
+            }
+            // Repli de DeepFilterNet sur RNNoise : la mention du panneau vocal.
+            5 => {
+                self.set_plugin(Id::NoiseDfn, true);
+                crate::audio::dsp::dfn::stage::set_fell_back(true);
+            }
+            // Page des plugins, filtrée sur la voix : les deux suppressions de bruit.
+            6 => {
+                self.set_plugin(Id::NoiseDfn, true);
+                self.show_settings(crate::ui::settings::Page::Plugins);
             }
             _ => {}
         }
