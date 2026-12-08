@@ -562,6 +562,10 @@ mod releve_tests {
         let mut s = sr(1, &[]);
         s[0] |= 1;
         assert_eq!(blocks(&s).count(), 0);
+        let mut court = sr(1, &[]);
+        court.truncate(20);
+        court[0] |= 1;
+        assert_eq!(blocks(&court).count(), 0);
         let mut c = Census::default();
         c.opened(&[0x80, RR, 0xFF, 0xFF, 0, 0, 0, 1], MINE, 0);
         assert_eq!(c.rr, 0);

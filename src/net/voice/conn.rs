@@ -469,7 +469,7 @@ fn read_server_wants(d: &Value, video_ssrc: u32, audio_ssrc: u32, is_remote: imp
                         && let Some(p) = px.get(&video_ssrc.to_string())
                     {
                         match p.as_f64() {
-                            Some(f) if f.is_finite() && f > 0.0 => w.our_pixels = Some(f.round() as u64),
+                            Some(f) if f.is_finite() && f >= 0.0 => w.our_pixels = Some(f.round() as u64),
                             _ => w.bad = w.bad.saturating_add(1),
                         }
                     }
@@ -1773,6 +1773,8 @@ mod route_tests {
         assert_eq!((w.ours, w.approx), (Some(WantValue::Val(50)), 0));
         let w = read(json!({"3735928559": 0.4}), OURS);
         assert_eq!((w.ours, w.approx), (Some(WantValue::Approx(0)), 1));
+        let w = read(json!({"pixelCounts": {"3735928559": 0.0}}), OURS);
+        assert_eq!((w.our_pixels, w.bad, w.pixels), (Some(0), 0, 1));
         let w = read(json!({"pixelCounts": 5}), OURS);
         assert_eq!((w.unknown, w.pixels, w.our_pixels), (1, 0, None));
         let w = read(json!({"0": 100}), 0);

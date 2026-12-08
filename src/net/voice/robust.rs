@@ -75,9 +75,9 @@ fn les_analyseurs_udp_ne_paniquent_jamais() {
     sr.extend_from_slice(&[0; 20]);
     sr.extend(block(11));
     sr.extend(block(22));
-    let mut rr = vec![0x81, 201, 0, 12, 0, 0, 0, 6];
+    let mut rr = vec![0x81, 201, 0, 7, 0, 0, 0, 6];
     rr.extend(block(11));
-    let mut remb = vec![0x8F, 206, 0, 5, 0, 0, 0, 7, 0, 0, 0, 0];
+    let mut remb = vec![0x8F, 206, 0, 6, 0, 0, 0, 7, 0, 0, 0, 0];
     remb.extend_from_slice(b"REMB");
     remb.extend_from_slice(&[2, 0x0C, 0x01, 0x02]);
     remb.extend_from_slice(&[0, 0, 0, 11, 0, 0, 0, 22]);

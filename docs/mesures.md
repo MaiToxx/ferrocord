@@ -1708,7 +1708,7 @@ d) Délai : par session, la base est le plus petit minimum de ligne, pris sur
    jusqu'à environ 250 ms : le SR est horodaté avant l'envoi étalé de
    l'image). Sinon, rien.
 e) REMB visant ma vidéo : au moins un en 30 min de vidéo, plafonner
-   l'encodeur au REMB, avec l'hystérésis de la mise en attente (écart de plus
+   l'encodeur au REMB, avec l'hystérésis de la mise en attente du débit de l'encodeur (écart de plus
    de 20 %, un changement au plus toutes les 6 s). Aucun : clore la partie REMB.
 f) Un TWCC reçu se note seulement : l'étape 4 reste un chantier à part.
 g) L'étape 3 (envoyer des RR) ne se décide pas ici : elle reste écartée faute
