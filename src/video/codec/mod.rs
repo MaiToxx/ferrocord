@@ -28,6 +28,8 @@
 
 #[cfg(windows)]
 mod av1;
+#[cfg(windows)]
+mod dxva;
 mod h264;
 #[cfg(windows)]
 mod vp8;
@@ -83,6 +85,13 @@ pub trait Decoder: Send {
     /// la suivante, et rien n'est alloué par image en régime établi. Sans
     /// effet pour un décodeur qui n'en fait rien.
     fn recycle(&mut self, _frame: Frame) {}
+
+    /// Décodage confié à la carte graphique : en cas d'échec sur une image
+    /// clé, l'appelant le remplace par un décodeur logiciel
+    /// ([`software_decoder_for`]).
+    fn hardware(&self) -> bool {
+        false
+    }
 
     /// Décode une image pour garder la chaîne de référence intacte, sans en
     /// rien montrer : le décodeur avance, mais la sortie n'est ni recopiée ni
@@ -184,6 +193,20 @@ fn hardware_encoder(w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn Encode
         let _ = (w, h, fps, bps);
         None
     };
+}
+
+/// Décodeur de repli pour un décodeur de la carte graphique qui échoue : le
+/// décodeur H.264 de Windows sur le processeur, sinon OpenH264. Les autres
+/// codecs n'ont qu'un décodeur (déjà logiciel) : rendu tel quel.
+pub fn software_decoder_for(c: Codec) -> Option<Box<dyn Decoder>> {
+    if c != Codec::H264 {
+        return decoder(c);
+    }
+    #[cfg(windows)]
+    if let Ok(d) = mf::MfDecoder::software() {
+        return Some(Box::new(d));
+    }
+    software_decoder()
 }
 
 /// Décodeur H.264 de Windows (Media Foundation), s'il est installé (absent

@@ -78,6 +78,12 @@ pub trait VideoBackend: Send + Sync {
         self.encoder(codec, width, height, fps, bps).filter(|e| !e.software())
     }
     fn decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>>;
+    /// Décodeur sur le processeur, pour remplacer celui d'[`decoder`](Self::decoder)
+    /// quand il décode par la carte graphique et échoue sur une image clé ;
+    /// `None` : pas de repli.
+    fn software_decoder(&self, _codec: Codec) -> Option<Box<dyn Decoder>> {
+        None
+    }
     /// Codecs (encodables, décodables) à proposer à la passerelle vocale.
     fn codecs(&self) -> (Vec<Codec>, Vec<Codec>) {
         (vec![Codec::H264], vec![Codec::H264])
@@ -107,6 +113,9 @@ impl VideoBackend for WindowsVideo {
     }
     fn decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>> {
         codec::decoder(codec)
+    }
+    fn software_decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>> {
+        codec::software_decoder_for(codec)
     }
     fn codecs(&self) -> (Vec<Codec>, Vec<Codec>) {
         (codec::supported_encoders(), codec::supported_decoders())
@@ -1649,8 +1658,25 @@ struct DecodeJob {
     report: Report,
 }
 
+/// Un décodeur de la carte graphique a échoué sur une image clé : il est
+/// remplacé par un décodeur logiciel, pour toute la vie de ce fil (donc
+/// jusqu'à la fin de la vidéo de cette personne). Rend vrai si le
+/// remplacement a eu lieu et que l'image peut être redonnée.
+fn fall_back_to_software(backend: &dyn VideoBackend, d: &mut Box<dyn Decoder>, f: &EncodedFrame, software_only: &mut bool) -> bool {
+    if !f.keyframe || *software_only || !d.hardware() {
+        return false;
+    }
+    let Some(soft) = backend.software_decoder(f.codec) else { return false };
+    *software_only = true;
+    *d = soft;
+    crate::sharelog::line(format_args!("décodage vidéo par la carte graphique en échec sur une image clé : décodage sur le processeur"));
+    true
+}
+
 fn decode_thread(j: DecodeJob) {
     let mut dec: Option<(Codec, Box<dyn Decoder>)> = None;
+    // Décodeur de la carte graphique abandonné pour ce participant.
+    let mut software_only = false;
     let mut need_key = true;
     let mut asked: Option<Instant> = None;
     let mut told = false;
@@ -1712,7 +1738,8 @@ fn decode_thread(j: DecodeJob) {
             continue;
         }
         if dec.as_ref().is_none_or(|(c, _)| *c != f.codec) {
-            dec = j.backend.decoder(f.codec).map(|d| (f.codec, d));
+            let made = if software_only { j.backend.software_decoder(f.codec).or_else(|| j.backend.decoder(f.codec)) } else { j.backend.decoder(f.codec) };
+            dec = made.map(|d| (f.codec, d));
         }
         let Some((_, d)) = dec.as_mut() else {
             if !std::mem::replace(&mut told, true) {
@@ -1723,7 +1750,11 @@ fn decode_thread(j: DecodeJob) {
         // Des images attendent derrière : celle-ci n'est pas montrée, seulement décodée,
         // sauf si rien n'a été montré depuis `SHOW_AT_LEAST_EVERY`.
         if behind > 0 && last_shown.is_some_and(|t| t.elapsed() < SHOW_AT_LEAST_EVERY) {
-            match d.decode_skip(&f) {
+            let mut skipped = d.decode_skip(&f);
+            if skipped.is_err() && fall_back_to_software(&*j.backend, d, &f, &mut software_only) {
+                skipped = d.decode_skip(&f);
+            }
+            match skipped {
                 Ok(()) => need_key = false,
                 Err(CodecError::Corrupt(_)) => {
                     need_key = true;
@@ -1737,7 +1768,11 @@ fn decode_thread(j: DecodeJob) {
             }
             continue;
         }
-        match d.decode(&f) {
+        let mut decoded = d.decode(&f);
+        if decoded.is_err() && fall_back_to_software(&*j.backend, d, &f, &mut software_only) {
+            decoded = d.decode(&f);
+        }
+        match decoded {
             Ok(Some(img)) => {
                 need_key = false;
                 last_shown = Some(Instant::now());
@@ -3516,5 +3551,100 @@ mod tests {
         let full = crate::state::video_link::sink_quality(g.sink.wanted_quality(&g.tile));
         assert!(full > LAG_QUALITY);
         assert_eq!(wants, vec![LAG_QUALITY, full], "baisse puis qualité rendue : {:?}", g.asked);
+    }
+
+    // ---- Repli du décodage par la carte graphique ----
+
+    /// Décodeur « matériel » qui échoue toujours, ou décodeur logiciel qui montre chaque image.
+    struct Gpu {
+        hardware: bool,
+        fails: bool,
+        log: Arc<Mutex<Vec<(bool, u64)>>>,
+    }
+
+    impl Decoder for Gpu {
+        fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
+            lock(&self.log).push((self.hardware, u64::from(f.ts90k)));
+            if self.fails {
+                return Err(CodecError::Internal("pilote".into()));
+            }
+            Ok(Some(Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }))
+        }
+        fn hardware(&self) -> bool {
+            self.hardware
+        }
+    }
+
+    /// Fond dont `decoder` est matériel et défaillant ; `software_decoder` est sain (ou absent).
+    struct GpuBackend {
+        log: Arc<Mutex<Vec<(bool, u64)>>>,
+        hardware_made: Arc<std::sync::atomic::AtomicUsize>,
+        software_made: Arc<std::sync::atomic::AtomicUsize>,
+        has_software: bool,
+    }
+
+    impl VideoBackend for GpuBackend {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, _: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            Err(CaptureError::NotFound)
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            None
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            self.hardware_made.fetch_add(1, Relaxed);
+            Some(Box::new(Gpu { hardware: true, fails: true, log: self.log.clone() }))
+        }
+        fn software_decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            self.software_made.fetch_add(1, Relaxed);
+            self.has_software.then(|| Box::new(Gpu { hardware: false, fails: false, log: self.log.clone() }) as Box<dyn Decoder>)
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    /// Images reçues une à une ; rend ce que les décodeurs ont vu, les décodeurs
+    /// matériels et logiciels demandés, et les images montrées.
+    fn gpu_run(has_software: bool, frames: &[(bool, u32)]) -> (Vec<(bool, u64)>, usize, usize, u64) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (hw, sw) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let backend = Arc::new(GpuBackend { log: log.clone(), hardware_made: hw.clone(), software_made: sw.clone(), has_software });
+        let sink = VideoSink::default();
+        let tile = Tile::Camera(7);
+        sink.show(&[(tile.clone(), (1920, 1080))]);
+        let (net, _rx) = tmpsc::channel(256);
+        let mut r = Receiving::new(backend, sink.clone(), net, Arc::new(|_| {}));
+        let wanted = frames.len() + usize::from(has_software);
+        for &(key, ts) in frames {
+            r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: ts, data: vec![1; 10] });
+            // Une image à la fois : le fil de décodage les prend dans l'ordre.
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        until("images décodées", 10, &|| lock(&log).len() >= wanted);
+        std::thread::sleep(Duration::from_millis(100));
+        let shown = sink.take(&tile, 0).map_or(0, |(generation, _)| generation);
+        drop(r);
+        let log = lock(&log).clone();
+        (log, hw.load(Relaxed), sw.load(Relaxed), shown)
+    }
+
+    #[test]
+    fn a_hardware_decoder_failing_on_a_key_frame_is_replaced_once_by_software() {
+        let (log, hw, sw, shown) = gpu_run(true, &[(true, 1), (false, 2), (true, 3), (false, 4)]);
+        // La première image clé échoue en matériel, est redonnée au logiciel, qui garde les suivantes.
+        assert_eq!(log, [(true, 1), (false, 1), (false, 2), (false, 3), (false, 4)]);
+        assert_eq!((hw, sw), (1, 1), "un décodeur matériel, un seul repli");
+        assert_eq!(shown, 4, "l'image clé de l'échec s'affiche déjà, et les suivantes");
+    }
+
+    #[test]
+    fn a_failure_with_no_software_decoder_behaves_as_before() {
+        let (log, hw, _, shown) = gpu_run(false, &[(true, 1), (true, 2)]);
+        assert_eq!(log, [(true, 1), (true, 2)], "ni repli ni boucle");
+        assert_eq!(hw, 2, "décodeur refait après chaque échec, comme avant");
+        assert_eq!(shown, 0);
     }
 }

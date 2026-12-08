@@ -2223,3 +2223,36 @@ d'egui sur le texte coupé) et une fois par pseudo (même cache). Le texte latin
 `latin_text_is_untouched` vérifie que la galley est identique à celle d'egui. À relever sur une
 vraie conversation : temps d'image d'un fil de 50 messages mixtes, avant et après, au premier
 affichage puis au défilement.
+
+### Lot L110 : décodage H.264 par la carte graphique (8 décembre 2026)
+
+Le décodeur H.264 de Windows reçoit un gestionnaire de périphériques Direct3D 11 (`codec/dxva.rs`, créé une
+fois par processus et gardé, quelques Mio) ; une transformée qui le refuse, ou une machine sans carte,
+décode sur le processeur. `FERROCORD_DXVA=0` force le processeur (diagnostic). Les images sont relues
+par une texture de relecture gardée par décodeur (`Readback`) : le `Lock` d'un tampon de la carte en
+refait une à chaque image. Le lecteur des vidéos jointes reçoit le même gestionnaire et se rouvre sans
+lui si l'ouverture échoue. Un décodeur de la carte qui échoue sur une image clé est remplacé par le
+décodeur logiciel pour ce participant, jusqu'à la fin de sa vidéo (une ligne dans `partage.log`).
+VP8, VP9 et AV1 restent sur le processeur ; la présence de transformées matérielles pour eux sur la
+carte de l'utilisateur n'a pas été relevée.
+
+Mesure faite en version de débogage (aucune compilation de release dans ce lot), essai `#[ignore]`
+`measure_the_h264_decoding_cost` : 55 images 1080p (encodeur logiciel), cycles du **processus** par
+image (la transformée décode sur ses propres fils : les cycles du fil appelant sous-estimeraient le
+logiciel), Radeon RX 5600M :
+
+| | logiciel | carte graphique |
+|---|---|---|
+| décodage sans copie (`decode_skip`) | 18,5 à 24 millions de cycles | 2,4 à 3,0 millions |
+| décodage avec mise en plans I420 | 20 à 22 millions | 21 à 25 millions |
+
+Le second rang est faussé par le débogage : la mise en plans NV12 → I420 (boucle par point, non
+optimisée ici) coûte 14,5 millions de cycles par image, mesurés à part, contre une simple copie pour le
+logiciel (sortie déjà en I420). Retranchée, la carte graphique revient à environ 6,5 millions (décodage
+et relecture), soit environ 3 fois moins que le logiciel : le gain attendu est confirmé, au prix d'un
+reste à relever en version optimisée (`cargo test --release --lib measure_the_h264_decoding_cost
+-- --ignored --nocapture --test-threads=1`, sur un PC au repos). Si le gain y tombait sous 30 %, il
+faudrait remettre le processeur par défaut. Le décodage par la carte graphique garde le temps mural
+par image sous les 16,7 ms d'un direct à 60 images/s ; sur un direct réel, vérifier dans le
+Gestionnaire des tâches que « Video Decode » est actif et que le processeur de Ferrocord baisse.
+Mémoire de travail avec et sans gestionnaire : non relevée.

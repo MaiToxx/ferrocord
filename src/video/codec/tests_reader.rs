@@ -250,3 +250,41 @@ fn ranged_reading_gives_the_same_samples_as_memory() {
     let c = b.audio().ok().flatten().unwrap_or_else(|| panic!("rien après le saut"));
     assert!((400_000..=500_000).contains(&c.pts_us), "{}", c.pts_us);
 }
+
+/// Le même MP4 ouvert avec et sans gestionnaire Direct3D : mêmes métadonnées, mêmes images.
+#[test]
+fn the_file_reader_opens_the_same_with_and_without_the_gpu_manager() {
+    if !FileReader::available() {
+        return;
+    }
+    let Some(manager) = super::super::super::dxva::manager() else {
+        eprintln!("pas de gestionnaire Direct3D sur cette machine : sauté");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("ferrocord-essai-dxva-{}.mp4", std::process::id()));
+    if let Err(e) = mp4(&path, 320, 240, 20) {
+        eprintln!("MP4 d'essai non écrit : {e}");
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let data = std::fs::read(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    let open = |m: Option<&IMFDXGIDeviceManager>| {
+        let stream = memory_stream(&data).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: objet neuf et possédé.
+        let bytes = unsafe { MFCreateMFByteStreamOnStream(&stream) }.unwrap_or_else(|e| panic!("{e}"));
+        FileReader::open_with(&bytes, Some("video/mp4"), m).unwrap_or_else(|e| panic!("ouverture : {e}"))
+    };
+    let (mut soft, mut hard) = (open(None), open(Some(&manager)));
+    assert_eq!(soft.info(), hard.info());
+    assert_eq!(soft.color(), hard.color());
+    let (mut n, mut m) = (0, 0);
+    while soft.video().unwrap_or_else(|e| panic!("{e}")).is_some() {
+        n += 1;
+    }
+    while let Some(f) = hard.video().unwrap_or_else(|e| panic!("{e}")) {
+        assert!((f.width, f.height) == (320, 240) && f.is_consistent());
+        m += 1;
+    }
+    assert_eq!((n, m), (20, 20));
+}

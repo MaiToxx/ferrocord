@@ -949,6 +949,11 @@ pub struct MfDecoder {
     spare: Planes,
     /// Décodage « sans montrer » en cours ([`Decoder::decode_skip`]) : la sortie n'est ni copiée ni convertie.
     skip: bool,
+    /// Décodage confié à la carte graphique (DXVA) : le gestionnaire de
+    /// périphériques a été accepté par la transformée.
+    hardware: bool,
+    /// Relecture des images de la carte graphique (texture gardée d'une image à l'autre).
+    readback: super::dxva::Readback,
 }
 
 /// Les trois plans d'une image I420 : Y, U, V.
@@ -1012,22 +1017,40 @@ fn strip_filler(d: &mut Vec<u8>) {
 }
 
 impl MfDecoder {
-    /// Décodeur H.264.
+    /// Décodeur H.264, sur la carte graphique (DXVA) quand elle s'y prête,
+    /// sinon sur le processeur.
     pub fn new() -> Result<Self, CodecError> {
+        Self::h264(super::dxva::manager())
+    }
+
+    /// Décodeur H.264 sur le processeur seulement : repli d'un décodeur de la
+    /// carte graphique qui échoue (voir `voice::video`).
+    pub fn software() -> Result<Self, CodecError> {
+        Self::h264(None)
+    }
+
+    fn h264(manager: Option<IMFDXGIDeviceManager>) -> Result<Self, CodecError> {
         if !ready() {
             return Err(CodecError::Internal("Media Foundation indisponible sur ce fil".into()));
         }
         // SAFETY: création et configuration d'un objet COM neuf, arguments possédés.
-        let mft = unsafe {
-            (|| -> windows::core::Result<IMFTransform> {
+        let (mft, hardware) = unsafe {
+            (|| -> windows::core::Result<(IMFTransform, bool)> {
                 let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
-                let _ = mft.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1);
+                let attrs = mft.GetAttributes()?;
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                // Le gestionnaire se donne avant les types : la transformée choisit
+                // son chemin (carte graphique ou processeur) à leur pose. Refusé, ou
+                // transformée qui ne sait pas Direct3D 11 : le processeur décode.
+                let aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).is_ok_and(|v| v == 1);
+                let hardware = manager.is_some_and(|m| aware && mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize).is_ok());
                 mft.SetInputType(0, &video_type(&MFVideoFormat_H264)?, 0)?;
-                Ok(mft)
+                Ok((mft, hardware))
             })()
         }
         .map_err(hr)?;
         let mut d = Self::with(Codec::H264, mft, None);
+        d.hardware = hardware;
         d.choose_output().map_err(hr)?;
         // SAFETY: objet valide.
         unsafe { d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }.map_err(hr)?;
@@ -1074,7 +1097,7 @@ impl MfDecoder {
     }
 
     fn with(codec: Codec, mft: IMFTransform, activate: Option<IMFActivate>) -> Self {
-        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, spare: Planes::default(), skip: false }
+        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, spare: Planes::default(), skip: false, hardware: false, readback: super::dxva::Readback::default() }
     }
 
     /// VP8 : type d'entrée à la taille de l'image clé (posé au premier
@@ -1242,7 +1265,17 @@ impl MfDecoder {
                     }
                     // Les plans sont lus droit dans le tampon verrouillé, sans copie intermédiaire.
                     let spare = std::mem::take(&mut self.spare);
-                    let frame = with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare)).map_err(hr)?;
+                    // Image de la carte graphique : relue par notre texture de relecture (NV12) ;
+                    // sinon, ou si la relecture échoue, par le tampon de l'échantillon.
+                    let frame = if self.hardware && shape.nv12 {
+                        let spare = std::cell::Cell::new(Some(spare));
+                        match self.readback.with_bytes(&s, |b, pitch, rows| i420_frame(b, Shape { stride: pitch, rows, ..shape }, pts_us, spare.take().unwrap_or_default())) {
+                            Some(f) => f,
+                            None => with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare.take().unwrap_or_default())).map_err(hr)?,
+                        }
+                    } else {
+                        with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare)).map_err(hr)?
+                    };
                     last = Some(frame.ok_or_else(|| CodecError::Internal("image décodée plus courte qu'annoncé".into()))?);
                 }
                 Err(e) => {
@@ -1257,6 +1290,10 @@ impl MfDecoder {
 }
 
 impl Decoder for MfDecoder {
+    fn hardware(&self) -> bool {
+        self.hardware
+    }
+
     fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
         self.skip = true;
         let r = self.decode(f);
@@ -1478,7 +1515,7 @@ mod tests {
     #[test]
     fn the_decoder_keeps_its_output_sample_between_frames() {
         let Some(mut enc) = crate::video::codec::software_encoder(320, 240, 30, 1_500_000) else { return };
-        let Ok(mut dec) = MfDecoder::new() else {
+        let Ok(mut dec) = MfDecoder::software() else {
             eprintln!("décodeur H.264 de Windows absent : sauté");
             return;
         };
@@ -1551,5 +1588,114 @@ mod tests {
         assert!(none.is_none() && t0.elapsed() < Duration::from_secs(2));
         // H.264 : pas de verrou du tout.
         assert!(vpx_guard(Codec::H264).is_none());
+    }
+
+    /// Flux H.264 de `n` images 1280 × 720 (mire mobile), par l'encodeur logiciel.
+    fn h264_stream(n: u32) -> Vec<EncodedFrame> {
+        let mut enc = crate::video::codec::h264::H264Encoder::new(1280, 720, 30, 3_000_000).unwrap_or_else(|e| panic!("{e}"));
+        (0..n).flat_map(|t| enc.encode(&pattern(1280, 720, t), t == 0).unwrap_or_else(|e| panic!("{e}"))).collect()
+    }
+
+    fn luma_mean(f: &Frame) -> f64 {
+        let y = crate::video::codec::tests::luma(f);
+        y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64
+    }
+
+    #[test]
+    fn the_hardware_decoder_gives_the_software_decoders_pictures() {
+        if !ready() {
+            eprintln!("Media Foundation absent : sauté");
+            return;
+        }
+        let Ok(mut hard) = MfDecoder::new() else { return };
+        if !Decoder::hardware(&hard) {
+            eprintln!("pas de décodage par la carte graphique sur cette machine : sauté");
+            return;
+        }
+        let mut soft = MfDecoder::software().unwrap_or_else(|e| panic!("{e}"));
+        assert!(!Decoder::hardware(&soft));
+        let stream = h264_stream(12);
+        let (mut a, mut b) = (0, 0);
+        for f in &stream {
+            let (x, y) = (hard.decode(f).unwrap_or_else(|e| panic!("matériel : {e}")), soft.decode(f).unwrap_or_else(|e| panic!("logiciel : {e}")));
+            a += usize::from(x.is_some());
+            b += usize::from(y.is_some());
+            if let (Some(x), Some(y)) = (x, y) {
+                assert_eq!((x.width, x.height), (y.width, y.height));
+                assert!((luma_mean(&x) - luma_mean(&y)).abs() <= 2.0, "luminance moyenne : {} contre {}", luma_mean(&x), luma_mean(&y));
+                assert!(psnr(&x, &y) > 35.0, "images différentes : {:.1} dB", psnr(&x, &y));
+            }
+        }
+        assert_eq!(a, b, "même nombre d'images");
+        assert!(a >= 10, "{a} images");
+    }
+
+    #[test]
+    fn the_software_decoder_never_reports_hardware() {
+        if !ready() {
+            return;
+        }
+        let Ok(d) = MfDecoder::software() else { return };
+        assert!(!Decoder::hardware(&d));
+    }
+
+    /// Cycles du processus entier (la transformée décode sur ses propres fils : les cycles du seul
+    /// fil appelant sous-estimeraient le logiciel).
+    fn process_cycles() -> u64 {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+        let mut c = 0u64;
+        // SAFETY: pseudo-descripteur du processus courant, sortie vers une variable locale.
+        let _ = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) };
+        c
+    }
+
+    /// Mesure, non lancée par défaut : cycles du processus par image décodée, logiciel contre carte
+    /// graphique, flux 1080p de 60 images (encodeur logiciel), avec et sans la copie en I420.
+    /// À lancer seul : `cargo test --lib measure_the_h264_decoding_cost -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "mesure : à lancer seule, sur un PC au repos"]
+    fn measure_the_h264_decoding_cost() {
+        if !ready() {
+            return;
+        }
+        let mut enc = crate::video::codec::h264::H264Encoder::new(1920, 1080, 60, 8_000_000).unwrap_or_else(|e| panic!("{e}"));
+        let stream: Vec<EncodedFrame> = (0..60).flat_map(|t| enc.encode(&pattern(1920, 1080, t), t == 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+        let run = |mut d: MfDecoder, skip: bool| -> (u64, u128) {
+            // Premières images hors mesure (ouverture du décodeur).
+            for f in &stream[..5] {
+                let _ = d.decode(f);
+            }
+            let (c0, t0) = (process_cycles(), Instant::now());
+            for f in &stream[5..] {
+                if skip {
+                    let _ = d.decode_skip(f);
+                } else if let Ok(Some(img)) = d.decode(f) {
+                    d.recycle(img);
+                }
+            }
+            ((process_cycles() - c0) / (stream.len() as u64 - 5), t0.elapsed().as_micros() / (stream.len() as u128 - 5))
+        };
+        // Coût de la mise en plans seule (NV12 → I420, en débogage : la boucle par point n'est pas
+        // optimisée ici), pour la retrancher de la mesure de la carte graphique.
+        let shape = Shape { width: 1920, height: 1080, stride: 1920, rows: 1088, nv12: true };
+        let buf = vec![7u8; 1920 * 1088 * 3 / 2];
+        let mut spare = Planes::default();
+        let c0 = process_cycles();
+        for _ in 0..20 {
+            if let Some(f) = i420_frame(&buf, shape, 0, std::mem::take(&mut spare))
+                && let FrameData::I420 { y, u, v } = f.data
+            {
+                spare = [y, u, v];
+            }
+        }
+        eprintln!("mise en plans NV12 seule : {} cycles par image", (process_cycles() - c0) / 20);
+        for skip in [false, true] {
+            let soft = run(MfDecoder::software().unwrap_or_else(|e| panic!("{e}")), skip);
+            let hard = MfDecoder::new().unwrap_or_else(|e| panic!("{e}"));
+            let hw = Decoder::hardware(&hard);
+            let hard = run(hard, skip);
+            eprintln!("copie en I420 {} : logiciel {} cycles et {} us par image ; matériel ({hw}) {} cycles et {} us par image", !skip, soft.0, soft.1, hard.0, hard.1);
+        }
     }
 }

@@ -140,6 +140,29 @@ impl FileReader {
     }
 
     fn from_byte_stream(bytes: &IMFByteStream, mime: Option<&str>) -> Result<Self, CodecError> {
+        // Décodage par la carte graphique d'abord ; si l'ouverture échoue ainsi,
+        // le même fichier est rouvert sur le processeur.
+        match super::super::dxva::manager() {
+            Some(m) => Self::open_with(bytes, mime, Some(&m)).or_else(|_| Self::open_with(bytes, mime, None)),
+            None => Self::open_with(bytes, mime, None),
+        }
+    }
+
+    /// Attributs du lecteur : gestionnaire Direct3D et transformées matérielles autorisées.
+    fn hardware_attributes(manager: &IMFDXGIDeviceManager) -> windows::core::Result<IMFAttributes> {
+        // SAFETY: objet neuf ; clés et valeurs passées par référence valide.
+        unsafe {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 2)?;
+            let attrs = attrs.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            Ok(attrs)
+        }
+    }
+
+    /// Ouvre le lecteur, avec le gestionnaire Direct3D s'il y en a un.
+    fn open_with(bytes: &IMFByteStream, mime: Option<&str>, manager: Option<&IMFDXGIDeviceManager>) -> Result<Self, CodecError> {
         // SAFETY: objets valides ; la chaîne du type vit pendant l'appel.
         let reader = unsafe {
             (|| -> windows::core::Result<IMFSourceReader> {
@@ -152,7 +175,8 @@ impl FileReader {
                 if let (Some(m), Ok(attrs)) = (mime, bytes.cast::<IMFAttributes>()) {
                     let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(m));
                 }
-                let reader = MFCreateSourceReaderFromByteStream(bytes, None::<&IMFAttributes>)?;
+                let attrs = manager.map(Self::hardware_attributes).transpose()?;
+                let reader = MFCreateSourceReaderFromByteStream(bytes, attrs.as_ref())?;
                 reader.SetStreamSelection(ALL, false)?;
                 Ok(reader)
             })()
