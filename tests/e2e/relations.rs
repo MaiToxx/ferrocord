@@ -144,7 +144,11 @@ async fn friend_request_with_captcha_is_not_bypassed() {
     let mut s = connected(USER_TOKEN, "ready_user_social").await;
     s.http.on("POST", "/api/v10/users/@me/relationships", [Response::raw(400, json!({ "captcha_key": ["captcha-required"], "captcha_sitekey": "cle-fictive", "captcha_service": "hcaptcha" }))]);
     s.client.send(Cmd::Relations(RelationsCmd::AddFriend { username: "carol_fictive".into(), note: None }));
-    s.client.until("captcha", |e| matches!(social(e), Some(RelationsEvent::Captcha { .. }))).await;
+    // Le défi est posé à la personne ; annulé, l'action reprend son repli d'avant (voir `verification.rs`).
+    s.client.until("défi", |e| matches!(e, Event::Challenge(_))).await;
+    let (target, request) = s.client.store.challenge.pending().map(|p| (p.target.clone(), p.request)).unwrap_or_else(|| panic!("défi attendu"));
+    s.client.store.challenge.clear();
+    s.client.store.challenge_abandoned(&target, request, false);
     assert_eq!(s.client.store.relations.take_notice(), Some(RelationsNotice::Captcha { action: RelationsAction::AddFriend }));
     // Une seule requête : aucun nouvel essai, aucun contournement.
     let sent: Vec<_> = s.http.requests().into_iter().filter(|r| r.path.ends_with("/relationships")).collect();

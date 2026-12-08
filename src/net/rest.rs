@@ -4,8 +4,11 @@
 use super::health::{Health, Refusal, Refusals};
 use super::ratelimit::{self, Outcome, RateLimits, Refused, Route};
 use super::raw::RawMessage;
+use super::restrictions::{self, Restrictions};
 use super::{wall_clock_ms, Out};
+use super::captcha::{Challenge, Solved};
 use crate::state::activity::ActivityCmd;
+use crate::state::challenge::{ChallengeEvent, Pending, Target};
 use crate::state::social::{SendKind, SocialCmd};
 use crate::state::upload::UploadCmd;
 use crate::state::{Cmd, Event, Problem, HISTORY_PAGE};
@@ -61,6 +64,8 @@ pub(super) enum ApiError {
     /// Discord exige un captcha (réponse portant `captcha_key`) : jamais
     /// contourné, l'action est à faire dans l'application officielle.
     Captcha,
+    /// Discord pose un défi hCaptcha que la personne peut résoudre : le geste peut être rejoué une fois.
+    Challenge(Box<Challenge>),
 }
 
 impl ApiError {
@@ -74,7 +79,7 @@ impl ApiError {
             ApiError::Cancelled => other(Problem::Api(String::new())),
             ApiError::Blocked(until) => other(Problem::Blocked { retry_ms: wall_clock_ms(until) }),
             ApiError::Unknown(e) | ApiError::Other(e) | ApiError::NotFound(e) => other(e),
-            ApiError::Captcha => other(Problem::Http(400)),
+            ApiError::Captcha | ApiError::Challenge(_) => other(Problem::Http(400)),
         }
     }
 }
@@ -147,12 +152,102 @@ pub(super) struct Ctx {
     health: Arc<Health>,
     /// Lectures refusées récemment (403, 404) : pas redemandées en boucle.
     refusals: std::sync::Mutex<Refusals>,
+    /// Freins posés par les codes de restriction du compte (`net::restrictions`).
+    restrictions: std::sync::Mutex<Restrictions>,
+    /// Le geste qui a reçu un défi de vérification, gardé pour être rejoué UNE fois (lot L106).
+    held: std::sync::Mutex<Vec<Held>>,
+    /// Numéros des défis posés à une écriture.
+    challenges: std::sync::atomic::AtomicU64,
 }
 
+/// Un geste défié en attente de la réponse de la personne.
+struct Held {
+    request: u64,
+    arrived: Instant,
+    target: Target,
+    cmd: Cmd,
+}
+
+/// Gestes défiés gardés en même temps, au plus (le plus ancien est lâché au-delà).
+const MAX_HELD: usize = 8;
+
 impl Ctx {
+    /// Défi posé à une écriture. Premier refus : le geste est gardé et la personne est invitée à
+    /// vérifier. Refus du rejeu (`replayed`) : rien n'est redemandé, l'action échoue.
+    pub(super) fn challenged(&self, target: Target, cmd: Cmd, challenge: Challenge, replayed: Option<u64>) {
+        if let Some(request) = replayed {
+            self.out.send(Event::Challenge(ChallengeEvent::Again { target, request }));
+            return;
+        }
+        let request = self.challenges.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            // Les gestes dont la réponse ne peut plus venir sont lâchés ; le repli de ceux-là
+            // a déjà été montré (second défi) ou la fenêtre s'est fermée à l'expiration.
+            held.retain(|h| now.saturating_duration_since(h.arrived) < super::captcha::LIFETIME);
+            if held.len() >= MAX_HELD {
+                held.remove(0);
+            }
+            held.push(Held { request, arrived: now, target: target.clone(), cmd });
+        }
+        self.out.send(Event::Challenge(ChallengeEvent::Offer(Pending { target, request, challenge })));
+    }
+
+    /// Reprend le geste gardé pour ce numéro (une seule fois), avec sa cible. Un geste
+    /// dont la réponse est arrivée trop tard n'est pas rendu : son repli est envoyé ici.
+    fn take_held(&self, request: u64) -> Option<(Target, Cmd)> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let at = held.iter().position(|h| h.request == request)?;
+        let h = held.remove(at);
+        drop(held);
+        if h.arrived.elapsed() >= super::captcha::LIFETIME {
+            self.out.send(Event::Challenge(ChallengeEvent::Again { target: h.target, request }));
+            return None;
+        }
+        Some((h.target, h.cmd))
+    }
+
     fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
         // Verrou empoisonné : la table reste cohérente (chaque opération est d'un bloc).
         self.refusals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn restrictions(&self) -> std::sync::MutexGuard<'_, Restrictions> {
+        // Même raison que pour `refusals` : chaque opération est d'un bloc.
+        self.restrictions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Chemin d'une adresse de l'API (sans la racine ni la requête), pour les freins.
+    fn path_of<'a>(&self, url: &'a str) -> &'a str {
+        url.strip_prefix(&self.api_root).unwrap_or(url)
+    }
+
+    /// Reconnexion demandée par l'utilisateur : les arrêts de sécurité du
+    /// compte et les retenues sont levés. Rend `true` si quelque chose l'était.
+    pub(super) fn lift_restrictions(&self) -> bool {
+        let lifted = self.restrictions().reset();
+        // Toujours annoncé : une connexion neuve a un Health neuf, et la bannière
+        // d'une connexion précédente ne doit pas rester faute de le savoir.
+        self.health.set_restricted(false);
+        self.out.send_now(Event::AccountRestricted(false));
+        lifted
+    }
+
+    /// Note le refus d'une requête (corps lu) : si son code est une restriction
+    /// du compte, le problème à annoncer. Annonce l'arrêt du compte une seule fois.
+    fn note_rejection(&self, method: &reqwest::Method, url: &str, text: &str) -> Option<Problem> {
+        let body = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        let code = restrictions::error_code(&body);
+        // Seuls les codes de restriction comptent : tout le reste suit son chemin ordinaire.
+        if !matches!(code, Some(40002 | 40003 | 40004 | 50007)) {
+            return None;
+        }
+        let problem = self.restrictions().rejected(method, self.path_of(url), code, body["retry_after"].as_f64(), Instant::now());
+        if problem == Some(Problem::AccountRestricted) && !self.health.swap_restricted(true) {
+            self.out.send_now(Event::AccountRestricted(true));
+        }
+        problem
     }
 
     /// Le jeton est-il celui du compte `user_id` ? Sa première partie est
@@ -201,6 +296,21 @@ fn mfa_required(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["code"].as_u64() == Some(60003))
 }
 
+/// Un 401 dit que le jeton est mort quand son code d'erreur est absent, nul
+/// (« 401: Unauthorized »), 40001 (« Unauthorized. Provide a valid token and try
+/// again ») ou 50014 (« Invalid authentication token provided », documentation
+/// publique, « JSON Error Codes »). Tout autre code est le refus
+/// d'une action précise : le jeton reste bon et la session continue.
+fn unauthorized(text: &str, token: &str) -> ApiError {
+    let body = serde_json::from_str::<serde_json::Value>(text).ok();
+    let code = body.as_ref().and_then(restrictions::error_code);
+    if matches!(code, None | Some(0 | 40001 | 50014)) {
+        return ApiError::Unauthorized;
+    }
+    let message = body.as_ref().and_then(|v| v["message"].as_str()).map(|m| Problem::Api(server_message(m, token)));
+    ApiError::Other(message.unwrap_or(Problem::Http(401)))
+}
+
 /// Erreur d'envoi : jamais partie (connexion impossible), ou issue inconnue.
 fn network_error(e: reqwest::Error) -> ApiError {
     let unsent = e.is_connect() || e.is_builder();
@@ -217,11 +327,37 @@ pub(super) async fn api(
     max_wait: Duration,
     cancel: impl Future<Output = ()>,
 ) -> Result<String, ApiError> {
-    let build = |req: reqwest::RequestBuilder| match &body {
-        Some(b) => req.json(b),
-        None => req,
+    api_with(ctx, route, method, url, body, max_wait, cancel, None).await.map_err(|e| match e {
+        ApiError::Challenge(_) => ApiError::Captcha,
+        e => e,
+    })
+}
+
+/// Comme [`api`], avec la réponse de la personne à un défi de vérification : les
+/// en-têtes du rejeu partent avec la requête (une seule fois, par l'appelant). Le défi
+/// posé est rendu tel quel (`ApiError::Challenge`) : seuls les gestes rejouables le demandent.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn api_with(
+    ctx: &Ctx,
+    route: Route,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<serde_json::Value>,
+    max_wait: Duration,
+    cancel: impl Future<Output = ()>,
+    solved: Option<&Solved>,
+) -> Result<String, ApiError> {
+    let build = |req: reqwest::RequestBuilder| {
+        let req = match &body {
+            Some(b) => req.json(b),
+            None => req,
+        };
+        match solved {
+            Some(s) => s.apply(req),
+            None => req,
+        }
     };
-    api_req(ctx, route, method, url, build, max_wait, cancel).await
+    api_challenged(ctx, route, method, url, build, max_wait, cancel, solved).await
 }
 
 /// Comme [`api`], le corps étant posé par `build` à chaque essai (un corps
@@ -231,14 +367,37 @@ pub(super) async fn api_req(
     route: Route,
     method: reqwest::Method,
     url: &str,
+    build: impl FnMut(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    max_wait: Duration,
+    cancel: impl Future<Output = ()>,
+) -> Result<String, ApiError> {
+    // Seuls les gestes rejouables (`api_with`) reçoivent le défi lui-même ; les autres gardent le repli d'avant.
+    api_challenged(ctx, route, method, url, build, max_wait, cancel, None).await.map_err(|e| match e {
+        ApiError::Challenge(_) => ApiError::Captcha,
+        e => e,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn api_challenged(
+    ctx: &Ctx,
+    route: Route,
+    method: reqwest::Method,
+    url: &str,
     mut build: impl FnMut(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     max_wait: Duration,
     cancel: impl Future<Output = ()>,
+    solved: Option<&Solved>,
 ) -> Result<String, ApiError> {
     tokio::pin!(cancel);
     // Lecture sans effet de bord : seule sorte de requête retentée d'elle-même
     // après une coupure ou un 5xx, et seule retenue par la mémoire négative.
     let read = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+    // Restriction du compte, ouverture de MP retenue, salon fermé : refusé ici,
+    // sans compartiment ni requête, et jamais retenté de soi-même.
+    if let Err(problem) = ctx.restrictions().check(&method, ctx.path_of(url), Instant::now()) {
+        return Err(ApiError::Other(problem));
+    }
     if read && let Some(refusal) = ctx.refusals().lookup(url, Instant::now()) {
         // Déjà refusée il y a peu : même réponse, sans requête.
         ctx.health.spared();
@@ -255,6 +414,11 @@ pub(super) async fn api_req(
             Err(Refused::Blocked(until)) => return Err(ApiError::Blocked(until)),
             Err(Refused::TooLong | Refused::Full) => return Err(ApiError::Other(Problem::TooManyRequests)),
         };
+        // Le limiteur a pu faire attendre : une réponse devenue périmée ne part pas.
+        if solved.is_some_and(Solved::expired) {
+            drop(slot);
+            return Err(ApiError::Captcha);
+        }
         let req = build(ctx.identity.rest(ctx.http.request(method.clone(), url).header("Authorization", &ctx.token), &method).timeout(REQUEST_TIMEOUT));
         ctx.health.request();
         // En cas d'erreur réseau, `slot` est rendu sans rien apprendre (et
@@ -317,6 +481,11 @@ pub(super) async fn api_req(
         if let Some(ms) = server_ms {
             ctx.out.send(Event::ServerTime(ms));
         }
+        // Code de restriction du compte (40002, 40003, 40004, 50007) : noté, et
+        // le refus annoncé tout de suite (un 429 de code 40003 n'est pas rejoué).
+        if (400..=499).contains(&status) && let Some(problem) = ctx.note_rejection(&method, url, &text) {
+            return Err(ApiError::Other(problem));
+        }
         match status {
             200..=299 => {
                 if read {
@@ -334,7 +503,7 @@ pub(super) async fn api_req(
             // Authentication »). Un seul chemin : à faire dans l'application officielle.
             401 | 403 if mfa_required(&text) => return Err(ApiError::Other(Problem::MfaRequired)),
             // 401, 403 : jamais de nouvel essai automatique.
-            401 => return Err(ApiError::Unauthorized),
+            401 => return Err(unauthorized(&text, &ctx.token)),
             403 => {
                 if read {
                     ctx.refusals().note(url, Refusal::Forbidden, Instant::now());
@@ -379,7 +548,10 @@ pub(super) async fn api_req(
             _ => {
                 let v = serde_json::from_str::<serde_json::Value>(&text).ok();
                 if relations::is_captcha(v.as_ref()) {
-                    return Err(ApiError::Captcha);
+                    return Err(match Challenge::from_refusal(text.as_bytes()) {
+                        Some(Ok(challenge)) => ApiError::Challenge(Box::new(challenge)),
+                        _ => ApiError::Captcha,
+                    });
                 }
                 // Refus d'une écriture du profil (limite de changements, image trop lourde, Nitro) : dit en clair.
                 let msg = super::account::refusal(route.template, status, v.as_ref())
@@ -498,7 +670,7 @@ async fn send(ctx: &Ctx, channel_id: u64, content: String, nonce: u64, kind: Opt
         Err(ApiError::Unauthorized) => ctx.out.send(ApiError::Unauthorized.into_event(Event::Error)),
         Err(ApiError::Forbidden) => ctx.out.send(failed(Problem::Forbidden, true, content)),
         Err(ApiError::Unknown(_)) => ctx.out.send(Event::SendUnconfirmed { channel_id, nonce, content }),
-        Err(e @ (ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Captcha)) => {
+        Err(e @ (ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Captcha | ApiError::Challenge(_))) => {
             let ev = e.into_event(|error| failed(error, false, content));
             ctx.out.send(ev);
         }
@@ -578,7 +750,7 @@ pub(super) async fn command_task(
     identity: Arc<super::identity::Identity>,
     health: Arc<Health>,
 ) {
-    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default() });
+    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default(), restrictions: Default::default(), held: Default::default(), challenges: Default::default() });
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
     let cancels = upload::Cancels::default();
@@ -643,6 +815,11 @@ pub(super) async fn command_task(
             Cmd::Upload(UploadCmd::Cancel { nonce }) => cancels.cancel(nonce),
             // Passerelle, pas REST : aiguillée avant d'arriver ici (`net::connect`).
             Cmd::Subscribe(_) | Cmd::CallConnect { .. } => {}
+            // Reconnexion demandée (bouton de la bannière) : la passerelle est
+            // réveillée par `net::connect` ; ici, les arrêts du compte sont levés.
+            Cmd::Reconnect => {
+                ctx.lift_restrictions();
+            }
             Cmd::Relations(c) => {
                 tasks.spawn(relations::run(ctx.clone(), c));
             }
@@ -651,6 +828,24 @@ pub(super) async fn command_task(
             }
             Cmd::Servers(c) => {
                 tasks.spawn(super::guilds::run(ctx.clone(), c));
+            }
+            // La personne a résolu le défi : le geste gardé part à nouveau, une seule fois.
+            Cmd::Replay { request, solved } => {
+                match ctx.take_held(request) {
+                    Some((_, Cmd::Servers(c))) => {
+                        tasks.spawn(super::guilds::run_replayed(ctx.clone(), c, solved, request));
+                    }
+                    Some((_, Cmd::Relations(c))) => {
+                        tasks.spawn(relations::run_replayed(ctx.clone(), c, solved, request));
+                    }
+                    Some((_, Cmd::OpenDm { user_id })) => {
+                        tasks.spawn(super::people::open_dm_replayed(ctx.clone(), user_id, solved, request));
+                    }
+                    // Geste d'une autre sorte (ne devrait pas arriver) : le repli, jamais le silence.
+                    Some((target, _)) => ctx.out.send(Event::Challenge(ChallengeEvent::Again { target, request })),
+                    // Geste déjà lâché ou rejoué : rien à reprendre.
+                    None => {}
+                }
             }
             // Recherche (après un geste) et page autour d'un message (saut).
             Cmd::Search(c) => {
@@ -772,6 +967,20 @@ pub(super) async fn command_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 401 : seul un code absent, nul, 40001 ou 50014 désigne un jeton mort ; tout autre
+    /// code est le refus d'une action et laisse le jeton.
+    #[test]
+    fn only_a_dead_token_401_is_unauthorized() {
+        for body in [r#"{"message":"401: Unauthorized","code":0}"#, r#"{"message":"x"}"#, "<html>pare-feu</html>", "", r#"{"code":50014}"#, r#"{"code":40001}"#, r#"{"code":"abc"}"#] {
+            assert!(matches!(unauthorized(body, "jeton"), ApiError::Unauthorized), "{body}");
+        }
+        match unauthorized(r#"{"message":"Vérification requise jeton-secret","code":20001}"#, "jeton-secret") {
+            ApiError::Other(Problem::Api(m)) => assert!(m.contains("Vérification") && !m.contains("jeton-secret"), "{m}"),
+            _ => panic!("refus d'action attendu"),
+        }
+        assert!(matches!(unauthorized(r#"{"code":20001}"#, "t"), ApiError::Other(Problem::Http(401))));
+    }
 
     #[test]
     fn http_date_header() {

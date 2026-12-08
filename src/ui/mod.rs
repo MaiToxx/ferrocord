@@ -57,6 +57,8 @@ mod layout;
 mod quick_switcher;
 mod groups;
 mod login;
+mod login_form;
+mod captcha;
 mod markdown;
 mod members;
 mod message;
@@ -276,6 +278,12 @@ pub trait Backend {
     /// Nouvelle tentative de connexion par QR code (lot C2) ; `None` si ce
     /// réseau ne sait pas le faire (aperçu hors ligne).
     fn remote_auth(&mut self) -> Option<crate::state::remote_auth::RemoteLogin> {
+        None
+    }
+    /// Nouvelle tentative de connexion par identifiant et mot de passe
+    /// (lot L106) ; `None` si ce réseau ne sait pas le faire (aperçu hors
+    /// ligne, session de test).
+    fn password_login(&mut self) -> Option<crate::state::login::LoginSession> {
         None
     }
 }
@@ -517,6 +525,17 @@ pub struct App {
     chan_ui: channel_settings::ChannelUi,
     /// Connexion par QR code (lot C2).
     qr: qr_login::QrLogin,
+    /// Connexion par mot de passe et A2F (lot L106).
+    pw: login_form::PasswordLogin,
+    /// Fenêtre de vérification (lot L106).
+    captcha: captcha::CaptchaUi,
+    /// Limite de débit de la connexion : formulaire et QR retenus jusqu'à cet instant.
+    login_wait: Option<std::time::Instant>,
+    login_wait_secs: u32,
+    /// Le QR code s'ouvre seul à l'arrivée sur l'écran (une fois).
+    qr_auto: bool,
+    /// Masqué par la personne : il ne se rouvre pas seul.
+    qr_hidden: bool,
     /// Événements programmés, accueil des nouveaux membres (lot A7).
     events_ui: events::EventsUi,
     /// Vocal des serveurs (phase 4, lot V4).
@@ -695,6 +714,12 @@ impl App {
             guild_settings: Default::default(),
             chan_ui: Default::default(),
             qr: Default::default(),
+            pw: Default::default(),
+            captcha: captcha::CaptchaUi::detect(),
+            login_wait: None,
+            login_wait_secs: 0,
+            qr_auto: true,
+            qr_hidden: false,
             events_ui: Default::default(),
             voice: Default::default(),
             calls_ui: Default::default(),
@@ -1220,6 +1245,7 @@ impl App {
         self.images.begin_frame();
         self.poll_accounts();
         self.qr_tick();
+        self.pw_tick();
         self.sync_language();
         self.poll_events();
         self.offline_tick();
@@ -1436,13 +1462,16 @@ impl eframe::App for App {
         self.logic_pass();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         fonts::note_atlas(ui.ctx());
         self.ui_pass(ui);
+        let ctx = ui.ctx().clone();
+        self.captcha_ui(&ctx, frame);
     }
 
     /// Historique hors ligne : dernier instantané écrit avant la fermeture (lot H).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.voice_exit();
         self.offline_exit();
         self.local_search_exit();
         self.e3_exit();
@@ -2348,6 +2377,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut h = harness(Preset::Rouille.tokens());
         let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        h.app.store.voice_join_call(50);
         h.app.store.apply(joined(1, false));
         h.app.store.apply(joined(7, true));
         h.app.show_call(None, 50);
@@ -2395,6 +2425,7 @@ mod tests {
         use crate::state::voice::{VoiceEvent, VoiceState};
         let mut h = harness(Preset::Rouille.tokens());
         let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        h.app.store.voice_join_call(50);
         h.app.store.apply(joined(1, false));
         h.app.store.apply(joined(7, true));
         h.app.show_call(None, 50);

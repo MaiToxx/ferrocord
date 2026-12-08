@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.77"
+version = "0.1.78"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -105,6 +105,10 @@ symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "v
 # Connexion par QR code (lot C2) : encodeur QR de Nayuki, Rust pur, sans
 # dépendance ; le QR est dessiné module par module dans egui (aucune image).
 qrcodegen = "1.8.0"
+# Effacement des secrets (mot de passe, code, ticket, réponse de défi ; lot L106) : écriture
+# que l'optimiseur ne retire pas. Déjà dans Cargo.lock (rustls, aws-lc-rs) ; fonctionnalité
+# par défaut seule, aucune crate nouvelle.
+zeroize = "1.9.1"
 
 [features]
 # Lot « d3d » (essai) : rendu wgpu (Direct3D 12) à côté d'OpenGL, choisi au lancement par
@@ -114,6 +118,10 @@ qrcodegen = "1.8.0"
 rendu-wgpu = ["eframe/wgpu_no_default_features", "dep:wgpu"]
 
 [target.'cfg(windows)'.dependencies]
+# Vue WebView2 du défi de vérification (lot L106) : fenêtre enfant temporaire, Windows seulement.
+# Sans fonctionnalité : `os-webview` n'active que les liaisons GTK/WebKit de Linux ; le dorsal
+# WebView2 est compilé sans elle.
+wry = { version = "=0.57.0", default-features = false }
 # Boîte de dialogue « Ouvrir » native de Windows (IFileOpenDialog) sans
 # écrire d'`unsafe` nous-mêmes ; seulement windows-sys 0.61 (déjà présent,
 # via winit) et raw-window-handle (déjà présent). Lot T8.

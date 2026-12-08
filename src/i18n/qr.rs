@@ -14,7 +14,11 @@ pub mod t {
         RENEW = "Nouveau QR code", "New QR code";
         EXPIRED = "Le QR code a expiré.", "The QR code has expired.";
         CANCELLED = "Connexion refusée sur le téléphone.", "Login was denied on the phone.";
-        CAPTCHA = "Discord demande un captcha, que Ferrocord ne résout pas. Connectez-vous dans l'application officielle de Discord, puis réessayez plus tard.", "Discord is asking for a captcha, which Ferrocord does not solve. Log in with the official Discord app, then try again later.";
+        CAPTCHA = "Discord demande une vérification que Ferrocord ne peut pas afficher ici. Connectez-vous dans l'application officielle de Discord, puis réessayez plus tard.", "Discord is asking for a verification Ferrocord cannot show here. Log in with the official Discord app, then try again later.";
+        VERIFYING = "Discord demande une vérification\u{a0}: terminez-la dans la fenêtre ouverte.", "Discord is asking for a verification: complete it in the open window.";
+        CAPTCHA_REJECTED = "Discord a redemandé une vérification. Générez un nouveau QR code.", "Discord asked for another verification. Generate a new QR code.";
+        CAPTCHA_ABANDONED = "La vérification a été annulée ou a expiré. Générez un nouveau QR code.", "The verification was cancelled or expired. Generate a new QR code.";
+        EARLY_CLOSE = "Discord a fermé le QR code presque aussitôt. Réessayez dans un moment.", "Discord closed the QR code almost at once. Try again in a moment.";
         PROTOCOL = "Réponse inattendue de Discord\u{a0}: connexion abandonnée par prudence.", "Unexpected answer from Discord: login dropped to be safe.";
         UNAVAILABLE = "La connexion par QR code n'est pas disponible ici.", "QR code login is not available here.";
         QR_LABEL = "QR code de connexion", "Login QR code";

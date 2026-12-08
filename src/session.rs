@@ -147,6 +147,17 @@ impl Backend for Session {
         let wake = self.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
         Some(net::remote_auth::start(self.rt().handle(), ep, wake))
     }
+
+    /// Connexion par identifiant et mot de passe (lot L106).
+    fn password_login(&mut self) -> Option<crate::state::login::LoginSession> {
+        let ep = net::login::LoginEndpoints { identity: self.endpoints.identity.reread_mode(), ..Default::default() };
+        // Session de test (faux serveur) : jamais la vraie API.
+        if ep.api != self.endpoints.api {
+            return None;
+        }
+        let wake = self.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
+        Some(net::login::start(self.rt().handle(), ep, wake))
+    }
 }
 
 /// Jeton de `DISCORD_TOKEN` : session éphémère, jamais enregistrée ni oubliée.

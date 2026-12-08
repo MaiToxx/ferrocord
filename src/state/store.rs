@@ -393,6 +393,8 @@ pub struct Store {
     /// Dernière empreinte du sélecteur : (version, salon, empreinte), pour ne la refaire qu'après un tel événement.
     pub(crate) picker_memo: std::cell::Cell<Option<(Rev, u64, u64)>>,
     pub status: Status,
+    /// Discord exige une vérification du compte : les écritures sont suspendues.
+    pub account_restricted: bool,
     /// Heures des balises `<t:…>` en 12 h plutôt qu'en 24 h.
     clock12: bool,
     /// Langue des textes rendus à la réception (donnée par l'interface : le
@@ -520,6 +522,8 @@ pub struct Store {
     pub discovery: super::discovery::Discovery,
     /// Quêtes et solde d'Orbes (lot ND, `state::quests`).
     pub quests: super::quests::Quests,
+    /// Défi de vérification en attente de la personne, un seul (lot L106).
+    pub challenge: super::challenge::ChallengeSlot,
     /// Historique hors ligne affiché avant READY (lot H, `state::offline`).
     offline: super::offline::Shown,
 }
@@ -580,7 +584,10 @@ impl Store {
 
     /// Oublie tout ce qui vient du compte (déconnexion). Le statut est gardé.
     pub fn clear(&mut self) {
+        // Le défi en attente appartient à la session qui l'a vu naître.
+        self.challenge.clear();
         self.me = None;
+        self.account_restricted = false;
         self.guilds.clear();
         self.unread_rev.bump();
         self.picker_rev.bump();
@@ -679,6 +686,7 @@ impl Store {
                     self.retry_failed_history();
                 }
             }
+            Event::AccountRestricted(on) => self.account_restricted = on,
             Event::PeopleHub(hub) => {
                 self.people = hub;
                 self.keep_friend_presences();
@@ -1171,6 +1179,7 @@ impl Store {
             Event::Summaries(e) => self.apply_summaries(e),
             Event::Discovery(e) => self.apply_discovery(e),
             Event::Quests(e) => self.apply_quests(e),
+            Event::Challenge(e) => self.apply_challenge(e),
         }
         None
     }
@@ -3176,6 +3185,16 @@ mod tests {
         s.ensure_history(CHAN); // déjà chargé
         s.select_channel(CHAN);
         assert!(s.take_commands().is_empty());
+    }
+
+    /// La bannière « compte à vérifier » d'un compte ne suit pas le suivant.
+    #[test]
+    fn clear_lifts_the_account_restriction_banner() {
+        let mut s = store();
+        s.apply(Event::AccountRestricted(true));
+        assert!(s.account_restricted);
+        s.clear();
+        assert!(!s.account_restricted);
     }
 
     #[test]

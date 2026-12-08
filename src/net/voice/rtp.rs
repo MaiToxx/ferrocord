@@ -52,6 +52,8 @@ pub struct Packet<'a> {
     pub nonce: [u8; NONCE_LEN],
     /// Corps de l'extension d'en-tête (chiffré avec la charge utile), à sauter après déchiffrement.
     ext_len: usize,
+    /// Profil de l'extension : un octet par élément (`0xBEDE`, RFC 8285), le seul lu.
+    one_byte_ext: bool,
     padded: bool,
 }
 
@@ -91,6 +93,7 @@ pub fn parse_any(p: &[u8]) -> Option<Packet<'_>> {
         body: &p[aad_len..end],
         nonce,
         ext_len,
+        one_byte_ext: ext && p[aad_len - 4..aad_len - 2] == [0xBE, 0xDE],
         padded: p[0] & 0x20 != 0,
     })
 }
@@ -98,6 +101,13 @@ pub fn parse_any(p: &[u8]) -> Option<Packet<'_>> {
 impl Packet<'_> {
     /// Trame Opus : déchiffrée, sans le corps de l'extension ni le bourrage.
     pub fn open(&self, cipher: &Cipher) -> Option<Vec<u8>> {
+        self.open_with_transport(cipher).map(|(plain, _)| plain)
+    }
+
+    /// Comme [`Packet::open`], et rend aussi le numéro « transport-wide »
+    /// (extension 5), lisible seulement après le déchiffrement. `None` à
+    /// côté : extension absente ou illisible.
+    pub fn open_with_transport(&self, cipher: &Cipher) -> Option<(Vec<u8>, Option<u16>)> {
         let mut plain = cipher.open(self.aad, self.body, self.nonce)?;
         if self.padded {
             let pad = usize::from(*plain.last()?);
@@ -109,9 +119,39 @@ impl Packet<'_> {
         if self.ext_len > plain.len() {
             return None;
         }
+        let transport = if self.one_byte_ext { transport_sequence(&plain[..self.ext_len]) } else { None };
         plain.drain(..self.ext_len);
-        Some(plain)
+        Some((plain, transport))
     }
+}
+
+/// Numéro « transport-wide » (identifiant 5, deux octets) dans le corps
+/// d'une extension à un octet par élément. `None` : absent, en double ou
+/// tronqué.
+///
+/// Adapté de Serein (crates/discord-voice/src/crypto.rs), © 2026 Serein contributors, MIT OR Apache-2.0, repris sous MIT.
+fn transport_sequence(mut extensions: &[u8]) -> Option<u16> {
+    let mut sequence = None;
+    while let Some((&header, rest)) = extensions.split_first() {
+        extensions = rest;
+        let id = header >> 4;
+        if id == 0 {
+            continue;
+        }
+        if id == 15 {
+            break;
+        }
+        let length = usize::from(header & 15) + 1;
+        let value = extensions.get(..length)?;
+        extensions = &extensions[length..];
+        if id == 5 {
+            if length != 2 || sequence.is_some() {
+                return None;
+            }
+            sequence = Some(u16::from_be_bytes(value.try_into().ok()?));
+        }
+    }
+    sequence
 }
 
 /// Longueur d'un paquet de découverte d'adresse (type, longueur, SSRC, adresse sur 64 octets, port).
@@ -209,5 +249,39 @@ mod tests {
         assert_eq!((p.seq, p.timestamp, p.ssrc), (9, 960, 77));
         assert_eq!(p.aad.len(), 12 + 4 + 4);
         assert_eq!(p.open(&c).as_deref(), Some(&b"opus!"[..]));
+    }
+
+    /// Numéro « transport-wide » lu dans l'extension, absent sans erreur.
+    #[test]
+    fn transport_sequence_is_read_from_the_extension() {
+        let c = Cipher::new(Mode::Aes256Gcm, [3; 32]).unwrap_or_else(|| panic!("clé"));
+        let seal = |ext: &[u8], profile: [u8; 2]| {
+            let mut h = header_with(0x65, true, 9, 90, 77).to_vec();
+            h[0] |= 0x10;
+            h.extend_from_slice(&profile);
+            h.extend_from_slice(&((ext.len() / 4) as u16).to_be_bytes());
+            let mut payload = ext.to_vec();
+            payload.extend_from_slice(b"video");
+            c.seal(&h, &payload, 1).unwrap_or_default()
+        };
+        // Délai de lecture (id 6) puis numéro (id 5) : 0x1234.
+        let pkt = seal(&[0x62, 0, 0, 0x28, 0x51, 0x12, 0x34, 0], [0xBE, 0xDE]);
+        let p = parse_any(&pkt).unwrap_or_else(|| panic!("paquet lisible"));
+        assert_eq!(p.open_with_transport(&c), Some((b"video".to_vec(), Some(0x1234))));
+        assert_eq!(p.open(&c).as_deref(), Some(&b"video"[..]));
+        // Pas d'extension 5.
+        let pkt = seal(&[0x62, 0, 0, 0x28], [0xBE, 0xDE]);
+        assert_eq!(parse_any(&pkt).and_then(|p| p.open_with_transport(&c)), Some((b"video".to_vec(), None)));
+        // Autre profil : rien n'est lu.
+        let pkt = seal(&[0x51, 0x12, 0x34, 0], [0x10, 0x00]);
+        assert_eq!(parse_any(&pkt).and_then(|p| p.open_with_transport(&c)), Some((b"video".to_vec(), None)));
+        // Tronquée, en double, mauvaise longueur.
+        assert_eq!(transport_sequence(&[0x51, 0x12]), None);
+        assert_eq!(transport_sequence(&[0x51, 1, 2, 0x51, 3, 4, 0, 0]), None);
+        assert_eq!(transport_sequence(&[0x50, 1]), None);
+        // Paquet sans extension.
+        let h = header_with(0x65, true, 9, 90, 77);
+        let pkt = c.seal(&h, b"video", 2).unwrap_or_default();
+        assert_eq!(parse_any(&pkt).and_then(|p| p.open_with_transport(&c)), Some((b"video".to_vec(), None)));
     }
 }

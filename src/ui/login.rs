@@ -3,7 +3,7 @@
 //! coffre, connexion à Discord).
 
 use super::{
-    accounts::{remove_button, Confirm, Phase, RowAvatar, TOKEN_FIELD},
+    accounts::{remove_button, Confirm, Phase, RowAvatar},
     util::inline_icon,
     App,
 };
@@ -14,7 +14,7 @@ use crate::i18n::{
 };
 use crate::state::Status;
 use crate::theme::{icons::Icon, Tokens};
-use eframe::egui::{self, Key, Layout, RichText};
+use eframe::egui::{self, Layout, RichText};
 use std::time::Duration;
 
 /// Ce que l'écran de connexion montre.
@@ -71,7 +71,12 @@ impl App {
                     let pad = t.spacing.card_pad;
                     let left_w = t.layout.card_width - 2.0 * pad;
                     let right_w = (t.layout.card_width * QR_COLUMN).round();
-                    let two = matches!(screen, Screen::Form) && !self.mobile_active() && ui.available_width() >= left_w + right_w + 6.0 * pad;
+                    let two = matches!(screen, Screen::Form) && !self.pw_in_mfa() && !self.mobile_active() && ui.available_width() >= left_w + right_w + 6.0 * pad;
+                    // Le QR code s'ouvre seul, une fois, quand sa colonne est là et le formulaire libre.
+                    if two && self.qr_auto && !self.qr_hidden && !self.qr_is_open() && self.pw_free() && !self.login_waiting(ui.ctx()) {
+                        self.qr_auto = false;
+                        self.qr_auto_open();
+                    }
                     let card = egui::Frame::new()
                         .fill(t.colors.bg2)
                         .corner_radius(t.r_card())
@@ -203,63 +208,18 @@ impl App {
             self.recovery_notice(ui);
             ui.add_space(t.spacing.login_title_gap);
         }
-        // Connexion par QR code (lot C2) : à la place du champ du jeton.
+        // Seconde étape de la connexion (A2F) : à la place du formulaire.
+        if self.pw_in_mfa() {
+            self.mfa_ui(ui, t);
+            return;
+        }
+        // Connexion par QR code (lot C2) : à la place du formulaire en une colonne.
         if self.qr_shown() && !side_qr {
             ui.vertical_centered(|ui| self.qr_ui(ui, t, false));
             return;
         }
-        let title = if keys_or_others(self) { vt::ADD_ACCOUNT_HEADING.get(lang) } else { vt::TOKEN_HEADING.get(lang) };
-        // Libellé à gauche, demi-gras ; champ haut de 40, comme ceux des formulaires.
-        super::widgets::field_label(ui, t, title);
-        let pad = (t.spacing.item_x + t.spacing.item_y).round() as i8;
-        let resp = ui.add_sized(
-            [ui.available_width(), t.field_height()],
-            egui::TextEdit::singleline(&mut self.token_input)
-                .id(egui::Id::unique(TOKEN_FIELD))
-                .password(true)
-                .hint_text(RichText::new(vt::TOKEN_HINT.get(lang)).color(t.colors.faint))
-                .margin(egui::Margin::symmetric(pad, 0))
-                .align(egui::Align2::LEFT_CENTER),
-        );
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.add_space(t.spacing.login_field_gap);
-        match self.accounts.vault_name() {
-            Some(vault) => {
-                crate::ui::choice::check_box(ui, t, &mut self.remember, vt::REMEMBER_ME.get(lang));
-                let note = if self.remember {
-                    vf::saved_once_accepted(lang, vault)
-                } else {
-                    vt::SESSION_ONLY.get(lang).into()
-                };
-                ui.label(RichText::new(note).small().color(t.colors.faint));
-            }
-            None => {
-                ui.label(RichText::new(vt::NO_VAULT_SESSION_ONLY.get(lang)).small().color(t.colors.faint));
-            }
-        }
-        if let Some(e) = &self.prefs.file_error {
-            ui.label(RichText::new(vf::account_list_not_saved(lang, e)).small().color(t.colors.danger));
-        }
-        ui.add_space(t.spacing.login_button_gap);
-        let go = ui
-            .add_sized(
-                [ui.available_width(), t.layout.button_height],
-                egui::Button::new(RichText::new(vt::LOG_IN.get(lang)).family(crate::ui::fonts::demi()).strong().color(t.colors.on_accent)).fill(t.colors.accent),
-            )
-            .clicked();
-        if go || enter {
-            self.submit_token();
-        }
-        if !side_qr {
-            ui.add_space(t.spacing.login_field_gap);
-            if ui.add_sized([ui.available_width(), t.layout.button_height], egui::Button::new(crate::i18n::table::qr::t::WITH_QR.get(lang))).clicked() {
-                self.qr_open();
-            }
-        }
-        if let Some(e) = &self.login_error {
-            ui.add_space(t.spacing.login_error_gap);
-            ui.label(RichText::new(e).color(t.colors.danger));
-        }
+        // Identifiant et mot de passe ; le jeton collé reste dessous, replié.
+        self.credentials_ui(ui, t, side_qr);
     }
 
     /// Bouton Connexion : le jeton du champ ouvre une session, et le champ
@@ -389,11 +349,6 @@ fn backdrop(ui: &egui::Ui, t: &Tokens) {
     p.circle_filled(full.left_top() + egui::vec2(w * 0.08, h * 0.12), h * 0.42, t.colors.accent.gamma_multiply(0.07));
     p.circle_filled(full.right_bottom() - egui::vec2(w * 0.06, h * 0.04), h * 0.55, t.colors.accent.gamma_multiply(0.07));
     p.circle_filled(full.right_top() + egui::vec2(-w * 0.18, h * 0.10), h * 0.12, t.colors.link.gamma_multiply(0.04));
-}
-
-/// Des comptes (ou des jetons d'ailleurs) sont proposés au-dessus du champ.
-fn keys_or_others(app: &App) -> bool {
-    !app.prefs.now.accounts.is_empty() || app.env_token.is_some() || app.legacy_token.is_some()
 }
 
 #[cfg(test)]

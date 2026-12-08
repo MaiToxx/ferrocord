@@ -27,8 +27,8 @@
 //!
 //! Le journal ne dit que les étapes : ni clé, ni nonce, ni ticket, ni jeton.
 
-use super::ratelimit::{self, Outcome, RateLimits, Refused, Route};
 use super::Wake;
+use super::captcha::{Challenge, Solved};
 use crate::account::Token;
 use crate::state::remote_auth::{RemoteEvent, RemoteLogin, RemoteProblem, RemoteUser};
 use crate::state::usersettings::b64;
@@ -41,6 +41,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message};
 
 /// Ligne du journal (étapes seulement, jamais un secret).
@@ -61,6 +62,9 @@ pub struct RemoteAuthEndpoints {
     pub log: Log,
     /// Identité annoncée (`net::identity`) ; par défaut : celle de Ferrocord.
     pub identity: super::identity::Config,
+    /// Attente maximale de la réponse de la personne à un défi de l'échange
+    /// (300 s ; les essais la réduisent).
+    pub captcha_wait: Duration,
 }
 
 impl Default for RemoteAuthEndpoints {
@@ -75,6 +79,7 @@ impl Default for RemoteAuthEndpoints {
                 eprintln!("[qr] {_line}");
             }),
             identity: super::identity::Config::default(),
+            captcha_wait: super::captcha::LIFETIME,
         }
     }
 }
@@ -87,8 +92,6 @@ const MAX_SESSION: Duration = Duration::from_secs(15 * 60);
 const EXPIRY_GRACE: Duration = Duration::from_secs(5);
 /// Échange du ticket : attente maximale dans le limiteur, puis de la réponse.
 const EXCHANGE_WAIT: Duration = Duration::from_secs(30);
-/// Essais de l'échange refusé pour limite de débit (429).
-const ATTEMPTS: u32 = 3;
 const CLOSE_EXPIRED: u16 = 4003;
 
 /// Arrête la tâche quand la tentative est lâchée.
@@ -104,12 +107,13 @@ impl Drop for Abort {
 /// `wake` est appelé à chacun.
 pub fn start(rt: &Handle, ep: RemoteAuthEndpoints, wake: Wake) -> RemoteLogin {
     let (tx, rx) = mpsc::channel();
+    let (answers_tx, mut answers) = tokio::sync::mpsc::channel(1);
     let task = rt.spawn(async move {
         let send = |e: RemoteEvent| {
             let _ = tx.send(e);
             wake();
         };
-        let last = match run(&ep, &send).await {
+        let last = match run(&ep, &send, &mut answers).await {
             Ok(e) | Err(e) => e,
         };
         (ep.log)(match &last {
@@ -120,7 +124,7 @@ pub fn start(rt: &Handle, ep: RemoteAuthEndpoints, wake: Wake) -> RemoteLogin {
         });
         send(last);
     });
-    RemoteLogin::new(rx, Box::new(Abort(task)))
+    RemoteLogin::new(rx, answers_tx, Box::new(Abort(task)))
 }
 
 type Step<T> = Result<T, RemoteEvent>;
@@ -175,10 +179,8 @@ impl Keys {
 /// Efface un tampon qui a contenu un secret (précaution : d'autres copies
 /// ont pu exister ailleurs en mémoire).
 fn wipe(buf: &mut [u8]) {
-    buf.fill(0);
-    // `write_volatile` exigerait de l'`unsafe` : `black_box` empêche
-    // l'optimiseur de retirer l'écriture avant la libération.
-    std::hint::black_box(&buf);
+    // `zeroize` : écriture que l'optimiseur ne retire pas avant la libération.
+    zeroize::Zeroize::zeroize(buf);
 }
 
 #[derive(Deserialize)]
@@ -226,7 +228,7 @@ async fn send_json(ws: &mut Ws, v: serde_json::Value) -> Step<()> {
     ws.send(Message::Text(v.to_string().into())).await.map_err(network)
 }
 
-async fn run(ep: &RemoteAuthEndpoints, send: &(impl Fn(RemoteEvent) + Sync)) -> Step<RemoteEvent> {
+async fn run(ep: &RemoteAuthEndpoints, send: &(impl Fn(RemoteEvent) + Sync), answers: &mut tokio::sync::mpsc::Receiver<Option<Solved>>) -> Step<RemoteEvent> {
     let log = &ep.log;
     let keys = Keys::generate().await?;
     let mut req = format!("{}/?v=2", ep.gateway).into_client_request().map_err(network)?;
@@ -307,10 +309,10 @@ async fn run(ep: &RemoteAuthEndpoints, send: &(impl Fn(RemoteEvent) + Sync)) -> 
                 send(RemoteEvent::User(user));
             }
             "pending_login" if shown => {
-                let ticket = op.ticket.filter(|t| !t.is_empty()).ok_or(RemoteEvent::Failed(RemoteProblem::Protocol))?;
+                let ticket = op.ticket.filter(|t| !t.is_empty()).map(Zeroizing::new).ok_or(RemoteEvent::Failed(RemoteProblem::Protocol))?;
                 let _ = ws.close(None).await;
                 log("ticket reçu, échange");
-                return exchange(ep, &keys, ticket).await.map(RemoteEvent::Token);
+                return exchange(ep, &keys, ticket, send, answers).await.map(RemoteEvent::Token);
             }
             "cancel" => return Ok(RemoteEvent::Cancelled),
             // Étape hors d'ordre (preuve demandée deux fois, ticket avant le
@@ -324,59 +326,93 @@ async fn run(ep: &RemoteAuthEndpoints, send: &(impl Fn(RemoteEvent) + Sync)) -> 
     }
 }
 
-/// Corps d'un 429 : attente et portée globale.
-fn parse_429(text: &str) -> (Option<Duration>, bool, bool) {
-    let v = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
-    (ratelimit::seconds(v["retry_after"].as_f64()), v["global"].as_bool().unwrap_or(false), v.is_object())
+/// Plus grosse réponse lue de l'échange : un jeton chiffré fait quelques centaines d'octets.
+const MAX_EXCHANGE_BODY: usize = 64 << 10;
+/// Plus longue attente annoncée par un 429 : 24 h.
+const MAX_WAIT_SECS: f64 = 86_400.0;
+
+/// Attente d'un 429 : la plus longue du corps (`retry_after`) et de l'en-tête
+/// `Retry-After`, de 1 s à 24 h.
+fn rate_limit_wait(body: &str, header: Option<f64>) -> u32 {
+    let v = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let seconds = v["retry_after"].as_f64().into_iter().chain(header).filter(|s| s.is_finite()).fold(1.0_f64, f64::max);
+    seconds.ceil().min(MAX_WAIT_SECS) as u32
 }
 
-/// Ticket → jeton, par le limiteur (un seul appel par connexion acceptée,
-/// déclenchée par l'utilisateur sur son téléphone). Aucun jeton n'est envoyé.
-async fn exchange(ep: &RemoteAuthEndpoints, keys: &Keys, ticket: String) -> Step<Token> {
+/// Un POST de l'échange : le corps part d'un tampon effacé ; défi résolu : ses
+/// en-têtes. Rend le statut, l'attente de `Retry-After` et le corps lu (borné).
+async fn post_ticket(who: &super::identity::Identity, http: &reqwest::Client, url: &str, ticket: &str, solved: Option<&Solved>) -> Step<(u16, Option<f64>, String)> {
+    #[derive(serde::Serialize)]
+    struct Form<'a> {
+        ticket: &'a str,
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(1024));
+    serde_json::to_writer(&mut *buf, &Form { ticket }).map_err(protocol)?;
+    let mut req = who
+        .rest(http.post(url), &reqwest::Method::POST)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        // La copie du transport est effacée avec la requête, pas seulement libérée.
+        .body(reqwest::Body::from(bytes::Bytes::from_owner(buf)))
+        .timeout(EXCHANGE_WAIT);
+    if let Some(solved) = solved {
+        req = solved.apply(req);
+    }
+    let mut resp = req.send().await.map_err(network)?;
+    let status = resp.status().as_u16();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = resp.chunk().await.map_err(network)? {
+        if body.len() + chunk.len() > MAX_EXCHANGE_BODY {
+            return Err(RemoteEvent::Failed(RemoteProblem::Protocol));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&body).into_owned();
+    Ok((status, retry_after, text))
+}
+
+/// Ticket → jeton : UN essai (déclenché par l'utilisateur sur son téléphone),
+/// plus un seul rejeu si Discord pose un défi et que la personne le résout.
+/// Aucun jeton n'est envoyé, aucun 429 n'est retenté.
+async fn exchange(
+    ep: &RemoteAuthEndpoints,
+    keys: &Keys,
+    ticket: Zeroizing<String>,
+    send: &(impl Fn(RemoteEvent) + Sync),
+    answers: &mut tokio::sync::mpsc::Receiver<Option<Solved>>,
+) -> Step<Token> {
     // Mêmes en-têtes que le reste de l'API (mode bureau : ceux du client de bureau).
     let who = super::identity::Identity::new(&ep.identity, false);
-    let http = crate::platform::http_builder()
-        .user_agent(who.user_agent())
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(network)?;
-    let limits = Arc::new(RateLimits::default());
-    let route = Route { template: "POST /users/@me/remote-auth/login", major: 0 };
+    let http = crate::platform::http_builder().user_agent(who.user_agent()).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(network)?;
     let url = format!("{}/users/@me/remote-auth/login", ep.api);
-    let body = serde_json::json!({ "ticket": ticket });
-    for _ in 0..ATTEMPTS {
-        let slot = match limits.acquire(route, EXCHANGE_WAIT, std::future::pending()).await {
-            Ok(s) => s,
-            Err(Refused::Blocked(_) | Refused::TooLong | Refused::Full | Refused::Cancelled) => {
-                return Err(RemoteEvent::Failed(RemoteProblem::Api(Problem::TooManyRequests)));
-            }
-        };
-        let resp = who.rest(http.post(&url), &reqwest::Method::POST).json(&body).timeout(EXCHANGE_WAIT).send().await.map_err(network)?;
-        let status = resp.status().as_u16();
-        let headers = ratelimit::Headers::read(|n| resp.headers().get(n).and_then(|v| v.to_str().ok()));
-        let text = resp.text().await.map_err(network)?;
-        let mut outcome = Outcome { status, headers, ..Outcome::default() };
-        if status == 429 {
-            (outcome.retry_after, outcome.global_body, outcome.api_body) = parse_429(&text);
-        }
-        let (_, blocked) = slot.complete(&outcome);
+    let mut solved: Option<Solved> = None;
+    loop {
+        let (status, retry_after, text) = post_ticket(&who, &http, &url, &ticket, solved.as_ref()).await?;
         (ep.log)(&format!("échange : statut {status}"));
         match status {
             200..=299 => return token_of(keys, text),
-            429 if blocked.is_none() => continue,
-            429 => return Err(RemoteEvent::Failed(RemoteProblem::Api(Problem::TooManyRequests))),
+            429 => return Err(RemoteEvent::Failed(RemoteProblem::RateLimited(rate_limit_wait(&text, retry_after)))),
             _ => {
-                let v = serde_json::from_str::<serde_json::Value>(&text).ok();
-                if v.as_ref().is_some_and(|v| v.get("captcha_key").is_some() || v.get("captcha_sitekey").is_some()) {
-                    return Err(RemoteEvent::Failed(RemoteProblem::Captcha));
+                let Some(asked) = Challenge::from_refusal(text.as_bytes()) else {
+                    // Le texte de refus de Discord n'est jamais repris : seul le statut l'est.
+                    return Err(RemoteEvent::Failed(RemoteProblem::Api(Problem::Http(status))));
+                };
+                // Un second défi après un défi résolu arrête la tentative.
+                if solved.is_some() {
+                    return Err(RemoteEvent::Failed(RemoteProblem::CaptchaRejected));
                 }
-                let p = v.and_then(|v| v["message"].as_str().map(|m| Problem::Api(m.chars().take(200).collect()))).unwrap_or(Problem::Http(status));
-                return Err(RemoteEvent::Failed(RemoteProblem::Api(p)));
+                let Ok(challenge) = asked else { return Err(RemoteEvent::Failed(RemoteProblem::Captcha)) };
+                let wait = challenge.expires().saturating_duration_since(Instant::now()).min(ep.captcha_wait);
+                (ep.log)("échange : défi posé, réponse attendue");
+                send(RemoteEvent::Captcha(challenge));
+                match tokio::time::timeout(wait, answers.recv()).await {
+                    Ok(Some(Some(answer))) if !answer.expired() => solved = Some(answer),
+                    // Annulé, lâché, sans réponse dans les 300 s : rien n'est rejoué.
+                    _ => return Err(RemoteEvent::Failed(RemoteProblem::CaptchaAbandoned)),
+                }
             }
         }
     }
-    Err(RemoteEvent::Failed(RemoteProblem::Api(Problem::TooManyRequests)))
 }
 
 /// `encrypted_token` déchiffré, contrôlé comme un jeton saisi. Le texte

@@ -126,7 +126,12 @@ impl Store {
                 }
                 self.relations.notify(RelationsNotice::Failed { action, problem });
             }
-            RelationsEvent::Captcha { action } => self.relations.notify(RelationsNotice::Captcha { action }),
+            RelationsEvent::Captcha { action } => {
+                if action == super::super::relations::RelationsAction::OpenDm {
+                    self.relations.opening = None;
+                }
+                self.relations.notify(RelationsNotice::Captcha { action });
+            }
         }
         None
     }

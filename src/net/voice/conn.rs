@@ -46,10 +46,8 @@ const SPEAKING_SOUNDSHARE: u64 = 2;
 /// l'envoi se voyait en saccades (constaté par l'utilisateur, 0.1.24).
 const VIDEO_EXT_PREAMBLE: [u8; 4] = [0xBE, 0xDE, 0, 1];
 const VIDEO_EXT_PLAYOUT: [u8; 4] = [0x62, 0x00, 0x00, 0x28];
-/// Octets d'une image vidéo envoyés d'un trait ; au-delà, l'envoi suit
-/// [`video::Link::pace_rate`].
-const PACE_BURST: usize = 48_000;
-/// Paquets renvoyés au plus pour une demande de retransmission (≈ 280 Ko).
+/// Paquets renvoyés au plus pour une demande de retransmission (≈ 280 Ko) ;
+/// ils partent étalés, sur le crédit de réparation de [`video::pacer::Pacer`].
 const MAX_RTX: usize = 256;
 /// Durée d'une trame audio.
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
@@ -173,8 +171,9 @@ struct State {
     live: bool,
     /// Dernier paquet RTP envoyé (maintien UDP).
     last_rtp: Option<Instant>,
-    /// Attente d'étalement des images vidéo dans le tour en cours (pas un retard).
-    pace_slept: Duration,
+    /// Paquets vidéo en attente d'envoi : l'étalement des images et des
+    /// renvois se fait ici, entre deux tours de la boucle, sans la bloquer.
+    pacer: video::pacer::Pacer,
     /// Dernier paquet audio parti : mesure les silences pour l'horodatage.
     last_audio: Option<Instant>,
     /// Paquets et octets de son partis depuis cette identification (rapport
@@ -186,9 +185,6 @@ struct State {
     audio_sr: Option<Instant>,
     /// La ligne du journal sur le rapport du son est écrite (une par identification).
     audio_sr_logged: bool,
-    /// `audio_held` a décalé `last_audio` : la prochaine trame sort en rafale
-    /// avec les autres, elle n'est pas « à l'heure » pour le rapport du son.
-    audio_late: bool,
     video: video::Link,
     /// Vidéo annoncée par `VoiceCtl::VideoState` : (largeur, hauteur, images/s).
     want_video: Option<(u32, u32, u32)>,
@@ -264,21 +260,6 @@ impl State {
         }
         self.audio_sr = Some(now);
         Some(video::rtcp::sender_report(self.ssrc, ntp, self.rtp_ts, self.audio_packets, self.audio_octets))
-    }
-
-    /// L'envoi étalé d'une image a bloqué la file du son pendant `busy` : les
-    /// trames y ont attendu puis sortent en rafale. L'horloge du son avance de
-    /// ce temps, que la règle d'écart ne le prenne pas pour un silence.
-    fn audio_held(&mut self, start: Instant, busy: Duration) {
-        if busy < AUDIO_FRAME {
-            return;
-        }
-        if let Some(t) = self.last_audio.as_mut()
-            && start.saturating_duration_since(*t) <= AUDIO_FRAME * 3
-        {
-            *t += busy;
-            self.audio_late = true;
-        }
     }
 
     /// Message de contrôle reçu hors session (ouverture du WebSocket, attente
@@ -849,7 +830,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         // l'ouverture, elles étaient oubliées ici : un direct regardé restait
         // sans image, et une caméra pouvait commencer par une image partielle.
         video.inherit_wants(&mut cx.st.video);
-        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
+        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap || !cx.st.pacer.is_empty(), video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
         let mut v = json!({"op": 0, "d": {
             "server_id": cx.server_id(),
             "user_id": cx.p.user_id.to_string(),
@@ -888,6 +869,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         let mut debut: Option<Instant> = None;
         // Minuterie de réception vidéo : armée seulement tant qu'un flux est reçu.
         let tick_at = if cx.st.video.receiving() { Some(*cx.st.video_tick.get_or_insert_with(Instant::now) + VIDEO_TICK) } else { cx.st.video_tick = None; None };
+        let pace_at = cx.st.pacer.deadline();
         let step = tokio::select! {
             m = ws.next() => match m {
                 Some(Ok(WsMsg::Text(t))) => {
@@ -922,6 +904,11 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                 debut = Some(Instant::now());
                 cx.st.video_tick = Some(Instant::now());
                 cx.video_tick(&mut ws).await
+            }
+            // Suite d'une image étalée ou de renvois : l'UDP et le WebSocket restent lus entre-temps.
+            _ = sleep_opt(pace_at) => {
+                debut = Some(Instant::now());
+                cx.pace_video()
             }
             // La trame de silence n'est jamais chiffrée de bout en bout.
             _ = sleep_opt(keep_at) => {
@@ -966,10 +953,10 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                 cx.on_udp(&mut ws, &buf[..n], &mut disc).await
             }
         };
-        // Retard du tour : le traitement, sans l'étalement voulu des images
-        // (attente de `send_video`) ni l'attente des événements.
+        // Retard du tour : le traitement, sans l'attente des événements (les
+        // images étalées attendent dans la file d'étalement, pas dans la boucle).
         if let Some(d) = debut {
-            SANTE.retard_tour(d.elapsed().saturating_sub(std::mem::take(&mut cx.st.pace_slept)));
+            SANTE.retard_tour(d.elapsed());
         }
         if matches!(cx.p.kind, ConnKind::Voice) {
             cx.rapport.tick(std::time::Instant::now(), ETIQUETTE_SANTE);
@@ -1322,10 +1309,16 @@ impl Ctx<'_> {
             self.st.heard.unknown += 1;
             return Ok(());
         };
-        let Some(frame) = p.open(cipher) else {
+        let Some((frame, transport)) = p.open_with_transport(cipher) else {
             self.st.heard.sealed += 1;
             return Ok(());
         };
+        // Le son partage le numéro de transport de la vidéo (retour de transport).
+        if let Some(seq) = transport
+            && self.st.video.receiving()
+        {
+            self.st.video.on_transport(seq, std::time::Instant::now());
+        }
         // La trame de silence n'est jamais chiffrée de bout en bout.
         let opus = if frame == rtp::SILENCE {
             frame
@@ -1467,11 +1460,6 @@ impl Ctx<'_> {
             }
         }
         self.st.last_audio = Some(now);
-        // Première trame après une image étalée : sortie en rafale, refusée
-        // pour le rapport (l'écart réel a servi à la règle de saut ci-dessus).
-        if std::mem::take(&mut self.st.audio_late) {
-            gap = Duration::ZERO;
-        }
         let header = rtp::header(self.st.rtp_seq, self.st.rtp_ts, self.st.ssrc);
         let mut sent = None;
         if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce)
@@ -1548,6 +1536,14 @@ impl Ctx<'_> {
                 }
             };
         }
+        // File bloquée : vidée avant la mise en file de la nouvelle image. Une
+        // image clé repart d'une file neuve sans demande ; une delta, qui ne se
+        // décode pas sans ce qui est jeté, est jetée aussi.
+        if self.drop_stalled(Instant::now()) && !f.keyframe {
+            self.st.video_gap = true;
+            self.st.key_asked = false;
+            return Ok(());
+        }
         // DAVE pas encore prêt : l'image ne part pas (jamais en clair).
         // H.264 : mis en forme avant le chiffrement, que les clients
         // officiels n'aient pas à réécrire le SPS (ce qui casserait DAVE).
@@ -1579,25 +1575,55 @@ impl Ctx<'_> {
             self.st.rtcp.video_sent = self.st.rtcp.video_sent.saturating_add(pkts.len() as u64);
             self.st.rtcp_since.get_or_insert_with(Instant::now);
         }
-        // Envoi étalé : les premiers octets d'un trait, la suite au rythme permis.
-        let rate = self.st.video.pace_rate().max(1);
-        let (start, mut sent) = (Instant::now(), 0usize);
-        for p in &pkts {
-            self.send_video_pkt(p);
-            sent += p.payload.len();
-            if sent > PACE_BURST {
-                let due = Duration::from_secs_f64((sent - PACE_BURST) as f64 / rate as f64);
-                let elapsed = start.elapsed();
-                if due > elapsed + Duration::from_millis(2) {
-                    tokio::time::sleep(due - elapsed).await;
-                    self.st.pace_slept += start.elapsed().saturating_sub(elapsed);
-                }
+        // Envoi étalé hors de la boucle : l'avance initiale part tout de suite,
+        // la suite à chaque échéance du `Pacer`.
+        let now = Instant::now();
+        let rate = self.st.video.pace_rate();
+        if self.st.pacer.queue(pkts, now, rate, f.keyframe) {
+            // Trop de retard : l'ancienne file est jetée, et la nouvelle image avec
+            // si elle n'est pas une image clé (la suivante en demandera une).
+            crate::sharelog::line(format_args!("vidéo : file d'envoi en retard de plus d'une seconde, abandonnée"));
+            crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !f.keyframe {
+                self.st.video_gap = true;
+                self.st.key_asked = false;
             }
         }
-        // La file du son n'a pas été lue pendant cet envoi : l'attente n'est pas un silence.
-        self.st.audio_held(start, start.elapsed());
+        self.pace_video()?;
         if let Some(sr) = sr {
             self.send_rtcp(&sr);
+        }
+        Ok(())
+    }
+
+    /// Vide la file d'envoi si elle n'avance plus depuis une demi-seconde.
+    /// Rend `true` si des paquets d'image ont été jetés : le flux est alors
+    /// coupé (l'appelant décide de la reprise) ; jeter seulement des renvois
+    /// n'y change rien.
+    fn drop_stalled(&mut self, now: Instant) -> bool {
+        if !self.st.pacer.stalled(now) {
+            return false;
+        }
+        crate::sharelog::line(format_args!("vidéo : file d'envoi bloquée plus de 500 ms, abandonnée"));
+        crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.st.pacer.clear()
+    }
+
+    /// Envoie ce que le crédit de l'étalement permet, et abandonne la file si
+    /// elle n'avance plus depuis une demi-seconde (l'image clé qui suit est
+    /// demandée par le chemin des images jetées).
+    fn pace_video(&mut self) -> Step {
+        let now = Instant::now();
+        if self.st.pacer.stalled(now) {
+            if self.drop_stalled(now) {
+                self.st.video_gap = true;
+                self.st.key_asked = false;
+            }
+            return Ok(());
+        }
+        let rate = self.st.video.pace_rate();
+        for p in self.st.pacer.next_batch(now, rate) {
+            self.send_video_pkt(&p);
         }
         Ok(())
     }
@@ -1611,7 +1637,8 @@ impl Ctx<'_> {
 
     /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo agissent ; le reste
     /// (rapports de réception, REMB, RTCP non authentifié) n'agit sur rien,
-    /// mais est compté pour le journal (`Census`).
+    /// mais est compté pour le journal (`Census`). Les rapports d'émetteur
+    /// des flux regardés servent aussi à nos propres rapports de réception.
     async fn on_rtcp(&mut self, pkt: &[u8]) -> Step {
         let now = Instant::now();
         self.st.rtcp_since.get_or_insert(now);
@@ -1627,12 +1654,14 @@ impl Ctx<'_> {
         self.rtcp_line(now);
         // Plafond par demande : sous de fortes pertes, tout renvoyer d'un
         // trait (des milliers de paquets) ne fait qu'aggraver l'engorgement.
-        for r in fb.retransmit.iter().take(MAX_RTX) {
-            self.send_video_pkt(r);
-        }
+        // Les renvois partent étalés, sur la part de débit qui leur est réservée.
+        let lost = fb.retransmit.len();
+        let rate = self.st.video.pace_rate();
+        self.st.pacer.queue_repairs(fb.retransmit.into_iter().take(MAX_RTX), now, rate);
+        self.pace_video()?;
         // Pertes dites à l'encodeur, qui baisse son débit (événement perdable).
-        if !fb.retransmit.is_empty() {
-            let _ = self.ev.try_send(VoiceEvent::VideoLoss(fb.retransmit.len() as u32));
+        if lost > 0 {
+            let _ = self.ev.try_send(VoiceEvent::VideoLoss(lost as u32));
         }
         if fb.keyframe {
             crate::sharelog::PLI.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1663,11 +1692,21 @@ impl Ctx<'_> {
     }
 
     async fn on_video_rtp(&mut self, p: &rtp::Packet<'_>) -> Step {
+        let now = std::time::Instant::now();
         if !self.st.video.owns(p.ssrc) {
+            // Pas un flux regardé, mais il porte un numéro du retour de
+            // transport : sans lui, ce numéro passerait pour une perte.
+            if self.st.video.receiving()
+                && let Some((_, Some(seq))) = self.st.cipher.as_ref().and_then(|c| p.open_with_transport(c))
+            {
+                self.st.video.on_transport(seq, now);
+            }
             return Ok(());
         }
-        let Some(payload) = self.st.cipher.as_ref().and_then(|c| p.open(c)) else { return Ok(()) };
-        let now = std::time::Instant::now();
+        let Some((payload, transport)) = self.st.cipher.as_ref().and_then(|c| p.open_with_transport(c)) else { return Ok(()) };
+        if let Some(seq) = transport {
+            self.st.video.on_transport(seq, now);
+        }
         let Some(r) = self.st.video.on_rtp(video::RtpMeta { ssrc: p.ssrc, payload_type: p.payload_type, seq: p.seq, ts: p.timestamp, marker: p.marker }, &payload, now) else { return Ok(()) };
         self.deliver_video(r)
     }
@@ -1821,24 +1860,6 @@ mod route_tests {
         assert_eq!(st.audio_report(t + Duration::from_secs(1), n, Duration::from_millis(20)), None);
         assert_eq!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(2)), None, "trame en rafale");
         assert!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(20)).is_some());
-    }
-
-    #[test]
-    fn son_retenu_pendant_une_image_etalee() {
-        let t0 = Instant::now();
-        let mut st = State { last_audio: Some(t0), ..State::default() };
-        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(150));
-        assert_eq!(st.last_audio, Some(t0 + Duration::from_millis(150)));
-        assert!(st.audio_late, "la trame suivante sort en rafale");
-        let mut st = State { last_audio: Some(t0), ..State::default() };
-        st.audio_held(t0 + Duration::from_millis(100), Duration::from_millis(150));
-        assert_eq!(st.last_audio, Some(t0), "le son était déjà arrêté");
-        assert!(!st.audio_late);
-        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(10));
-        assert_eq!(st.last_audio, Some(t0));
-        let mut st = State::default();
-        st.audio_held(t0, Duration::from_millis(150));
-        assert_eq!(st.last_audio, None);
     }
 
     /// Pose un événement du relevé RTCP à `t`.

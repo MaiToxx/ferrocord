@@ -286,7 +286,7 @@ fn confirmation_does_not_wait_for_a_silent_server() {
     // La version 2 vient de remplacer la 1 : elle démarre à l'essai.
     let l = home.layout();
     std::fs::write(home.dir.join(swap::NEW), b"version 2").unwrap();
-    swap::stage(&l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha(b"version 2"), size: 9, notes: String::new() }).unwrap();
+    swap::stage(&l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha(b"version 2"), size: 9, notes: String::new(), deflate: None }).unwrap();
     assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Relaunch);
     assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Continue);
     let mut s = home.service(public(&k), &silent, Version(2, 0, 0), Duration::ZERO);
@@ -353,7 +353,7 @@ fn bad_signature_other_channel_and_older_versions_are_refused() {
         assert_eq!(settle(&mut s), Status::UpToDate { refused: None }, "{path} : pas de retour en arrière");
     }
     // Même demandée de force, une version plus ancienne n'est pas téléchargée.
-    s.download(Manifest { version: Version(0, 9, 9), url: url.clone(), sha256: sha(&exe), size: exe.len() as u64, notes: String::new() });
+    s.download(Manifest { version: Version(0, 9, 9), url: url.clone(), sha256: sha(&exe), size: exe.len() as u64, notes: String::new(), deflate: None });
     assert!(failure(settle(&mut s)).contains("plus ancienne"));
     assert!(!srv.paths().iter().any(|p| p == "/f.exe"), "l'exécutable n'a jamais été demandé");
     drop(s);
@@ -439,5 +439,93 @@ fn automatic_check_can_be_turned_off_and_is_remembered() {
     assert_eq!(settle(&mut s), Status::Idle);
     s.check_updates();
     assert_eq!(available(settle(&mut s)).version, Version(9, 4, 0));
+}
+
+/// Deflate brut, niveau 9, comme `tools/signer`.
+fn deflate(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Mise à jour proposée avec son exécutable compressé : `packed` est ce que
+/// sert « /f.deflate », `announced` la taille compressée écrite au manifeste,
+/// `announced_raw` la taille de l'exécutable qu'il annonce.
+fn with_deflate(srv: &Server, k: &Ed25519KeyPair, exe: &[u8], packed: Vec<u8>, announced: u64, announced_raw: u64) -> String {
+    srv.route("/f.exe", Reply::Body(exe.to_vec()));
+    srv.route("/f.deflate", Reply::Body(packed));
+    let payload = super::manifest::payload_json_deflate("stable", "9.0.0", &srv.url("/f.exe"), &sha(exe), announced_raw, "", Some((&srv.url("/f.deflate"), announced)));
+    srv.route("/m.json", Reply::Body(sign(k, &payload)));
+    srv.url("/m.json")
+}
+
+/// Télécharge la mise à jour du manifeste `manifest` ; rend l'état final.
+fn download_from(home: &Home, k: &Ed25519KeyPair, manifest: String) -> Status {
+    let mut s = home.service(public(k), "", V1, Duration::ZERO);
+    s.configure_updates(manifest);
+    let m = available(settle(&mut s));
+    s.download(m);
+    settle(&mut s)
+}
+
+#[test]
+fn compressed_update_is_unpacked_and_checked() {
+    let (srv, k, home) = (Server::start(), keypair(), Home::new("compresse"));
+    let exe = binary(9);
+    let packed = deflate(&exe);
+    assert!(packed.len() < exe.len() / 2, "l'exécutable d'essai se compresse");
+    let m = with_deflate(&srv, &k, &exe, packed.clone(), packed.len() as u64, exe.len() as u64);
+    assert_eq!(download_from(&home, &k, m), Status::Ready(Version(9, 0, 0)));
+    // Les octets installés sont ceux de l'exécutable, vérifiés sur le décompressé.
+    assert_eq!(std::fs::read(home.dir.join(swap::NEW)).unwrap(), exe);
+    assert_eq!(srv.paths(), ["/m.json", "/f.deflate"], "le brut n'est pas demandé");
+    assert!(!home.dir.join("ferrocord.new.exe.part").exists());
+}
+
+#[test]
+fn corrupt_compressed_update_falls_back_to_the_raw_executable() {
+    let (srv, k, home) = (Server::start(), keypair(), Home::new("compresse-abime"));
+    let exe = binary(10);
+    let good = deflate(&exe);
+    // Octets du milieu changés : flux illisible ou empreinte fausse.
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    for b in &mut bad[mid..mid + 16] {
+        *b ^= 0xA5;
+    }
+    let m = with_deflate(&srv, &k, &exe, bad, good.len() as u64, exe.len() as u64);
+    assert_eq!(download_from(&home, &k, m), Status::Ready(Version(9, 0, 0)));
+    assert_eq!(std::fs::read(home.dir.join(swap::NEW)).unwrap(), exe);
+    assert_eq!(srv.paths(), ["/m.json", "/f.deflate", "/f.exe"], "compressé d'abord, puis brut une seule fois");
+
+    // Compressé coupé en route : même repli.
+    let (srv, home) = (Server::start(), Home::new("compresse-coupe"));
+    srv.route("/f.exe", Reply::Body(exe.clone()));
+    srv.route("/f.deflate", Reply::Cut(good.clone(), good.len() / 2));
+    let payload = super::manifest::payload_json_deflate("stable", "9.0.0", &srv.url("/f.exe"), &sha(&exe), exe.len() as u64, "", Some((&srv.url("/f.deflate"), good.len() as u64)));
+    srv.route("/m.json", Reply::Body(sign(&k, &payload)));
+    assert_eq!(download_from(&home, &k, srv.url("/m.json")), Status::Ready(Version(9, 0, 0)));
+    assert_eq!(std::fs::read(home.dir.join(swap::NEW)).unwrap(), exe);
+}
+
+#[test]
+fn compressed_update_bigger_than_announced_is_refused_then_raw_is_used() {
+    let (srv, k, home) = (Server::start(), keypair(), Home::new("compresse-gros"));
+    let exe = binary(11);
+    let packed = deflate(&exe);
+    // Le fichier compressé a plus d'octets qu'annoncé : refusé, repli sur le brut.
+    let m = with_deflate(&srv, &k, &exe, packed.clone(), packed.len() as u64 - 10, exe.len() as u64);
+    assert_eq!(download_from(&home, &k, m), Status::Ready(Version(9, 0, 0)));
+    assert_eq!(std::fs::read(home.dir.join(swap::NEW)).unwrap(), exe);
+    assert_eq!(srv.paths(), ["/m.json", "/f.deflate", "/f.exe"]);
+
+    // Décompressé plus gros que la taille signée : refusé aux deux essais, rien ne reste.
+    let (srv, home) = (Server::start(), Home::new("compresse-bombe"));
+    let m = with_deflate(&srv, &k, &exe, packed.clone(), packed.len() as u64, 1000);
+    let got = failure(download_from(&home, &k, m));
+    assert!(got.contains("trop grosse"), "{got}");
+    assert_eq!(srv.paths(), ["/m.json", "/f.deflate", "/f.exe"]);
+    assert!(!home.dir.join(swap::NEW).exists() && !home.dir.join("ferrocord.new.exe.part").exists());
+    home.assert_untouched();
 }
 

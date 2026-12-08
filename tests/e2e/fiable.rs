@@ -168,6 +168,8 @@ async fn a_zombie_connection_is_closed_with_a_resumable_code() {
     conn.auto_ack = false;
     conn.hello(1000).await;
     conn.recv_op(6).await;
+    // Session reprise (RESUMED) : l'attente du READY ne s'applique plus, seul le battement compte.
+    conn.send(json!({ "op": 0, "t": "RESUMED", "s": 1, "d": {} })).await;
     conn.recv_op(1).await;
     assert_eq!(conn.closed_with().await, Some(4000), "ni 1000 ni 1001 : la session doit rester reprenable");
     assert_eq!(s.gw.accept().await.hello_resume(QUIET).await["seq"], 1);

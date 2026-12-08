@@ -13,6 +13,10 @@ pub const HISTORY_PAGE: usize = 50;
 #[derive(Debug)]
 pub enum Event {
     Status(Status),
+    /// Discord exige une vérification du compte (codes 40002 et 40004) : les
+    /// écritures sont suspendues (`true`) jusqu'à une reconnexion demandée
+    /// par l'utilisateur (`false`).
+    AccountRestricted(bool),
     /// Tables des utilisateurs, membres et présences de cette connexion
     /// (partagées avec le réseau) ; premier événement de chaque connexion.
     PeopleHub(PeopleHub),
@@ -164,11 +168,16 @@ pub enum Event {
     Summaries(super::summaries::SummaryEvent),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryEvent),
+    /// Discord demande une vérification à une écriture que la personne peut résoudre (lot L106).
+    Challenge(super::challenge::ChallengeEvent),
 }
 
 /// Interface -> réseau
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
+    /// « Reconnecter maintenant » : la passerelle réessaie sans attendre, et les
+    /// arrêts de sécurité du compte (40002, 40004) sont levés.
+    Reconnect,
     History { channel_id: u64, before: Option<u64> },
     /// Page qui suit `after` : la fenêtre du cache redescend vers le présent.
     HistoryAfter { channel_id: u64, after: u64 },
@@ -259,6 +268,8 @@ pub enum Cmd {
     Summaries(super::summaries::SummaryCmd),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryCmd),
+    /// La personne a résolu le défi du geste de ce numéro : il repart, une seule fois (lot L106).
+    Replay { request: u64, solved: crate::net::captcha::Solved },
 }
 
 /// Champs d'un MP réellement fournis par le paquet reçu : les autres gardent

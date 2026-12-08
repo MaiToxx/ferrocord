@@ -65,6 +65,13 @@ pub enum Problem {
     MfaRequired,
     /// Modification du profil refusée pour une raison reconnue.
     Profile(ProfileRefusal),
+    /// Discord exige une vérification du compte (codes 40002 et 40004) : rien
+    /// ne part plus tant que l'utilisateur n'a pas demandé une reconnexion.
+    AccountRestricted,
+    /// Ouverture de MP trop rapide (code 40003) : retenue un moment.
+    OpeningTooFast,
+    /// Ce correspondant ne reçoit pas de messages de nous (code 50007).
+    NotMessageable,
 }
 
 /// Refus d'une modification du profil, reconnu au corps d'erreur de Discord

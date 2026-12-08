@@ -48,6 +48,9 @@ impl SessionState {
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 /// Intervalle de heartbeat minimal accepté (Discord annonce environ 41 s).
 const MIN_HEARTBEAT_MS: u64 = 1000;
+/// Intervalle de heartbeat maximal accepté : au-delà, anomalie de protocole
+/// (même cause que s'il était trop court), plutôt qu'une session qui ne bat plus.
+const MAX_HEARTBEAT_MS: u64 = 120_000;
 /// Au-delà, un message compressé est décompressé hors de la boucle.
 const OFFLOAD_COMPRESSED: usize = 64 << 10;
 /// Au-delà, un paquet est décodé hors de la boucle.
@@ -61,6 +64,16 @@ const MAX_QUEUED: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Attente du Hello après l'ouverture (Discord l'envoie aussitôt).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Attente du READY (ou du RESUMED) après l'Identify ou la reprise : `reconnect_base`
+/// × ce facteur (60 s en production), repoussée à chaque trame reçue (un READY
+/// de plusieurs Mo sur une ligne lente doit passer). Un serveur qui accuse
+/// les battements sans jamais répondre ne fige plus la session.
+const READY_FACTOR: u32 = 60;
+/// Taille maximale d'un paquet envoyé à la passerelle (documentation de
+/// Discord : au-delà de 4096 octets, fermeture 4002).
+const MAX_OUTGOING: usize = 4096;
+/// Derniers envois gardés (opération et taille) pour éclairer une fermeture 4002.
+const RECENT_SENDS: usize = 6;
 /// Envoi d'un paquet : au-delà, la connexion est tenue pour morte (tampon
 /// d'émission plein vers un pair qui ne lit plus).
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -334,6 +347,7 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         let mut prog = Progress::default();
         let started = Instant::now();
         let result = session(&token, &ep, &mut st, compress, &mut identifies, &out, &mut prog, &mut subs).await;
+        subs.health.set_connected(false);
         // Remise à zéro seulement après une session qui a tenu : une session
         // acceptée puis coupée aussitôt, en boucle, n'est pas un succès.
         let stable = prog.established && started.elapsed() >= stable_after;
@@ -457,6 +471,25 @@ struct GwSink<S> {
     queue: VecDeque<String>,
     /// Heure à laquelle la première commande en attente pourra partir.
     retry_at: Option<std::time::Instant>,
+    /// Compteurs de la connexion (paquets refusés avant l'envoi).
+    health: Option<std::sync::Arc<super::health::Health>>,
+    /// Les derniers envois : opération et taille, jamais le contenu, ni les
+    /// opérations 2 et 6 (elles portent le jeton).
+    recent: VecDeque<(u64, usize)>,
+}
+
+/// Opération d'un paquet sortant (son champ `op`), sans rien lire d'autre.
+fn op_of(text: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct OpOnly {
+        op: u64,
+    }
+    serde_json::from_str::<OpOnly>(text).ok().map(|p| p.op)
+}
+
+/// Une opération dont l'existence peut être journalisée : pas l'Identify (2) ni la reprise (6).
+fn loggable(op: u64) -> bool {
+    !matches!(op, 2 | 6)
 }
 
 impl<S> GwSink<S>
@@ -464,12 +497,41 @@ where
     S: Sink<WsMsg, Error = tungstenite::Error> + Unpin,
 {
     fn new(sink: S, heartbeat_interval: Duration) -> Self {
-        Self { sink, limiter: SendLimiter::new(COMMANDS_PER_WINDOW, WINDOW, heartbeat_interval), queue: VecDeque::new(), retry_at: None }
+        Self { sink, limiter: SendLimiter::new(COMMANDS_PER_WINDOW, WINDOW, heartbeat_interval), queue: VecDeque::new(), retry_at: None, health: None, recent: VecDeque::new() }
+    }
+
+    fn with_health(mut self, health: std::sync::Arc<super::health::Health>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Garde l'opération et la taille d'un envoi (six au plus, les plus récents).
+    fn note_sent(&mut self, text: &str) {
+        let Some(op) = op_of(text).filter(|op| loggable(*op)) else { return };
+        if self.recent.len() == RECENT_SENDS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((op, text.len()));
+    }
+
+    /// Les derniers envois (opération et taille) sous forme de ligne de journal.
+    fn recent_line(&self) -> String {
+        if self.recent.is_empty() {
+            return "aucun".into();
+        }
+        self.recent.iter().map(|(op, size)| format!("op {op} : {size} o")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Fermeture 4002 (paquet illisible pour Discord) : les derniers envois
+    /// (opération et taille) au journal technique, rien d'autre.
+    fn log_decode_error_close(&self) {
+        crate::sharelog::line(format_args!("passerelle : fermeture 4002 (paquet refusé par Discord) ; derniers envois : {}", self.recent_line()));
     }
 
     async fn raw(&mut self, text: String) -> Result<(), BoxError> {
         #[cfg(debug_assertions)]
         super::shapes::record_sent(&text);
+        self.note_sent(&text);
         match tokio::time::timeout(SEND_TIMEOUT, self.sink.send(WsMsg::text(text))).await {
             Ok(r) => Ok(r?),
             Err(_) => Err(Lost(Cause::Transport("envoi : délai dépassé".into())).into()),
@@ -492,8 +554,21 @@ where
         self.raw(json!({ "op": 1, "d": seq }).to_string()).await
     }
 
-    /// Met une commande en file ; `false` si la file est pleine.
+    /// Met une commande en file ; `false` si la file est pleine ou si le
+    /// paquet dépasse la taille permise (Discord fermerait la connexion en
+    /// 4002) : il est alors refusé avant l'envoi, compté, et l'avertissement
+    /// dit l'opération et la taille, jamais le contenu.
     fn queue(&mut self, text: String) -> bool {
+        if text.len() > MAX_OUTGOING {
+            if let Some(h) = &self.health {
+                h.oversized();
+            }
+            match op_of(&text).filter(|op| loggable(*op)) {
+                Some(op) => crate::sharelog::line(format_args!("passerelle : envoi refusé, op {op} de {} o (au plus {MAX_OUTGOING})", text.len())),
+                None => crate::sharelog::line(format_args!("passerelle : envoi refusé, paquet de {} o (au plus {MAX_OUTGOING})", text.len())),
+            }
+            return false;
+        }
         if self.queue.len() >= MAX_QUEUED {
             return false;
         }
@@ -600,6 +675,12 @@ fn process(w: &mut Work, input: Input, inline: bool, hosts: ResumeHosts, out: &O
     }
 }
 
+/// Événements dont l'effet s'additionne à ce qu'on affiche (compteurs de
+/// réactions et de votes) : les rejouer les compterait deux fois. Liste fermée.
+fn is_additive(kind: &str) -> bool {
+    matches!(kind, "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE")
+}
+
 /// Lit l'enveloppe sans construire d'arbre JSON, puis traite le paquet.
 fn handle_packet(data: &[u8], st: &mut SessionState, hosts: ResumeHosts, out: &Out) -> Control {
     let Ok(text) = std::str::from_utf8(data) else { return Control::Nothing };
@@ -610,8 +691,17 @@ fn handle_packet(data: &[u8], st: &mut SessionState, hosts: ResumeHosts, out: &O
     };
     match p.op {
         0 => {
-            if p.s.is_some() {
-                st.seq = p.s;
+            if let Some(s) = p.s {
+                // Une reprise rejouée peut redonner un numéro déjà vu : un
+                // événement qui s'additionne (réaction, vote) ne compte pas deux fois.
+                if st.seq.is_some_and(|last| s <= last) && p.t.is_some_and(is_additive) {
+                    return Control::Nothing;
+                }
+                // Jamais en arrière ; READY ouvre une numérotation neuve.
+                st.seq = Some(match st.seq {
+                    Some(last) if p.t != Some("READY") => last.max(s),
+                    _ => s,
+                });
             }
             let (Some(kind), Some(d)) = (p.t, p.d) else { return Control::Nothing };
             let established = matches!(kind, "READY" | "RESUMED");
@@ -759,11 +849,11 @@ where
     };
     // Anomalie de protocole (et 0 ferait paniquer `interval_at`) : erreur de
     // session, donc attente croissante ; le jeton n'est pas envoyé.
-    if interval < MIN_HEARTBEAT_MS {
+    if !(MIN_HEARTBEAT_MS..=MAX_HEARTBEAT_MS).contains(&interval) {
         return Err(Lost(Cause::BadHeartbeat { ms: interval }).into());
     }
     let period = Duration::from_millis(interval);
-    let mut gw = GwSink::new(sink, period);
+    let mut gw = GwSink::new(sink, period).with_health(subs.health.clone());
 
     // 2) Identify ou Resume
     let identified = !w.st.resumable();
@@ -778,6 +868,9 @@ where
     };
     gw.queue(first);
     gw.flush().await?;
+    // Attente du READY (ou RESUMED) : repoussée à chaque trame de données reçue.
+    let ready_wait = ep.reconnect_base.saturating_mul(READY_FACTOR);
+    let mut ready_by = Instant::now() + ready_wait;
 
     // 3) Boucle principale
     // Premier battement à un moment au hasard de l'intervalle (documentation :
@@ -849,6 +942,15 @@ where
                 }
                 continue;
             }
+            // Ni READY ni RESUMED après l'Identify ou la reprise, et plus aucune
+            // donnée depuis `ready_wait` : session morte (les accusés de battement
+            // seuls n'y changent rien). Comptée comme un échec par l'appelant. Pas
+            // pendant un décodage : un READY lourd se décode hors de la boucle.
+            _ = tokio::time::sleep_until(ready_by), if !*established && job.is_none() => {
+                // Fermeture qui garde la session reprenable (comme pour un zombie).
+                gw.close(CLOSE_RESUMABLE).await;
+                return Err(Lost(Cause::Transport("READY : délai dépassé".into())).into());
+            }
             s = subs.rx.recv(), if subs.open => {
                 match s {
                     Some(s) => subs.offer(s, out),
@@ -882,6 +984,10 @@ where
                             } else {
                                 subs.op4_pending = Some(p);
                             }
+                        }
+                        // Départ écrit (ou rien à écrire) : la sortie de l'application peut continuer.
+                        if matches!(c, crate::state::voice::VoiceCmd::Leave) {
+                            super::voicegw::leave_handled();
                         }
                     }
                     None => subs.voice = None,
@@ -954,7 +1060,9 @@ where
                 continue;
             }
             _ = tokio::time::sleep_until(Instant::from_std(subs.presence.due().unwrap_or_else(std::time::Instant::now))), if *established && subs.presence.due().is_some() => {
+                // Compte à vérifier (codes 40002, 40004) : aucune présence ne part.
                 if let Some(p) = subs.presence.take(std::time::Instant::now())
+                    && !subs.health.restricted()
                     && gw.queue(p)
                 {
                     gw.flush().await?;
@@ -979,6 +1087,7 @@ where
                 }
             }, if job.is_some() => {
                 let backup = job.take().map(|j| j.backup).unwrap_or_default();
+                ready_by = Instant::now() + ready_wait;
                 match Job::outcome(done, backup) {
                     Ok((w, res)) => {
                         last_seq = w.st.seq;
@@ -1003,16 +1112,27 @@ where
                     Frame::Input(i) => i,
                     Frame::Close(code) => {
                         *answered = true;
+                        // 4002 : Discord n'a pas pu lire un de nos paquets. Les derniers
+                        // envois (opération et taille) éclairent la cause ; relance ordinaire.
+                        if code == Some(4002) {
+                            gw.log_decode_error_close();
+                        }
                         return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq));
                     }
                     Frame::Ignore => continue,
                 };
                 if input.heavy() {
+                    ready_by = Instant::now() + ready_wait;
                     spawn_job(work, job, input, hosts, out);
                     continue;
                 }
                 let res = process(w, input, true, hosts, out);
                 last_seq = w.st.seq;
+                // Un accusé de battement ne dit rien du READY : seules les autres
+                // trames (données, morceaux d'un gros paquet) repoussent l'échéance.
+                if res != Ok(Control::Ack) {
+                    ready_by = Instant::now() + ready_wait;
+                }
                 if res == Ok(Control::Offload) {
                     let packet = w.inflater.as_mut().map(Inflater::take_packet).unwrap_or_default();
                     spawn_job(work, job, Input::Packet(packet), hosts, out);
@@ -1052,6 +1172,7 @@ where
                     }
                 }
                 *established = true;
+                subs.health.set_connected(true);
             }
             Ok(Control::Interrupted) => return Err(Lost(Cause::DecodeInterrupted("decoder panicked".into())).into()),
             Ok(Control::HeartbeatRequest) => gw.heartbeat(last_seq).await?,
@@ -1984,5 +2105,87 @@ mod tests {
         assert!(g[3].me.is_none());
         // `merged_members` d'une forme inattendue : READY quand même.
         assert!(ready_with("[]", r#"{ "a": 1 }"#).is_empty());
+    }
+
+    // ------------------------------------------------------------ séquence, taille, battement
+
+    fn seq_of(packet: &str, st: &mut SessionState) -> Control {
+        let (out, _rx, _wakes) = out();
+        handle_packet(packet.as_bytes(), st, ResumeHosts::Loopback, &out)
+    }
+
+    /// Le numéro de séquence ne recule jamais ; READY ouvre une numérotation neuve.
+    #[test]
+    fn the_sequence_number_never_goes_backwards() {
+        let mut st = SessionState { seq: Some(10), ..Default::default() };
+        seq_of(r#"{"op":0,"t":"TYPING_START","s":4,"d":{}}"#, &mut st);
+        assert_eq!(st.seq, Some(10));
+        seq_of(r#"{"op":0,"t":"TYPING_START","s":11,"d":{}}"#, &mut st);
+        assert_eq!(st.seq, Some(11));
+        // Un paquet sans numéro ne l'efface pas.
+        seq_of(r#"{"op":11}"#, &mut st);
+        assert_eq!(st.seq, Some(11));
+        // Nouvelle session : la numérotation repart de 1.
+        seq_of(r#"{"op":0,"t":"READY","s":1,"d":{}}"#, &mut st);
+        assert_eq!(st.seq, Some(1));
+    }
+
+    /// Une reprise qui rejoue un numéro déjà vu ne double pas une réaction ou un vote.
+    #[test]
+    fn a_replayed_additive_event_is_ignored() {
+        for kind in ["MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"] {
+            let mut st = SessionState { seq: Some(7), ..Default::default() };
+            let (out, rx, _wakes) = out();
+            let packet = format!(r#"{{"op":0,"t":"{kind}","s":7,"d":{{"user_id":"1","channel_id":"2","message_id":"3","emoji":{{"name":"x"}}}}}}"#);
+            assert_eq!(handle_packet(packet.as_bytes(), &mut st, ResumeHosts::Loopback, &out), Control::Nothing, "{kind}");
+            assert_eq!(rx.try_iter().count(), 0, "{kind} rejoué ne publie rien");
+            assert_eq!(st.seq, Some(7));
+        }
+        // Un événement ordinaire au même numéro passe, et un additif de numéro neuf aussi.
+        let mut st = SessionState { seq: Some(7), ..Default::default() };
+        assert!(matches!(seq_of(r#"{"op":0,"t":"TYPING_START","s":7,"d":{}}"#, &mut st), Control::Dispatched { .. }));
+        assert!(matches!(seq_of(r#"{"op":0,"t":"MESSAGE_REACTION_ADD","s":8,"d":{}}"#, &mut st), Control::Dispatched { .. }));
+        assert_eq!(st.seq, Some(8));
+    }
+
+    fn sink() -> GwSink<impl Sink<WsMsg, Error = tungstenite::Error> + Unpin> {
+        GwSink::new(futures_util::sink::drain().sink_map_err(|_| tungstenite::Error::ConnectionClosed), Duration::from_secs(41))
+    }
+
+    /// Un paquet de plus de 4 096 octets est refusé avant l'envoi, compté ; les autres passent.
+    #[test]
+    fn an_oversized_outgoing_packet_is_refused_before_sending() {
+        let health = Arc::new(super::super::health::Health::default());
+        let mut gw = sink().with_health(health.clone());
+        let big = json!({ "op": 37, "d": { "x": "a".repeat(5000) } }).to_string();
+        assert!(big.len() > 4096);
+        assert!(!gw.queue(big));
+        assert!(gw.queue(json!({ "op": 3, "d": { "x": "a".repeat(100) } }).to_string()));
+        assert_eq!(gw.queue.len(), 1, "seul le petit paquet est en file");
+        assert_eq!(health.oversized_count(), 1);
+        // Pile à la limite : accepté.
+        let edge = format!(r#"{{"op":3,"d":"{}"}}"#, "a".repeat(MAX_OUTGOING - 15));
+        assert_eq!(edge.len(), MAX_OUTGOING);
+        assert!(gw.queue(edge));
+    }
+
+    /// L'anneau des derniers envois garde six (opération, taille), jamais les
+    /// opérations 2 et 6 ni un contenu.
+    #[tokio::test]
+    async fn the_recent_sends_ring_keeps_six_and_never_ops_2_and_6() {
+        let mut gw = sink();
+        gw.raw(r#"{"op":2,"d":{"token":"SECRET-JETON"}}"#.into()).await.unwrap();
+        gw.raw(r#"{"op":6,"d":{"token":"SECRET-JETON"}}"#.into()).await.unwrap();
+        assert!(gw.recent.is_empty());
+        for i in 0..9 {
+            gw.raw(format!(r#"{{"op":3,"d":"{}"}}"#, "x".repeat(i))).await.unwrap();
+        }
+        assert_eq!(gw.recent.len(), RECENT_SENDS);
+        assert_eq!(gw.recent.front(), Some(&(3, 15 + 3)));
+        let line = gw.recent_line();
+        assert!(line.starts_with("op 3 : 18 o"), "{line}");
+        assert!(!line.contains("SECRET") && !line.contains('x'), "{line}");
+        assert_eq!(op_of(r#"{"d":1,"op":37}"#), Some(37));
+        assert_eq!(op_of("pas du json"), None);
     }
 }

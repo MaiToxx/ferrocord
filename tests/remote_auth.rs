@@ -7,6 +7,7 @@
 //! Discord, et vérifie la preuve du nonce.
 
 use aws_lc_rs::rsa::{OaepPublicEncryptingKey, PrivateDecryptingKey, KeySize, PublicEncryptingKey, OAEP_SHA256_MGF1SHA256};
+use ferrocord::net::captcha::{Solution, Solved};
 use ferrocord::net::remote_auth::{start, RemoteAuthEndpoints};
 use ferrocord::state::remote_auth::{RemoteEvent, RemoteProblem};
 use ferrocord::state::usersettings::b64;
@@ -46,8 +47,12 @@ enum Script {
     ProofRejected,
     /// Empreinte qui n'est pas celle de la clé du client.
     WrongFingerprint,
-    /// L'échange du ticket exige un captcha.
+    /// L'échange du ticket exige un captcha, à chaque essai (même après la réponse de la personne).
     Captcha,
+    /// Captcha au premier essai ; le rejeu, avec la réponse de la personne, donne le jeton.
+    CaptchaThenToken,
+    /// Limite de débit (429) : 7,5 s demandées.
+    RateLimited,
     /// Origine autre que `https://discord.com` : connexion refusée.
     OriginChecked,
 }
@@ -57,6 +62,9 @@ struct Seen {
     heartbeats: AtomicUsize,
     proofs: AtomicUsize,
     exchanges: AtomicUsize,
+    /// Échanges portant la réponse de la personne à un défi.
+    replays: AtomicUsize,
+    replay_head: Mutex<String>,
     origin: Mutex<Option<String>>,
     fingerprint: Mutex<String>,
     /// En-têtes reçus à l'ouverture du WebSocket (noms en minuscules).
@@ -186,13 +194,23 @@ async fn fake(script: Script, seen: Arc<Seen>) -> RemoteAuthEndpoints {
             assert!(head.contains("Ferrocord/"), "User-Agent de Ferrocord");
             let v: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(v["ticket"], FAKE_TICKET);
-            let (status, reply) = if script == Script::Captcha {
-                ("400 Bad Request", json!({ "captcha_key": ["captcha-required"], "captcha_sitekey": "site", "captcha_service": "hcaptcha" }))
-            } else {
-                ("200 OK", json!({ "encrypted_token": seal(key.lock().unwrap().as_ref().unwrap(), FAKE_TOKEN.as_bytes()) }))
+            let lower = head.to_ascii_lowercase();
+            let has_key = lower.contains("x-captcha-key: reponse-de-test");
+            if has_key {
+                s.replays.fetch_add(1, Ordering::SeqCst);
+                *s.replay_head.lock().unwrap() = lower.clone();
+            }
+            let captcha = json!({ "captcha_key": ["captcha-required"], "captcha_sitekey": "site", "captcha_service": "hcaptcha", "captcha_rqtoken": "rqtoken-de-test" });
+            let ok = || ("200 OK", json!({ "encrypted_token": seal(key.lock().unwrap().as_ref().unwrap(), FAKE_TOKEN.as_bytes()) }));
+            let (status, reply) = match script {
+                Script::Captcha => ("400 Bad Request", captcha),
+                Script::CaptchaThenToken if !has_key => ("400 Bad Request", captcha),
+                Script::RateLimited => ("429 Too Many Requests", json!({ "message": "limite", "retry_after": 7.5, "global": false })),
+                _ => ok(),
             };
             let reply = reply.to_string();
-            let out = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            let extra = if status.starts_with("429") { "Retry-After: 8\r\n" } else { "" };
+            let out = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             tcp.write_all(out.as_bytes()).await.unwrap();
         }
     });
@@ -202,6 +220,7 @@ async fn fake(script: Script, seen: Arc<Seen>) -> RemoteAuthEndpoints {
         api: format!("http://{http_addr}"),
         origin: "https://discord.com".into(),
         step_timeout: Duration::from_secs(5),
+        captcha_wait: Duration::from_secs(3),
         log: Arc::new(|_: &str| {}),
         identity: Default::default(),
     }
@@ -215,11 +234,27 @@ struct Run {
 
 /// Une tentative complète face au faux serveur : tous ses événements et son journal.
 async fn run(script: Script) -> Run {
-    run_as(script, Default::default()).await
+    run_as(script, Default::default(), Answer::Abandon).await
+}
+
+/// Ce que la personne répond à un défi de l'échange.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Elle annule.
+    Abandon,
+    /// Elle résout le défi.
+    Solve,
+    /// Elle ne répond pas (délai de la tentative).
+    Silence,
+}
+
+/// Comme [`run`], avec la réponse donnée aux défis.
+async fn run_answering(script: Script, answer: Answer) -> Run {
+    run_as(script, Default::default(), answer).await
 }
 
 /// Comme [`run`], avec l'identité annoncée donnée.
-async fn run_as(script: Script, identity: ferrocord::net::identity::Config) -> Run {
+async fn run_as(script: Script, identity: ferrocord::net::identity::Config, answer: Answer) -> Run {
     let seen = Arc::new(Seen::default());
     let mut ep = fake(script, seen.clone()).await;
     ep.identity = identity;
@@ -236,7 +271,17 @@ async fn run_as(script: Script, identity: ferrocord::net::identity::Config) -> R
     while !events.last().is_some_and(RemoteEvent::is_final) {
         assert!(std::time::Instant::now() < deadline, "pas de fin : {events:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
-        events.extend(login.poll());
+        let fresh = login.poll();
+        for e in &fresh {
+            if let RemoteEvent::Captcha(challenge) = e {
+                match answer {
+                    Answer::Abandon => login.answer(None),
+                    Answer::Solve => login.answer(Some(Solved::new(challenge.clone(), Solution::new("reponse-de-test".into()).unwrap()))),
+                    Answer::Silence => {}
+                }
+            }
+        }
+        events.extend(fresh);
     }
     assert!(wakes.load(Ordering::SeqCst) >= events.len(), "chaque événement réveille l'interface");
     let log = log.lock().unwrap().clone();
@@ -310,10 +355,45 @@ async fn foreign_fingerprint_is_never_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn captcha_is_reported_never_solved() {
+async fn a_challenge_the_person_abandons_is_not_replayed() {
     let r = run(Script::Captcha).await;
-    assert!(matches!(&r.events[..], [RemoteEvent::Qr { .. }, RemoteEvent::User(_), RemoteEvent::Failed(RemoteProblem::Captcha)]), "{:?}", r.events);
-    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 1, "un seul essai");
+    assert!(matches!(&r.events[..], [RemoteEvent::Qr { .. }, RemoteEvent::User(_), RemoteEvent::Captcha(_), RemoteEvent::Failed(RemoteProblem::CaptchaAbandoned)]), "{:?}", r.events);
+    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 1, "un seul essai, aucun rejeu");
+    assert_eq!(r.seen.replays.load(Ordering::SeqCst), 0);
+    assert_no_secret(&r);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_answer_in_time_abandons_the_attempt() {
+    let r = run_answering(Script::Captcha, Answer::Silence).await;
+    assert!(matches!(r.events.last(), Some(RemoteEvent::Failed(RemoteProblem::CaptchaAbandoned))), "{:?}", r.events);
+    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_solved_challenge_is_replayed_once_with_its_headers_and_gives_the_token() {
+    let r = run_answering(Script::CaptchaThenToken, Answer::Solve).await;
+    assert!(matches!(&r.events[..], [RemoteEvent::Qr { .. }, RemoteEvent::User(_), RemoteEvent::Captcha(_), RemoteEvent::Token(_)]), "{:?}", r.events);
+    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 2, "l'essai, puis le rejeu");
+    assert_eq!(r.seen.replays.load(Ordering::SeqCst), 1);
+    let head = r.seen.replay_head.lock().unwrap().clone();
+    assert!(head.contains("x-captcha-rqtoken: rqtoken-de-test"), "{head}");
+    assert_no_secret(&r);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_challenge_after_the_replay_ends_the_attempt() {
+    let r = run_answering(Script::Captcha, Answer::Solve).await;
+    assert!(matches!(&r.events[..], [RemoteEvent::Qr { .. }, RemoteEvent::User(_), RemoteEvent::Captcha(_), RemoteEvent::Failed(RemoteProblem::CaptchaRejected)]), "{:?}", r.events);
+    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 2, "jamais de troisième essai");
+    assert_no_secret(&r);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limit_is_reported_with_its_wait_and_never_retried() {
+    let r = run(Script::RateLimited).await;
+    assert!(matches!(&r.events[..], [RemoteEvent::Qr { .. }, RemoteEvent::User(_), RemoteEvent::Failed(RemoteProblem::RateLimited(8))]), "{:?}", r.events);
+    assert_eq!(r.seen.exchanges.load(Ordering::SeqCst), 1, "aucun nouvel essai");
     assert_no_secret(&r);
 }
 
@@ -349,7 +429,7 @@ async fn the_qr_socket_announces_what_the_main_gateway_announces() {
     let machine = Machine { os_version: "10.0.26100".into(), os_sdk_version: "26100".into(), os_arch: "x64", app_arch: "x64", system_locale: "fr-FR".into(), timezone: Some("Europe/Paris".into()) };
     let desktop = Config::desktop(Versions::embedded(), machine);
     let expected = desktop.ws_headers();
-    let r = run_as(Script::Cancel, desktop).await;
+    let r = run_as(Script::Cancel, desktop, Answer::Abandon).await;
     let seen = r.seen.ws_headers.lock().unwrap().clone();
     let get = |name: &str| seen.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
     for (name, value) in expected {

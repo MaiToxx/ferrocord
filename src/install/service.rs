@@ -339,7 +339,9 @@ impl Worker {
         let step = (total / 100).max(256 * 1024);
         let last = std::sync::atomic::AtomicU64::new(0);
         let progress = move |done: u64| {
-            if done.saturating_sub(last.load(Ordering::Relaxed)) >= step {
+            let before = last.load(Ordering::Relaxed);
+            // Repli sur le brut : le compteur repart de zéro, la barre aussi.
+            if done < before || done - before >= step {
                 last.store(done, Ordering::Relaxed);
                 let _ = tx.send(InstallEvent::Update(Status::Downloading { done, total }));
                 wake();

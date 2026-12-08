@@ -293,6 +293,10 @@ impl App {
             };
             self.notify(text);
         }
+        // Appel pris par un autre appareil : dit une fois, l'appel continue là-bas.
+        if let Some(crate::state::voice::VoiceNotice::TakenOver) = self.store.voice.take_notice() {
+            self.notify(vt::TAKEN_OVER.get(self.lang).to_string());
+        }
     }
 
     /// Appui-pour-parler : touche ou bouton de souris tenu dans la fenêtre

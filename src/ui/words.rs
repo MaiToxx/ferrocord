@@ -59,6 +59,9 @@ pub fn problem(lang: Lang, p: &Problem, h24: bool) -> String {
         Problem::Refused { code } => f::refused(lang, code),
         Problem::Timeout { until_ms } => f::timeout_reason(lang, time::until(lang, *until_ms, h24)),
         Problem::MfaRequired => crate::i18n::table::admin::t::MFA_REQUIRED.get(lang).into(),
+        Problem::AccountRestricted => t::ACCOUNT_RESTRICTED.get(lang).into(),
+        Problem::OpeningTooFast => t::OPENING_TOO_FAST.get(lang).into(),
+        Problem::NotMessageable => t::NOT_MESSAGEABLE.get(lang).into(),
         Problem::Profile(r) => {
             use crate::i18n::table::quick::t as qt;
             use crate::state::ProfileRefusal as R;

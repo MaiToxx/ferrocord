@@ -6,12 +6,17 @@
 //! on les lit.
 //!
 //! ```json
-//! {"manifeste": "{\"produit\":\"ferrocord\",\"canal\":\"stable\",\"version\":\"0.2.0\",\"url\":\"https://…/ferrocord.exe\",\"sha256\":\"…\",\"taille\":123,\"notes\":\"…\"}",
+//! {"manifeste": "{\"produit\":\"ferrocord\",\"canal\":\"stable\",\"version\":\"0.2.0\",\"url\":\"https://…/ferrocord.exe\",\"sha256\":\"…\",\"taille\":123,\"url_deflate\":\"https://…/ferrocord.exe.deflate\",\"taille_deflate\":45,\"notes\":\"…\"}",
 //!  "signature": "…128 chiffres hexadécimaux…"}
 //! ```
 //!
 //! `canal` absent vaut « stable » (manifestes d'avant ce champ) ; un
 //! manifeste d'un autre canal que celui de l'exécutable est refusé.
+//!
+//! `url_deflate` et `taille_deflate` (facultatifs, ensemble) désignent le même
+//! exécutable compressé (deflate brut, niveau 9) : `sha256` et `taille`
+//! restent ceux de l'exécutable décompressé, les seuls que lisent les anciens
+//! clients (les champs inconnus sont ignorés).
 
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
@@ -21,7 +26,7 @@ pub use super::source::CHANNEL;
 pub const PRODUCT: &str = "ferrocord";
 /// Manifeste plus gros : refusé avant toute lecture.
 pub const MAX_MANIFEST: usize = 64 * 1024;
-/// Exécutable plus gros : refusé (l'actuel fait une vingtaine de Mo).
+/// Exécutable plus gros : refusé (l'actuel fait une cinquantaine de Mo).
 pub const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
 /// Version `majeur.mineur.correctif`.
@@ -48,6 +53,14 @@ impl std::fmt::Display for Version {
     }
 }
 
+/// Exécutable compressé (deflate brut), proposé en plus de l'exécutable brut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deflate {
+    pub url: String,
+    /// Taille du fichier compressé.
+    pub size: u64,
+}
+
 /// Manifeste vérifié.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -56,6 +69,8 @@ pub struct Manifest {
     pub sha256: [u8; 32],
     pub size: u64,
     pub notes: String,
+    /// Version compressée du même exécutable : absente des anciens manifestes.
+    pub deflate: Option<Deflate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +113,10 @@ struct Payload {
     taille: u64,
     #[serde(default)]
     notes: String,
+    #[serde(default)]
+    url_deflate: Option<String>,
+    #[serde(default)]
+    taille_deflate: Option<u64>,
 }
 
 fn stable() -> String {
@@ -158,7 +177,20 @@ pub fn verify(bytes: &[u8], key: &[u8; 32]) -> Result<Manifest, ManifestError> {
     if p.taille == 0 || p.taille > MAX_BINARY {
         return Err(ManifestError::Format("taille"));
     }
-    Ok(Manifest { version, url: p.url, sha256, size: p.taille, notes: p.notes.chars().take(2000).collect() })
+    let deflate = match (p.url_deflate, p.taille_deflate) {
+        (None, None) => None,
+        (Some(url), Some(size)) => {
+            if !(url.starts_with("https://") || super::fetch::loopback(&url)) {
+                return Err(ManifestError::Format("adresse compressée"));
+            }
+            if size == 0 || size > MAX_BINARY {
+                return Err(ManifestError::Format("taille compressée"));
+            }
+            Some(Deflate { url, size })
+        }
+        _ => return Err(ManifestError::Format("exécutable compressé incomplet")),
+    };
+    Ok(Manifest { version, url: p.url, sha256, size: p.taille, notes: p.notes.chars().take(2000).collect(), deflate })
 }
 
 /// Texte du manifeste à signer (utilisé par `tools/signer` et les tests).
@@ -168,7 +200,17 @@ pub fn payload_json(version: &str, url: &str, sha256: &[u8; 32], size: u64, note
 
 /// Comme [`payload_json`], pour le canal `channel`.
 pub fn payload_json_on(channel: &str, version: &str, url: &str, sha256: &[u8; 32], size: u64, notes: &str) -> String {
-    serde_json::json!({ "produit": PRODUCT, "canal": channel, "version": version, "url": url, "sha256": hex(sha256), "taille": size, "notes": notes }).to_string()
+    payload_json_deflate(channel, version, url, sha256, size, notes, None)
+}
+
+/// Comme [`payload_json_on`], avec l'exécutable compressé `deflate` (adresse, taille).
+pub fn payload_json_deflate(channel: &str, version: &str, url: &str, sha256: &[u8; 32], size: u64, notes: &str, deflate: Option<(&str, u64)>) -> String {
+    let mut p = serde_json::json!({ "produit": PRODUCT, "canal": channel, "version": version, "url": url, "sha256": hex(sha256), "taille": size, "notes": notes });
+    if let (Some((url, size)), Some(map)) = (deflate, p.as_object_mut()) {
+        map.insert("url_deflate".into(), url.into());
+        map.insert("taille_deflate".into(), size.into());
+    }
+    p.to_string()
 }
 
 /// Enveloppe finale autour d'un manifeste signé.
@@ -222,7 +264,7 @@ mod tests {
         let pk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
         let payload = payload_json("0.2.0", "https://exemple.invalid/ferrocord.exe", &[7; 32], 1234, "Corrections");
         let m = verify(&signed(&k, &payload), &pk).unwrap();
-        assert_eq!(m, Manifest { version: Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [7; 32], size: 1234, notes: "Corrections".into() });
+        assert_eq!(m, Manifest { version: Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [7; 32], size: 1234, notes: "Corrections".into(), deflate: None });
     }
 
     #[test]
@@ -250,6 +292,27 @@ mod tests {
             assert!(matches!(verify(junk, &pk), Err(ManifestError::Format(_))));
         }
         assert_eq!(verify(&vec![b' '; MAX_MANIFEST + 1], &pk), Err(ManifestError::Format("trop gros")));
+    }
+
+    #[test]
+    fn deflate_fields_are_optional_and_checked() {
+        let k = keypair();
+        let pk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+        let with = |url: &str, size: u64| payload_json_deflate("stable", "0.2.0", "https://exemple.invalid/f.exe", &[7; 32], 1234, "", Some((url, size)));
+        let m = verify(&signed(&k, &with("https://exemple.invalid/f.exe.deflate", 99)), &pk).unwrap();
+        assert_eq!(m.deflate, Some(Deflate { url: "https://exemple.invalid/f.exe.deflate".into(), size: 99 }));
+        assert_eq!((m.url.as_str(), m.size), ("https://exemple.invalid/f.exe", 1234), "les champs bruts gardent leur sens");
+        let local = verify(&signed(&k, &with("http://127.0.0.1:8080/f.deflate", 99)), &pk).unwrap();
+        assert!(local.deflate.is_some());
+        // Anciens manifestes : rien de compressé.
+        let old = payload_json("0.2.0", "https://exemple.invalid/f.exe", &[7; 32], 1234, "");
+        assert_eq!(verify(&signed(&k, &old), &pk).unwrap().deflate, None);
+        // En clair hors boucle locale, taille absurde, un seul des deux champs : refusés.
+        assert_eq!(verify(&signed(&k, &with("http://exemple.invalid/f.deflate", 99)), &pk), Err(ManifestError::Format("adresse compressée")));
+        assert_eq!(verify(&signed(&k, &with("https://exemple.invalid/f.deflate", 0)), &pk), Err(ManifestError::Format("taille compressée")));
+        assert_eq!(verify(&signed(&k, &with("https://exemple.invalid/f.deflate", MAX_BINARY + 1)), &pk), Err(ManifestError::Format("taille compressée")));
+        let half = old.replace('}', ",\"url_deflate\":\"https://exemple.invalid/f.deflate\"}");
+        assert_eq!(verify(&signed(&k, &half), &pk), Err(ManifestError::Format("exécutable compressé incomplet")));
     }
 
     #[test]

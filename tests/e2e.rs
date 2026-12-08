@@ -23,6 +23,8 @@ mod images;
 mod profiles;
 #[path = "e2e/compression.rs"]
 mod compression;
+#[path = "e2e/mutations.rs"]
+mod mutations;
 #[path = "e2e/markdown.rs"]
 mod markdown;
 #[path = "e2e/social.rs"]
@@ -35,6 +37,8 @@ mod members;
 mod settings;
 #[path = "e2e/relations.rs"]
 mod relations;
+#[path = "e2e/verification.rs"]
+mod verification;
 #[path = "e2e/upload.rs"]
 mod upload;
 #[path = "e2e/notify.rs"]
@@ -102,3 +106,6 @@ mod fiable;
 // MP du compte système : aucune écriture (lot « messages »).
 #[path = "e2e/official.rs"]
 mod official;
+// Gardes de la passerelle et de l API : READY, restrictions du compte, 401, reconnexion a la demande.
+#[path = "e2e/garde_session.rs"]
+mod garde_session;

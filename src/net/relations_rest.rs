@@ -5,16 +5,20 @@
 //!
 //! Aucun en-tête propre au client officiel n'est ajouté (ni
 //! `X-Super-Properties` ni `X-Context-Properties`) : si Discord exige une
-//! vérification (captcha), l'action est refusée et l'utilisateur est invité à
-//! la faire dans l'application officielle.
+//! vérification (captcha), la personne la résout elle-même dans la fenêtre
+//! de Ferrocord pour ajouter un ami, accepter une demande et ouvrir un message
+//! privé (le geste est rejoué une fois) ; les autres gestes sont refusés et
+//! l'utilisateur est invité à les faire dans l'application officielle.
 
 use super::super::ratelimit::Route;
 use super::super::raw::RawChannel;
 use super::super::relations as parse;
-use super::{api, ApiError, Ctx};
+use super::super::captcha::Solved;
+use super::{api_with, ApiError, Ctx};
 use crate::state::model::DISCORD_EPOCH;
 use crate::state::relations::{Done, RelationsAction, RelationsCmd, RelationsEvent};
-use crate::state::Event;
+use crate::state::challenge::Target;
+use crate::state::{Cmd, Event};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -110,10 +114,29 @@ fn request(cmd: &RelationsCmd, now_ms: i64) -> Request {
 }
 
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
+    run_with(ctx, cmd, None).await;
+}
+
+/// Rejeu après la vérification de la personne : une seule fois.
+pub(super) async fn run_replayed(ctx: Arc<Ctx>, cmd: RelationsCmd, solved: Solved, request: u64) {
+    run_with(ctx, cmd, Some((solved, request))).await;
+}
+
+/// Cible d'un défi posé à ce geste, s'il peut être rejoué.
+fn target(cmd: &RelationsCmd) -> Option<Target> {
+    match cmd {
+        RelationsCmd::AddFriend { username, .. } => Some(Target::Friend { name: username.clone() }),
+        RelationsCmd::Accept { user_id } => Some(Target::Accept { user_id: *user_id }),
+        RelationsCmd::OpenDm { user_id } => Some(Target::Dm { user_id: *user_id }),
+        _ => None,
+    }
+}
+
+async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)>) {
     let action = cmd.action();
     let req = request(&cmd, chrono::Utc::now().timestamp_millis());
     let url = format!("{}{}", ctx.api_root, req.path);
-    match api(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending()).await {
+    match api_with(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await {
         Ok(body) => match cmd {
             RelationsCmd::AddFriend { username, .. } => ctx.out.send(Event::Relations(RelationsEvent::RequestSent { username })),
             RelationsCmd::OpenDm { user_id } => opened(&ctx, &body, Some(user_id)),
@@ -144,6 +167,10 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
             RelationsCmd::RemoveRecipient { channel_id, user_id } => ctx.out.send(Event::Relations(RelationsEvent::RecipientRemove { channel_id, user_id })),
             // Le reste revient par la passerelle (MESSAGE_ACK).
             _ => {}
+        },
+        Err(ApiError::Challenge(challenge)) => match target(&cmd) {
+            Some(target) => ctx.challenged(target, Cmd::Relations(cmd), *challenge, replay.map(|(_, request)| request)),
+            None => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
         },
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
         // Accusé perdu ou refusé : voir `ack_failure`.

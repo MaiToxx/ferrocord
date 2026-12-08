@@ -8,7 +8,7 @@
 //! témoin, sans identifiant de l'utilisateur ni de la machine ; le seul
 //! en-tête propre à Ferrocord est `User-Agent: Ferrocord/<version>`.
 
-use super::manifest::{self, Manifest, MAX_BINARY, MAX_MANIFEST};
+use super::manifest::{self, Deflate, Manifest, MAX_BINARY, MAX_MANIFEST};
 use aws_lc_rs::digest;
 use std::io::Write;
 use std::path::Path;
@@ -106,7 +106,79 @@ pub async fn manifest(client: &reqwest::Client, url: &str, key: &[u8; 32]) -> Re
 
 /// Télécharge l'exécutable de `m` dans `dest`, en vérifiant taille et
 /// SHA-256. `dest` est supprimé si quoi que ce soit ne va pas.
+///
+/// Si le manifeste propose l'exécutable compressé, c'est lui qui est demandé
+/// d'abord (environ la moitié des octets) ; à la moindre erreur, un second
+/// essai se fait sur l'exécutable brut, une fois. `progress` reçoit toujours
+/// des octets à l'échelle de `m.size` (pour le compressé : la part déjà
+/// reçue, ramenée à cette échelle).
 pub async fn binary(client: &reqwest::Client, m: &Manifest, dest: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<(), String> {
+    if let Some(d) = &m.deflate {
+        match deflated(client, m, d, dest, progress).await {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("mise à jour compressée refusée ({e}) : repli sur l'exécutable brut"),
+        }
+        let _ = std::fs::remove_file(dest);
+    }
+    raw(client, m, dest, progress).await
+}
+
+/// Sortie de la décompression : écrit, calcule l'empreinte, et refuse tout
+/// ce qui dépasse la taille annoncée (une bombe de décompression s'arrête là).
+struct Sink {
+    file: std::fs::File,
+    hash: digest::Context,
+    done: u64,
+    max: u64,
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.done + buf.len() as u64 > self.max {
+            return Err(std::io::Error::other("fichier plus gros qu'annoncé"));
+        }
+        self.file.write_all(buf)?;
+        self.hash.update(buf);
+        self.done += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Exécutable compressé : décompressé au fil de la réception, taille
+/// compressée puis décompressée bornées, SHA-256 des octets décompressés.
+async fn deflated(client: &reqwest::Client, m: &Manifest, d: &Deflate, dest: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<(), String> {
+    let mut resp = get(client, &d.url, d.size.min(MAX_BINARY)).await?;
+    let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut out = flate2::write::DeflateDecoder::new(Sink { file, hash: digest::Context::new(&digest::SHA256), done: 0, max: m.size });
+    let mut received = 0u64;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("téléchargement interrompu ({})", describe(e)))? {
+        received += chunk.len() as u64;
+        if received > d.size {
+            return Err("fichier compressé plus gros qu'annoncé".into());
+        }
+        out.write_all(&chunk).map_err(|e| e.to_string())?;
+        // Progression sur les octets reçus, à l'échelle de l'exécutable.
+        progress((u128::from(received) * u128::from(m.size) / u128::from(d.size.max(1))) as u64);
+    }
+    if received != d.size {
+        return Err("fichier compressé incomplet".into());
+    }
+    let sink = out.finish().map_err(|e| e.to_string())?;
+    if sink.done != m.size {
+        return Err("fichier incomplet".into());
+    }
+    if sink.hash.finish().as_ref() != m.sha256 {
+        return Err("empreinte SHA-256 différente du manifeste".into());
+    }
+    sink.file.sync_all().map_err(|e| e.to_string())
+}
+
+/// Exécutable brut.
+async fn raw(client: &reqwest::Client, m: &Manifest, dest: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<(), String> {
     let result = async {
         let mut resp = get(client, &m.url, m.size.min(MAX_BINARY)).await?;
         let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;

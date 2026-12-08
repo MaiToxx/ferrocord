@@ -3,8 +3,11 @@
 //! ```text
 //! ferrocord-signer cle --privee <fichier hors du dépôt> --publique <src/install/update/cle_publique.txt>
 //! ferrocord-signer publique --privee <fichier>
-//! ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version 0.2.0 --url https://…/ferrocord.exe [--notes "…" | --notes-fichier <fichier>] [--canal stable] --sortie manifeste.json
+//! ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version 0.2.0 --url https://…/ferrocord.exe [--notes "…" | --notes-fichier <fichier>] [--canal stable] [--url-deflate https://…/ferrocord.exe.deflate --sortie-deflate ferrocord.exe.deflate] --sortie manifeste.json
 //! ```
+//!
+//! Avec `--url-deflate`, `signe` écrit aussi l'exécutable compressé (deflate
+//! brut, niveau 9) et en nomme l'adresse et la taille dans le manifeste.
 //!
 //! `publique` n'affiche que la clé publique (64 chiffres hexadécimaux) : pour
 //! vérifier qu'une clé privée est bien celle dont l'exécutable intègre la clé
@@ -98,7 +101,7 @@ fn sign(o: &HashMap<String, String>) -> Result<(), String> {
         None => o.get("notes").cloned().unwrap_or_default(),
     };
     let sha = digest::digest(&digest::SHA256, &exe);
-    let payload = serde_json::json!({
+    let mut body = serde_json::json!({
         "produit": "ferrocord",
         "canal": channel,
         "version": version,
@@ -106,8 +109,23 @@ fn sign(o: &HashMap<String, String>) -> Result<(), String> {
         "sha256": hex(sha.as_ref()),
         "taille": exe.len(),
         "notes": notes,
-    })
-    .to_string();
+    });
+    // Exécutable compressé (deflate brut, niveau 9) en plus du brut : `sha256`
+    // et `taille` restent ceux de l'exécutable décompressé.
+    if let Some(url_deflate) = o.get("url-deflate") {
+        if !url_deflate.starts_with("https://") {
+            return Err("l'adresse compressée doit commencer par https://".into());
+        }
+        let out = need(o, "sortie-deflate")?;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut enc, &exe).map_err(|e| format!("compression : {e}"))?;
+        let packed = enc.finish().map_err(|e| format!("compression : {e}"))?;
+        std::fs::write(out, &packed).map_err(|e| format!("{out} : {e}"))?;
+        body["url_deflate"] = url_deflate.as_str().into();
+        body["taille_deflate"] = packed.len().into();
+        println!("Exécutable compressé : {out} ({} octets pour {})", packed.len(), exe.len());
+    }
+    let payload = body.to_string();
     let signature = pair.sign(payload.as_bytes());
     UnparsedPublicKey::new(&ED25519, pair.public_key().as_ref()).verify(payload.as_bytes(), signature.as_ref()).map_err(|_| "signature non vérifiable")?;
     let envelope = serde_json::json!({ "manifeste": payload, "signature": hex(signature.as_ref()) }).to_string();
@@ -123,7 +141,7 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "cle" => options(rest).and_then(|o| key(&o)),
         Some((cmd, rest)) if cmd == "publique" => options(rest).and_then(|o| public(&o)),
         Some((cmd, rest)) if cmd == "signe" => options(rest).and_then(|o| sign(&o)),
-        _ => Err("usage : ferrocord-signer cle --privee <fichier> --publique <cle_publique.txt>\n        ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version x.y.z --url https://… [--notes … | --notes-fichier <fichier>] [--canal stable] --sortie <manifeste.json>\n        ferrocord-signer publique --privee <fichier>".into()),
+        _ => Err("usage : ferrocord-signer cle --privee <fichier> --publique <cle_publique.txt>\n        ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version x.y.z --url https://… [--notes … | --notes-fichier <fichier>] [--canal stable] [--url-deflate https://… --sortie-deflate <fichier>] --sortie <manifeste.json>\n        ferrocord-signer publique --privee <fichier>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

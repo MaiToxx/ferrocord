@@ -448,6 +448,7 @@ pub(super) mod tests {
         use crate::state::voice::{VoiceEvent, VoiceState};
         let mut a = main_app();
         let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        a.store.voice_join_call(50);
         a.store.apply(joined(1, false));
         a.store.apply(joined(7, true));
         a.show_call(None, 50);
@@ -464,6 +465,7 @@ pub(super) mod tests {
         use crate::state::voice::{VoiceEvent, VoiceState};
         let mut a = main_app();
         let joined = |user_id: u64| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, ..Default::default() }), session_id: None });
+        a.store.voice_join_call(50);
         a.store.apply(joined(1));
         a.store.apply(joined(7));
         a.show_call(None, 50);

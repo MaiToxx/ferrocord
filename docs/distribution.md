@@ -128,14 +128,16 @@ essais s'il manque. Aucune option ne permet de s'en passer.
    vérifie que l'arbre git est propre et que la clé privée correspond à la
    clé publique intégrée. Il cherche ensuite le reçu de ce contenu : s'il
    n'y en a pas, ou s'il nomme un autre contenu, il lance `tools\essais.ps1`
-   et s'arrête au premier défaut. Puis il compile (`cargo build --release`)
-   et écrit dans `dist\<version>\` (ignoré par git) :
+   et s'arrête au premier défaut. Il vérifie ensuite les dépendances (voir
+   plus bas, « Licences et failles connues »), puis il compile
+   (`cargo build --release`) et écrit dans `dist\<version>\` (ignoré par git) :
 
    | Fichier | Rôle |
    |---|---|
    | `Ferrocord-<version>-x64.exe` | l'installeur et l'application, en un fichier |
-   | `ferrocord-manifeste.json` | manifeste signé (Ed25519) : version, canal, adresse, taille et SHA-256 de l'exécutable, notes courtes |
-   | `SHA256SUMS` | empreintes des deux fichiers ci-dessus, au format de `sha256sum` |
+   | `Ferrocord-<version>-x64.exe.deflate` | le même exécutable compressé (deflate brut, niveau 9) : c'est ce que téléchargent les mises à jour, environ un tiers à la moitié des octets |
+   | `ferrocord-manifeste.json` | manifeste signé (Ed25519) : version, canal, adresses, tailles et SHA-256 (de l'exécutable décompressé) de l'exécutable, notes courtes |
+   | `SHA256SUMS` | empreintes des trois fichiers ci-dessus, au format de `sha256sum` |
    | `NOTES.md` | notes de version : `git log` depuis la dernière étiquette (à relire, elles seront publiques) |
 
    L'exécutable publié ne dépend d'aucune DLL à installer : la bibliothèque
@@ -151,13 +153,47 @@ essais s'il manque. Aucune option ne permet de s'en passer.
 
    ```powershell
    git push origin HEAD
-   gh release create v<version> --repo <toi>/<dépôt> --target <commit> --title "Ferrocord <version>" --notes-file dist\<version>\NOTES.md dist\<version>\Ferrocord-<version>-x64.exe dist\<version>\ferrocord-manifeste.json dist\<version>\SHA256SUMS
+   gh release create v<version> --repo <toi>/<dépôt> --target <commit> --title "Ferrocord <version>" --notes-file dist\<version>\NOTES.md dist\<version>\Ferrocord-<version>-x64.exe dist\<version>\Ferrocord-<version>-x64.exe.deflate dist\<version>\ferrocord-manifeste.json dist\<version>\SHA256SUMS
    ```
 
    La version doit être publiée normalement : ni brouillon (`--draft`) ni
    préversion (`--prerelease`), sinon `releases/latest` ne la désigne pas.
    Ne renomme pas les fichiers : le manifeste signé contient l'adresse
-   exacte de l'exécutable (`…/releases/download/v<version>/Ferrocord-<version>-x64.exe`).
+   exacte de l'exécutable (`…/releases/download/v<version>/Ferrocord-<version>-x64.exe`)
+   et de sa version compressée. Les deux fichiers restent publiés : une
+   installation qui télécharge le compressé et le trouve illisible, trop gros
+   ou d'empreinte fausse retombe, une fois, sur l'exécutable brut, et les
+   anciennes versions de Ferrocord, qui ne connaissent pas le champ
+   compressé, téléchargent toujours le brut.
+
+### Licences et failles connues
+
+Avant de compiler, `tools\publier.ps1` vérifie les dépendances, sans rien
+envoyer ni télécharger (aucun accès réseau) :
+
+- `cargo deny --frozen check licenses bans sources`, si `cargo-deny` est
+  installé : toute licence hors de la liste blanche de `deny.toml` (les crates
+  sous MPL-2.0 y sont épinglées à leur version exacte : une montée de version
+  se relit), tout joker de version et toute source autre que crates.io arrêtent
+  la fabrication ;
+- `cargo audit --no-fetch`, si `cargo-audit` est installé **et** que la base
+  RustSec existe (`%USERPROFILE%\.cargo\advisory-db`) : une faille connue
+  arrête la fabrication ; les paquets non maintenus sont affichés sans
+  l'arrêter ; la date de la base est affichée, avec un avertissement au-delà
+  de 30 jours. La base se crée et se met à jour **en ligne, à la main**, hors
+  du script : `cargo audit update-db`. Sans elle, `cargo audit` est sauté
+  avec un message. Un avis sans remplaçant se met de côté dans
+  `.cargo\audit.toml`, à la racine du dépôt (`[advisories]` puis
+  `ignore = ["RUSTSEC-AAAA-NNNN"]`, avec un commentaire qui donne la raison),
+  jamais par une option du script ; `cargo audit` ne lit pas `deny.toml` ;
+- `tools\licences.ps1 -Verifier`, **toujours** : la même liste blanche, lue dans
+  `deny.toml` (une seule liste à tenir), plus les polices embarquées et les
+  bibliothèques C liées, que `cargo deny` ne voit pas. Une licence hors liste
+  ou un paquet sans licence arrête la fabrication.
+
+Sans `cargo-deny` ni `cargo-audit`, la publication reste possible : la liste
+blanche suffit, et le script le dit. `tools\essais-licences.ps1` éprouve la
+vérification sur de faux relevés de dépendances.
 
 ## Ce que voit l'utilisateur final
 

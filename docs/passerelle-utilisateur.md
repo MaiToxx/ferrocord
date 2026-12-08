@@ -94,6 +94,48 @@ s'affiche. Les réponses 401, 403 et 429 sont comptées sur 10 minutes
 glissantes : à 1000 (dix fois sous la limite documentée de 10 000), plus rien
 ne part jusqu'à ce que la plus ancienne sorte de la fenêtre.
 
+## Restrictions du compte, 401 et gardes de session
+
+Codes d'erreur de la documentation publique de Discord (« JSON Error Codes »)
+qui freinent les écritures. Rien n'est jamais retenté de soi-même.
+
+| Code | Effet |
+|---|---|
+| 40002, 40004 (compte à vérifier ou limité) | Plus aucune requête authentifiée ne part, lectures comprises, et plus aucune présence sur la passerelle. Une bannière dans l'en-tête du salon renvoie à l'application officielle ; « Reconnecter maintenant » lève l'arrêt. |
+| 40003 (ouverture de MP trop rapide) | L'ouverture de MP est retenue le temps de `retry_after` (10 minutes à défaut, une heure au plus). |
+| 50007 (ce correspondant ne reçoit pas de messages) | Le salon est noté ; les envois suivants y sont refusés sur place, avec un message. Les autres salons ne sont pas touchés. |
+
+Les tables sont bornées (16 routes retenues, 64 salons notés). Un 403 dont le
+code est absent, illisible ou autre suit le chemin ordinaire.
+
+**401.** Seul un 401 dont le code d'erreur est absent, 0 (« 401: Unauthorized »)
+40001 (« Unauthorized. Provide a valid token and try again ») ou 50014
+(« Invalid authentication token provided ») désigne un jeton mort :
+retour à l'écran de connexion. Tout autre code est le refus d'une action : le
+message est affiché et le jeton est gardé.
+
+**Gardes de la passerelle.**
+
+- Après l'Identify ou la reprise, le READY (ou RESUMED) est attendu 60 s ; le
+  délai est repoussé à chaque trame de données reçue (un READY de plusieurs Mo
+  sur une ligne lente passe), mais pas par un simple accusé de battement. À
+  l'échéance : fermeture et nouvelle tentative, comptée comme un échec.
+- `heartbeat_interval` hors de 1 à 120 s : refusé comme anomalie de protocole.
+- Le numéro de séquence ne recule jamais ; une réaction ou un vote
+  (`MESSAGE_REACTION_ADD`, `MESSAGE_REACTION_REMOVE`, `MESSAGE_POLL_VOTE_ADD`,
+  `MESSAGE_POLL_VOTE_REMOVE`) rejoué avec un numéro déjà vu est ignoré.
+- Un paquet sortant de plus de 4096 octets (limite documentée, fermeture 4002
+  au-delà) est refusé avant l'envoi et compté. Sur une fermeture 4002, le
+  journal technique note les six derniers envois (opération et taille, jamais
+  le contenu, ni les opérations 2 et 6).
+
+**Reconnexion à la demande.** Le bouton « Reconnecter maintenant » de la
+bannière de connexion, ou un message envoyé pendant que la session n'est pas
+établie, fait réessayer la passerelle sans attendre. Les demandes à moins de
+5 s l'une de l'autre fusionnent ; l'espacement des Identify et le plafond
+d'échecs restent tenus. Un jeton copié entre guillemets droits (console,
+fichier JSON) est reçu sans eux ; un guillemet isolé est refusé.
+
 ## Enregistreur de formes : ce qu'il note désormais
 
 Version **debug** seulement, avec `FERROCORD_RECORD_SHAPES=<dossier>` (voir
@@ -217,9 +259,17 @@ absents : conversation ordinaire). Jeux d'essai : `tests/fixtures/ready_user_soc
 `presence_update_friend.json`, `channel_recipient_*.json`.
 
 **Captcha** : une réponse d'erreur portant `captcha_key` n'est jamais
-contournée ni retentée. L'utilisateur lit « Discord demande une vérification
-(captcha) : faites cette action dans l'application officielle. » (en pratique,
-surtout l'envoi d'une demande d'ami par nom d'utilisateur).
+contournée. Pour quatre gestes seulement (demande d'ami par nom
+d'utilisateur, acceptation d'une demande, ouverture d'un message privé,
+rejoindre un serveur par invitation), le défi hCaptcha est montré à la
+personne dans la fenêtre de vérification de Ferrocord (lot L106, voir
+« Connexion par mot de passe ») : c'est elle qui le résout, puis la même
+requête est rejouée UNE fois avec `X-Captcha-Key`, `X-Captcha-Rqtoken` et
+`X-Captcha-Session-Id`. Un second défi après le rejeu, un défi annulé, expiré
+(300 s depuis son arrivée) ou jeté (changement de compte) n'est jamais rejoué :
+l'utilisateur lit alors « Discord demande une vérification (captcha) : faites
+cette action dans l'application officielle. ». Les autres écritures gardent ce
+message sans fenêtre.
 
 **Non vérifié sans le vrai compte** : la forme exacte du READY et du
 `read_state` reçus par Ferrocord (sans capacités, le tableau simple est
@@ -985,6 +1035,7 @@ passerelle vocale et l'UDP déjà ouverts. Jeux d'essai synthétiques dans
 | op 1 Select Protocol | `codecs` (Opus 1000, H264 103/104, `encode`/`decode`) ; lot V (phase 8) : VP8 105/106 en priorité 2000, si les « Extensions vidéo VP9 » de Windows sont là (jeu d'essai : `offre_vp8_et_bascule_du_codec_d_envoi`, `tests/e2e/voice_video.rs` `vp8_negocie_puis_envoye`) ; 0.1.9 : VP9 107/108 et AV1 101/102 avec `encode` à `false`, seulement si le réglage `[voix] codecs_vp9_av1` est posé et que Windows a les extensions ; charge RTP VP9 selon la RFC 9628, AV1 selon « RTP Payload Format For AV1 » ; image AV1 rendue sous la forme qu'attend DAVE (dernière OBU sans taille, protocol.md annexe A) ; **non vérifié sur un vrai appel** : que Discord envoie bien ces codecs à un client qui ne fait que les décoder, et les types de charge 105 à 108 (seuls 101 à 104 viennent d'un exemple) | après la découverte d'adresse | non |
 | op 12 Video | `audio_ssrc`, `video_ssrc`, `rtx_ssrc`, `streams` (résolution, images/s, débit max) ; `video_ssrc` à 0 pour couper | caméra ou partage allumé ou coupé (geste) | non |
 | RTCP NACK / PLI / FIR (UDP) | — | paquets perdus, décodeur perdu (rythme borné) ; relancés par la minuterie de 40 ms (NACK) et par le chien de garde d'une seconde (PLI et FIR) | RFC |
+| RTCP rapport de réception (RR) et retour de transport (TWCC) (UDP) | RR : un bloc par flux vidéo regardé (pertes cumulées et fraction, plus haut numéro étendu, gigue, LSR et DLSR tirés des rapports d'émetteur reçus) ; TWCC : numéros de l'extension d'en-tête 5 des paquets reçus et leurs instants d'arrivée (RTPFB, FMT 15) | seulement tant qu'une vidéo d'autrui est reçue et que des paquets sont arrivés : un RR par seconde au plus, un ou deux TWCC toutes les 100 ms au plus (moins de 12,5 ko/s au pire). Les émetteurs règlent leur débit sur ces retours : sans eux, un client qui émet vers nous peut supposer une liaison pauvre et baisser fortement sa qualité. Rien n'en sert à régler notre propre débit | RFC 3550 6.4.2 ; retour de transport : brouillon IETF « transport-wide congestion control » ; jeux d'essai : `retours_du_spectateur_pendant_la_reception_d_une_video`, `aucun_retour_du_spectateur_quand_rien_n_est_recu`, `tests/e2e/voice_video.rs` ; **non vérifié sur un vrai appel** : gain de débit reçu (mesure à faire, journal `partage.log`) |
 | RTCP rapport d'émetteur (UDP) | SSRC vidéo (depuis 0.1.0) ; SSRC audio d'un direct quand le son partagé part (pas encore sur un appel) | toutes les 5 s au plus, avec une image ou une trame de son ; le premier avec la première | RFC 3550 ; cadence et un rapport par SSRC émise : docs.discord.food, Voice Connections, RTCP and RTX (lu le 6 décembre 2026) ; jeu d'essai : `direct_rapport_d_emetteur_du_son`, `tests/e2e/voice_video.rs` |
 | op 15 Media Sink Wants (lot M5) | `{ "<ssrc vidéo>": 0..100 }` : 0 tuile hors champ, 50 petite, 100 au-delà de 720p ; jamais `any` ni `pixelCounts` | quand la taille affichée d'une tuile change de palier, et après l'op 12 d'une personne réglée ; renvoyée toutes les 5 s tant qu'une tuile est regardée, et au plus une fois par seconde pendant un blocage d'une seconde ; rien si tout est à 0 | non (forme vérifiée le 13 novembre 2026 sur docs.discord.food, Topics › Voice Connections, « Media Sink Wants » ; jeu d'essai : `media_sink_wants` dans `src/net/voice/video/tests.rs`, `tests/e2e/video_call.rs`) |
 | op 15 Media Sink Wants reçue (serveur vers émetteur) | aucun : lue sans effet ; résumé en nombres dans partage.log (valeurs visant notre vidéo, `any`, nombres de clés, pixels ; jamais une SSRC) | à chaque op 15 reçue, 60 lignes au plus par identification | oui : docs.discord.food, Topics › Voice Connections, « Media Sink Wants » et « Simulcasting », lu le 6 décembre 2026 ; le sens de 0 et de 50 pour un émetteur à une seule couche n'est pas documenté : à trancher (stab-video-03) |
@@ -1140,8 +1191,12 @@ Source (13 novembre 2026) : docs.discord.food, « Remote Authentication ›
 Desktop » (<https://docs.discord.food/remote-authentication/desktop>).
 Code : `src/net/remote_auth.rs` ; faux serveur et jeux d'essai synthétiques :
 `tests/remote_auth.rs`. Déclenché uniquement par le bouton « Se connecter
-avec un QR code » ; à l'expiration, au plus 3 renouvellements d'eux-mêmes,
-puis un clic sur « Nouveau QR code ».
+avec un QR code », ou ouvert d'office dans la colonne de droite de l'écran de
+connexion (une fois, sauf si la personne l'a masqué) ; à l'expiration ou au
+refus sur le téléphone, au plus 4 renouvellements d'eux-mêmes, puis un clic sur
+« Nouveau QR code ». Un code fermé en moins de 30 s par Discord (fermeture
+4003) est un refus de Discord, pas une expiration : aucun renouvellement, le
+cas est dit.
 
 | Envoi | Contenu | Quand | Documenté |
 |---|---|---|---|
@@ -1153,8 +1208,14 @@ puis un clic sur « Nouveau QR code ».
 
 Contrôles : l'empreinte de `pending_remote_init` doit être le SHA-256 de
 notre clé publique (sinon rien n'est affiché) ; étapes hors d'ordre ou
-indéchiffrables : abandon. Captcha demandé à l'échange : message qui renvoie
-à l'application officielle, jamais de contournement. Le jeton obtenu passe
+indéchiffrables : abandon. Captcha demandé à l'échange : la fenêtre de
+vérification le montre, la personne le résout et l'échange est rejoué UNE
+fois avec les en-têtes de la réponse ; un second défi arrête la tentative
+(« refusé »), un défi annulé ou sans réponse sous 300 s aussi. Le corps de
+l'échange part d'un tampon effacé. Un 429 n'est jamais retenté : l'attente
+annoncée (corps et `Retry-After`, de 1 s à 24 h) retient le bouton de
+renouvellement. Aucun texte de refus de Discord n'est montré, seul le cas
+l'est. Le jeton obtenu passe
 par `Token::parse` puis le même chemin qu'un jeton saisi (`add_account`,
 coffre après READY si « Se souvenir de moi »). Le journal ne note que les
 étapes (ni clé, ni nonce, ni ticket, ni jeton ; vérifié par les tests).
@@ -1169,6 +1230,74 @@ celui de Ferrocord.
 **Non vérifié sans le vrai compte** : acceptation de la connexion avec un
 User-Agent de Ferrocord, captcha ou non à l'échange du ticket, durée réelle
 de `timeout_ms`.
+
+## Connexion par mot de passe, A2F et vérification (lot L106) : non documentée
+
+Sources (8 décembre 2026) : docs.discord.food, « Authentication » (connexion,
+A2F, empreinte) et « CAPTCHA Handling ». Code : `src/net/login.rs` (réseau),
+`src/state/login.rs` (cas et étapes), `src/ui/login_form.rs` (écran),
+`src/net/captcha.rs` (défi, réponse, en-têtes), `src/platform/captcha.rs`
+(vue), `src/ui/captcha.rs` (fenêtre), `src/state/challenge.rs` (le défi en
+attente) ; essais : `tests/login.rs`, `tests/remote_auth.rs`,
+`tests/e2e/verification.rs`. Déclenché par le bouton « Se connecter » du
+formulaire (une tentative à la fois ; le QR code est alors fermé).
+
+| Envoi | Contenu | Quand | Documenté |
+|---|---|---|---|
+| `GET /experiments` | sans `Authorization` | une fois à l'ouverture de l'écran ; seule `fingerprint` (1 à 256 caractères ASCII visibles) est gardée, jamais redemandée | non |
+| `POST /auth/login` | `{ "login", "password", "undelete": false }`, `X-Fingerprint` si l'empreinte est là, sans `Authorization` | au clic ; rejeu d'un défi résolu : mêmes champs et `X-Captcha-Key`, `X-Captcha-Rqtoken`, `X-Captcha-Session-Id` (ces deux derniers seulement s'ils existent) | non |
+| `POST /auth/mfa/totp`, `/auth/mfa/sms`, `/auth/mfa/backup` | `{ "code", "ticket", "login_instance_id" }` ; code normalisé (6 chiffres, ou 8 caractères pour un code de secours) ; longueur fausse : aucune requête | au clic de la seconde étape | non |
+| `POST /auth/mfa/sms/send` | `{ "ticket" }` | au clic « Envoyer un SMS », ou d'office si le SMS est la seule méthode | non |
+
+Réponses : corps lus par tranches, 64 Kio au plus (1 Mio pour `/experiments`),
+dans des tampons effacés à la libération ; ticket et identifiant d'instance
+de 4096 caractères ASCII visibles au plus. Un jeton reçu passe par
+`Token::parse` puis le chemin d'un jeton saisi (`add_account`). Une réponse
+qui demande une étape sur le site de Discord (`required_actions`), une clé de
+sécurité ou une clé d'accès seule (sans application, SMS ni code de secours)
+n'ouvre aucune session : le cas est dit. Les refus deviennent des cas fixes
+(identifiants refusés, nouvel emplacement à confirmer par e-mail, mot de passe
+à changer, code refusé, ticket expiré, compte restreint, page du pare-feu,
+limite de débit avec son attente, réseau, statut, réponse mal formée) ; le
+texte de Discord n'est jamais montré. Un 429 n'est jamais retenté : son
+attente (de 1 s à 24 h) retient le formulaire, le bouton du QR code et le
+renouvellement. Le mot de passe est dans un tampon effacé (512 octets réservés
+d'avance, l'historique d'annulation du champ vidé à chaque image) et effacé à
+chaque fin de tentative, à la sortie de l'écran et à l'étape A2F ; le journal
+ne note que les étapes, jamais un identifiant, un mot de passe, un code, un
+ticket, une empreinte, un jeton ni une réponse de défi (vérifié par les
+essais).
+
+**Vérification (captcha)** : un refus portant `captcha_key` et le service
+hCaptcha devient un défi (clé de site, `rqdata`, `rqtoken`, session, mode
+invisible), valeurs bornées (clé de 128 caractères `[A-Za-z0-9-]` au plus,
+`rqdata` 4096, `rqtoken` 2048, session 512), effacées à la libération, `Debug`
+masqué. UN SEUL défi attend la personne dans toute l'application, lié à son
+action, à son numéro de requête et à la session qui l'a vu naître ; il n'est
+plus rejouable 300 s après son arrivée, ni après un changement de compte. La
+fenêtre de vérification de Ferrocord (`ui/captcha.rs`) le montre pour : la
+connexion, l'échange du QR code, rejoindre un serveur, une demande d'ami,
+l'acceptation d'une demande et un message privé. Rien n'est chargé avant le
+clic sur « Vérifier » (le clic vaut accord pour hCaptcha, service tiers) ; la
+vue WebView2 enfant de la fenêtre est ouverte à ce moment, avec une page de
+Ferrocord servie par un protocole propre sous l'origine que la clé de site
+attend (aucun document de Discord n'est chargé), en navigation privée, sans
+outils de développement, navigation limitée à cette page et à hCaptcha,
+nouvelles fenêtres et téléchargements refusés, dossier de données sous le cache
+vidé à chaque ouverture. Le seul message rendu par la page est préfixé d'une
+capacité aléatoire de 32 octets que seule cette page connaît ; la vue est
+lâchée dès le résultat, sur Annuler, Échap, à l'échéance, à un changement de
+session ou si le défi est remplacé. Aucune image en continu : réveil par le
+message de la vue et une image à l'échéance. Sans WebView2 (runtime absent) ou
+hors Windows, rien ne s'ouvre et le repli d'avant est dit. Un second défi
+après la réponse de la personne arrête l'action (« refusé ») : jamais de
+troisième envoi.
+
+**Non vérifié sans le vrai compte** : acceptation de l'origine de la page
+locale par hCaptcha pour la clé de site, valeur réelle de `X-Fingerprint`
+attendue, forme des champs `captcha_*` de chaque action, comportement de
+`required_actions` et des comptes récents (Discord peut demander un numéro de
+téléphone après une connexion depuis un client tiers : la fenêtre le dit).
 
 ## Personnalisation des profils (lot P) : champs lus, aucune requête ajoutée
 

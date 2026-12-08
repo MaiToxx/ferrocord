@@ -598,7 +598,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const ME: u64 = 1;
-    const G: u64 = 10;
     const VOC: u64 = 20;
 
     fn bounds(n: &egui::accesskit::Node) -> Option<Rect> {
@@ -726,8 +725,8 @@ mod tests {
         store.apply(Event::Ready { me: crate::state::model::User { id: ME, name: "moi".into(), avatar: crate::state::model::Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
         // Dans un salon vocal : un partage ou la caméra peut vraiment partir.
         store.voice_join_call(VOC);
-        let state = VoiceState { user_id: ME, guild_id: Some(G), channel_id: VOC, ..Default::default() };
-        store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state), session_id: Some("sess".into()) }));
+        let state = VoiceState { user_id: ME, guild_id: None, channel_id: VOC, ..Default::default() };
+        store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(state), session_id: Some("sess".into()) }));
         store.apply(Event::Voice(VoiceEvent::Connected));
         store.take_commands();
         let mut app = App::with_context(ctx, offline_boot(Box::new(Offline), store, images));

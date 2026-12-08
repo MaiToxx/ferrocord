@@ -8,6 +8,28 @@ use crate::state::voice_link::VoiceLink;
 use crate::state::Event;
 use eframe::egui::{self, RichText};
 
+/// Attente maximale, à la sortie, de l'envoi du départ par le réseau.
+const EXIT_LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Pas de la boucle d'attente.
+const EXIT_LEAVE_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Attend que `done` soit vrai, au plus `limit`, en le relevant tous les `step`.
+/// Rend vrai si la condition s'est réalisée. Sert à la fermeture seulement
+/// (rien ne tourne plus à l'écran à ce moment-là).
+fn wait_until(limit: std::time::Duration, step: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        std::thread::sleep(step.min(end - now));
+    }
+}
+
 /// Code de l'appel, puis (nom, code) de chaque participant.
 type CodeRows = (Option<String>, Vec<(String, Option<String>)>);
 
@@ -16,6 +38,20 @@ impl App {
     pub fn attach_voice(&mut self, link: Box<dyn VoiceLink>) {
         self.voice.link = link;
         self.desk_link_mixer();
+    }
+
+    /// Fermeture de l'application en plein appel : le départ est annoncé (op 4
+    /// nulle) avant que la connexion tombe, sinon les autres voient mon compte
+    /// dans le salon jusqu'à ce que Discord constate la perte. L'attente du réseau
+    /// est bornée ([`EXIT_LEAVE_WAIT`]) : sans connexion, on sort quand même.
+    pub(in crate::ui) fn voice_exit(&mut self) {
+        if self.store.voice.me.is_none() {
+            return;
+        }
+        let before = crate::net::leaves_handled();
+        self.store.voice_leave();
+        self.flush_commands();
+        wait_until(EXIT_LEAVE_WAIT, EXIT_LEAVE_STEP, || crate::net::leaves_handled() > before);
     }
 
     /// L'orchestrateur, pour le lecteur de fichiers du fil (lot M).
@@ -357,5 +393,48 @@ mod tests {
         // Des codes calculés juste avant le changement arrivent en retard : ils ne s'affichent pas.
         app.store.apply(codes("77777 88888"));
         assert!(shown(&mut app, NOT_E2EE) && !shown(&mut app, "77777 88888"));
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Rien ne confirme le départ : la sortie rend la main à la limite, pas plus tard.
+    #[test]
+    fn the_exit_wait_gives_up_at_its_limit() {
+        let t = Instant::now();
+        assert!(!wait_until(Duration::from_millis(60), Duration::from_millis(10), || false));
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(60) && took < Duration::from_millis(1_000), "{took:?}");
+    }
+
+    /// Le départ confirmé au troisième relevé : la sortie n'attend pas davantage.
+    #[test]
+    fn the_exit_wait_returns_as_soon_as_the_leave_is_confirmed() {
+        let mut polls = 0;
+        let t = Instant::now();
+        assert!(wait_until(Duration::from_secs(5), Duration::from_millis(5), || {
+            polls += 1;
+            polls == 3
+        }));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Le départ est émis une seule fois, et rien si je ne suis pas en appel.
+    #[test]
+    fn leaving_at_exit_emits_one_leave() {
+        use crate::state::voice::{MyVoice, VoiceCmd, VoiceConnState};
+        use crate::state::{Cmd, Store};
+        let mut s = Store::new();
+        s.voice_leave();
+        assert!(s.take_commands().is_empty(), "hors appel : rien à annoncer");
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: 9 });
+        s.voice.conn = VoiceConnState::Joining;
+        s.voice_leave();
+        s.voice_leave();
+        let cmds: Vec<_> = s.take_commands().into_iter().filter_map(|c| if let Cmd::Voice(v) = c { Some(v) } else { None }).collect();
+        assert_eq!(cmds, vec![VoiceCmd::Leave]);
     }
 }

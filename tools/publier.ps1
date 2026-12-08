@@ -15,10 +15,14 @@
 #   2. exige clippy et la suite d'essais verts pour ce contenu exact : un reçu
 #      de tools\essais.ps1 qui nomme cet arbre git, ou, sans reçu valable, les
 #      essais lancés ici. Aucune option ne permet de s'en passer ;
+#      Juste après, vérifie licences, sources et failles connues des
+#      dépendances (cargo deny et cargo audit s'ils sont là, et toujours
+#      tools\licences.ps1 -Verifier), sans rien envoyer ;
 #   3. compile `cargo build --release` (bibliothèque C liée dedans) ;
-#   4. écrit dans dist\<version>\ : Ferrocord-<version>-x64.exe, le manifeste
-#      signé ferrocord-manifeste.json, SHA256SUMS, NOTES.md (git log depuis la
-#      dernière étiquette) ;
+#   4. écrit dans dist\<version>\ : Ferrocord-<version>-x64.exe, le même
+#      compressé Ferrocord-<version>-x64.exe.deflate (ce que téléchargent les
+#      mises à jour), le manifeste signé ferrocord-manifeste.json, SHA256SUMS,
+#      NOTES.md (git log depuis la dernière étiquette) ;
 #   5. affiche la commande `gh release create …`.
 param(
     # Fichier de la clé privée (PKCS#8 Ed25519), hors de tout dépôt git.
@@ -64,6 +68,53 @@ function Signer {
     $sortie = & cargo run --quiet --release --locked --manifest-path $manifesteSigner -- @args
     if ($LASTEXITCODE -ne 0) { Echec "tools\signer a échoué (voir le message ci-dessus)." }
     return $sortie
+}
+
+# Licences, doublons, sources et failles connues des dépendances : RIEN n'est
+# envoyé, aucune requête (`--frozen`, `--no-fetch`). Les outils sont facultatifs :
+#   - `cargo deny` s'il répond : licences hors de deny.toml, jokers, sources
+#     inconnues arrêtent la fabrication ;
+#   - `cargo audit` s'il répond ET que la base RustSec est là (création et mise
+#     à jour, en ligne et à la main : `cargo audit update-db`) : une faille
+#     connue arrête la fabrication ; paquets non maintenus : affichés seulement ;
+#   - `tools\licences.ps1 -Verifier` dans tous les cas : liste blanche lue dans
+#     deny.toml, polices et bibliothèques C liées en plus.
+function VerifierLicences {
+    Write-Host 'Licences, sources et failles des dépendances…'
+    if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+        & cargo deny --frozen check licenses bans sources
+        if ($LASTEXITCODE -ne 0) { Echec "cargo deny refuse une dépendance (licence hors de deny.toml, joker, source inconnue) : voir ci-dessus. Relisez-la ; pour l'accepter, modifiez deny.toml." }
+    } else {
+        Write-Host 'cargo-deny absent : vérification par la liste blanche seule (tools\licences.ps1 -Verifier).' -ForegroundColor Yellow
+    }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $base = Join-Path $cargoHome 'advisory-db'
+    if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
+        Write-Host 'cargo-audit absent : failles connues non vérifiées.' -ForegroundColor Yellow
+    } elseif (-not (Test-Path -LiteralPath $base -PathType Container)) {
+        Write-Host "base RustSec absente ($base) : cargo audit sauté. Créez-la en ligne, à la main : cargo audit update-db" -ForegroundColor Yellow
+    } else {
+        # Date de la base : dernier avis enregistré (git), sinon date du dossier.
+        $date = $null
+        $iso = $null
+        try {
+            $iso = & git -C $base log -1 --format=%cI 2>$null
+            if ($LASTEXITCODE -ne 0) { $iso = $null }
+        } catch { $iso = $null }
+        if ($iso) { $date = [DateTime]::Parse(($iso | Select-Object -First 1).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+        if (-not $date) { $date = (Get-Item -LiteralPath $base).LastWriteTime }
+        $age = [int]((Get-Date) - $date).TotalDays
+        Write-Host "Base RustSec du $($date.ToString('yyyy-MM-dd')) ($age jours)."
+        if ($age -gt 30) { Write-Host 'Base de plus de 30 jours : mettez-la à jour (en ligne, à la main) par : cargo audit update-db' -ForegroundColor Yellow }
+        # --no-yanked : la vérification des versions retirées interroge l'index en ligne.
+        & cargo audit --db $base --no-fetch --stale --no-yanked --target-os windows --target-arch x86_64
+        if ($LASTEXITCODE -ne 0) { Echec "cargo audit signale une faille connue : voir ci-dessus. Mettez la dépendance à jour, ou, sans remplaçant, ignorez l'avis dans .cargo\audit.toml, à la racine du dépôt : [advisories] puis ignore = [""RUSTSEC-AAAA-NNNN""], avec un commentaire qui donne la raison." }
+    }
+    try {
+        & (Join-Path $PSScriptRoot 'licences.ps1') -Verifier
+    } catch {
+        Echec "tools\licences.ps1 -Verifier : $($_.Exception.Message)"
+    }
 }
 
 # DLL de la bibliothèque C de Microsoft nommées dans un exécutable (les noms
@@ -176,6 +227,7 @@ try {
         } catch {
             Echec $_.Exception.Message
         }
+        VerifierLicences
         Write-Host "Compilation de Ferrocord $version (cargo build --release --locked, crt-static)…"
         # La bibliothèque C de Microsoft est liée dans l'exécutable publié : il
         # démarre aussi sur un Windows sans le redistribuable Visual C++ (audit
@@ -191,6 +243,9 @@ try {
         if ($LASTEXITCODE -ne 0) { Echec "la compilation a échoué." }
         $cible = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $racine 'target' }
         $Exe = Join-Path $cible 'release\ferrocord.exe'
+    } else {
+        # Essais du script (-Exe) : pas de compilation, mais la vérification des licences reste.
+        VerifierLicences
     }
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Echec "exécutable introuvable : $Exe" }
     # Rien ne part s'il faut encore une DLL de la bibliothèque C pour démarrer.
@@ -237,14 +292,20 @@ try {
 
     # --- Manifeste signé ---------------------------------------------------------
     $url = "https://github.com/$Depot/releases/download/$etiquette/$nomExe"
+    # Exécutable compressé (deflate brut, niveau 9) écrit par l'outil de signature,
+    # nommé dans le manifeste ; l'exécutable brut reste publié pour les anciennes versions.
+    $nomDeflate = "$nomExe.deflate"
+    $cheminDeflate = Join-Path $dist $nomDeflate
+    $urlDeflate = "https://github.com/$Depot/releases/download/$etiquette/$nomDeflate"
     try {
-        Signer signe --privee $ClePrivee --exe $cheminExe --version $version --url $url --notes-fichier $notesCourtes --sortie $cheminManifeste | Out-Null
+        Signer signe --privee $ClePrivee --exe $cheminExe --version $version --url $url --url-deflate $urlDeflate --sortie-deflate $cheminDeflate --notes-fichier $notesCourtes --sortie $cheminManifeste | Out-Null
     } finally {
         Remove-Item -LiteralPath $notesCourtes -ErrorAction SilentlyContinue
     }
 
     # --- SHA256SUMS (format de sha256sum : empreinte, deux espaces, nom) --------
-    $sommes = foreach ($f in @($cheminExe, $cheminManifeste)) {
+    if (-not (Test-Path -LiteralPath $cheminDeflate -PathType Leaf)) { Echec "l'exécutable compressé n'a pas été écrit : $cheminDeflate" }
+    $sommes = foreach ($f in @($cheminExe, $cheminDeflate, $cheminManifeste)) {
         '{0}  {1}' -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower(), (Split-Path -Leaf $f)
     }
     [IO.File]::WriteAllText($cheminSommes, ($sommes -join "`n") + "`n", $sansBom)
@@ -253,7 +314,9 @@ try {
     $taille = [Math]::Round((Get-Item -LiteralPath $cheminExe).Length / 1MB, 1)
     Write-Host ''
     Write-Host "Ferrocord $version est prêt dans $dist" -ForegroundColor Green
+    $tailleDeflate = [Math]::Round((Get-Item -LiteralPath $cheminDeflate).Length / 1MB, 1)
     Write-Host "  $nomExe  ($taille Mo)"
+    Write-Host "  $nomDeflate  ($tailleDeflate Mo : ce que téléchargent les mises à jour)"
     Write-Host "  $nomManifeste  (signé ; clé publique $($publique.Substring(0, 16))…)"
     Write-Host '  SHA256SUMS'
     Write-Host '  NOTES.md  (relisez-les : elles seront publiques)'
@@ -261,7 +324,7 @@ try {
     Write-Host 'Rien n''a été envoyé. Pour publier (dépôt PUBLIC, version ni brouillon ni préversion) :' -ForegroundColor Cyan
     Write-Host ''
     Write-Host "  git push origin HEAD"
-    Write-Host "  gh release create $etiquette --repo $Depot --target $commit --title `"Ferrocord $version`" --notes-file `"$cheminNotes`" `"$cheminExe`" `"$cheminManifeste`" `"$cheminSommes`""
+    Write-Host "  gh release create $etiquette --repo $Depot --target $commit --title `"Ferrocord $version`" --notes-file `"$cheminNotes`" `"$cheminExe`" `"$cheminDeflate`" `"$cheminManifeste`" `"$cheminSommes`""
     Write-Host ''
     Write-Host "Les installations verront la version à : https://github.com/$Depot/releases/latest/download/$nomManifeste"
 } finally {

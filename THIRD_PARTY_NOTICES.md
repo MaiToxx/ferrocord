@@ -9,11 +9,20 @@ aussi montré dans Paramètres > À propos.
 | Fichier de Ferrocord | Fichier source | Modifications |
 |---|---|---|
 | `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | Demande d'autorisation de capture de Windows 11 : attente bornée par un délai, refus net classé en `CaptureError::ScreenDenied`, interface absente ou réponse indécise laissées à l'ouverture de la capture. |
+| `src/net/restrictions.rs` | Serein, `crates/discord-api/src/restrictions.rs` | Freins sur les codes 40002, 40003, 40004 et 50007 repris et adaptés à `reqwest::Method`, `std::time::Instant` et aux problèmes de Ferrocord ; arrêt du compte levé par une reconnexion demandée, tables bornées, essais réécrits. |
 | `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | Pointeur système composé dans les images après la réduction, sur le tampon de sortie ; poignées gardées en entiers (sans `unsafe impl Send`) ; forme rastérisée une fois par poignée puis remise à l'échelle de la réduction ; position rapportée à l'écran ou à la fenêtre partagés. |
 | `src/voice/sante.rs` | RustCord, `crates/voice/src/health.rs` | Compteurs atomiques à libellés français, rapporteur appelé depuis la boucle de connexion existante (une ligne au journal toutes les 30 s si un compteur a bougé, une en fin d'appel) ; compteurs propres à Ferrocord. |
+| `src/net/voice/video/pacer.rs` | Serein, `crates/discord-voice/src/video.rs` (`Pacer`) | File d'étalement des paquets vidéo : échéance sans blocage, crédit initial, rattrapage borné à 100 ms, crédit de réparation pour les renvois, abandon après 500 ms sans progrès ; adaptée aux paquets de Ferrocord, débit d'étalement en octets par seconde fourni par la connexion, file d'images successives et abandon au-delà d'une seconde d'envoi en attente. |
+| `src/net/voice/video/feedback.rs`, `src/net/voice/video/transport_feedback.rs`, `src/net/voice/rtp.rs` (`transport_sequence`) | Serein, `crates/discord-voice/src/video_feedback.rs`, `transport_feedback.rs` et `crypto.rs` | Rapports de réception (RFC 3550 : pertes, gigue, LSR, DLSR), retour de transport (RTPFB, FMT 15, historique borné) et lecture du numéro de l'extension 5 ; adaptés au suivi des flux de Ferrocord (paquets RTCP rendus en clair, envoi par la minuterie vidéo, aucune source pour un flux non regardé), compteur d'abandons retiré, essais réécrits. |
+| `src/voice/video.rs` (fil d'envoi) | Serein, `crates/discord-voice/src/screen.rs` | Idée seule : pas d'encodage quand la file vers la connexion est pleine. |
 | `src/net/voice/conn.rs` (`bind_udp`, `ws_send`) | RustCord, `crates/voice/src/stream.rs` et `transport.rs` | Tailles des tampons de la socket UDP (réécrites avec `socket2`) et délai de 5 s sur l'envoi WebSocket, dépassement traité comme une perte de connexion. |
+| `src/voice/teardown.rs` | Serein, `crates/discord-voice/src/teardown.rs` | Compteur des fils médias et attente bornée de leur fin avant la sortie, repris tel quel (noms de fonctions, essai) ; commentaires réécrits en français, décompte protégé contre un retrait en trop. |
 | `src/audio/engine/mix.rs` (`Ramp`) | Serein, `crates/discord-voice/src/limiter.rs` | Gain glissé sur une trame de 20 ms au lieu d'une marche, réécrit pour le moteur de Ferrocord : rampe tenue d'une tranche à l'autre (le périphérique rend des tranches de longueur quelconque), départ à zéro pour une voix réentendue, volume de sortie compris. Le limiteur de Ferrocord est conservé, remonte désormais selon le temps et place les valeurs non finies à zéro. |
 | `src/audio/engine/jitter.rs` (rattrapage), `src/voice/sante.rs` (compteurs du son) | RustCord, `crates/voice/src/audio.rs` et `health.rs` | Retard de lecture rattrapé sur des trames silencieuses d'abord, parole rognée seulement au-delà d'un second seuil ou si elle est presque muette une fois décodée ; trames rognées, masquées et manques de lecture comptés. Code propre à Ferrocord, idées et libellés repris. |
+| `src/net/captcha.rs` | Serein, `crates/client-core/src/captcha.rs` et `crates/discord-api/src/lib.rs` (`invite_captcha`) | Défi hCaptcha lu dans le refus de Discord, valeurs bornées et effacées à la libération, `Debug` masqué, durée de vie de 300 s comptée dès l'arrivée, en-têtes de rejeu posés une seule fois ; autres services refusés. |
+| `src/net/login.rs`, `src/state/login.rs` | Serein, `crates/discord-api/src/login.rs` | Connexion par identifiant et mot de passe puis A2F (application, SMS, code de secours) : empreinte lue dans `/experiments` et envoyée une fois, corps et réponses dans des tampons effacés, tailles bornées, refus réduits à des cas fixes (jamais le texte de Discord), aucune nouvelle tentative sur un 429. |
+| `src/platform/captcha.rs`, `captcha.html`, `captcha.js` | Serein, `crates/platform/src/captcha.rs`, `captcha.html`, `captcha.js` | Vue WebView2 temporaire pour le défi : page et protocole propres à Ferrocord, capacité aléatoire par vue, une seule origine admise, couleurs et textes de Ferrocord, vue lâchée dès le résultat. |
+| `src/ui/captcha.rs`, `src/ui/login_form.rs` | Serein, `apps/desktop/src/captcha.rs` et `native_login.rs` | Fenêtre de vérification partagée (connexion, QR code, serveur rejoint, demande d'ami, message privé) et formulaire de connexion de Ferrocord : mot de passe dans un tampon effacé, historique d'annulation vidé, une tentative à la fois. |
 
 Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
 elles le sont ici sous la licence MIT, dont le texte suit.
@@ -62,3 +71,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Chargeur WebView2 (Microsoft.Web.WebView2, paquet NuGet)
+
+Chargeur du composant WebView2, lié à l'exécutable pour la fenêtre de vérification (licence BSD à trois clauses) :
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+* The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

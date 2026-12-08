@@ -20,10 +20,13 @@
 //!   image ; NACK servis par RTX (numéro d'origine en tête de charge).
 
 pub mod av1;
+pub mod feedback;
 pub mod h264;
+pub mod pacer;
 pub mod recv;
 pub mod rtcp;
 pub mod send;
+pub mod transport_feedback;
 pub mod vp8;
 pub mod vp9;
 
@@ -229,6 +232,8 @@ pub struct Link {
     wants: HashMap<u64, u8>,
     /// Dernier envoi d'une op 15 par la minuterie.
     wants_at: Option<Instant>,
+    /// Retours du spectateur : rapports de réception et retour de transport.
+    retours: feedback::Retours,
 }
 
 impl Link {
@@ -410,6 +415,10 @@ impl Link {
         };
         let sender = self.feedback_ssrc();
         let remote = self.remotes.get_mut(&media)?;
+        // Les renvois RTX ne comptent pas dans les rapports de réception du flux.
+        if !is_rtx {
+            self.retours.media(media, seq, ts, now);
+        }
         if remote.rx.as_ref().is_none_or(|r| r.codec() != codec) {
             // Un RTX n'ouvre ni ne change le codec : celui d'un ancien codec
             // détruirait le récepteur du nouveau et son image clé en cours.
@@ -440,6 +449,13 @@ impl Link {
             rtcp_out.push(rtcp::pli(sender, media));
         }
         Received { user_id, codec: Some(codec), frames: out.frames, rtcp: rtcp_out }
+    }
+
+    /// Paquet authentifié (vidéo, RTX ou son) portant un numéro d'extension 5 :
+    /// tous les médias comptent, sans quoi les numéros des autres passeraient
+    /// pour des pertes dans le retour de transport.
+    pub fn on_transport(&mut self, sequence: u16, now: Instant) {
+        self.retours.transport(sequence, now);
     }
 
     /// Au moins un flux vidéo à surveiller : la connexion arme alors sa minuterie.
@@ -496,6 +512,11 @@ impl Link {
             p.extend(rtcp::fir(sender, media, self.fir_seq));
             tick.rtcp.push(p);
         }
+        // Retours du spectateur : seulement ce qui est arrivé depuis le dernier,
+        // et pas pour un flux dont la qualité voulue est à 0 (non regardé).
+        let (remotes, wants) = (&self.remotes, &self.wants);
+        let live = |ssrc| remotes.get(&ssrc).is_some_and(|r| wants.get(&r.user) != Some(&0));
+        tick.rtcp.extend(self.retours.due(sender, now, live));
         // Le premier tic d'un flux regardé arme seulement l'horloge : l'op 15
         // de la demande de qualité vient de partir, ou part à l'op 12.
         if !watched {
@@ -541,6 +562,7 @@ impl Link {
 
     /// RTCP reçu (en clair) : retransmissions et demande d'image clé.
     pub fn on_rtcp(&mut self, plain: &[u8]) -> Feedback {
+        self.retours.on_rtcp(plain, Instant::now());
         let mut out = Feedback::default();
         let mine = self.video_ssrc;
         for f in rtcp::parse(plain) {

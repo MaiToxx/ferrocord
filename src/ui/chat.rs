@@ -507,7 +507,12 @@ impl App {
         };
 
         // Le statut n'apparaît que lorsqu'il y a quelque chose à signaler.
-        let trouble = (self.store.status != Status::Connected).then(|| self.list.status.text().to_string());
+        // Compte à vérifier (codes 40002 et 40004) : même emplacement, même bouton de reprise.
+        let trouble = if self.store.status != Status::Connected {
+            Some(self.list.status.text().to_string())
+        } else {
+            self.store.account_restricted.then(|| tx::ACCOUNT_RESTRICTED_SHORT.get(lang).to_string())
+        };
         // Compte système de Discord en face (MP officiel) : su de l'en-tête, des messages et de la saisie.
         let official = if is_dm { self.store.official_peer(cid) } else { None };
         super::official::set_peer(ui.ctx(), official);
@@ -1847,7 +1852,7 @@ mod tests {
                     let messages = server[at.saturating_sub(HISTORY_PAGE / 2)..(at + HISTORY_PAGE / 2).min(server.len())].to_vec();
                     h.app.store.apply(Event::Search(crate::state::search::SearchEvent::Around { channel_id, around, messages }));
                 }
-                Cmd::Send { .. } | Cmd::Social(_) | Cmd::Typing { .. } | Cmd::OpenDm { .. } | Cmd::Profile(_) | Cmd::Subscribe(_) | Cmd::CallConnect { .. } | Cmd::Account(_) | Cmd::Relations(_) | Cmd::Upload(_) | Cmd::Threads(_) | Cmd::Servers(_) | Cmd::Search(_) | Cmd::Inbox(_) | Cmd::Interactions(_) | Cmd::Polls(_) | Cmd::Invites(_) | Cmd::Announce(_) | Cmd::GuildAdmin(_) | Cmd::ChannelAdmin(_) | Cmd::Roles(_) | Cmd::Moderation(_) | Cmd::GuildEvents(_) | Cmd::Community(_) | Cmd::Expressions(_) | Cmd::Voice(_) | Cmd::Calls(_) | Cmd::Stage(_) | Cmd::Video(_) | Cmd::Activity(_) | Cmd::Gifs(_) | Cmd::Effects(_) | Cmd::Quests(_) | Cmd::Tags(_) | Cmd::Widgets(_) | Cmd::Shop(_) | Cmd::Inventory(_) | Cmd::Suggestions(_) | Cmd::Discovery(_) | Cmd::Summaries(_) | Cmd::Verification(_) | Cmd::AppDir(_) | Cmd::SafetyHub(_) | Cmd::Saved(_) => n -= 1,
+                Cmd::Reconnect | Cmd::Send { .. } | Cmd::Social(_) | Cmd::Typing { .. } | Cmd::OpenDm { .. } | Cmd::Profile(_) | Cmd::Subscribe(_) | Cmd::CallConnect { .. } | Cmd::Account(_) | Cmd::Relations(_) | Cmd::Upload(_) | Cmd::Threads(_) | Cmd::Servers(_) | Cmd::Search(_) | Cmd::Inbox(_) | Cmd::Interactions(_) | Cmd::Polls(_) | Cmd::Invites(_) | Cmd::Announce(_) | Cmd::GuildAdmin(_) | Cmd::ChannelAdmin(_) | Cmd::Roles(_) | Cmd::Moderation(_) | Cmd::GuildEvents(_) | Cmd::Community(_) | Cmd::Expressions(_) | Cmd::Voice(_) | Cmd::Calls(_) | Cmd::Stage(_) | Cmd::Video(_) | Cmd::Activity(_) | Cmd::Gifs(_) | Cmd::Effects(_) | Cmd::Quests(_) | Cmd::Tags(_) | Cmd::Widgets(_) | Cmd::Shop(_) | Cmd::Inventory(_) | Cmd::Suggestions(_) | Cmd::Discovery(_) | Cmd::Summaries(_) | Cmd::Verification(_) | Cmd::AppDir(_) | Cmd::SafetyHub(_) | Cmd::Saved(_) | Cmd::Replay { .. } => n -= 1,
             }
         }
         n
@@ -2617,6 +2622,34 @@ mod tests {
         assert!(h.app.store.unsent.is_empty(), "« Supprimer » abandonne le message");
         let texts = h.settle();
         assert!(find_text(&texts, "important").is_none());
+    }
+
+    /// Bannière de connexion : hors connexion, ou compte à vérifier, un bouton
+    /// « Reconnecter maintenant » envoie `Cmd::Reconnect` ; connecté et sans
+    /// restriction, il n'y a ni bannière ni bouton.
+    #[test]
+    fn the_connection_banner_has_a_reconnect_button() {
+        let click = |h: &mut Harness| {
+            let texts = h.settle();
+            let at = find_text(&texts, "Reconnecter maintenant").map(|t| t.1 + t.2 / 2.0).unwrap_or_else(|| panic!("{texts:?}"));
+            h.run(at, vec![]);
+            h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            h.run(at, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+        let mut h = Harness::with_history();
+        h.app.store.status = Status::Connected;
+        assert!(find_text(&h.settle(), "Reconnecter maintenant").is_none(), "connecté : rien à reprendre");
+        h.app.store.take_commands();
+        // Coupure.
+        h.app.store.status = Status::Disconnected { cause: crate::state::Cause::BadHello, no_compression: false };
+        click(&mut h);
+        assert!(h.app.store.take_commands().contains(&Cmd::Reconnect));
+        // Compte à vérifier : même bouton, et le texte renvoie à l'application officielle.
+        h.app.store.status = Status::Connected;
+        h.app.store.apply(Event::AccountRestricted(true));
+        assert!(find_text(&h.settle(), "application officielle").is_some());
+        click(&mut h);
+        assert!(h.app.store.take_commands().contains(&Cmd::Reconnect));
     }
 
     /// Un envoi en attente est inerte : ni barre d'actions, ni menu du clic droit,

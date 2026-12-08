@@ -216,7 +216,7 @@ mod tests {
     fn staged(l: &Layout, body: &[u8]) {
         std::fs::write(l.file(NEW), body).unwrap();
         let sha: [u8; 32] = digest::digest(&digest::SHA256, body).as_ref().try_into().unwrap();
-        let m = Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha, size: body.len() as u64, notes: String::new() };
+        let m = Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha, size: body.len() as u64, notes: String::new(), deflate: None };
         stage(l, &m).unwrap();
     }
 

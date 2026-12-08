@@ -33,7 +33,26 @@ impl Out {
     fn event(&self, e: VoiceEvent) {
         self.up(Up::Event(e));
     }
+
+    /// Session vocale expirée : l'annonce ne part qu'après [`EXPIRED_GRACE`].
+    /// L'état qui annonce une prise de relais par un autre appareil peut suivre
+    /// la fermeture : renvoyer l'op 4 tout de suite reprendrait l'appel à
+    /// l'autre appareil. La tâche, elle, s'arrête sans attendre ; l'envoi
+    /// retardé passe par [`Up::Expired`], qui survit à la fin de la tâche.
+    fn expired_later(&self) {
+        self.up(Up::Expiring);
+        let (generation, tx, wake) = (self.generation, self.tx.clone(), self.wake.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(EXPIRED_GRACE).await;
+            if tx.send((generation, Up::Expired)).is_ok() {
+                wake();
+            }
+        });
+    }
 }
+
+/// Délai avant d'annoncer une session vocale expirée (4006, 4009).
+pub(super) const EXPIRED_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(super) struct Start {
     pub params: VoiceParams,
@@ -356,7 +375,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(NetEvent::Closed(r)) => {
                     crate::sharelog::line(format_args!("appel : connexion fermée ({r:?})"));
                     match r {
-                        CloseReason::SessionExpired(_) => out.event(VoiceEvent::Expired),
+                        CloseReason::SessionExpired(_) => out.expired_later(),
                         CloseReason::Disconnected(_) => out.event(VoiceEvent::Closed),
                         r => {
                             if let Some(why) = failure(r) {

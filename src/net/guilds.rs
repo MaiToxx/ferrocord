@@ -19,9 +19,11 @@
 
 use super::raw::{de_lenient, de_loose_id};
 use super::ratelimit::Route;
-use super::rest::{api, ApiError, Ctx};
+use super::captcha::Solved;
+use super::rest::{api_with, ApiError, Ctx};
 use crate::state::servers::{Failure, Invite, ServerAction, ServerCmd, ServerEvent, TemplateInfo};
-use crate::state::{Event, Problem};
+use crate::state::challenge::Target;
+use crate::state::{Cmd, Event, Problem};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -217,6 +219,15 @@ fn answer(cmd: &ServerCmd, body: &str) -> Result<ServerEvent, Failure> {
 }
 
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: ServerCmd) {
+    run_with(ctx, cmd, None).await;
+}
+
+/// Rejeu d'une invitation après la vérification de la personne : une seule fois.
+pub(super) async fn run_replayed(ctx: Arc<Ctx>, cmd: ServerCmd, solved: Solved, request: u64) {
+    run_with(ctx, cmd, Some((solved, request))).await;
+}
+
+async fn run_with(ctx: Arc<Ctx>, cmd: ServerCmd, replay: Option<(Solved, u64)>) {
     let action = action(&cmd);
     let failed = |failure| Event::Servers(ServerEvent::Failed { action, failure });
     // Réservé aux comptes utilisateur : un bot ne rejoint ni ne crée de serveur ainsi.
@@ -226,8 +237,17 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: ServerCmd) {
     }
     let req = request(&cmd);
     let url = format!("{}{}", ctx.api_root, req.path);
-    let ev = match api(&ctx, req.route, req.method, &url, req.body, ACTION_MAX_WAIT, std::future::pending()).await {
+    let ev = match api_with(&ctx, req.route, req.method, &url, req.body, ACTION_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await {
         Ok(body) => answer(&cmd, &body).map(Event::Servers).unwrap_or_else(failed),
+        // Rejoindre : la personne peut résoudre le défi ; tout autre geste garde son repli.
+        Err(ApiError::Challenge(challenge)) => match &cmd {
+            ServerCmd::Join { code } => {
+                let target = Target::Invite { code: code.clone() };
+                ctx.challenged(target, Cmd::Servers(cmd), *challenge, replay.map(|(_, request)| request));
+                return;
+            }
+            _ => failed(Failure::Captcha),
+        },
         Err(ApiError::Captcha) => failed(Failure::Captcha),
         Err(ApiError::NotFound(_)) => failed(Failure::NotFound),
         Err(e) => e.into_event(|p| failed(Failure::Problem(p))),

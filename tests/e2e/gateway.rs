@@ -214,6 +214,8 @@ async fn unacked_heartbeat_reconnects_and_resumes() {
     conn.auto_ack = false;
     conn.hello(1000).await;
     assert_eq!(conn.recv_op(6).await["d"]["seq"], 2);
+    // Session reprise (RESUMED) : l'attente du READY ne s'applique plus, seul le battement compte.
+    conn.send(json!({ "op": 0, "t": "RESUMED", "s": 2, "d": {} })).await;
     let hb = conn.recv_op(1).await;
     assert_eq!(hb["d"], 2);
     // Pas d'accusé : le client abandonne cette connexion et reprend ailleurs.
@@ -321,6 +323,19 @@ async fn short_heartbeat_interval_is_a_session_error() {
             c.expect_closed_silently().await;
             at
         }
+    })
+    .await;
+    assert_growing(&gaps);
+}
+
+#[tokio::test]
+async fn too_long_a_heartbeat_interval_is_a_session_error() {
+    // Au-delà de 120 s (ici 130 s) : même cause que trop court, jeton non envoyé.
+    let gaps = gaps_between_failed_sessions(2, |mut c| async move {
+        let at = Instant::now();
+        c.hello(130_000).await;
+        c.expect_closed_silently().await;
+        at
     })
     .await;
     assert_growing(&gaps);
