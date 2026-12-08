@@ -241,6 +241,8 @@ pub enum Cmd {
     Stage(super::stage::StageCmd),
     /// Caméra (op 4), directs (op 18, 19, 20), tuiles (phase 5, `state::video`).
     Video(super::video::VideoCmd),
+    /// Aperçu d'un direct de serveur (`GET /streams/{clé}/preview`), au survol de sa carte.
+    Stream(super::stream::StreamCmd),
     /// Liste des jeux, sondage, ma présence (op 3), boutons (lot C3).
     Activity(super::activity::ActivityCmd),
     /// GIF (tendances, recherche, choix), favoris du compte, super réaction (lot G, `state::gifs`).

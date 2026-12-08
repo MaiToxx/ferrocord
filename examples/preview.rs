@@ -3546,7 +3546,7 @@ impl Backend for Offline {
                 }
                 Cmd::Voice(_) => {}
                 // Vidéo (phase 5) : rien ne répond hors ligne.
-                Cmd::Video(_) => {}
+                Cmd::Video(_) | Cmd::Stream(_) => {}
                 // Activité (lot C3) : rien ne répond hors ligne.
                 Cmd::Activity(_) => {}
                 // GIF, favoris du compte, super réaction (lot G) : jeux d'essai synthétiques.

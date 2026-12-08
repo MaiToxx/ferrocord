@@ -8,6 +8,7 @@
 //! pousse les images décodées ou capturées dans [`VideoSink::push`] et lit
 //! [`VideoSink::wanted_quality`] pour demander la bonne définition.
 
+use super::perms::Permissions;
 use super::stream::{parse_key, stream_key};
 use super::voice::VoiceState;
 use super::{Cmd, Store};
@@ -185,6 +186,20 @@ impl Store {
         self.video.watching.push(key.to_string());
         self.stream.request(key, false);
         self.push_command(Cmd::Video(VideoCmd::Watch { stream_key: key.to_string() }));
+        true
+    }
+
+    /// Demande l'image d'aperçu du direct `key` (carte ouverte au survol). Rien
+    /// ne part pour un appel privé (pas d'aperçu public), hors ligne, sans
+    /// VIEW_CHANNEL et CONNECT connus sur le salon, ni quand une demande est déjà
+    /// en vol ou que la dernière date de moins de 60 s. Rend vrai si la requête part.
+    pub fn stream_preview_ask(&mut self, key: &str) -> bool {
+        let Some(parts) = parse_key(key).filter(|p| p.guild_id.is_some()) else { return false };
+        let seen = self.voice.can(parts.channel_id, Permissions::VIEW_CHANNEL) && self.voice.can(parts.channel_id, Permissions::CONNECT);
+        if !seen || self.me.is_none() || self.offline_shown().is_some() || !self.stream.want_preview(key, self.now()) {
+            return false;
+        }
+        self.push_command(Cmd::Stream(super::stream::StreamCmd::Preview { key: key.to_string() }));
         true
     }
 

@@ -13,6 +13,7 @@ mod menu;
 pub(in crate::ui) use menu::volume_block;
 mod notes;
 mod panel;
+mod ping;
 mod overlay;
 mod record;
 
@@ -110,6 +111,8 @@ pub(super) enum VoiceAct {
     Moderate { user: u64, action: VoiceMod },
     /// « Regarder le stream » : rejoint le salon de `user` et regarde son direct.
     Watch { channel: u64, user: u64 },
+    /// Carte d'un direct ouverte : demande son image d'aperçu (clé du direct).
+    Preview(String),
 }
 
 impl App {
@@ -264,6 +267,9 @@ impl App {
                     self.set_local_prefs(p);
                 }
                 VoiceAct::Moderate { user, action } => self.voice_ask(user, action),
+                VoiceAct::Preview(key) => {
+                    self.store.stream_preview_ask(&key);
+                }
                 VoiceAct::Watch { channel, user } => {
                     // Fonctions existantes : rejoindre le salon, regarder le direct, ouvrir la vue du salon.
                     self.voice_join(channel);

@@ -1013,6 +1013,10 @@ pub(super) async fn command_task(
             }
             // Vidéo (phase 5) : tout part par la passerelle ; tuiles locales.
             Cmd::Video(_) => {}
+            // Aperçu d'un direct, au survol de sa carte : une requête ordinaire.
+            Cmd::Stream(c) => {
+                tasks.spawn(super::stream_preview::run(ctx.clone(), c));
+            }
             // Activité (lot C3) : liste des jeux (à la connexion, une fois par
             // jour au plus) et adresse d'un bouton (après un clic).
             Cmd::Activity(ActivityCmd::LoadDetectable { cache, delay }) => {

@@ -90,6 +90,65 @@ pub enum VoiceConnState {
     Failed(String),
 }
 
+/// Où en est une connexion vocale qui n'a pas encore abouti (affichage seul :
+/// jamais un état de l'appel, `VoiceConnState` ne change pas).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnStep {
+    /// Op 4 envoyée : on attend la session de Discord.
+    Gateway,
+    /// Serveur vocal retiré : on attend qu'il en donne un autre.
+    Server,
+    /// Passerelle vocale ouverte, identification partie.
+    Signaling,
+    /// Découverte UDP : n° de l'envoi de la demande (1 au premier).
+    Network(u8),
+    /// Clé de transport reçue.
+    Media,
+    /// Connecté, périphériques audio en cours d'ouverture.
+    Devices,
+}
+
+/// Nombre de mesures de latence gardées.
+pub const PING_SAMPLES: usize = 24;
+
+/// Dernières mesures de latence de la connexion vocale (ms), plus anciennes d'abord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PingHistory {
+    ms: [u16; PING_SAMPLES],
+    len: usize,
+}
+
+impl PingHistory {
+    /// Ajoute une mesure ; la plus ancienne sort quand la place manque.
+    pub fn push(&mut self, ms: u32) {
+        if self.len == PING_SAMPLES {
+            self.ms.copy_within(1.., 0);
+        } else {
+            self.len += 1;
+        }
+        self.ms[self.len - 1] = u16::try_from(ms).unwrap_or(u16::MAX);
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn samples(&self) -> &[u16] {
+        &self.ms[..self.len]
+    }
+
+    pub fn last(&self) -> Option<u16> {
+        self.samples().last().copied()
+    }
+
+    /// Moyenne arrondie à l'entier le plus proche.
+    pub fn average(&self) -> Option<u32> {
+        let n = u32::try_from(self.len).ok().filter(|n| *n > 0)?;
+        let sum: u32 = self.samples().iter().map(|m| u32::from(*m)).sum();
+        Some((sum + n / 2) / n)
+    }
+}
+
 /// Salon où je suis (ou que je rejoins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MyVoice {
@@ -175,6 +234,8 @@ pub enum VoiceEvent {
     Server { guild_id: Option<u64>, endpoint: Option<String>, token: Secret },
     // Remplis par la connexion vocale (lot V7).
     Connected,
+    /// Étape de la connexion en cours (`None` : plus rien à signaler) ; affichage seul.
+    Step(Option<ConnStep>),
     Ping(u32),
     Speaking { user_id: u64, speaking: bool },
     Failed(String),
@@ -396,6 +457,11 @@ pub struct VoiceStates {
     /// Serveur vocal réattribué (point d'accès nul) : Discord met plus de
     /// 15 s à en donner un autre sans que ce soit une panne.
     pub awaiting_server: bool,
+    /// Étape de la connexion venue de la connexion vocale (affichage seul) ;
+    /// effacée par `leave_locally`, `Connected` et une connexion neuve.
+    pub step: Option<ConnStep>,
+    /// Dernières mesures de latence ; vidées à chaque connexion neuve.
+    pub pings: PingHistory,
     /// Salon où j'étais quand une nouvelle session (READY) a tout effacé ;
     /// rejoint ou signalé une fois les parts du READY appliquées.
     rejoin: Option<MyVoice>,
@@ -566,7 +632,23 @@ impl VoiceStates {
         self.audio_problem = None;
         self.link_down = false;
         self.awaiting_server = false;
+        self.step = None;
+        self.pings.clear();
         self.rejoin = None;
+    }
+
+    /// Étape à dire tant que la connexion n'a pas abouti (ou que les
+    /// périphériques s'ouvrent) : celle de la connexion vocale, sinon celle
+    /// que l'état de l'appel donne (attente de Discord, d'un serveur vocal).
+    pub fn conn_step(&self) -> Option<ConnStep> {
+        match &self.conn {
+            VoiceConnState::Idle => None,
+            VoiceConnState::Joining if self.awaiting_server => Some(ConnStep::Server),
+            VoiceConnState::Joining => Some(ConnStep::Gateway),
+            VoiceConnState::Connecting { .. } => Some(self.step.unwrap_or(ConnStep::Signaling)),
+            VoiceConnState::Connected { .. } => self.step,
+            VoiceConnState::Failed(_) => None,
+        }
     }
 
     /// Session et serveur connus : la passerelle vocale peut s'ouvrir.
@@ -580,6 +662,8 @@ impl VoiceStates {
             // Connexion neuve : rien n'est encore chiffré de bout en bout.
             self.link_down = false;
             self.awaiting_server = false;
+            self.step = None;
+            self.pings.clear();
             self.codes = None;
             self.e2ee = E2ee::Off;
         }
@@ -847,11 +931,24 @@ impl Store {
                 if v.me.is_some() {
                     v.conn = VoiceConnState::Connected { ping_ms: None };
                     v.link_down = false;
+                    v.step = None;
+                }
+            }
+            // Pendant la connexion ou l'ouverture des périphériques seulement :
+            // une reprise après coupure rejoue ces étapes sans toucher à l'affichage.
+            VoiceEvent::Step(step) => {
+                let wanted = match step {
+                    None | Some(ConnStep::Devices) => matches!(v.conn, VoiceConnState::Connected { .. }),
+                    Some(_) => matches!(v.conn, VoiceConnState::Connecting { .. }),
+                };
+                if v.me.is_some() && wanted {
+                    v.step = step;
                 }
             }
             VoiceEvent::Ping(ms) => {
                 if let VoiceConnState::Connected { ping_ms } = &mut v.conn {
                     *ping_ms = Some(ms);
+                    v.pings.push(ms);
                 }
             }
             VoiceEvent::Speaking { user_id, speaking } => {
@@ -873,6 +970,7 @@ impl Store {
             VoiceEvent::Reconnecting => {
                 if v.me.is_some() && matches!(v.conn, VoiceConnState::Connected { .. }) {
                     v.link_down = true;
+                    v.pings.clear();
                 }
             }
             VoiceEvent::Resumed => v.link_down = false,
@@ -1609,5 +1707,100 @@ mod tests {
         assert_eq!(p.users.len(), MAX_USER_PREFS);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
         assert_eq!(clamp_volume(3.0), 2.0);
+    }
+
+    #[test]
+    fn the_ping_history_keeps_the_last_24_and_averages() {
+        let mut h = PingHistory::default();
+        assert_eq!((h.last(), h.average()), (None, None));
+        for ms in 1..=25u32 {
+            h.push(ms);
+        }
+        assert_eq!(h.samples().len(), PING_SAMPLES);
+        assert_eq!((h.samples()[0], h.last()), (2, Some(25)), "les plus anciennes sortent");
+        // 2 + … + 25 = 324, sur 24 mesures : 13,5, arrondi à 14.
+        assert_eq!(h.average(), Some(14));
+        h.push(70_000);
+        assert_eq!(h.last(), Some(u16::MAX), "borné");
+        h.clear();
+        assert!(h.samples().is_empty());
+    }
+
+    /// Les étapes sont de l'affichage seul : `conn` ne change pas, et les
+    /// mesures de latence repartent de zéro à chaque connexion neuve.
+    #[test]
+    fn steps_follow_the_connection_and_pings_start_again() {
+        let mut s = store(vec![]);
+        assert_eq!(s.voice.conn_step(), None);
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Gateway));
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: None, token: Secret::new("t".into()) }));
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Server), "serveur vocal réattribué");
+        connecting_again(&mut s);
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Signaling), "avant toute étape reçue");
+        s.apply(Event::Voice(VoiceEvent::Step(Some(ConnStep::Network(3)))));
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Network(3)));
+        s.apply(Event::Voice(VoiceEvent::Step(Some(ConnStep::Devices))));
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Network(3)), "les périphériques ne se disent qu'une fois connecté");
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        assert_eq!(s.voice.conn_step(), None);
+        s.apply(Event::Voice(VoiceEvent::Step(Some(ConnStep::Devices))));
+        assert_eq!(s.voice.conn_step(), Some(ConnStep::Devices));
+        s.apply(Event::Voice(VoiceEvent::Step(None)));
+        assert_eq!(s.voice.conn_step(), None);
+        // Une reprise rejoue les étapes de la connexion : l'affichage les ignore.
+        s.apply(Event::Voice(VoiceEvent::Step(Some(ConnStep::Signaling))));
+        assert_eq!(s.voice.conn_step(), None);
+        for ms in [10, 20] {
+            s.apply(Event::Voice(VoiceEvent::Ping(ms)));
+        }
+        assert_eq!(s.voice.pings.samples(), &[10, 20]);
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        assert!(s.voice.pings.samples().is_empty(), "coupure : la courbe repart");
+        s.apply(Event::Voice(VoiceEvent::Resumed));
+        s.apply(Event::Voice(VoiceEvent::Ping(30)));
+        // Connexion neuve (`Connecting`) : vidée aussi.
+        s.apply(Event::Voice(VoiceEvent::Closed));
+        connecting_again(&mut s);
+        assert!(s.voice.pings.samples().is_empty());
+        s.voice_leave();
+        assert_eq!(s.voice.conn_step(), None);
+    }
+
+    /// Aperçu d'un direct : une seule requête en vol, gardée 60 s par clé ;
+    /// rien pour un appel privé, un salon sans CONNECT, ni hors ligne.
+    #[test]
+    fn a_stream_preview_is_asked_once_per_minute() {
+        use crate::state::stream::{stream_key, StreamEvent, PREVIEW_KEEP_MS};
+        let asked = |s: &mut Store| s.take_commands().into_iter().filter(|c| matches!(c, Cmd::Stream(_))).count();
+        let mut s = store(vec![]);
+        let key = stream_key(Some(G), VOC, BOB);
+        assert!(s.stream_preview_ask(&key));
+        assert!(!s.stream_preview_ask(&key), "demande déjà en vol");
+        assert!(!s.stream_preview_ask(&stream_key(Some(G), SMALL, BOB)), "une autre demande attend la réponse");
+        assert_eq!(asked(&mut s), 1);
+        assert!(s.stream.preview_waiting(&key));
+        let url = format!("https://cdn.discordapp.com/streams/{key}/0123456789abcdef0123456789abcdef");
+        s.apply(Event::Stream(StreamEvent::Preview { key: key.clone(), url: Some(url.clone()) }));
+        assert_eq!((s.stream.preview(&key), s.stream.preview_waiting(&key)), (Some(url.as_str()), false));
+        assert!(!s.stream_preview_ask(&key), "gardée 60 s");
+        assert_eq!(asked(&mut s), 0);
+        // Une minute plus tard, la demande repart (l'image d'avant reste montrée en attendant).
+        let later = s.now() + PREVIEW_KEEP_MS + 1;
+        assert!(s.stream.want_preview(&key, later));
+        assert_eq!(s.stream.preview(&key), Some(url.as_str()));
+        // Appel privé, salon fermé aux connexions, clé illisible : rien ne part.
+        let mut s = store(vec![]);
+        assert!(!s.stream_preview_ask(&stream_key(None, VOC, BOB)));
+        assert!(!s.stream_preview_ask(&stream_key(Some(G), LOCKED, BOB)));
+        assert!(!s.stream_preview_ask("n'importe quoi"));
+        assert_eq!(asked(&mut s), 0);
+    }
+
+    /// Nouveau serveur vocal pour l'appel en cours (après une fermeture).
+    fn connecting_again(s: &mut Store) {
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: Some("v2.example.invalid".into()), token: Secret::new("t2".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, VOC)), session_id: Some("sess2".into()) }));
+        assert!(matches!(s.voice.conn, VoiceConnState::Connecting { .. }));
     }
 }

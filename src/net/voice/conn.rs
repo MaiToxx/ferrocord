@@ -5,7 +5,7 @@ use super::{
     close_action,
     crypt::{Cipher, Mode},
     e2ee::{EndToEnd, FrameCrypto, Outgoing},
-    rtp, video, CloseReason, ConnKind, VoiceConfig, VoiceCtl, VoiceEvent, VoiceParams,
+    rtp, video, CloseReason, ConnKind, Phase, VoiceConfig, VoiceCtl, VoiceEvent, VoiceParams,
 };
 use crate::video::{Codec, EncodedFrame};
 use crate::voice::sante::{self, Compteurs, Rapporteur, SANTE};
@@ -850,6 +850,10 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
     if let Err(end) = ws_send(&mut ws, WsMsg::text(first.to_string())).await {
         return end;
     }
+    // Passerelle vocale ouverte, identification (ou reprise) partie : pur affichage.
+    if let Err(end) = cx.emit(VoiceEvent::Step(Phase::Signaling)).await {
+        return end;
+    }
     let mut hb: Option<Heartbeat> = None;
     let mut disc: Option<Discovery> = None;
     let mut buf = vec![0u8; 2048];
@@ -1086,6 +1090,7 @@ impl Ctx<'_> {
                     self.announce_video(ws, w, h, fps).await?;
                 }
                 if first {
+                    self.emit(VoiceEvent::Step(Phase::Media)).await?;
                     self.emit(VoiceEvent::Ready { ssrc: self.st.ssrc }).await?;
                 }
             }
@@ -1218,6 +1223,7 @@ impl Ctx<'_> {
         self.st.video.on_ready(d, ssrc);
         self.st.udp = Some(sock);
         *disc = Some(Discovery { mode, tries: 1, next: Instant::now() + self.cfg.discovery_timeout });
+        self.emit(VoiceEvent::Step(Phase::Network { tries: 1 })).await?;
         Ok(())
     }
 
@@ -1231,6 +1237,8 @@ impl Ctx<'_> {
         if let Some(s) = &self.st.udp {
             let _ = s.send(&rtp::discovery_request(self.st.ssrc)).await;
         }
+        let tries = u8::try_from(d.tries).unwrap_or(u8::MAX);
+        self.emit(VoiceEvent::Step(Phase::Network { tries })).await?;
         Ok(())
     }
 

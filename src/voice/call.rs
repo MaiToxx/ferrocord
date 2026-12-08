@@ -10,8 +10,8 @@ use crate::video::{Codec, Quality};
 use crate::i18n::table::voice::{f as vf, t as vt};
 use crate::net::voice::dave::DaveSession;
 use crate::net::voice::e2ee::{EndToEnd, FrameCrypto, Outgoing, Passthrough};
-use crate::net::voice::{self, CloseReason, VoiceCtl, VoiceEvent as NetEvent, VoiceParams};
-use crate::state::voice::{E2ee, VoiceCodes, VoiceEvent};
+use crate::net::voice::{self, CloseReason, Phase, VoiceCtl, VoiceEvent as NetEvent, VoiceParams};
+use crate::state::voice::{ConnStep, E2ee, VoiceCodes, VoiceEvent};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc as tmpsc;
@@ -274,6 +274,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 // Un changement de périphérique remplace l'ouverture en cours (voir
                 // `Msg::Settings`) : ce résultat est toujours celui des périphériques demandés.
                 media = m;
+                out.event(VoiceEvent::Step(None));
                 *lock_player(&video.player) = Some(media.player());
                 video.in_call.store(true, std::sync::atomic::Ordering::Relaxed);
                 if media.is_open() {
@@ -319,7 +320,18 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
             }
             e = net_rx.recv() => match e {
                 Some(NetEvent::Audio { user_id, seq, opus, .. }) => media.send(PlayMsg::Packet { user_id, seq, opus }),
-                Some(NetEvent::Ready { .. }) => out.event(VoiceEvent::Connected),
+                Some(NetEvent::Step(p)) => out.event(VoiceEvent::Step(Some(match p {
+                    Phase::Signaling => ConnStep::Signaling,
+                    Phase::Network { tries } => ConnStep::Network(tries),
+                    Phase::Media => ConnStep::Media,
+                }))),
+                Some(NetEvent::Ready { .. }) => {
+                    out.event(VoiceEvent::Connected);
+                    // Connecté, mais les périphériques s'ouvrent encore : le panneau le dit.
+                    if opening.is_some() {
+                        out.event(VoiceEvent::Step(Some(ConnStep::Devices)));
+                    }
+                }
                 Some(NetEvent::Ping(ms)) => out.event(VoiceEvent::Ping(ms)),
                 Some(NetEvent::Reconnecting) => {
                     crate::sharelog::line(format_args!("appel : coupure, reprise en cours"));

@@ -73,6 +73,8 @@ pub(super) struct Person {
     pub id: u64,
     /// On le fait sonner : il n'a pas encore décroché.
     pub ringing: bool,
+    /// Destinataire du MP ou du groupe, ni dans l'appel ni en sonnerie.
+    pub absent: bool,
     pub speaking: bool,
     pub muted: bool,
     pub deafened: bool,
@@ -90,6 +92,7 @@ pub(super) fn band_people(store: &Store, cid: u64) -> Vec<Person> {
             Person {
                 id: s.user_id,
                 ringing: false,
+                absent: false,
                 speaking: v.speaking.contains(&s.user_id),
                 muted: s.muted() || (mine && (v.self_mute || v.self_deaf)),
                 deafened: s.deafened() || (mine && v.self_deaf),
@@ -100,20 +103,32 @@ pub(super) fn band_people(store: &Store, cid: u64) -> Vec<Person> {
         && v.me == Some(MyVoice { guild_id: None, channel_id: cid })
         && !out.iter().any(|p| p.id == me)
     {
-        out.insert(0, Person { id: me, ringing: false, speaking: v.speaking.contains(&me), muted: v.self_mute || v.self_deaf, deafened: v.self_deaf });
+        out.insert(0, Person { id: me, ringing: false, absent: false, speaking: v.speaking.contains(&me), muted: v.self_mute || v.self_deaf, deafened: v.self_deaf });
     }
-    let waiting: Vec<u64> = match store.calls.call(cid) {
-        Some(c) => c.ringing.clone(),
-        // « Appeler » demandé, l'appel n'existe pas encore : les destinataires vont sonner.
-        None if store.calls.calling(cid) => match store.relations.dm_info(cid) {
+    let recipients = || -> Vec<u64> {
+        match store.relations.dm_info(cid) {
             Some(d) => d.recipients.clone(),
             None => store.dms.iter().find(|d| d.id == cid).map(|d| d.recipients.iter().map(|(id, _)| *id).collect()).unwrap_or_default(),
-        },
+        }
+    };
+    let call = store.calls.call(cid);
+    let waiting: Vec<u64> = match call {
+        Some(c) => c.ringing.clone(),
+        // « Appeler » demandé, l'appel n'existe pas encore : les destinataires vont sonner.
+        None if store.calls.calling(cid) => recipients(),
         None => Vec::new(),
     };
     for id in waiting {
         if !out.iter().any(|p| p.id == id) {
-            out.push(Person { id, ringing: true, speaking: false, muted: false, deafened: false });
+            out.push(Person { id, ringing: true, absent: false, speaking: false, muted: false, deafened: false });
+        }
+    }
+    // Les autres destinataires ne sont pas dans l'appel : montrés estompés, on peut les faire sonner.
+    if call.is_some() {
+        for id in recipients() {
+            if Some(id) != me && !out.iter().any(|p| p.id == id) {
+                out.push(Person { id, ringing: false, absent: true, speaking: false, muted: false, deafened: false });
+            }
         }
     }
     out
@@ -391,7 +406,7 @@ impl App {
                 self.call_tiles_ui(ui, cid, area, true);
             } else {
                 let avatars = Rect::from_min_size(pos2(rect.left() + SIDE, rect.top() + top), vec2(width - 2.0 * SIDE, avatar));
-                self.band_avatars(ui, &t, avatars, &people);
+                self.band_avatars(ui, &t, avatars, &people, cid);
                 if unavailable {
                     ui.painter().text(pos2(rect.center().x, avatars.bottom() + gap / 2.0), egui::Align2::CENTER_TOP, tx::UNAVAILABLE.get(lang), egui::FontId::proportional(t.typography.small), t.colors.danger);
                 }
@@ -453,7 +468,7 @@ impl App {
     }
 
     /// Rangée d'avatars centrée dans `row`.
-    fn band_avatars(&mut self, ui: &mut egui::Ui, t: &Tokens, row: Rect, people: &[Person]) {
+    fn band_avatars(&mut self, ui: &mut egui::Ui, t: &Tokens, row: Rect, people: &[Person], cid: u64) {
         let lang = self.lang;
         let me = self.store.me.as_ref().map(|u| u.id);
         let (side, shown, extra) = avatar_row(row.width(), row.height(), people.len());
@@ -467,7 +482,9 @@ impl App {
             let rect = Rect::from_min_size(pos2(x, y), Vec2::splat(side));
             x += side + gap;
             let (name, avatar) = self.voice_person(person.id);
-            let label = if person.ringing {
+            let label = if person.absent {
+                f::person_absent(lang, &name)
+            } else if person.ringing {
                 f::person_ringing(lang, &name)
             } else if person.deafened {
                 f::person_state(lang, &name, tx::DEAFENED.get(lang))
@@ -477,12 +494,17 @@ impl App {
                 name.clone()
             };
             // Personne connectée (pas moi) : son avatar ouvre son volume.
-            let adjustable = !person.ringing && Some(person.id) != me;
+            let adjustable = !person.ringing && !person.absent && Some(person.id) != me;
+            // Qui sonne ou manque : un menu pour le faire sonner, ou arrêter sa sonnerie,
+            // quand je suis dans cet appel et qu'il existe.
+            let ringable = (person.ringing || person.absent) && self.store.voice.me == Some(MyVoice { guild_id: None, channel_id: cid }) && self.store.calls.call(cid).is_some();
             let resp = ui.interact(rect, ui.scope_id().with(("bandeau-appel-personne", person.id)), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(if adjustable { egui::Role::Button } else { egui::Role::Image }, true, &label));
+            resp.widget_info(|| egui::WidgetInfo::labeled(if adjustable || ringable { egui::Role::Button } else { egui::Role::Image }, true, &label));
             paint_avatar(ui, &self.images, t, rect, &avatar, &name);
             let p = ui.painter();
-            if person.ringing {
+            if person.absent {
+                veil(p, t, rect, bg.gamma_multiply(0.62));
+            } else if person.ringing {
                 // Pas encore décroché : avatar estompé, points d'attente par-dessus.
                 veil(p, t, rect, bg.gamma_multiply(0.72));
                 super::motion::dots(ui, Rect::from_center_size(rect.center(), vec2(side * 0.44, side * 0.18)), t.on_media());
@@ -506,6 +528,25 @@ impl App {
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 egui::Popup::menu(&resp).id(Id::unique(("ferrocord.bandeau.volume", person.id))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.band_person_menu(ui, t, person.id, &name));
                 resp.context_menu(|ui| self.band_person_menu(ui, t, person.id, &name));
+            } else if ringable {
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let mut picked = false;
+                let busy = self.store.calls.is_busy(if person.ringing { CallAction::StopRinging } else { CallAction::Ring }, cid);
+                let menu = |ui: &mut egui::Ui, picked: &mut bool| {
+                    ui.set_min_width(MENU_WIDTH * 0.8);
+                    let text = if person.ringing { f::stop_ring_user(lang, &name) } else { f::ring_user(lang, &name) };
+                    *picked |= ui.add_enabled_ui(!busy, |ui| menu::item(ui, t, &text, Some(Icon::Phone), false)).inner.clicked();
+                };
+                egui::Popup::menu(&resp).id(Id::unique(("ferrocord.bandeau.sonnerie", person.id))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(ui, &mut picked));
+                resp.context_menu(|ui| menu(ui, &mut picked));
+                if picked {
+                    if person.ringing {
+                        self.store.stop_ringing_user(cid, person.id);
+                    } else {
+                        self.store.ring(cid, Some(person.id));
+                    }
+                    self.flush_commands();
+                }
             }
         }
         if extra > 0 {

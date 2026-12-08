@@ -219,3 +219,29 @@ fn video_makes_the_band_taller() {
     assert!(app.store.video.sink.is_visible(&crate::state::video::Tile::Camera(ALICE)), "la tuile vidéo d'Alice est montrée");
     assert_eq!(app.call_band_height(), None, "hauteur par défaut tant qu'on ne tire pas la bordure");
 }
+
+/// Groupe de trois : un présent, un qui sonne, un absent. Chacun est montré
+/// avec son état, et « arrêter » ou « faire sonner » ne vise que la personne choisie.
+#[test]
+fn group_band_shows_present_ringing_and_absent_people() {
+    use crate::state::calls::CallCmd;
+    use crate::state::Cmd;
+    const BOB: u64 = 8;
+    const CAROL: u64 = 9;
+    let mut store = Store::new();
+    let dm = Dm { id: MP, name: "Groupe".into(), last_message: 0, avatar: Avatar::default_for(ALICE), recipients: vec![(ALICE, "Alice".into()), (BOB, "Bob".into()), (CAROL, "Carol".into())] };
+    store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+    store.voice_join_call(MP);
+    store.apply(call(vec![BOB], vec![state(1), state(ALICE)]));
+    store.take_commands();
+    let people = band_people(&store, MP);
+    assert_eq!(people.iter().map(|p| (p.id, p.ringing, p.absent)).collect::<Vec<_>>(), [(1, false, false), (ALICE, false, false), (BOB, true, false), (CAROL, false, true)]);
+    // Arrêter la sonnerie de Bob : lui seul ; Carol ne sonne pas, rien à arrêter.
+    assert!(!store.stop_ringing_user(MP, CAROL));
+    assert!(store.stop_ringing_user(MP, BOB));
+    assert_eq!(store.take_commands().into_iter().filter(|c| matches!(c, Cmd::Calls(_))).collect::<Vec<_>>(), [Cmd::Calls(CallCmd::StopRinging { channel_id: MP, recipients: vec![BOB] })]);
+    // Faire sonner Carol seule.
+    store.apply(Event::Calls(CallEvent::Done { action: crate::state::calls::CallAction::StopRinging, key: MP }));
+    assert!(store.ring(MP, Some(CAROL)));
+    assert_eq!(store.take_commands().into_iter().filter(|c| matches!(c, Cmd::Calls(_))).collect::<Vec<_>>(), [Cmd::Calls(CallCmd::Ring { channel_id: MP, recipients: Some(vec![CAROL]) })]);
+}

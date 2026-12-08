@@ -359,6 +359,14 @@ impl Store {
         self.call_cmd(CallCmd::StopRinging { channel_id, recipients })
     }
 
+    /// Arrêter la sonnerie d'une seule personne (les autres continuent de sonner).
+    pub fn stop_ringing_user(&mut self, channel_id: u64, user: u64) -> bool {
+        if !self.calls.calls.get(&channel_id).is_some_and(|c| c.ringing.contains(&user)) {
+            return false;
+        }
+        self.call_cmd(CallCmd::StopRinging { channel_id, recipients: vec![user] })
+    }
+
     /// Ouvre le tableau de sons : sons par défaut et sons du serveur, une
     /// fois par session (ensuite tenus à jour par la passerelle).
     pub fn load_soundboard(&mut self, guild: Option<u64>) {

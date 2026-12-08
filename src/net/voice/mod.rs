@@ -80,8 +80,21 @@ pub enum VoiceCtl {
     SinkWants(Vec<(u64, u8)>),
 }
 
+/// Où en est la connexion vocale (affichage seul).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Passerelle vocale ouverte, identification (ou reprise) envoyée.
+    Signaling,
+    /// Demande de découverte UDP envoyée (`tries` : n° de l'envoi, 1 au premier).
+    Network { tries: u8 },
+    /// Session Description reçue : la clé de transport est là.
+    Media,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    /// Étape de la connexion, pour l'affichage seul (jamais un état de l'appel).
+    Step(Phase),
     /// Connexion prête à envoyer (clé de session reçue) ; mon SSRC.
     Ready { ssrc: u32 },
     Speaking { user_id: u64, speaking: bool },

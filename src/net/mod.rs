@@ -102,6 +102,7 @@ pub fn leaves_handled() -> u64 {
 }
 // Caméra et directs sur la passerelle principale (phase 5, lot M4).
 mod streamgw;
+mod stream_preview;
 // Appels privés, conférences, tableau de sons (lot V6).
 mod calls;
 // Connexion par QR code depuis l'application mobile (phase 6, lot C2).

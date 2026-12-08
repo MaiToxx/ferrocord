@@ -932,8 +932,8 @@ Tout part sur un geste, par le limiteur commun, sans en-tête du client officiel
 
 | Requête | Corps | Quand | Documentée |
 |---|---|---|---|
-| `POST /channels/{id}/call/ring` | `recipients` : `null` (tout le monde) ou une liste | « Démarrer un appel » (une fois, quand CALL_CREATE montre l'appel), « Faire sonner » | non |
-| `POST /channels/{id}/call/stop-ringing` | `recipients` : moi (« Refuser ») ou ceux qui sonnent (« Arrêter la sonnerie ») | « Refuser », « Arrêter la sonnerie » | non |
+| `POST /channels/{id}/call/ring` | `recipients` : `null` (tout le monde) ou une liste | « Démarrer un appel » (une fois, quand CALL_CREATE montre l'appel), « Faire sonner », « Faire sonner {nom} » (menu d'une personne absente du bandeau) | non |
+| `POST /channels/{id}/call/stop-ringing` | `recipients` : moi (« Refuser ») ou ceux qui sonnent (« Arrêter la sonnerie ») | « Refuser », « Arrêter la sonnerie », « Arrêter de faire sonner {nom} » (une seule personne) | non |
 | `PUT /channels/{id}/voice-status` | `status` (500 caractères au plus, `null` pour l'effacer) | « Définir le statut » | non |
 | `POST /stage-instances` | `channel_id`, `topic` (1 à 120), `privacy_level: 2`, `send_start_notification` (seulement avec MENTION_EVERYONE) | « Démarrer la conférence » | oui |
 | `PATCH /stage-instances/{salon}` | `topic` | « Modifier le sujet » | oui |
@@ -1015,6 +1015,27 @@ et jeton) est l'affaire du câblage M5 : `state::stream::StreamConnState::Connec
 **Non vérifié sans le vrai compte** : acceptation de ces opcodes sans les
 en-têtes ni les capacités du client officiel, présence réelle de
 `viewer_ids` dans STREAM_UPDATE, nécessité de `preferred_region`.
+
+### Aperçu d'un direct de serveur
+
+| Requête | Corps | Quand | Documentée |
+|---|---|---|---|
+| `GET /streams/{clé}/preview` | — | à l'ouverture de la carte d'un direct de serveur (survol de la ligne de qui diffuse), une seule à la fois | non |
+
+La route est ordinaire (même limiteur, mêmes en-têtes que les autres). Elle ne
+part ni pour un appel privé (clé `call:`, pas d'aperçu public), ni hors ligne,
+ni sans VIEW_CHANNEL et CONNECT connus sur le salon ; la réponse (ou l'échec) est
+gardée 60 s par clé, sans rafraîchissement périodique. La réponse est
+`{ "url": … }`, bornée à 4 Kio ; l'adresse n'est gardée que si elle est sous
+`https://cdn.discordapp.com/streams/{clé}/` ou
+`https://media.discordapp.net/streams/{clé}/` (la clé de CE direct), si
+l'empreinte qui suit est hexadécimale de 16 à 128 caractères (suffixe `.png` et
+paramètres permis), sans caractère de contrôle ni barre oblique inverse, et si
+elle fait 2 048 octets au plus. Sinon, la carte reste sans image. Ferrocord
+n'envoie pas d'aperçu de son propre direct.
+
+**Non vérifié sans le vrai compte** : la forme exacte de la réponse et la
+durée de validité de l'adresse.
 
 ## Vidéo dans la connexion vocale (lot M1, phase 5)
 
