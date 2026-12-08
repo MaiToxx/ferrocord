@@ -14,6 +14,7 @@ use super::{Cmd, Store};
 use crate::video::{Frame, FrameData, Quality};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Une tuile de la vue d'appel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -286,6 +287,14 @@ impl Store {
 /// Réveil de l'interface, appelable depuis n'importe quel fil.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Réveil de l'interface dans un délai (`request_repaint_after`).
+pub type WakeAfter = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// Plus petit intervalle entre deux réveils de la vidéo : 60 passes par seconde au plus.
+const WAKE_FLOOR: Duration = Duration::from_micros(16_667);
+/// Intervalle entre deux images d'une même source au-delà duquel la mesure repart de zéro.
+const PERIOD_RESET: Duration = Duration::from_millis(250);
+
 /// Image prête pour une texture : RGBA, alpha opaque, sans bourrage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rgba {
@@ -314,12 +323,93 @@ struct Slot {
     image: Option<Rgba>,
     /// Tampon rendu par l'interface, réutilisé pour l'image suivante.
     spare: Vec<u32>,
+    /// Arrivée de la dernière image, et intervalle moyen entre deux images
+    /// (`None` tant que la cadence de la source n'est pas connue).
+    last_push: Option<Instant>,
+    period: Option<Duration>,
+}
+
+impl Slot {
+    /// Une image arrive à `now` : la cadence de la source suit.
+    fn note_arrival(&mut self, now: Instant) {
+        self.period = match self.last_push.map(|t| now.saturating_duration_since(t)) {
+            Some(dt) if dt >= Duration::from_millis(2) && dt < PERIOD_RESET => Some(self.period.map_or(dt, |p| (p * 3 + dt) / 4)),
+            Some(dt) if dt >= PERIOD_RESET => None,
+            _ => self.period,
+        };
+        self.last_push = Some(now);
+    }
+}
+
+/// Ce que `push` fait du réveil de l'interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakePlan {
+    /// Tout de suite.
+    Now,
+    /// À la fin de la fenêtre en cours.
+    After(Duration),
+}
+
+/// Regroupe les réveils : le premier suit l'image sans attendre, les autres
+/// attendent la fin d'une fenêtre (les 7/8 de la période de la source la plus
+/// rapide, jamais sous 1/60 s), pour que quatre caméras déphasées ne fassent
+/// pas quatre passes. Aucune image ne reste sans demande de réveil : une image
+/// qui arrive pendant la fenêtre redemande la passe déjà prévue (l'interface
+/// ne garde que la plus proche, la demande ne coûte presque rien), car une
+/// passe plus précoce peut avoir servi la demande d'origine.
+#[derive(Default)]
+struct Pacer {
+    /// Plus tôt qu'un nouveau réveil immédiat est permis.
+    due: Option<Instant>,
+    /// Passe déjà demandée, pas encore faite.
+    scheduled: Option<Instant>,
+}
+
+impl Pacer {
+    fn plan(&mut self, now: Instant, window: Duration) -> WakePlan {
+        if self.scheduled.is_some_and(|s| now >= s) {
+            self.scheduled = None;
+        }
+        if let Some(s) = self.scheduled {
+            return WakePlan::After(s - now);
+        }
+        match self.due {
+            Some(due) if now < due => {
+                // La passe demandée à `due` compte comme un réveil : la fenêtre suivante court depuis elle.
+                self.scheduled = Some(due);
+                self.due = Some(due + window);
+                WakePlan::After(due - now)
+            }
+            _ => {
+                self.due = Some(now + window);
+                WakePlan::Now
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct SinkInner {
     slots: HashMap<Tile, Slot>,
     wake: Option<Wake>,
+    wake_after: Option<WakeAfter>,
+    pacer: Pacer,
+}
+
+impl SinkInner {
+    /// Aucune autre tuile affichée n'a reçu d'image récemment : une source
+    /// seule n'est jamais retardée, l'arrivée en retard d'une image ne
+    /// décale pas celles qui suivent.
+    fn alone(&self, tile: &Tile, now: Instant) -> bool {
+        self.slots.iter().all(|(t, s)| t == tile || !s.visible || s.last_push.is_none_or(|l| now.saturating_duration_since(l) >= PERIOD_RESET))
+    }
+
+    /// Fenêtre de regroupement : la période de la source la plus rapide parmi
+    /// les tuiles affichées, jamais sous 1/60 s.
+    fn window(&self) -> Duration {
+        let fastest = self.slots.values().filter(|s| s.visible).filter_map(|s| s.period).min();
+        fastest.map_or(WAKE_FLOOR, |p| (p / 8 * 7).max(WAKE_FLOOR))
+    }
 }
 
 /// File d'images vers l'interface : une seule image en attente par tuile
@@ -344,29 +434,62 @@ impl VideoSink {
         self.lock().wake = Some(wake);
     }
 
+    /// Réveil différé : avec lui, les réveils des images sont regroupés
+    /// (au plus un par période de la source la plus rapide, 60 par seconde
+    /// au plus) ; sans lui, chaque image réveille.
+    pub fn set_wake_after(&self, wake: WakeAfter) {
+        self.lock().wake_after = Some(wake);
+    }
+
     /// Nouvelle image pour cette tuile (fil du décodeur ou de la capture).
     pub fn push(&self, tile: Tile, frame: &Frame) {
+        self.push_at(tile, frame, Instant::now());
+    }
+
+    fn push_at(&self, tile: Tile, frame: &Frame, now: Instant) {
         let (shown, mut buf) = {
             let mut g = self.lock();
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
             (slot.shown, std::mem::take(&mut slot.spare))
         };
         let (w, h) = fit((frame.width, frame.height), shown);
-        if !to_rgba(frame, w, h, &mut buf) {
+        // Rapport ≤ ½ (grilles) : moyenne 2 × 2 des plans, répétée tant que la
+        // taille affichée tient dans la moitié de l'image réduite ; cela garde les
+        // traits fins (le texte d'un partage). Sinon la taille affichée, au plus
+        // proche voisin (seuil provisoire, voir `convert::HALVE_AT`).
+        let halved = crate::video::convert::halvings(frame.width, frame.height, w, h);
+        let (w, h) = if halved > 0 {
+            let (hw, hh) = crate::video::convert::halved_size(frame.width as usize, frame.height as usize, halved);
+            (hw as u32, hh as u32)
+        } else {
+            (w, h)
+        };
+        if !to_rgba(frame, w, h, halved, &mut buf) {
             return;
         }
-        let wake = {
+        let (wake, after, plan) = {
             let mut g = self.lock();
-            let wake = g.wake.clone();
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
             if let Some(old) = slot.image.replace(Rgba { width: w, height: h, pixels: buf }) {
                 slot.spare = old.pixels;
             }
+            // Première image de la tuile : l'écran n'attend pas la fin d'une fenêtre.
+            let first = slot.generation == 0;
             slot.generation += 1;
-            wake
+            slot.note_arrival(now);
+            let (wake, after) = (g.wake.clone(), g.wake_after.clone());
+            let plan = if after.is_none() || first || g.alone(&tile, now) {
+                WakePlan::Now
+            } else {
+                let window = g.window();
+                g.pacer.plan(now, window)
+            };
+            (wake, after, plan)
         };
-        if let Some(w) = wake {
-            w();
+        match (plan, wake, after) {
+            (WakePlan::Now, Some(w), _) => w(),
+            (WakePlan::After(d), _, Some(a)) => a(d),
+            _ => {}
         }
     }
 
@@ -447,15 +570,24 @@ fn fit((sw, sh): (u32, u32), (mw, mh): (u32, u32)) -> (u32, u32) {
 /// d'origine, pixel par pixel avec une division et un `extend_from_slice`
 /// chacun, prenait 22 ms pour une image de 1080p (57 % d'un cœur mesurés à
 /// 30 images par seconde) ; celles de `convert`, vectorisées, 0,3 ms.
-fn to_rgba(f: &Frame, w: u32, h: u32, out: &mut Vec<u32>) -> bool {
-    use crate::video::convert::{I420, bgra_to_rgba_into, i420_to_rgba_into, pixel_bytes};
+fn to_rgba(f: &Frame, w: u32, h: u32, halved: u32, out: &mut Vec<u32>) -> bool {
+    use crate::video::convert::{Halved, I420, Nv12, bgra_to_rgba_into, frame_to_rgba_halved_into, i420_to_rgba_into, nv12_to_rgba_into, pixel_bytes};
+    thread_local! {
+        /// Plans réduits de moitié, gardés par fil : rien n'est alloué d'une image à l'autre.
+        static HALVED: std::cell::RefCell<Halved> = std::cell::RefCell::default();
+    }
     let (sw, sh) = (f.width as usize, f.height as usize);
     let (w, h) = (w as usize, h as usize);
     let bytes = pixel_bytes(out, w * h);
+    if halved > 0 {
+        return HALVED.with_borrow_mut(|work| frame_to_rgba_halved_into(f, halved, work, bytes).is_ok());
+    }
     match &f.data {
         FrameData::Bgra(b) => bgra_to_rgba_into(sw, sh, b, w, h, bytes).is_ok(),
         // BT.601, plage réduite (ce que donnent les décodeurs H.264 courants).
         FrameData::I420 { y, u, v } => i420_to_rgba_into(I420 { width: sw, height: sh, y, u, v }, w, h, bytes).is_ok(),
+        // Aperçu d'une caméra : lu tel quel, sans repasser par l'I420.
+        FrameData::Nv12 { y, uv } => nv12_to_rgba_into(Nv12 { width: sw, height: sh, y, uv }, w, h, bytes).is_ok(),
     }
 }
 
@@ -661,24 +793,179 @@ mod tests {
     }
 
     #[test]
+    fn tile_at_half_or_less_averages_instead_of_dropping_lines() {
+        let sink = VideoSink::default();
+        let bob = Tile::Camera(BOB);
+        // Lignes d'un point, une sur deux claire (comme le texte d'un partage).
+        let (w, h) = (64usize, 36usize);
+        let y: Vec<u8> = (0..h).flat_map(|r| vec![if r % 2 == 0 { 235 } else { 16 }; w]).collect();
+        let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y, u: vec![128; w * h / 4], v: vec![128; w * h / 4] } };
+        // Tuile de 20 × 11 : rapport sous ½, moyenne 2 × 2 (moitié de la source).
+        sink.show(&[(bob.clone(), (20, 11))]);
+        sink.push(bob.clone(), &frame);
+        let (_, img) = sink.take(&bob, 0).unwrap_or_else(|| panic!("image"));
+        assert_eq!((img.width, img.height), (32, 18));
+        assert!(img.bytes().chunks(4).all(|p| (100..160).contains(&p[0])), "un gris, pas une ligne sur deux");
+        // Tuile de 48 × 27 : rapport entre ½ et 1, taille affichée gardée.
+        sink.give_back(&bob, img.pixels);
+        sink.show(&[(bob.clone(), (48, 27))]);
+        sink.push(bob.clone(), &frame);
+        let (_, img) = sink.take(&bob, 1).unwrap_or_else(|| panic!("image"));
+        assert_eq!((img.width, img.height), (48, 27));
+    }
+
+    #[test]
+    fn tile_under_a_quarter_averages_twice_so_the_card_never_skips_lines() {
+        let sink = VideoSink::default();
+        let bob = Tile::Camera(BOB);
+        let (w, h) = (64usize, 36usize);
+        let y: Vec<u8> = (0..h).flat_map(|r| vec![if r % 2 == 0 { 235 } else { 16 }; w]).collect();
+        let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y, u: vec![128; w * h / 4], v: vec![128; w * h / 4] } };
+        // Tuile de 12 × 7 : rapport sous ¼, deux moyennes (16 × 9) ; avec une seule,
+        // la carte réduirait 32 × 18 en 12 × 7 (plus de 2 : 1) et sauterait des lignes.
+        sink.show(&[(bob.clone(), (12, 7))]);
+        sink.push(bob.clone(), &frame);
+        let (_, img) = sink.take(&bob, 0).unwrap_or_else(|| panic!("image"));
+        assert_eq!((img.width, img.height), (16, 9));
+        assert!(img.bytes().chunks(4).all(|p| (100..160).contains(&p[0])), "un gris, pas une ligne sur deux");
+    }
+
+    /// Passes demandées (instants distincts, en secondes) quand des images sont
+    /// poussées aux instants donnés (ms) ; les tuiles de `tiles` sont affichées.
+    /// Chaque image doit avoir demandé un réveil, au plus tard à la fin de la
+    /// fenêtre en cours : aucune ne reste sans passe prévue.
+    fn passes_of(pushes: &[(u64, Tile)], tiles: &[Tile]) -> Vec<f64> {
+        let base = Instant::now();
+        let sink = VideoSink::default();
+        let log = Arc::new(Mutex::new(Vec::<Option<Duration>>::new()));
+        let (now, later) = (log.clone(), log.clone());
+        sink.set_wake(Arc::new(move || now.lock().unwrap_or_else(PoisonError::into_inner).push(None)));
+        sink.set_wake_after(Arc::new(move |d| later.lock().unwrap_or_else(PoisonError::into_inner).push(Some(d))));
+        sink.show(&tiles.iter().map(|t| (t.clone(), (32, 18))).collect::<Vec<_>>());
+        let mut out = Vec::new();
+        for (ms, tile) in pushes {
+            sink.push_at(tile.clone(), &test_pattern(64, 36, 1, 1), base + Duration::from_millis(*ms));
+            let asked: Vec<Option<Duration>> = log.lock().unwrap_or_else(PoisonError::into_inner).drain(..).collect();
+            assert!(!asked.is_empty(), "l'image de {ms} ms n'a demandé aucun réveil");
+            for delay in asked {
+                let at = *ms as f64 / 1000.0 + delay.map_or(0.0, |d| d.as_secs_f64());
+                // L'interface ne garde qu'un instant de passe : les demandes au même instant n'en font qu'une.
+                if !out.iter().any(|p: &f64| (p - at).abs() < 1e-6) {
+                    out.push(at);
+                }
+            }
+        }
+        out.sort_by(f64::total_cmp);
+        out
+    }
+
+    #[test]
+    fn staggered_sources_wake_the_interface_at_most_once_per_period() {
+        let (bob, carol) = (Tile::Camera(BOB), Tile::Camera(CAROL));
+        // Deux sources à 60 images par seconde, déphasées de 8 ms, pendant 2 s.
+        let mut pushes = Vec::new();
+        for i in 0..120u64 {
+            pushes.push((i * 1000 / 60, bob.clone()));
+            pushes.push((i * 1000 / 60 + 8, carol.clone()));
+        }
+        let passes = passes_of(&pushes, &[bob.clone(), carol.clone()]);
+        assert!(passes.len() <= 2 * 60 + 4, "{} passes en 2 s (240 sans regroupement)", passes.len());
+        assert!(passes.len() >= 60, "la vidéo continue d'avancer : {}", passes.len());
+        // Chaque image a sa passe dans la période qui suit.
+        for (ms, _) in &pushes {
+            let t = *ms as f64 / 1000.0;
+            assert!(passes.iter().any(|p| *p >= t - 1e-9 && *p <= t + 0.0170), "image de {ms} ms sans passe");
+        }
+        // Quatre caméras à 30 images par seconde, déphasées : au plus 30 passes par seconde et par période.
+        let cams: Vec<Tile> = (10..14).map(Tile::Camera).collect();
+        let mut pushes = Vec::new();
+        for i in 0..60u64 {
+            for (k, t) in cams.iter().enumerate() {
+                pushes.push((i * 1000 / 30 + k as u64 * 8, t.clone()));
+            }
+        }
+        let passes = passes_of(&pushes, &cams);
+        assert!(passes.len() <= 2 * 37, "quatre sources, {} passes en 2 s", passes.len());
+    }
+
+    #[test]
+    fn one_source_alone_is_never_delayed() {
+        let bob = Tile::Camera(BOB);
+        let pushes: Vec<(u64, Tile)> = (0..90u64).map(|i| (i * 1000 / 30, bob.clone())).collect();
+        let passes = passes_of(&pushes, std::slice::from_ref(&bob));
+        assert_eq!(passes.len(), pushes.len(), "une passe par image");
+        for (p, (ms, _)) in passes.iter().zip(&pushes) {
+            assert!((p - *ms as f64 / 1000.0).abs() < 1e-9, "réveil immédiat");
+        }
+    }
+
+    /// Une source seule à 60 images par seconde, dont une image arrive en retard :
+    /// chaque image a sa passe à l'instant même, la grille n'est pas décalée.
+    #[test]
+    fn a_late_image_of_a_lone_source_delays_none_after_it() {
+        let bob = Tile::Camera(BOB);
+        let mut pushes: Vec<(u64, Tile)> = (0..120u64).map(|i| (i * 1000 / 60, bob.clone())).collect();
+        pushes[40].0 += 9;
+        pushes[41].0 += 9;
+        let passes = passes_of(&pushes, std::slice::from_ref(&bob));
+        assert_eq!(passes.len(), pushes.len());
+        for (p, (ms, _)) in passes.iter().zip(&pushes) {
+            assert!((p - *ms as f64 / 1000.0).abs() < 1e-9, "image de {ms} ms retardée");
+        }
+    }
+
+    /// Le premier cliché d'une tuile apparaît tout de suite, même quand d'autres
+    /// sources tournent ; ensuite, quatre images dans une fenêtre font une passe
+    /// immédiate et une passe différée.
+    #[test]
+    fn a_new_tile_shows_at_once_then_four_images_share_two_passes() {
+        let tiles: Vec<Tile> = (10..14).map(Tile::Camera).collect();
+        let mut pushes: Vec<(u64, Tile)> = tiles.iter().enumerate().map(|(k, t)| (k as u64, t.clone())).collect();
+        let first = passes_of(&pushes, &tiles);
+        assert_eq!(first.len(), 4, "première image de chaque tuile : aucune attente, {first:?}");
+        pushes.extend(tiles.iter().enumerate().map(|(k, t)| (33 + k as u64 * 3, t.clone())));
+        let passes = passes_of(&pushes, &tiles);
+        assert_eq!(passes.len(), 4 + 2, "{passes:?}");
+        assert!((passes[4] - 0.033).abs() < 1e-9);
+        assert!(passes[5] > 0.033 && passes[5] <= 0.033 + 0.0290, "la dernière image attend la fin de la fenêtre : {passes:?}");
+    }
+
+    #[test]
+    fn without_a_deferred_wake_every_image_wakes() {
+        let sink = VideoSink::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        sink.set_wake(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let bob = Tile::Camera(BOB);
+        sink.show(&[(bob.clone(), (32, 18))]);
+        let base = Instant::now();
+        for i in 0..4 {
+            sink.push_at(bob.clone(), &test_pattern(64, 36, 1, 1), base + Duration::from_millis(i));
+        }
+        assert_eq!(n.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
     fn conversions_are_correct_and_reject_short_planes() {
         let mut out = Vec::new();
         // I420 2×2 : blanc (Y 235), noir (Y 16), U = V = 128.
         let f = Frame { width: 2, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![235, 16, 235, 16], u: vec![128], v: vec![128] } };
         let bytes = |out: &Vec<u32>| bytemuck::cast_slice::<u32, u8>(out).to_vec();
-        assert!(to_rgba(&f, 2, 2, &mut out));
+        assert!(to_rgba(&f, 2, 2, 0, &mut out));
         assert_eq!(&bytes(&out)[..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
         // Rouge pur BT.601 : Y 81, U 90, V 240.
         let red = Frame { width: 2, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![81; 4], u: vec![90], v: vec![240] } };
-        assert!(to_rgba(&red, 1, 1, &mut out));
+        assert!(to_rgba(&red, 1, 1, 0, &mut out));
         let px = bytes(&out);
         assert!(px[0] > 250 && px[1] < 5 && px[2] < 5, "{px:?}");
         let short = Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 4], u: vec![], v: vec![] } };
-        assert!(!to_rgba(&short, 4, 4, &mut out));
+        assert!(!to_rgba(&short, 4, 4, 0, &mut out));
         let bgra = Frame { width: 1, height: 1, pts_us: 0, data: FrameData::Bgra(vec![1, 2, 3, 4]) };
-        assert!(to_rgba(&bgra, 1, 1, &mut out));
+        assert!(to_rgba(&bgra, 1, 1, 0, &mut out));
         assert_eq!(bytes(&out), vec![3, 2, 1, 255]);
-        assert!(!to_rgba(&bgra, 0, 1, &mut out), "taille nulle");
+        assert!(!to_rgba(&bgra, 0, 1, 0, &mut out), "taille nulle");
         assert_eq!(fit((1920, 1080), (480, 480)), (480, 270));
         assert_eq!(fit((320, 180), (1920, 1080)), (320, 180), "jamais agrandie");
     }

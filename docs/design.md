@@ -107,6 +107,17 @@ le jeton `typographie.family = "systeme"` (Paramètres › Apparence › Police 
 couleur `text_strong`. Code : Consolas, redescendue d'une fraction de sa taille
 (`ui/fonts.rs`) pour rester sur la ligne de base du texte.
 
+**Rendu du texte.** Le texte clair sur fond sombre garde la fonction de transfert
+d'egui (`2c - c²`) ; le texte sombre des thèmes clairs reçoit un gamma
+(`alpha = couverture^gamma`, `Tokens::text_transfer`) qui l'épaissit un peu. Les
+polices du système, qui ont des instructions (Segoe UI, Consolas, polices de
+repli), sont hintées en cible lisse, verticale seulement, sans rendu symétrique,
+avances de la police gardées : la mise en page ne dépend pas du hinting.
+Figtree, sans instructions, garde l'auto-hinter d'egui. Réglages et méthode de
+mesure : `docs/mesures.md`. Dans un champ de texte, Ctrl+Alt (AltGr de beaucoup
+de claviers) tape son caractère (`@`, `€`, `[`) au lieu de déclencher un raccourci
+(`vendor/egui-winit/LISEZMOI.md`).
+
 **Polices de nom.** Un nom au style de nom de Discord
 (`display_name_styles.font_id`) est dessiné dans la police que Discord
 utilise, quand elle est libre : quatorze polices sous SIL Open Font License 1.1
@@ -183,8 +194,10 @@ Règles :
 - les en-têtes de groupe (catégories, groupes de membres, groupes de la
   colonne des paramètres) sont en `small`, capitales, demi-gras, `muted` (dans
   les préréglages calqués, les titres de la colonne des paramètres sont en 14,
-  graisse moyenne, et le libellé d'une entrée en graisse moyenne) ;
-- jamais de texte sous 12 points ; jamais de capitales hors de ces en-têtes
+  graisse moyenne, et le libellé d'une entrée en graisse moyenne ; entrées de 36,
+  sous-entrées de 32 en graisse normale le long d'un trait de 2, recherche de 40,
+  pied sans filet en 10 : valeurs relevées sur le client) ;
+- jamais de texte sous 12 points (hors le pied de la colonne des paramètres) ; jamais de capitales hors de ces en-têtes
   (et de « ÉCHAP »).
 
 ## 4. Espacement
@@ -305,6 +318,15 @@ Tout se fait sans souris, et ce que l'écran ne fait que dessiner se dit
   refuse tout élément qui prend le clavier sans nom, quel que soit son rôle.
   Le voile derrière une fenêtre (sélecteur rapide, palette) se clique mais ne
   prend pas le clavier.
+- **Sélecteur rapide.** Dans les préréglages calqués, il suit le client : cadre
+  centré dans la fenêtre (marges 20, 20, 20, 16 ; contenu de 638,67 ; ombre de
+  menu), champ de 70 de haut au texte de 20 sans anneau d'accent, liste de 236
+  même courte, lignes jointives de 34 (rayon 3, case d'icône de 20 à 10 du bord,
+  nom à 35 en graisse moyenne, contexte à droite). L'encre est `muted` ; une
+  conversation non lue passe le nom en `text_strong`. Le contexte est estompé au
+  repos (79 %) sans jamais passer sous 4,5:1. Dans Onyx, le voile est noir à 72 %
+  (celui de la palette aussi) et la ligne choisie est le gris du client à 24 %.
+  Les autres préréglages gardent leur rendu d'avant (`theme/selecteur.rs`).
 - **Pages plein écran.** Paramètres, Paramètres du serveur et « Modifier le
   salon » couvrent l'interface : ce qui est dessous reste dessiné, mais ne
   prend plus le clavier et n'est plus lu (`App::under_ui`).
@@ -410,9 +432,9 @@ au clic droit), puis la manette ; micro, casque et engrenage ne sont jamais
 coupés. La déconnexion est en bas des paramètres.
 
 Un clic sur l'avatar ou le nom ouvre la **carte de mon compte**, ancrée
-au-dessus du panneau (largeur `profile_width`, ombre de fenêtre) : en-tête de
+au-dessus du panneau (largeur `profile_width`, à 8 de lui dans les préréglages calqués, ombre `profile_shadow` dans les préréglages relevés sur le client) : en-tête de
 profil (bannière, avatar, décoration), nom, identifiant, pronoms, statut
-personnalisé, bio (quatre lignes), puis deux blocs de lignes de menu pleine
+personnalisé, bio (trois rangées de 18, 55 au plus, dans les préréglages calqués), puis deux blocs de lignes de menu pleine
 largeur (`menu::line` : icône ou pastille à gauche, hauteur d'un contrôle),
 chacun dans une carte arrondie (`r_embed`) dont le fond est la couleur du texte
 à 6 % : il se détache du fond de la carte, clair, foncé ou aux couleurs du thème
@@ -549,24 +571,28 @@ Niveau 2 : surface haute, rayon 8 (bande de bannière comprise), ombre de
 menu (Sombre, Onyx, Clair) et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
 recadrée au centre (jamais déformée), coins du haut arrondis ; à défaut la
 couleur d'accent du compte, de la même hauteur (0,35 fois la largeur de la carte, soit 105
-pour 300) dans les préréglages calqués. Dans le profil complet, bannière de 0,35 fois la
-largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière, cerclé du fond de
+pour 300) dans les préréglages calqués, page « Mon compte » comprise. Dans le profil complet, bannière de 0,35 fois la
+largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière (à 61 du haut de la carte dans les préréglages calqués, 59 et à 14 du bord avec un thème de profil), cerclé du fond de
 la carte, avec sa décoration (1,2 fois le côté de l'avatar). Thème du profil :
 fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
 contour de la couleur claire du thème, jetons de texte recalculés pour
 garder le contraste (4,5 pour le texte, 3 pour le texte secondaire) ; les blocs
 (rangée de badges, bulle de statut) sont translucides (couleur du texte à 7 %).
-Deux boutons ronds sur la bannière, en haut à droite (voile `media_veil`) :
+Deux boutons ronds sur la bannière, en haut à droite (calqués : 32, noir à 56 % avec un liseré blanc, icône blanche de 16, à 8 du haut et 12 du bord ; 8 et 8 dans le panneau d'un MP ; le survol ne change ni le fond ni le liseré, le clavier est montré par l'anneau de focus ; ailleurs voile `media_veil`) :
 l'amitié (menu) et « … ». Statut personnalisé en bulle de pensée à droite de
 l'avatar (deux petits ronds, trois lignes au plus). Nom en 20 demi-gras au
 style du profil (couleur ou dégradé, lueur, contour ou ombre, police du style :
-§ 3, « Polices de nom »), ligne « identifiant • pronoms » et pastille du tag de serveur,
+§ 3, « Polices de nom » ; lisible sur le fond réel de la carte), ligne « identifiant • pronoms » et pastille du tag de serveur
+(calqués : le nom sans style en texte courant, l'identifiant en texte fort),
 rangée de badges dans une pastille arrondie (le téléphone d'abord quand la
 personne est sur mobile ; infobulle à grande image, catégorie grise, palier en
 capitales, ancienneté). Suivent « avatars empilés, N amis en commun • N serveurs
-en commun », la bio sans titre, « Membre depuis » (petit titre demi-gras, sans
-capitales), les rôles, les comptes connectés en pastilles rondes. « Voir le
-profil complet » est collé en bas, sur toute la largeur ; la hauteur de la carte
+en commun », la bio sans titre, les rôles sans titre (rien quand il n'y en a pas),
+les comptes connectés en pastilles rondes, avec 12 entre deux parties dans les
+préréglages calqués. Ni « Membre depuis », ni identifiant, ni liens de rôles et de
+modération, ni bouton « Voir le profil complet » : l'avatar et le nom, cliquables et
+nommés, ouvrent le profil complet, et « ⋯ » porte le reste ; le panneau d'un MP et le
+profil complet gardent la date. La carte finit 20 sous son dernier bloc ; sa hauteur
 suit son contenu, bornée à la fenêtre (le corps défile).
 sections en en-têtes de groupe, rôles et badges en étiquettes de rayon 6.
 Bannière, avatar et décoration ne s'animent que dans un profil ouvert, selon
@@ -576,7 +602,25 @@ animé au survol).
 ### Paramètres (utilisateur, serveur, salon)
 Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
 
-- **Plein écran**, par-dessus l'application ; Échap ferme.
+- **Plein écran**, par-dessus l'application ; Échap ferme. Une liste déroulante
+  ou un menu ouvert prend Échap d'abord : le premier ferme la liste, le second
+  la fenêtre.
+- **Brouillons protégés** (serveur et salon, comme l'éditeur de profil) : tant
+  que la vue d'ensemble du serveur (valeurs changées, image en recadrage ou en
+  encodage), un rôle ouvert, la vue d'ensemble ou les permissions d'un salon
+  portent des modifications non enregistrées, Échap, la croix, le « X » d'en-tête
+  et le retour mobile ne ferment pas la fenêtre : elle revient à la page du
+  brouillon (liste des pages cachée), et la barre « modifications non
+  enregistrées » rougit et tremble. Changer de page ou « Retour » depuis un rôle
+  modifié est refusé de même (le brouillon du serveur et celui du salon, eux,
+  survivent au changement de page, sauf vers « Intégrations » et vers le salon
+  ouvert depuis la page Communauté, qui ferment la fenêtre : refusés aussi).
+  À chaque refus, la barre du serveur, au bas d'une longue page, est amenée en
+  vue ; une image seule en recadrage ou en encodage a aussi sa barre. « Réinitialiser » et « Enregistrer » lèvent
+  l'avertissement, un enregistrement en vol ne retient rien, et les fermetures
+  forcées (serveur quitté, droit perdu, salon supprimé) ferment toujours. Les
+  autres formulaires de la fenêtre du serveur (accueil, intégration, règle
+  d'AutoMod, expressions) ont leur propre bouton et restent hors de cette garde.
 - **Colonne des catégories** à gauche, sur `bg1` jusqu'au bord de la fenêtre,
   large de 218 et collée contre la page (la colonne et la page sont centrées
   ensemble). Titres de groupe en en-tête de groupe, filets entre les groupes,
@@ -586,8 +630,11 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   calqués), large de 660 au plus : titre de page en grand
   (20, demi-gras), sections titrées (`title`, demi-gras) sous un filet.
 - **Fermeture** : bouton rond « X » à 40 à droite de la page, « ÉCHAP »
-  dessous. La page arrive de l'échelle 1,1 à 1 avec un fondu de 0,15 s et
-  repart vers 1,1 en se fermant.
+  dessous (calqués : disque gris 12 % au survol, 16 % à l'appui avec le dessin
+  enfoncé de 1, nom de la touche à 6 et de la couleur du trait). La page des
+  paramètres du serveur et « Modifier le salon » s'ouvrent comme celle de
+  l'utilisateur : de l'échelle 1,1 à 1 avec un fondu de 0,15 s ; la fermeture
+  de ces fenêtres n'est pas animée.
 - **Ligne de réglage** (`shell::settings_row`) : libellé en `text_strong` et
   description grise à gauche (libellé en graisse moyenne et description en 14
   dans les préréglages calqués, `small` ailleurs), réglage à droite, centré sur
@@ -595,7 +642,23 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   Clair : `accent` quand il est activé, un cran plus sombre au survol, noir à
   12 % avec un contour gris à 20 % (40 % au survol) quand il est éteint ;
   ailleurs : vert `online` et gris `offline`), liste de choix, curseur avec sa
-  valeur, bouton.
+  valeur, bouton. Dans Sombre, Onyx et Clair, l'interrupteur éteint a son
+  contour (noir 16 % en Clair), le bouton gris foncé en Clair, un contour
+  allumé gris, un fond enfoncé à l'appui et l'anneau du clavier en `focus` ;
+  la description et les notes sont en `muted` (calqués).
+- **Listes déroulantes** (`widgets::combo`) : dans les préréglages calqués, le
+  champ de sélection de 40 de haut à chevron fin (retourné quand la liste est
+  ouverte), fond et filet du client (Cendre : géométrie seulement, sans anneau
+  à l'ouverture), options de 40 sur une marge de 4. Les options passent par
+  `widgets::option` et `widgets::option_value` : l'option choisie a une coche
+  en `text_strong` à droite (sa place est toujours réservée). L'option ou
+  l'onglet choisi porte `text_strong` sur un gris translucide, #97979f à 20 %
+  (Sombre, Cendre) ou 24 % (Onyx, Clair) (valeur relevée sur le client), qui se
+  compose sur le menu comme sur la page (fournisseur de style de bouton de
+  `theme/field.rs`, posé à chaque application du thème). Ailleurs : egui, sans
+  chevron ni coche ni marge, comme avant.
+- **Bas de page** : 64 sous le dernier réglage dans une fenêtre d'au moins 1080
+  de large, 80 en dessous (calqués).
 - **Dans une page**, une ligne a d'emblée la hauteur d'un bouton
   (`shell::page_style`) : un libellé posé devant un bouton est centré sur lui.
 - Fenêtre étroite ou disposition mobile : une colonne (la liste des pages, ou
@@ -612,6 +675,29 @@ fenêtre, voile. Marge 28. Titre en `title` demi-gras. Boutons en bas, le
 principal en premier. Dans les préréglages calqués : 442 de large, contenu à 24
 des côtés, pied de 40 de haut du même fond que la fenêtre, croix à icône de 24
 dans une boîte de 32 (opacité 0,5, puis 1 au survol en 0,2 s, sans fond).
+
+Sélecteur d'expressions (`ui/emoji_picker.rs`, `ui/gif_picker.rs`). Dans les
+préréglages calqués : cadre de 498 de large (contour compris), rayon 8, marge de
+16 en haut seulement (`picker_frame`) ; onglets en 14 demi-gras (30 de haut) et
+champ de recherche de 40, loupe à gauche, à 16 des bords, avec un filet discret
+dessous ; le rail des catégories (fond `bg2`, arrondi en bas à gauche, cases de
+32 au pas de 34, de 40 pour les serveurs, pastille de 4 × 24 pour la section
+choisie) et le bandeau de l'inspecteur (fond `bg2`, filet haut ordinaire, deux
+lignes : nom, puis origine) touchent les bords ; en-têtes de section en casse
+normale (14 demi-gras, icône à 8 et libellé à 28), 12 sous chaque section, grille
+décalée de 8 ; survol des cases par `picker_cell_hover`. L'onglet « Sons » (en
+vocal) montre la grille des sons du serveur puis ceux par défaut. Sélecteur de
+GIF : rayon 5 (4 pour les tuiles de catégorie), au survol un voile plus sombre
+et un contour fort de 1, l'anneau de 2 réservé au clavier. Les sections sont
+gardées d'une image à l'autre et ne sont refaites que si le salon, la requête,
+la langue, les emojis du compte (`Store::picker_stamp`), les favoris ou les
+récents changent ; l'empreinte du magasin n'est refaite qu'après un événement qui
+n'est pas de ceux écartés d'avance (messages, frappe, réactions, voix, appels…). Super-réactions : le contour
+d'une pastille prend la première couleur reçue (`burst_colors`, y compris sur une
+super réaction arrivée en direct) et, au niveau de mouvement « complet », un court
+éclat part de la pastille quand le compte monte, y compris à la toute première
+super réaction reçue en direct sur un emoji (le magasin la garde fraîche un instant). Rouille, Minuit, Contraste
+élevé, Compact et Aéré gardent leur sélecteur d'avant.
 
 ### Boutons, champs, menus
 Bouton : hauteur 33 (14 de texte, marge 12 × 6), rayon 8. Champ : fond `bg0`,
@@ -891,7 +977,7 @@ de durée ni de courbe.
   (coins hauts arrondis, coins bas droits) ; mode lent sous la carte, à
   droite de la ligne d’écriture ; bouton émoji gris au repos.
 - **Profils.** Carte : anneau `profile_ring`, bannière `profile_banner`,
-  une ligne « Membre depuis », champ « Envoyer un message à @nom ». Fenêtre
+  champ « Envoyer un message à @nom » (« Membre depuis » dans le profil complet). Fenêtre
   complète : avatar `profile_full_avatar()`, croix sur la bannière, onglets
   soulignés `widgets::tab`, connexions en cartes sur deux colonnes.
 - **Mon compte.** Carte extérieure (en-tête de profil, « Modifier le

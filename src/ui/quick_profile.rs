@@ -404,10 +404,12 @@ impl App {
         let themed = super::profile::profile_theme(&base, &shown);
         let t = themed.as_ref().map_or(&base, |th| &th.tokens);
         let gap = t.spacing.item_y;
+        // Calqués : la carte est à 8 au-dessus du panneau utilisateur (valeur relevée sur le client).
+        let lift = if t.calque() { 8.0 } else { gap };
         let mut pick = None;
-        let area = egui::Area::new(Id::unique("ferrocord.mon-compte")).order(egui::Order::Foreground).pivot(Align2::LEFT_BOTTOM).fixed_pos(panel.left_top() - egui::vec2(0.0, gap)).constrain(true).show(&ctx, |ui| {
+        let area = egui::Area::new(Id::unique("ferrocord.mon-compte")).order(egui::Order::Foreground).pivot(Align2::LEFT_BOTTOM).fixed_pos(panel.left_top() - egui::vec2(0.0, lift)).constrain(true).show(&ctx, |ui| {
             // Place réelle au-dessus du panneau utilisateur, sous la barre de titre.
-            let avail = panel.top() - gap - ctx.content_rect().top() - t.spacing.item_x;
+            let avail = panel.top() - lift - ctx.content_rect().top() - t.spacing.item_x;
             pick = self.account_card(ui, t, themed.as_ref(), &me, guild, &shown, avail);
         });
         let sub_rect = self.account_submenu(&ctx, &mut pick);
@@ -455,7 +457,7 @@ impl App {
         // au-dessus du panneau, ne dépasse jamais sous la barre de titre et sa dernière
         // ligne n'est plus tranchée tant que la fenêtre a la place.
         let fill = if themed.is_some() { c.bg1 } else { t.profile_fill() };
-        let framed = egui::Frame::new().fill(fill).stroke(t.profile_stroke()).corner_radius(t.r_profile()).shadow(t.shadow(Elevation::Window)).show(ui, |ui| {
+        let framed = egui::Frame::new().fill(fill).stroke(t.profile_stroke()).corner_radius(t.r_profile()).shadow(if t.exact() { t.profile_shadow() } else { t.shadow(Elevation::Window) }).show(ui, |ui| {
             let bg = ui.painter().add(egui::Shape::Noop);
             if let Some(th) = themed {
                 th.apply(ui);
@@ -463,19 +465,19 @@ impl App {
             ui.set_width(width);
             let left = ui.max_rect().left();
             let top = ui.cursor().top();
-            self.profile_header(ui, t, width, me.id, guild, s, me.avatar, &name, Header { themed, bubble: true, ..Header::default() });
+            self.profile_header(ui, t, width, me.id, guild, s, me.avatar, &name, Header { themed, bubble: true, card: true, ..Header::default() });
             // Hauteur de l'en-tête mesurée, pas estimée : l'estimation laissait un vide
             // sous la barre de titre et tranchait la dernière ligne.
             let max_height = (avail - (ui.cursor().top() - top) - 2.0 * t.shapes.border.max(1.0)).max(t.layout.profile_avatar);
             room(ui, max_height, |ui| {
                 egui::ScrollArea::vertical().id_salt("mon-compte").max_height(max_height).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(t.profile_margin()).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(if t.calque() { egui::Margin { top: 0, ..t.profile_margin() } } else { t.profile_margin() }).show(ui, |ui| {
                         ui.set_width(width - 2.0 * pad);
                         // Comme dans le client : statut personnalisé en bulle (en-tête), badges en
                         // capsule, bio repliée sans titre, puis l'activité en cours dans sa carte.
-                        self.identity_card(ui, t, &name, s);
+                        self.identity_card(ui, t, &name, s, fill, false);
                         if let Some(bio) = s.profile.as_ref().and_then(Profile::bio) {
-                            ui.add_space(t.spacing.item_y);
+                            ui.add_space(super::profile::part_gap(t, t.spacing.item_y));
                             self.bio_folded(ui, t, me.id, guild, bio);
                         }
                         self.games_row(ui, t, s);

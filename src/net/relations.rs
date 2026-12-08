@@ -7,6 +7,7 @@
 //! officielle de Discord (Presence Update, Channel Object). Chaque élément est
 //! décodé à part : une forme inattendue l'écarte seul, jamais le paquet.
 
+use super::raw::{Parts, RawChannel, RawReady, RawUser, Shared};
 use super::Out;
 use crate::state::model::{Avatar, ImageHash};
 use crate::state::relations::{DmInfo, Person, ReadState, RelKind, Relation, RelationsEvent};
@@ -15,7 +16,7 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
 
 /// Élément lu à part : `None` s'il a une forme inattendue.
-struct Lenient<T>(Option<T>);
+pub(super) struct Lenient<T>(Option<T>);
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Lenient<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -23,7 +24,7 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Lenient<T> {
     }
 }
 
-fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     Ok(Lenient::<T>::deserialize(d)?.0)
 }
 
@@ -65,7 +66,7 @@ impl RawPerson {
 }
 
 #[derive(Deserialize)]
-struct RawRelation {
+pub(super) struct RawRelation {
     #[serde(default, deserialize_with = "loose_id")]
     id: Option<u64>,
     #[serde(rename = "type", default, deserialize_with = "lenient")]
@@ -101,7 +102,7 @@ impl RawRelation {
 }
 
 #[derive(Deserialize)]
-struct RawReadState {
+pub(super) struct RawReadState {
     #[serde(default, deserialize_with = "loose_id")]
     id: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
@@ -114,7 +115,7 @@ struct RawReadState {
 
 /// `read_state` : tableau, ou structure versionnée (`entries`) avec la
 /// capacité VERSIONED_READ_STATES.
-enum RawReadStates {
+pub(super) enum RawReadStates {
     Versioned { entries: Vec<Lenient<RawReadState>> },
     List(Vec<Lenient<RawReadState>>),
 }
@@ -175,8 +176,6 @@ struct RawPrivate {
     is_message_request: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     is_spam: Option<bool>,
-    #[serde(default, deserialize_with = "loose_id")]
-    last_message_id: Option<u64>,
 }
 
 impl RawPrivate {
@@ -221,20 +220,6 @@ struct RawGuildHeads {
 }
 
 #[derive(Deserialize)]
-struct RawSocialReady {
-    #[serde(default, deserialize_with = "lenient")]
-    relationships: Option<Vec<Lenient<RawRelation>>>,
-    #[serde(default, deserialize_with = "lenient")]
-    read_state: Option<RawReadStates>,
-    #[serde(default, deserialize_with = "lenient")]
-    private_channels: Option<Vec<Lenient<RawPrivate>>>,
-    #[serde(default, deserialize_with = "lenient")]
-    users: Option<Vec<Lenient<RawPerson>>>,
-    #[serde(default, deserialize_with = "lenient")]
-    guilds: Option<Vec<Lenient<RawGuildHeads>>>,
-}
-
-#[derive(Deserialize)]
 struct RawAck {
     #[serde(default, deserialize_with = "loose_id")]
     channel_id: Option<u64>,
@@ -254,23 +239,49 @@ struct RawRecipient {
     user: Option<RawPerson>,
 }
 
-/// Événements sociaux du READY (relu à part : seuls ces champs sont décodés,
-/// le reste est sauté). Envoyé après `Event::Ready`.
-pub(super) fn ready(d: &str, out: &Out) {
-    if let Some(e) = decode_ready(d) {
-        out.send(Event::Relations(e));
-    }
+/// Personne d'un utilisateur du READY (même nom et même avatar que `RawPerson::person`).
+fn person_of(u: &RawUser) -> Person {
+    Person { id: u.id, name: u.display(), username: u.username().to_string(), avatar: u.avatar() }
 }
 
-fn decode_ready(d: &str) -> Option<RelationsEvent> {
-    let r: RawSocialReady = serde_json::from_str(d).ok()?;
+/// MP (type 1) ou groupe (type 3) d'un READY, ses personnes : même lecture que `RawPrivate::info`,
+/// faite sur le salon déjà décodé avec le reste du paquet.
+fn dm_of(c: &RawChannel) -> Option<(DmInfo, Vec<Person>, u64)> {
+    let group = match c.id_kind().1 {
+        1 => false,
+        3 => true,
+        _ => return None,
+    };
+    if c.guild_id.is_some() {
+        return None;
+    }
+    let (last, owner, request, spam, ids) = c.social();
+    let people: Vec<Person> = c.recipients.iter().map(person_of).collect();
+    let mut recipients: Vec<u64> = people.iter().map(|p| p.id).collect();
+    for id in ids.iter().filter_map(|s| s.parse::<u64>().ok()) {
+        if !recipients.contains(&id) {
+            recipients.push(id);
+        }
+    }
+    Some((DmInfo { id: c.id_kind().0, group, owner, recipients, request, spam }, people, last.unwrap_or(0)))
+}
+
+/// Événements sociaux du READY, tirés de ce que `RawReady` a décodé (relations et états de
+/// lecture, MP, utilisateurs) et des serveurs découpés une fois (`Shared`) : le paquet n'est
+/// plus relu. À envoyer après `Event::Ready` ; à calculer avant que les champs de `r` soient pris.
+pub(super) fn ready(r: &mut RawReady, shared: &Shared) -> Option<RelationsEvent> {
+    let reads = r.read_state.take();
+    decode_ready(r.relationships.take(), reads, &r.private_channels, &r.users, shared.guilds())
+}
+
+fn decode_ready(relationships: Option<Vec<Lenient<RawRelation>>>, read_state: Option<RawReadStates>, private: &[RawChannel], users: &[RawUser], guilds: &[Parts]) -> Option<RelationsEvent> {
     // READY de bot : ni relations ni états de lecture, rien à transmettre.
-    if r.relationships.is_none() && r.read_state.is_none() {
+    if relationships.is_none() && read_state.is_none() {
         return None;
     }
     let mut people: HashMap<u64, Person> = HashMap::new();
     let mut wanted: HashSet<u64> = HashSet::new();
-    let relations: Vec<Relation> = items(r.relationships)
+    let relations: Vec<Relation> = items(relationships)
         .filter_map(|raw| {
             let rel = raw.relation()?;
             wanted.insert(rel.id);
@@ -279,10 +290,9 @@ fn decode_ready(d: &str) -> Option<RelationsEvent> {
         .collect();
     let mut dms = Vec::new();
     let mut heads = Vec::new();
-    for c in items(r.private_channels) {
-        let last = c.last_message_id;
-        if let Some((info, ps, _)) = c.info() {
-            heads.push((info.id, last.unwrap_or(0)));
+    for c in private {
+        if let Some((info, ps, last)) = dm_of(c) {
+            heads.push((info.id, last));
             wanted.extend(info.recipients.iter().copied());
             for p in ps {
                 people.insert(p.id, p);
@@ -291,21 +301,19 @@ fn decode_ready(d: &str) -> Option<RelationsEvent> {
         }
     }
     // `users` (forme dédoublonnée) : seulement ceux que nomment relations et MP.
-    for p in items(r.users).filter_map(|u| u.person()) {
-        if wanted.contains(&p.id) {
-            people.entry(p.id).or_insert(p);
-        }
+    for u in users.iter().filter(|u| wanted.contains(&u.id)) {
+        people.entry(u.id).or_insert_with(|| person_of(u));
     }
     // Salons, et fils : sans le dernier message d'un fil, il n'était jamais
     // non lu à la connexion, quoi qu'en dise son état de lecture (audit 0.1.53).
-    for g in items(r.guilds) {
+    for g in guilds.iter().filter_map(|g| g.read::<RawGuildHeads>().ok()) {
         for h in items(g.channels).chain(items(g.threads)) {
             if let Some(id) = h.id {
                 heads.push((id, h.last_message_id.unwrap_or(0)));
             }
         }
     }
-    Some(RelationsEvent::Ready { relations, people: people.into_values().collect(), dms, reads: r.read_state.map(RawReadStates::states), heads })
+    Some(RelationsEvent::Ready { relations, people: people.into_values().collect(), dms, reads: read_state.map(RawReadStates::states), heads })
 }
 
 /// MP d'un CHANNEL_CREATE / CHANNEL_UPDATE (sans serveur), ou de la réponse
@@ -359,6 +367,24 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path} : {e}"));
         let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path} : {e}"));
         v["d"].to_string()
+    }
+
+    /// Le READY lu comme la passerelle le lit : champs sociaux de `RawReady`, serveurs de `Shared`.
+    fn decode_ready(d: &str) -> Option<RelationsEvent> {
+        #[derive(Deserialize)]
+        struct Loose {
+            #[serde(default, deserialize_with = "lenient")]
+            relationships: Option<Vec<Lenient<RawRelation>>>,
+            #[serde(default, deserialize_with = "lenient")]
+            read_state: Option<RawReadStates>,
+            #[serde(default)]
+            private_channels: Vec<RawChannel>,
+            #[serde(default)]
+            users: Vec<RawUser>,
+        }
+        let l: Loose = serde_json::from_str(d).ok()?;
+        let shared = Shared::of("READY", d);
+        super::decode_ready(l.relationships, l.read_state, &l.private_channels, &l.users, shared.guilds())
     }
 
     fn ev(kind: &str, name: &str) -> RelationsEvent {

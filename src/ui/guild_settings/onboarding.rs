@@ -64,9 +64,9 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
     ui.horizontal(|ui| {
         ui.label(tx::ONB_MODE.get(lang));
         let label = |m: u8| if m == 1 { tx::MODE_ADVANCED.get(lang) } else { tx::MODE_DEFAULT.get(lang) };
-        egui::ComboBox::from_id_salt("integration-mode").selected_text(label(o.mode)).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "integration-mode", label(o.mode)).show_ui(ui, |ui| {
             for m in [0u8, 1] {
-                ui.selectable_value(&mut o.mode, m, label(m));
+                crate::ui::widgets::option_value(ui, &mut o.mode, m, label(m));
             }
         });
     });

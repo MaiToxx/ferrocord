@@ -4,6 +4,11 @@
 /// Fréquence de coupure : sous la fondamentale des voix graves (~85 Hz).
 pub const CUTOFF_HZ: f64 = 80.0;
 
+/// Ramène à zéro ce qui est trop petit pour compter (et éviter le sous-normal).
+fn flush(v: f64) -> f64 {
+    if v.abs() < 1e-30 { 0.0 } else { v }
+}
+
 #[derive(Clone, Debug)]
 pub struct HighPass {
     b: [f64; 3],
@@ -31,7 +36,23 @@ impl HighPass {
         self.z = [0.0; 2];
     }
 
+    /// Un bloc d'entrée de cette taille (1 ms, celle de l'annuleur d'écho)
+    /// entièrement nul ressort nul et remet l'état à zéro : micro coupé au
+    /// matériel, la traîne du filtre (environ 180 ms) ne doit pas passer pour
+    /// du signal dans l'étage suivant.
+    pub const ZERO_BLOCK: usize = 48;
+
     pub fn process(&mut self, x: &mut [f32]) {
+        for chunk in x.chunks_mut(Self::ZERO_BLOCK) {
+            if chunk.len() == Self::ZERO_BLOCK && chunk.iter().all(|s| *s == 0.0) {
+                self.z = [0.0; 2];
+            } else {
+                self.filter(chunk);
+            }
+        }
+    }
+
+    fn filter(&mut self, x: &mut [f32]) {
         let [b0, b1, b2] = self.b;
         let [a1, a2] = self.a;
         let [mut z0, mut z1] = self.z;
@@ -42,7 +63,9 @@ impl HighPass {
             z1 = b2 * input - a2 * y;
             *s = y as f32;
         }
-        self.z = [z0, z1];
+        // Sur des zéros, l'état décroît jusqu'aux nombres sous-normaux, très
+        // lents à calculer : sous 1e-30, il est ramené à zéro.
+        self.z = [flush(z0), flush(z1)];
     }
 }
 
@@ -61,6 +84,26 @@ mod tests {
         let before = rms_db(&x[48_000..]);
         HighPass::voice().process(&mut x);
         rms_db(&x[48_000..]) - before
+    }
+
+    /// Une seconde de bruit puis des zéros : l'état n'a pas de nombre sous-normal.
+    #[test]
+    fn state_is_flushed_on_silence() {
+        let mut hp = HighPass::voice();
+        let mut s = 1u32;
+        let mut noise: Vec<f32> = (0..48_000)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect();
+        hp.process(&mut noise);
+        for _ in 0..5 {
+            let mut zeros = vec![0.0f32; 48_000];
+            hp.process(&mut zeros);
+        }
+        assert!(hp.z.iter().all(|z| *z == 0.0 || z.is_normal()), "{:?}", hp.z);
+        assert_eq!(hp.z, [0.0; 2]);
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub trait Source {
     fn audio(&mut self) -> Result<Option<Chunk>, String>;
     /// Reprend à cette position (ou à l'image clé qui la précède).
     fn seek(&mut self, us: u64) -> Result<(), String>;
+    /// Rend une image montrée : la source peut en reprendre les plans pour la suivante.
+    fn recycle(&mut self, _frame: Frame) {}
 }
 
 // ---------------------------------------------------------------- son
@@ -216,6 +218,8 @@ struct State {
     phase: Phase,
     info: Info,
     picture: Option<Picture>,
+    /// Tampon d'une image que l'interface a téléversée (ou jetée), pour la suivante.
+    spare: Vec<u32>,
     generation: u64,
     /// Commandes, prises par le fil du lecteur à son départ.
     rx: Option<mpsc::Receiver<Cmd>>,
@@ -229,6 +233,8 @@ struct Shared {
     closed: AtomicBool,
     /// GIF en vidéo : lu en boucle, sans son (lot VID).
     gif: AtomicBool,
+    /// Fenêtre non vue : le son continue, mais aucune image n'est convertie ni publiée.
+    quiet: AtomicBool,
     audio: Arc<AudioOut>,
     wake: Wake,
 }
@@ -270,8 +276,8 @@ impl Handle {
     /// Lecture en préparation (téléchargement) : rien ne tourne encore.
     pub fn loading(wake: Wake) -> Handle {
         let (tx, rx) = mpsc::channel();
-        let state = State { phase: Phase::Loading, info: Info::default(), picture: None, generation: 0, rx: Some(rx) };
-        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
+        let state = State { phase: Phase::Loading, info: Info::default(), picture: None, spare: Vec::new(), generation: 0, rx: Some(rx) };
+        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
         Handle { shared: Arc::new(shared), tx }
     }
 
@@ -324,6 +330,15 @@ impl Handle {
         self.shared.gif.store(true, Ordering::Relaxed);
     }
 
+    /// La fenêtre n'est pas vue : les images ne sont plus publiées (le son continue).
+    pub fn set_quiet(&self, quiet: bool) {
+        self.shared.quiet.store(quiet, Ordering::Relaxed);
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.shared.quiet.load(Ordering::Relaxed)
+    }
+
     pub fn is_gif(&self) -> bool {
         self.shared.gif.load(Ordering::Relaxed)
     }
@@ -346,6 +361,21 @@ impl Handle {
         }
         let generation = g.generation;
         g.picture.take().map(|p| (generation, p))
+    }
+
+    /// Rend le tampon d'une image téléversée : la conversion suivante s'en
+    /// sert au lieu d'en allouer un neuf.
+    pub fn give_back(&self, pixels: Vec<u32>) {
+        let mut g = self.shared.lock();
+        if pixels.capacity() > g.spare.capacity() {
+            g.spare = pixels;
+        }
+    }
+
+    /// Capacité du tampon en réserve, en pixels (essais).
+    #[cfg(test)]
+    pub fn spare_capacity(&self) -> usize {
+        self.shared.lock().spare.capacity()
     }
 
     /// Taille affichée, en pixels : les images publiées y tiennent.
@@ -491,8 +521,8 @@ struct Player<'a> {
     to_output: ToOutput,
     /// Dernier passage vu du fil audio, et quand (`None` : jamais vu).
     mixes: (u64, Option<Instant>),
-    scaler: convert::Scaler,
-    full: Vec<u8>,
+    /// Plans réduits de moitié (moyenne 2 × 2), gardés d'une image à l'autre.
+    halved: convert::Halved,
 }
 
 impl Player<'_> {
@@ -518,8 +548,13 @@ impl Player<'_> {
         self.mixes.1.is_some_and(|t| t.elapsed() < DETACHED)
     }
 
-    /// Publie l'image `f`, réduite à la taille affichée.
+    /// Publie l'image `f` : à la taille de la source, ou réduite de moitié
+    /// (moyenne 2 × 2) quand l'affichage est deux fois plus petit ou moins.
     fn publish(&mut self, f: &Frame) {
+        // Fenêtre non vue : ni conversion, ni image publiée, ni réveil.
+        if self.shared.quiet.load(Ordering::Relaxed) {
+            return;
+        }
         let shown = self.shared.shown.load(Ordering::Relaxed);
         let (bw, bh) = if shown == 0 { DEFAULT_BOX } else { ((shown >> 32) as u32, shown as u32) };
         // Image tournée à l'affichage : le cadre l'est aussi.
@@ -527,19 +562,32 @@ impl Player<'_> {
         let (w, h) = convert::fit_within(f.width, f.height, bw.max(1), bh.max(1));
         let (sw, sh) = (f.width as usize, f.height as usize);
         // Le tampon part avec l'image : l'interface le passe à la carte
-        // graphique sans le recopier.
-        let mut pixels = Vec::new();
-        if (w, h) == (f.width, f.height) {
-            // À la taille de la source : convertie droit dans l'image qui part.
+        // graphique sans le recopier, puis le rend (`Handle::give_back`).
+        let mut pixels = std::mem::take(&mut self.shared.lock().spare);
+        let n = convert::halvings(f.width, f.height, w, h);
+        let (pw, ph) = if n > 0 {
+            // Rapport ≤ ½ : moyenne 2 × 2 des plans, répétée tant que l'affichage
+            // tient dans la moitié de l'image réduite, puis conversion (les traits
+            // fins survivent, et la carte réduit de moins de 2 : 1).
+            let (hw, hh) = convert::halved_size(sw, sh, n);
+            if convert::frame_to_rgba_halved_into(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh)).is_err() {
+                return;
+            }
+            (hw as u32, hh as u32)
+        } else {
+            // Sinon, à la taille de la source : la texture est en filtrage
+            // linéaire, la carte graphique réduit seule.
             if convert::frame_to_rgba_into(f, convert::pixel_bytes(&mut pixels, sw * sh)).is_err() {
                 return;
             }
-        } else if convert::frame_to_rgba(f, &mut self.full).is_err() || self.scaler.scale_rgba_into(&self.full, sw, sh, convert::pixel_bytes(&mut pixels, w as usize * h as usize), w as usize, h as usize).is_err() {
-            return;
-        }
+            (f.width, f.height)
+        };
         {
             let mut g = self.shared.lock();
-            g.picture = Some(Picture { width: w, height: h, pixels });
+            // Une image que l'interface n'a pas prise est remplacée : son tampon sert.
+            if let Some(old) = g.picture.replace(Picture { width: pw, height: ph, pixels }) {
+                g.spare = old.pixels;
+            }
             g.generation += 1;
         }
         (self.shared.wake)();
@@ -551,9 +599,15 @@ impl Player<'_> {
         let mut last = None;
         for _ in 0..MAX_SKIP {
             match self.src.video()? {
-                Some(f) if f.pts_us < us => last = Some(f),
+                Some(f) if f.pts_us < us => {
+                    if let Some(old) = last.replace(f) {
+                        self.src.recycle(old);
+                    }
+                }
                 Some(f) => {
-                    last = Some(f);
+                    if let Some(old) = last.replace(f) {
+                        self.src.recycle(old);
+                    }
                     break;
                 }
                 None => {
@@ -564,6 +618,7 @@ impl Player<'_> {
         }
         if let Some(f) = last {
             self.publish(&f);
+            self.src.recycle(f);
         }
         Ok(())
     }
@@ -639,7 +694,12 @@ impl Player<'_> {
                 }
             }
             match self.pending.take() {
-                Some(f) if f.pts_us <= pos => due = Some(f),
+                Some(f) if f.pts_us <= pos => {
+                    // Image en retard remplacée : ses plans servent à la suivante.
+                    if let Some(old) = due.replace(f) {
+                        self.src.recycle(old);
+                    }
+                }
                 other => {
                     self.pending = other;
                     break;
@@ -648,6 +708,7 @@ impl Player<'_> {
         }
         if let Some(f) = due {
             self.publish(&f);
+            self.src.recycle(f);
         }
         Ok(self.pending.as_ref().map(|f| Duration::from_micros(f.pts_us.saturating_sub(pos))))
     }
@@ -690,8 +751,7 @@ fn run(src: Box<dyn Source>, shared: &Shared, rx: &mpsc::Receiver<Cmd>) {
         ready: None,
         to_output: ToOutput { rs: None },
         mixes: (0, None),
-        scaler: convert::Scaler::new(),
-        full: Vec::new(),
+        halved: convert::Halved::default(),
     };
     // Le son part avec la sortie : on l'attend un instant (elle s'ouvre
     // pendant le téléchargement ; sans elle, la lecture se fait en silence).

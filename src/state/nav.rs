@@ -245,12 +245,22 @@ pub struct Candidate {
     pub name: String,
     /// Serveur (ou salon parent d'un fil, nom d'utilisateur d'un ami).
     pub context: String,
+    /// Salon ou conversation avec des messages non lus (nom plus clair dans le sélecteur).
+    pub unread: bool,
     folded: String,
 }
 
 impl Candidate {
     fn new(target: Target, kind: Kind, name: &str, context: String) -> Self {
-        Candidate { target, kind, name: name.to_string(), context, folded: fold(name) }
+        Candidate { target, kind, name: name.to_string(), context, unread: false, folded: fold(name) }
+    }
+
+    /// Le candidat porte l'état non lu du salon ou de la conversation qu'il ouvre.
+    fn read_state(mut self, s: &Store) -> Self {
+        if let Target::Channel { id, .. } = self.target {
+            self.unread = s.unread().contains(&id);
+        }
+        self
     }
 }
 
@@ -260,7 +270,7 @@ pub fn candidates(s: &Store) -> Vec<Candidate> {
     let mut out = Vec::new();
     for d in &s.dms {
         let group = s.relations.dm_info(d.id).map_or(d.recipients.len() > 1, |i| i.group);
-        out.push(Candidate::new(Target::Channel { guild: None, id: d.id }, if group { Kind::Group } else { Kind::Dm }, &d.name, String::new()));
+        out.push(Candidate::new(Target::Channel { guild: None, id: d.id }, if group { Kind::Group } else { Kind::Dm }, &d.name, String::new()).read_state(s));
     }
     // Un ami qui a déjà une conversation est trouvé par elle.
     let dms: HashSet<u64> = s.dms.iter().map(|d| d.id).collect();
@@ -282,13 +292,13 @@ pub fn candidates(s: &Store) -> Vec<Candidate> {
                 ChannelKind::Forum | ChannelKind::Media => Kind::Forum,
                 _ => Kind::Text,
             };
-            out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: c.id }, kind, &c.name, g.name.clone()));
+            out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: c.id }, kind, &c.name, g.name.clone()).read_state(s));
             for t in s.threads.children(c.id).iter().filter_map(|id| s.threads.get(*id)).filter(|t| t.joined && !s.is_hidden(t.id)) {
-                out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: t.id }, Kind::Thread, &t.name, format!("{} \u{b7} {}", c.name, g.name)));
+                out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: t.id }, Kind::Thread, &t.name, format!("{} \u{b7} {}", c.name, g.name)).read_state(s));
             }
         }
         for c in s.voice.channels(g.id).iter().filter(|c| !s.voice.hidden(c.id)) {
-            out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: c.id }, Kind::Voice, &c.name, g.name.clone()));
+            out.push(Candidate::new(Target::Channel { guild: Some(g.id), id: c.id }, Kind::Voice, &c.name, g.name.clone()).read_state(s));
         }
     }
     out

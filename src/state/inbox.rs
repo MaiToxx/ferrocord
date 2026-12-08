@@ -260,6 +260,8 @@ mod tests {
         let mut g = Guild::new(9, "Alpha".into(), vec![chan]);
         g.roles.push(Role { id: 77, name: "modos".into(), color: 0, position: 1, permissions: Permissions::NONE, mentionable: true });
         s.guilds.push(g);
+        // Serveur posé à la main : la table salon vers serveur est à refaire.
+        s.refresh_permissions();
         s
     }
 

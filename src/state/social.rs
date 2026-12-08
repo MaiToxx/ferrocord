@@ -46,6 +46,8 @@ pub struct Reaction {
     pub burst: u32,
     pub me: bool,
     pub me_burst: bool,
+    /// Couleurs des super-réactions (`burst_colors`, `#rrggbb`) : l'éclat de la pastille s'en teinte.
+    pub burst_colors: Vec<[u8; 3]>,
 }
 
 /// Message auquel un message répond (`message_reference` + `referenced_message`).
@@ -176,8 +178,9 @@ pub enum SendKind {
 /// Réseau -> magasin.
 #[derive(Debug)]
 pub enum SocialEvent {
-    /// MESSAGE_REACTION_ADD / _REMOVE ; `add` : ajout.
-    Reaction { channel_id: u64, message_id: u64, user_id: u64, emoji: Emoji, burst: bool, add: bool },
+    /// MESSAGE_REACTION_ADD / _REMOVE ; `add` : ajout. `colors` : `burst_colors` d'une super réaction
+    /// reçue en direct (vide sinon).
+    Reaction { channel_id: u64, message_id: u64, user_id: u64, emoji: Emoji, burst: bool, add: bool, colors: Vec<[u8; 3]> },
     /// Quelqu'un a réagi à un message dont l'auteur est `author_id`
     /// (`message_author_id` de MESSAGE_REACTION_ADD, documenté) : sert à la
     /// notification « a réagi à votre message » (F11). Envoyé en plus de

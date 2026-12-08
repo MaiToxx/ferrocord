@@ -228,6 +228,46 @@ async fn direct_go_live() {
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
 
+/// L'op 15 reçue du serveur (Media Sink Wants vers l'émetteur) est seulement
+/// journalisée : la vidéo continue de partir, aucun événement ne remonte.
+#[tokio::test]
+async fn op_15_recue_sans_effet() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    let video_ssrc = MY_SSRC + 1;
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    let wants = json!({"op": 15, "d": {video_ssrc.to_string(): 0, "any": 0, "pixelCounts": {video_ssrc.to_string(): 0.0}}});
+    c.send(wants.clone()).await;
+    for (n, ts) in [(1u8, 90_000u32), (2, 93_000)] {
+        ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: n == 1, ts90k: ts, data: image(n, 3000, n == 1) })).await;
+        loop {
+            let (_, marker, _, t, ssrc, _) = next_rtp(&server, &h).await;
+            assert_eq!((t, ssrc), (ts, video_ssrc));
+            if marker {
+                break;
+            }
+        }
+        // Une seconde op 15 pendant l'envoi.
+        c.send(wants.clone()).await;
+    }
+    // Rien d'autre qu'un battement ne remonte, et la connexion reste ouverte.
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Some(VoiceEvent::Ping(_)) => {}
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "événement inattendu après l'op 15 : {quiet:?}");
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
 /// VP8 proposé (encodé et décodé) : la Session Update qui choisit VP8 est
 /// remontée à l'appelant, puis les images VP8 partent en type de charge 105.
 #[tokio::test]
@@ -270,5 +310,159 @@ async fn vp8_negocie_puis_envoye() {
     // Retour à H.264 : remonté aussi.
     c.send(json!({"op": 14, "seq": 2, "d": {"video_codec": "H264"}})).await;
     assert_eq!(next(&mut rx).await, VoiceEvent::SendCodec(Codec::H264));
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Chiffrement de bout en bout dont la clé arrive quand l'essai le décide.
+struct Gated {
+    key: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Gated {
+    fn has_key(&self) -> bool {
+        self.key.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl voice::e2ee::FrameCrypto for Gated {
+    fn max_protocol_version(&self) -> u16 {
+        0
+    }
+    fn on_op(&mut self, _: u8, _: Option<&serde_json::Value>, _: Option<&[u8]>, _: &mut Vec<voice::e2ee::Outgoing>) {}
+    fn on_users(&mut self, _: &[u64]) {}
+    fn encrypt(&mut self, opus: &[u8]) -> Option<Vec<u8>> {
+        Some(opus.to_vec())
+    }
+    fn decrypt(&mut self, _: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+    fn verification_code(&self, _: u64) -> Option<String> {
+        None
+    }
+    fn end_to_end(&self) -> voice::e2ee::EndToEnd {
+        if self.has_key() { voice::e2ee::EndToEnd::On(1) } else { voice::e2ee::EndToEnd::Pending }
+    }
+    fn encrypt_video(&mut self, _: Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        self.has_key().then(|| frame.to_vec())
+    }
+    fn decrypt_video(&mut self, _: u64, _: Codec, frame: &[u8]) -> Option<Vec<u8>> {
+        Some(frame.to_vec())
+    }
+}
+
+/// Pas de clé de bout en bout avant le premier spectateur : soixante images
+/// donnent un seul `VideoHeld(true)` et une seule demande d'image clé, puis la
+/// clé arrive et `VideoHeld(false)` suit, sans autre demande entre-temps.
+#[tokio::test]
+async fn trou_d_envoi_une_seule_demande_puis_reprise() {
+    let key = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Gated { key: key.clone() }), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(voice::e2ee::EndToEnd::Pending));
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    for n in 0..60u32 {
+        ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: n == 0, ts90k: n * 3000, data: image(n as u8, 2000, n == 0) })).await;
+    }
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoHeld(true));
+    assert_eq!(next(&mut rx).await, VoiceEvent::KeyframeRequested);
+    // La clé arrive (un opcode binaire de DAVE fait relire l'état) : reprise annoncée, et rien d'autre avant.
+    key.store(true, std::sync::atomic::Ordering::Relaxed);
+    c.send_binary(vec![0, 1, 25, 9]).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::VideoHeld(false));
+    assert_eq!(next(&mut rx).await, VoiceEvent::EndToEnd(voice::e2ee::EndToEnd::On(1)));
+    // L'image clé de reprise part.
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 200_000, data: image(1, 2000, true) })).await;
+    let (pt, _, _, ts, _, _) = next_rtp(&server, &h).await;
+    assert_eq!((pt, ts), (103, 200_000));
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Images jetées avant que la vidéo soit annoncée : l'annonce réclame tout de
+/// suite une image clé (sans attendre l'écart minimal entre deux images clés).
+#[tokio::test]
+async fn annonce_apres_des_images_jetees_demande_une_image_cle_tout_de_suite() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), server.params(), Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let _h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    // Première image clé partie avant l'annonce : jetée.
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 0, data: image(1, 2000, true) })).await;
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 1280, height: 720, fps: 30 }).await;
+    c.recv_op(12).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::KeyframeNow);
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Direct de son partagé : un rapport d'émetteur du son part avec la première
+/// trame, puis plus avant 5 s.
+#[tokio::test]
+async fn direct_rapport_d_emetteur_du_son() {
+    let mut server = FakeVoice::start().await;
+    let mut p = server.params();
+    p.kind = ConnKind::Stream { stream_key: format!("guild:{GUILD}:{CHANNEL}:{ME}") };
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::Opus(b"son".to_vec())).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 2);
+    let ts = match server.recv_media(&h.cipher).await {
+        Media::Rtp { ssrc, ts, .. } => {
+            assert_eq!(ssrc, MY_SSRC);
+            ts
+        }
+        m => panic!("le paquet audio d'abord : {m:?}"),
+    };
+    let Media::Rtcp(sr) = server.recv_media(&h.cipher).await else { panic!("rapport d'émetteur attendu") };
+    assert_eq!(sr[1], 200);
+    assert_eq!(u32::from_be_bytes(sr[4..8].try_into().unwrap()), MY_SSRC);
+    let secs = i64::from(u32::from_be_bytes(sr[8..12].try_into().unwrap()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 2_208_988_800;
+    assert!((secs - now).abs() <= 2, "heure NTP : {secs} contre {now}");
+    assert_eq!(u32::from_be_bytes(sr[16..20].try_into().unwrap()), ts + 960);
+    assert_eq!(u32::from_be_bytes(sr[20..24].try_into().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(sr[24..28].try_into().unwrap()), 3);
+    ctl(&tx, VoiceCtl::Opus(b"deux".to_vec())).await;
+    match server.recv_media(&h.cipher).await {
+        // Sur un PC chargé le saut d'horodatage peut jouer : seul le type du paquet compte.
+        Media::Rtp { ts: t2, .. } => assert!(t2 >= ts + 960),
+        m => panic!("pas de second rapport : {m:?}"),
+    }
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// L'envoi étalé d'une image ne fait pas avancer l'horloge du son : la file du
+/// son n'est pas lue pendant ce temps, les trames sortent ensuite en rafale.
+#[tokio::test]
+async fn direct_horloge_du_son_pendant_une_image_etalee() {
+    let mut server = FakeVoice::start().await;
+    let mut p = server.params();
+    p.kind = ConnKind::Stream { stream_key: format!("guild:{GUILD}:{CHANNEL}:{ME}") };
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 640, height: 360, fps: 30 }).await;
+    c.recv_op(5).await;
+    c.recv_op(12).await;
+    ctl(&tx, VoiceCtl::Opus(b"a".to_vec())).await;
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 3000, data: image(1, 100_000, true) })).await;
+    ctl(&tx, VoiceCtl::Opus(b"b".to_vec())).await;
+    let mut audio = Vec::new();
+    while audio.len() < 2 {
+        if let Media::Rtp { pt, ts, ssrc, .. } = server.recv_media(&h.cipher).await
+            && pt == rtp::PAYLOAD_TYPE
+            && ssrc == MY_SSRC
+        {
+            audio.push(ts);
+        }
+    }
+    assert_eq!(audio[0], 0);
+    assert!(audio[1] < 5 * 960, "horloge du son avancée par l'envoi étalé : {}", audio[1]);
     ctl(&tx, VoiceCtl::Disconnect).await;
 }

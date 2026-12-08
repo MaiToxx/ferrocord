@@ -243,3 +243,66 @@ fn pcm_source_cuts_and_seeks() {
     assert_eq!(c.samples[0], 7200.0 / 32768.0);
     assert!(s.audio().is_ok_and(|c| c.is_none()));
 }
+
+#[test]
+fn quiet_video_keeps_playing_but_publishes_nothing() {
+    let (wake, wakes) = counted();
+    let h = Handle::loading(wake);
+    h.set_quiet(true);
+    assert!(h.is_quiet());
+    h.start(|| Ok(Box::new(Fake::new(15, true, true))));
+    wait_for(&h, "fin sans image", |s| s.phase == Phase::Ended);
+    let s = h.snapshot();
+    assert_eq!(s.generation, 0, "aucune image convertie ni publiée");
+    assert_eq!(s.pos_us, 15 * STEP_US, "la lecture a suivi son horloge");
+    // Les réveils restants sont des changements d'état, pas des images.
+    assert!(wakes.load(Ordering::Relaxed) <= 3, "{}", wakes.load(Ordering::Relaxed));
+    // La fenêtre revient : les images repartent.
+    h.set_quiet(false);
+    h.play();
+    wait_for(&h, "images de retour", |s| s.generation > 0);
+    h.close();
+}
+
+#[test]
+fn published_buffer_comes_back_and_is_reused() {
+    let h = Handle::loading(Arc::new(|| {}));
+    h.start(|| Ok(Box::new(Fake::new(500, true, false))));
+    wait_for(&h, "première image", |s| s.generation > 0);
+    h.pause();
+    wait_for(&h, "pause", |s| s.phase == Phase::Paused);
+    let before = h.snapshot().generation;
+    let (_, first) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+    // L'interface rend le tampon de l'image téléversée.
+    let mut given = first.pixels;
+    given.reserve(64);
+    let ptr = given.as_ptr();
+    h.give_back(given);
+    assert!(h.spare_capacity() >= 64);
+    h.seek(600_000);
+    wait_for(&h, "saut", |s| s.generation > before);
+    let (_, next) = h.take_picture(before).unwrap_or_else(|| panic!("image absente"));
+    assert_eq!(next.pixels.as_ptr(), ptr, "la conversion a repris le tampon rendu");
+    h.close();
+}
+
+#[test]
+fn display_at_half_or_less_publishes_the_averaged_half_size() {
+    // Source 4 × 2 : affichée en 3 × 2 (rapport > ½), l'image garde sa taille ;
+    // affichée en 2 × 1 (rapport ½), elle est moyennée par 2 × 2.
+    let h = Handle::loading(Arc::new(|| {}));
+    h.set_shown(3, 2);
+    h.start(|| Ok(Box::new(Fake::new(500, true, false))));
+    wait_for(&h, "première image", |s| s.generation > 0);
+    h.pause();
+    wait_for(&h, "pause", |s| s.phase == Phase::Paused);
+    let before = h.snapshot().generation;
+    let (_, p) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+    assert_eq!((p.width, p.height), (4, 2));
+    h.set_shown(2, 1);
+    h.seek(400_000);
+    wait_for(&h, "saut", |s| s.generation > before);
+    let (_, p) = h.take_picture(before).unwrap_or_else(|| panic!("image absente"));
+    assert_eq!((p.width, p.height, p.pixels.len()), (2, 1, 2));
+    h.close();
+}

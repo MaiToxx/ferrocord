@@ -343,7 +343,8 @@ impl App {
             return;
         }
         // Combinaison attendue (page Raccourcis clavier) : Échap l'annule, la fenêtre reste.
-        if self.nav.capturing.is_none() && !self.voice_cfg.capturing_key() && !self.local.plugins.modal_open() && !self.fx.share.modal_open() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // Une liste déroulante ou un menu ouvert prend Échap d'abord : le premier ferme la liste, le second la fenêtre.
+        if self.nav.capturing.is_none() && !self.voice_cfg.capturing_key() && !self.local.plugins.modal_open() && !self.fx.share.modal_open() && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.params.open = false;
             return;
         }
@@ -431,6 +432,7 @@ impl App {
                 ui.scroll_to_cursor(Some(Align::TOP));
             }
             self.settings_page(ui, t, page);
+            shell::page_end(ui);
         });
         let seen = shell::anchors_end(ui.ctx());
         // Défilement à la main (molette, barre) : la section suivie redevient celle de la position.
@@ -556,7 +558,9 @@ pub(super) fn section(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 
 /// Petit texte d'explication sous une section.
 pub(super) fn note(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).small().color(t.colors.faint)).wrap());
+    // Préréglages calqués : encre discrète du client, en 14 comme les descriptions des réglages.
+    let text = if t.calque() { RichText::new(text).size((t.typography.body - 2.0).max(1.0)).color(t.colors.muted) } else { RichText::new(text).small().color(t.colors.faint) };
+    ui.add(egui::Label::new(text).wrap());
 }
 
 /// Case à cocher d'un réglage (`None` : valeur inconnue, case grisée).
@@ -598,9 +602,9 @@ pub(super) fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, lang: Lang, id: &st
     appearance::row(ui, label, detail, |ui| {
         let shown = options.iter().find(|(v, _)| Some(*v) == current).map(|(_, l)| l.get(lang)).unwrap_or(st::UNKNOWN.get(lang));
         ui.add_enabled_ui(enabled && current.is_some(), |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for (v, l) in options {
-                    if ui.selectable_label(Some(*v) == current, l.get(lang)).clicked() {
+                    if crate::ui::widgets::option(ui, Some(*v) == current, l.get(lang)).clicked() {
                         out = Some(*v);
                     }
                 }

@@ -40,6 +40,37 @@ impl I420<'_> {
     }
 }
 
+/// Plans NV12 contigus, dimensions comprises : la luminance, puis U et V entrelacés.
+#[derive(Debug, Clone, Copy)]
+pub struct Nv12<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub y: &'a [u8],
+    pub uv: &'a [u8],
+}
+
+impl Nv12<'_> {
+    fn check(&self) -> Result<(), BadSize> {
+        let c = 2 * self.width.div_ceil(2) * self.height.div_ceil(2);
+        if self.y.len() == self.width * self.height && self.uv.len() == c { Ok(()) } else { Err(BadSize) }
+    }
+}
+
+/// Sépare le plan UV entrelacé d'une image NV12 de `width` × `height` en
+/// deux plans U et V (leurs tampons sont réutilisés). Pour les encodeurs qui
+/// veulent de l'I420 (OpenH264, VP8) : rare, le chemin ordinaire garde le NV12.
+pub fn nv12_planes(width: usize, height: usize, uv: &[u8], u: &mut Vec<u8>, v: &mut Vec<u8>) -> Result<(), BadSize> {
+    let c = width.div_ceil(2) * height.div_ceil(2);
+    if uv.len() != 2 * c {
+        return Err(BadSize);
+    }
+    u.clear();
+    v.clear();
+    u.extend(uv.as_chunks::<2>().0.iter().map(|p| p[0]));
+    v.extend(uv.as_chunks::<2>().0.iter().map(|p| p[1]));
+    Ok(())
+}
+
 fn fit(buf: &mut Vec<u8>, len: usize) {
     if buf.capacity() < len {
         // Tampon neuf ou trop petit : demandé déjà à zéro au système, qui
@@ -158,6 +189,65 @@ fn i420_rows(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows)
 #[target_feature(enable = "avx2")]
 fn i420_rows_avx2(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
     i420_rows(src, w, h, out, rows)
+}
+
+/// [`i420_rows`] pour une source NV12 : la chrominance se lit entrelacée.
+#[inline(always)]
+fn nv12_to_rgba_rows(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    let (sw, sh) = (src.width, src.height);
+    let cw = sw.div_ceil(2);
+    let (ty, rest) = rows.yuv.split_at_mut(w);
+    let (tu, tv) = rest.split_at_mut(w);
+    for (oy, line) in out.chunks_exact_mut(w * 4).enumerate() {
+        let sy = oy * sh / h;
+        let ys = &src.y[sy * sw..sy * sw + sw];
+        let uvs = &src.uv[(sy / 2) * cw * 2..(sy / 2) * cw * 2 + cw * 2];
+        if sw == w {
+            for ((d, e), s) in tu.as_chunks_mut::<2>().0.iter_mut().zip(tv.as_chunks_mut::<2>().0.iter_mut()).zip(uvs.as_chunks::<2>().0) {
+                *d = [s[0], s[0]];
+                *e = [s[1], s[1]];
+            }
+            if !w.is_multiple_of(2) {
+                tu[w - 1] = uvs[cw * 2 - 2];
+                tv[w - 1] = uvs[cw * 2 - 1];
+            }
+            row444(ys, tu, tv, line);
+        } else {
+            for (((a, b), c), &x) in ty.iter_mut().zip(tu.iter_mut()).zip(tv.iter_mut()).zip(&rows.xs) {
+                let x = x as usize;
+                *a = ys[x];
+                *b = uvs[(x / 2) * 2];
+                *c = uvs[(x / 2) * 2 + 1];
+            }
+            row444(ty, tu, tv, line);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn nv12_to_rgba_rows_avx2(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    nv12_to_rgba_rows(src, w, h, out, rows)
+}
+
+/// NV12 → RGBA (alpha opaque) de `w` × `h`, au plus proche voisin, dans une
+/// tranche de `w * h * 4` octets : l'aperçu local d'une caméra, sans repasser par l'I420.
+pub fn nv12_to_rgba_into(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8]) -> Result<(), BadSize> {
+    let (sw, sh) = (src.width, src.height);
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || out.len() != w * h * 4 {
+        return Err(BadSize);
+    }
+    src.check()?;
+    ROWS.with_borrow_mut(|rows| {
+        rows.prepare(sw, w);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 vient d'être constaté sur ce processeur.
+            return unsafe { nv12_to_rgba_rows_avx2(src, w, h, out, rows) };
+        }
+        nv12_to_rgba_rows(src, w, h, out, rows)
+    });
+    Ok(())
 }
 
 /// Met `buf` à `pixels` pixels et rend ses octets : quatre par pixel, dans
@@ -284,6 +374,14 @@ pub fn frame_to_rgba(f: &Frame, out: &mut Vec<u8>) -> Result<(), BadSize> {
     let (w, h) = (f.width as usize, f.height as usize);
     match &f.data {
         FrameData::I420 { y, u, v } => i420_to_rgba(I420 { width: w, height: h, y, u, v }, out),
+        FrameData::Nv12 { y, uv } => {
+            if w == 0 || h == 0 {
+                out.clear();
+                return Ok(());
+            }
+            fit(out, w * h * 4);
+            nv12_to_rgba_into(Nv12 { width: w, height: h, y, uv }, w, h, out)
+        }
         FrameData::Bgra(b) => bgra_to_rgba(w, h, b, out),
     }
 }
@@ -298,6 +396,7 @@ pub fn frame_to_rgba_into(f: &Frame, out: &mut [u8]) -> Result<(), BadSize> {
             src.check()?;
             i420_to_rgba_into(src, w, h, out)
         }
+        FrameData::Nv12 { y, uv } => nv12_to_rgba_into(Nv12 { width: w, height: h, y, uv }, w, h, out),
         FrameData::Bgra(b) if b.len() == w * h * 4 => bgra_to_rgba_into(w, h, b, w, h, out),
         FrameData::Bgra(_) => Err(BadSize),
     }
@@ -439,6 +538,179 @@ fn nv12_rows(width: usize, src: &[u8], ew: usize, eh: usize, dst: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 fn nv12_rows_avx2(width: usize, src: &[u8], ew: usize, eh: usize, dst: &mut [u8]) {
     nv12_rows(width, src, ew, eh, dst)
+}
+
+/// Seuil provisoire de la moyenne 2 × 2, à ajuster après la mesure des
+/// textures : quand la taille affichée tient dans cette part de la source (sur
+/// chaque côté), l'image est d'abord réduite de moitié par une moyenne 2 × 2
+/// (qui garde les traits fins) ; au-delà, on téléverse la taille de la source
+/// et la carte graphique, en filtrage linéaire, réduit seule.
+pub const HALVE_AT: f64 = 0.5;
+
+/// L'image `sw` × `sh` affichée en `w` × `h` passe-t-elle par la moyenne 2 × 2 ?
+pub fn halves(sw: u32, sh: u32, w: u32, h: u32) -> bool {
+    sw > 1 && sh > 1 && f64::from(w) <= f64::from(sw) * HALVE_AT && f64::from(h) <= f64::from(sh) * HALVE_AT
+}
+
+/// Nombre de moyennes 2 × 2 à enchaîner : la règle de [`halves`] est reprise sur
+/// l'image déjà réduite, tant que la taille affichée tient encore dans sa moitié
+/// (sans cela, la carte réduirait de plus de 2 : 1 en linéaire et sauterait des lignes).
+pub fn halvings(sw: u32, sh: u32, w: u32, h: u32) -> u32 {
+    let (mut cw, mut ch, mut n) = (sw, sh, 0);
+    while halves(cw, ch, w, h) {
+        let (hw, hh) = half_size(cw as usize, ch as usize);
+        (cw, ch, n) = (hw as u32, hh as u32, n + 1);
+    }
+    n
+}
+
+/// Taille d'une image de `w` × `h` après `n` réductions de moitié.
+pub fn halved_size(w: usize, h: usize, n: u32) -> (usize, usize) {
+    (0..n).fold((w, h), |(w, h), _| half_size(w, h))
+}
+
+/// Taille d'une image de `w` × `h` réduite de moitié (arrondie au-dessus).
+pub fn half_size(w: usize, h: usize) -> (usize, usize) {
+    (w.div_ceil(2), h.div_ceil(2))
+}
+
+/// Plans de travail de la réduction de moitié, gardés d'une image à l'autre.
+#[derive(Default)]
+pub struct Halved {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    /// Plan UV moyenné, avant sa séparation (NV12).
+    uv: Vec<u8>,
+    /// Second jeu de plans : cible des passes suivantes, échangé avec le premier.
+    y2: Vec<u8>,
+    u2: Vec<u8>,
+    v2: Vec<u8>,
+}
+
+/// Une passe de plus sur un plan déjà réduit : `plane` est remplacé par sa moyenne 2 × 2.
+fn halve_again(plane: &mut Vec<u8>, tmp: &mut Vec<u8>, pw: usize, ph: usize, ch: usize) {
+    halve_plane(plane, pw, ph, ch, tmp);
+    std::mem::swap(plane, tmp);
+}
+
+/// Moyenne 2 × 2 d'un plan de `pw` × `ph` échantillons de `ch` octets (1 ou 2
+/// ou 4, entrelacés) vers `ceil(pw / 2)` × `ceil(ph / 2)` ; un bord impair se
+/// moyenne avec lui-même. Arrondi au plus proche, comme [`Scaler`] à la moitié exacte.
+#[inline(always)]
+fn halve_rows(src: &[u8], pw: usize, ph: usize, ch: usize, dst: &mut [u8]) {
+    let (dw, _) = half_size(pw, ph);
+    let stride = pw * ch;
+    for (oy, line) in dst.chunks_exact_mut(dw * ch).enumerate() {
+        let top = &src[2 * oy * stride..(2 * oy + 1) * stride];
+        let b = (2 * oy + 1).min(ph - 1);
+        let bottom = &src[b * stride..(b + 1) * stride];
+        if ch == 1 {
+            for ((d, p), q) in line.iter_mut().zip(top.as_chunks::<2>().0).zip(bottom.as_chunks::<2>().0) {
+                *d = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(q[0]) + u16::from(q[1]) + 2) >> 2) as u8;
+            }
+        } else if ch == 4 {
+            for ((d, p), q) in line.as_chunks_mut::<4>().0.iter_mut().zip(top.as_chunks::<8>().0).zip(bottom.as_chunks::<8>().0) {
+                for c in 0..4 {
+                    d[c] = ((u16::from(p[c]) + u16::from(p[c + 4]) + u16::from(q[c]) + u16::from(q[c + 4]) + 2) >> 2) as u8;
+                }
+            }
+        } else {
+            for ((d, p), q) in line.as_chunks_mut::<2>().0.iter_mut().zip(top.as_chunks::<4>().0).zip(bottom.as_chunks::<4>().0) {
+                for c in 0..2 {
+                    d[c] = ((u16::from(p[c]) + u16::from(p[c + 2]) + u16::from(q[c]) + u16::from(q[c + 2]) + 2) >> 2) as u8;
+                }
+            }
+        }
+        if pw % 2 == 1 {
+            // Dernière colonne seule : moyenne verticale.
+            for c in 0..ch {
+                line[(dw - 1) * ch + c] = ((u16::from(top[stride - ch + c]) + u16::from(bottom[stride - ch + c]) + 1) >> 1) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn halve_rows_avx2(src: &[u8], pw: usize, ph: usize, ch: usize, dst: &mut [u8]) {
+    halve_rows(src, pw, ph, ch, dst)
+}
+
+fn halve_plane(src: &[u8], pw: usize, ph: usize, ch: usize, dst: &mut Vec<u8>) {
+    let (dw, dh) = half_size(pw, ph);
+    fit(dst, dw * dh * ch);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 vient d'être constaté sur ce processeur.
+        return unsafe { halve_rows_avx2(src, pw, ph, ch, dst) };
+    }
+    halve_rows(src, pw, ph, ch, dst)
+}
+
+/// N'importe quelle [`Frame`] → RGBA réduit de moitié `n` fois (au moins une)
+/// par moyenne 2 × 2 (les plans YUV sont moyennés avant la conversion), dans
+/// une tranche de [`halved_size`] × 4 octets. `work` garde les plans réduits :
+/// aucune allocation d'une image à l'autre.
+pub fn frame_to_rgba_halved_into(f: &Frame, n: u32, work: &mut Halved, out: &mut [u8]) -> Result<(), BadSize> {
+    let (w, h) = (f.width as usize, f.height as usize);
+    let (hw, hh) = halved_size(w, h, n);
+    if n == 0 || w == 0 || h == 0 || out.len() != hw * hh * 4 {
+        return Err(BadSize);
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let Halved { y, u, v, uv, y2, u2, v2 } = work;
+    match &f.data {
+        FrameData::I420 { y: sy, u: su, v: sv } => {
+            if sy.len() != w * h || su.len() != cw * ch || sv.len() != cw * ch {
+                return Err(BadSize);
+            }
+            halve_plane(sy, w, h, 1, y);
+            halve_plane(su, cw, ch, 1, u);
+            halve_plane(sv, cw, ch, 1, v);
+        }
+        FrameData::Nv12 { y: sy, uv: suv } => {
+            if sy.len() != w * h || suv.len() != cw * ch * 2 {
+                return Err(BadSize);
+            }
+            halve_plane(sy, w, h, 1, y);
+            halve_plane(suv, cw, ch, 2, uv);
+            let (dw, dh) = half_size(cw, ch);
+            fit(u, dw * dh);
+            fit(v, dw * dh);
+            for ((pair, du), dv) in uv.as_chunks::<2>().0.iter().zip(u.iter_mut()).zip(v.iter_mut()) {
+                *du = pair[0];
+                *dv = pair[1];
+            }
+        }
+        FrameData::Bgra(b) => {
+            if b.len() != w * h * 4 {
+                return Err(BadSize);
+            }
+            // Moyenne en BGRA dans le tampon `y`, puis échange rouge/bleu.
+            halve_plane(b, w, h, 4, y);
+            let (mut pw, mut ph) = half_size(w, h);
+            for _ in 1..n {
+                halve_again(y, y2, pw, ph, 4);
+                (pw, ph) = half_size(pw, ph);
+            }
+            for (d, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(y.as_chunks::<4>().0) {
+                *d = [s[2], s[1], s[0], 255];
+            }
+            return Ok(());
+        }
+    }
+    // Passes suivantes (I420, et NV12 dont les plans sont séparés) : luma, puis chroma.
+    let (mut pw, mut ph) = half_size(w, h);
+    let (mut qw, mut qh) = half_size(cw, ch);
+    for _ in 1..n {
+        halve_again(y, y2, pw, ph, 1);
+        halve_again(u, u2, qw, qh, 1);
+        halve_again(v, v2, qw, qh, 1);
+        (pw, ph) = half_size(pw, ph);
+        (qw, qh) = half_size(qw, qh);
+    }
+    i420_to_rgba_into(I420 { width: hw, height: hh, y, u, v }, hw, hh, out)
 }
 
 /// Mise à l'échelle bilinéaire d'images RGBA. Garde ses tables de
@@ -877,5 +1149,220 @@ mod direct_tests {
         assert!(bgra_to_nv12(8, &src, 7, 8, &mut [0; 84]).is_err());
         assert!(bgra_to_nv12(8, &src, 10, 8, &mut [0; 120]).is_err());
         assert!(bgra_to_nv12(8, &src, 8, 10, &mut [0; 120]).is_err());
+    }
+
+    #[test]
+    fn nv12_to_rgba_matches_the_i420_path() {
+        // Mêmes plans, entrelacés ou non : le même RGBA, à la taille de la source puis réduit.
+        for (sw, sh, dw, dh) in [(16usize, 8usize, 16usize, 8usize), (16, 8, 10, 6), (15, 9, 15, 9), (15, 9, 8, 4), (64, 36, 20, 12)] {
+            let (cw, ch) = (sw.div_ceil(2), sh.div_ceil(2));
+            let y: Vec<u8> = (0..sw * sh).map(|i| (i * 7 % 220) as u8 + 16).collect();
+            let u: Vec<u8> = (0..cw * ch).map(|i| (i * 13 % 200) as u8 + 20).collect();
+            let v: Vec<u8> = (0..cw * ch).map(|i| (i * 29 % 200) as u8 + 20).collect();
+            let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+            let (mut a, mut b) = (vec![0u8; dw * dh * 4], vec![0u8; dw * dh * 4]);
+            i420_to_rgba_into(I420 { width: sw, height: sh, y: &y, u: &u, v: &v }, dw, dh, &mut a).unwrap();
+            nv12_to_rgba_into(Nv12 { width: sw, height: sh, y: &y, uv: &uv }, dw, dh, &mut b).unwrap();
+            assert_eq!(a, b, "{sw}x{sh} vers {dw}x{dh}");
+        }
+        // Plans trop courts, taille nulle : refusés.
+        let mut out = vec![0u8; 16];
+        assert!(nv12_to_rgba_into(Nv12 { width: 2, height: 2, y: &[0; 3], uv: &[0; 2] }, 2, 2, &mut out).is_err());
+        assert!(nv12_to_rgba_into(Nv12 { width: 2, height: 2, y: &[0; 4], uv: &[0; 2] }, 0, 2, &mut out).is_err());
+    }
+
+    #[test]
+    fn nv12_frames_convert_like_i420_ones() {
+        let (w, h) = (6usize, 4usize);
+        let y: Vec<u8> = (0..w * h).map(|i| (i * 9) as u8 + 30).collect();
+        let (u, v): (Vec<u8>, Vec<u8>) = (vec![90, 100, 110, 120, 130, 140], vec![200, 190, 180, 170, 160, 150]);
+        let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+        let a = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+        let b = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Nv12 { y, uv: uv.clone() } };
+        assert!(b.is_consistent());
+        let (mut ra, mut rb) = (Vec::new(), Vec::new());
+        frame_to_rgba(&a, &mut ra).unwrap();
+        frame_to_rgba(&b, &mut rb).unwrap();
+        assert_eq!(ra, rb);
+        let (mut sa, mut sb) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        frame_to_rgba_into(&a, &mut sa).unwrap();
+        frame_to_rgba_into(&b, &mut sb).unwrap();
+        assert_eq!(sa, sb);
+        // Séparation du plan entrelacé.
+        let (mut pu, mut pv) = (Vec::new(), Vec::new());
+        nv12_planes(w, h, &uv, &mut pu, &mut pv).unwrap();
+        assert_eq!((pu, pv), (u, v));
+        assert!(nv12_planes(w, h, &uv[..5], &mut Vec::new(), &mut Vec::new()).is_err());
+    }
+
+    /// Moyenne 2 × 2 de référence, bord impair replié sur lui-même.
+    fn ref_half(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (hw, hh) = half_size(w, h);
+        let mut out = Vec::new();
+        for oy in 0..hh {
+            for ox in 0..hw {
+                let (x0, x1, y0, y1) = (2 * ox, (2 * ox + 1).min(w - 1), 2 * oy, (2 * oy + 1).min(h - 1));
+                let s = u32::from(src[y0 * w + x0]) + u32::from(src[y0 * w + x1]) + u32::from(src[y1 * w + x0]) + u32::from(src[y1 * w + x1]);
+                out.push(((s + 2) >> 2) as u8);
+            }
+        }
+        out
+    }
+
+    fn bruit(n: usize, seed: u32) -> Vec<u8> {
+        (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503)) >> 11) as u8).collect()
+    }
+
+    #[test]
+    fn moyenne_2x2_egale_la_reference_cotes_impairs_compris() {
+        for (w, h) in [(8usize, 6usize), (7, 5), (9, 4), (2, 2), (3, 3), (1, 7), (10, 1)] {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let (y, u, v) = (bruit(w * h, 1), bruit(cw * ch, 2), bruit(cw * ch, 3));
+            let (hw, hh) = half_size(w, h);
+            // Référence : plans moyennés un à un, puis conversion à la taille réduite.
+            let (ry, ru, rv) = (ref_half(&y, w, h), ref_half(&u, cw, ch), ref_half(&v, cw, ch));
+            let mut want = vec![0u8; hw * hh * 4];
+            i420_to_rgba_into(I420 { width: hw, height: hh, y: &ry, u: &ru, v: &rv }, hw, hh, &mut want).unwrap();
+            let mut work = Halved::default();
+            let mut got = vec![0u8; hw * hh * 4];
+            let f = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+            frame_to_rgba_halved_into(&f, 1, &mut work, &mut got).unwrap();
+            assert_eq!(got, want, "I420 {w}x{h}");
+            // Même image en NV12 : même résultat.
+            let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+            let g = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Nv12 { y: y.clone(), uv } };
+            let mut got2 = vec![0u8; hw * hh * 4];
+            frame_to_rgba_halved_into(&g, 1, &mut work, &mut got2).unwrap();
+            assert_eq!(got2, want, "NV12 {w}x{h}");
+            // BGRA : moyenne de chaque canal, rouge et bleu échangés, alpha plein.
+            let bgra = bruit(w * h * 4, 4);
+            let chan = |c: usize| ref_half(&bgra.iter().skip(c).step_by(4).copied().collect::<Vec<_>>(), w, h);
+            let (b, g1, r) = (chan(0), chan(1), chan(2));
+            let k = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Bgra(bgra) };
+            let mut got3 = vec![0u8; hw * hh * 4];
+            frame_to_rgba_halved_into(&k, 1, &mut work, &mut got3).unwrap();
+            for i in 0..hw * hh {
+                assert_eq!(got3[i * 4..i * 4 + 4], [r[i], g1[i], b[i], 255], "BGRA {w}x{h} pixel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn moyenne_2x2_garde_une_trace_des_lignes_d_un_point() {
+        // Lignes d'un point, une sur deux claire : le plus proche voisin ne voit
+        // que les lignes claires, la moyenne donne un gris.
+        let (w, h) = (8usize, 8usize);
+        let y: Vec<u8> = (0..h).flat_map(|r| vec![if r % 2 == 0 { 235 } else { 16 }; w]).collect();
+        let (u, v) = (vec![128; 16], vec![128; 16]);
+        let f = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+        let (mut half, mut near) = (vec![0u8; 16 * 4], vec![0u8; 16 * 4]);
+        frame_to_rgba_halved_into(&f, 1, &mut Halved::default(), &mut half).unwrap();
+        i420_to_rgba_into(I420 { width: w, height: h, y: &y, u: &u, v: &v }, 4, 4, &mut near).unwrap();
+        assert!(near.chunks(4).all(|p| p[0] >= 250), "plus proche voisin : les lignes sombres disparaissent");
+        assert!(half.chunks(4).all(|p| (100..160).contains(&p[0])), "moyenne : un gris, la trace des deux lignes");
+    }
+
+    #[test]
+    fn seuil_de_la_moyenne_2x2() {
+        assert!(halves(3840, 2160, 1920, 1080), "4K en 1080p : exactement la moitié");
+        assert!(halves(1920, 1080, 640, 360));
+        assert!(!halves(1920, 1080, 1835, 1032), "1080p en plein écran : la carte réduit");
+        assert!(!halves(1920, 1080, 961, 540), "juste au-dessus de la moitié");
+        assert!(!halves(1, 1, 1, 1));
+    }
+
+    #[test]
+    fn moyennes_enchainees_et_nombre_de_passes() {
+        assert_eq!(halvings(1920, 1080, 1835, 1032), 0);
+        assert_eq!(halvings(1920, 1080, 960, 540), 1);
+        assert_eq!(halvings(1920, 1080, 480, 270), 2);
+        assert_eq!(halvings(3840, 2160, 480, 270), 3);
+        assert_eq!(halvings(64, 36, 12, 7), 2);
+        assert_eq!(halved_size(64, 36, 2), (16, 9));
+        assert_eq!(halved_size(7, 5, 2), (2, 2));
+        // Deux passes = deux moyennes de référence l'une après l'autre (côtés impairs compris).
+        for (w, h) in [(16usize, 12usize), (13, 9), (7, 5)] {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let (y, u, v) = (bruit(w * h, 5), bruit(cw * ch, 6), bruit(cw * ch, 7));
+            let (hw, hh) = half_size(w, h);
+            let (qw, qh) = half_size(hw, hh);
+            let (hcw, hch) = half_size(cw, ch);
+            let (ry, ru, rv) = (ref_half(&ref_half(&y, w, h), hw, hh), ref_half(&ref_half(&u, cw, ch), hcw, hch), ref_half(&ref_half(&v, cw, ch), hcw, hch));
+            let mut want = vec![0u8; qw * qh * 4];
+            i420_to_rgba_into(I420 { width: qw, height: qh, y: &ry, u: &ru, v: &rv }, qw, qh, &mut want).unwrap();
+            let mut work = Halved::default();
+            let mut got = vec![0u8; qw * qh * 4];
+            let f = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+            frame_to_rgba_halved_into(&f, 2, &mut work, &mut got).unwrap();
+            assert_eq!(got, want, "I420 {w}x{h}");
+            let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+            let g = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Nv12 { y, uv } };
+            got.fill(0);
+            frame_to_rgba_halved_into(&g, 2, &mut work, &mut got).unwrap();
+            assert_eq!(got, want, "NV12 {w}x{h}");
+            // BGRA : chaque canal moyenné deux fois, rouge et bleu échangés.
+            let bgra = bruit(w * h * 4, 8);
+            let chan = |c: usize| {
+                let p = ref_half(&bgra.iter().skip(c).step_by(4).copied().collect::<Vec<_>>(), w, h);
+                ref_half(&p, hw, hh)
+            };
+            let (b, g1, r) = (chan(0), chan(1), chan(2));
+            let k = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Bgra(bgra) };
+            frame_to_rgba_halved_into(&k, 2, &mut work, &mut got).unwrap();
+            for i in 0..qw * qh {
+                assert_eq!(got[i * 4..i * 4 + 4], [r[i], g1[i], b[i], 255], "BGRA {w}x{h} pixel {i}");
+            }
+        }
+        // Une taille de sortie pour une seule passe est refusée quand on en demande deux.
+        let f = Frame { width: 8, height: 8, pts_us: 0, data: FrameData::I420 { y: vec![0; 64], u: vec![0; 16], v: vec![0; 16] } };
+        assert!(frame_to_rgba_halved_into(&f, 2, &mut Halved::default(), &mut [0u8; 64]).is_err());
+        assert!(frame_to_rgba_halved_into(&f, 0, &mut Halved::default(), &mut [0u8; 256]).is_err());
+    }
+
+    /// Banc du lecteur (à lancer à la main : `cargo test --release --lib
+    /// banc_conversion_du_lecteur -- --ignored --nocapture`) : une image 1080p
+    /// dans un cadre de 1835 × 1032 (conversion à la taille de la source), puis une
+    /// image 4K dans un cadre de 1920 × 1080 (moyenne 2 × 2 puis conversion),
+    /// tampons réutilisés comme en régime. Temps d'horloge, au plus proche : sur
+    /// un PC chargé, répéter et prendre le minimum.
+    #[test]
+    #[ignore = "banc à lancer en --release, à la main"]
+    fn banc_conversion_du_lecteur() {
+        for (sw, sh, bw, bh) in [(1920usize, 1080usize, 1835u32, 1032u32), (3840, 2160, 1920, 1080)] {
+            let (cw, ch) = (sw / 2, sh / 2);
+            let f = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::I420 { y: bruit(sw * sh, 1), u: bruit(cw * ch, 2), v: bruit(cw * ch, 3) } };
+            let (w, h) = fit_within(f.width, f.height, bw, bh);
+            let n = halvings(f.width, f.height, w, h);
+            let (ow, oh) = if n > 0 { halved_size(sw, sh, n) } else { (sw, sh) };
+            let mut out = vec![0u8; ow * oh * 4];
+            let mut work = Halved::default();
+            let mut run = || {
+                if n > 0 {
+                    frame_to_rgba_halved_into(&f, n, &mut work, &mut out).unwrap();
+                } else {
+                    frame_to_rgba_into(&f, &mut out).unwrap();
+                }
+            };
+            run();
+            let best = (0..20)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    for _ in 0..5 {
+                        run();
+                    }
+                    t.elapsed() / 5
+                })
+                .min()
+                .unwrap_or_default();
+            println!("{sw}x{sh} dans {bw}x{bh} : {n} moyenne(s), texture {ow}x{oh}, {best:?} par image");
+        }
+    }
+
+    #[test]
+    fn tailles_refusees_par_la_moyenne_2x2() {
+        let f = Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 16], u: vec![0; 4], v: vec![0; 4] } };
+        assert!(frame_to_rgba_halved_into(&f, 1, &mut Halved::default(), &mut [0u8; 12]).is_err());
+        let bad = Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 15], u: vec![0; 4], v: vec![0; 4] } };
+        assert!(frame_to_rgba_halved_into(&bad, 1, &mut Halved::default(), &mut [0u8; 16]).is_err());
     }
 }

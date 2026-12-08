@@ -155,3 +155,123 @@ fn a_video_left_unseen_is_paused() {
     }
     assert!(h.sent().contains(&"pause"));
 }
+
+/// Lecture figée en cours, avec ou sans image et son.
+fn playing(video: bool, audio: bool) -> Handle {
+    let info = Info { duration_us: 1_000_000, video: video.then_some((4, 2)), rotation: 0, audio };
+    Handle::fixed(Phase::Playing, info, 0, None)
+}
+
+#[test]
+fn a_hidden_window_pauses_a_silent_video_and_a_gif_then_resumes_them() {
+    for gif in [false, true] {
+        let ctx = egui::Context::default();
+        // Un GIF se met en pause même si son fichier a une piste son.
+        let h = playing(true, gif);
+        preview(&ctx, 7, h.clone(), true, false);
+        update(&ctx, |a| a.gif = gif);
+        window_hidden(&ctx, true, false);
+        assert_eq!(h.sent(), vec!["pause"], "gif : {gif}");
+        assert!(!h.is_quiet());
+        window_hidden(&ctx, false, false);
+        assert_eq!(h.sent(), vec!["lecture"], "elle repart au retour");
+        // Rien à relancer la fois suivante.
+        window_hidden(&ctx, false, false);
+        assert!(h.sent().is_empty());
+    }
+}
+
+#[test]
+fn a_hidden_window_keeps_the_sound_of_a_video_but_stops_its_pictures() {
+    let ctx = egui::Context::default();
+    let h = playing(true, true);
+    preview(&ctx, 7, h.clone(), true, false);
+    window_hidden(&ctx, true, false);
+    assert!(h.sent().is_empty(), "le son continue : pas de pause");
+    assert!(h.is_quiet(), "mais plus d'image publiée");
+    window_hidden(&ctx, false, false);
+    assert!(!h.is_quiet());
+    assert!(h.sent().is_empty(), "rien n'était en pause : rien à relancer");
+}
+
+#[test]
+fn a_hidden_window_does_not_resume_what_the_user_paused() {
+    let ctx = egui::Context::default();
+    let h = paused(true);
+    preview(&ctx, 7, h.clone(), true, false);
+    window_hidden(&ctx, true, false);
+    window_hidden(&ctx, false, false);
+    assert!(h.sent().is_empty(), "la pause de l'utilisateur reste");
+}
+
+/// Des passes de `tick` sans que le fil ait été dessiné.
+fn idle_ticks(ctx: &egui::Context, link: &mut Link, n: usize) {
+    for _ in 0..n {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        tick(ctx, link);
+    }
+}
+
+#[test]
+fn a_video_with_sound_goes_on_under_a_page_and_a_gif_comes_back_after_it() {
+    // Vidéo avec son : silencieuse pour les images, jamais mise en pause.
+    let ctx = egui::Context::default();
+    let h = playing(true, true);
+    let mut link = Link { handle: h.clone(), opened: Vec::new(), gifs: 0, closed: 0 };
+    preview(&ctx, 7, h.clone(), true, false);
+    window_hidden(&ctx, true, true);
+    assert!(is_quiet(&ctx));
+    idle_ticks(&ctx, &mut link, 8);
+    assert!(h.sent().is_empty(), "aucune pause envoyée : {:?}", h.sent());
+    assert!(is_quiet(&ctx));
+    window_hidden(&ctx, false, true);
+    assert!(!is_quiet(&ctx));
+    // Au retour, le fil n'a pas encore été redessiné : la pause « hors de vue » attend.
+    idle_ticks(&ctx, &mut link, 2);
+    assert!(h.sent().is_empty());
+    // GIF : en pause sous la page, relancé à la fermeture.
+    let ctx = egui::Context::default();
+    let h = playing(true, false);
+    preview(&ctx, 8, h.clone(), true, false);
+    update(&ctx, |a| a.gif = true);
+    window_hidden(&ctx, true, true);
+    assert_eq!(h.sent(), vec!["pause"]);
+    window_hidden(&ctx, false, true);
+    assert_eq!(h.sent(), vec!["lecture"]);
+}
+
+#[test]
+fn a_page_does_not_touch_an_enlarged_video() {
+    let ctx = egui::Context::default();
+    let h = playing(true, false);
+    preview(&ctx, 7, h.clone(), true, true);
+    window_hidden(&ctx, true, true);
+    assert!(h.sent().is_empty() && !h.is_quiet(), "dessinée par-dessus la page");
+    // Fenêtre réellement cachée : elle s'arrête comme le reste.
+    window_hidden(&ctx, true, false);
+    assert_eq!(h.sent(), vec!["pause"]);
+}
+
+#[test]
+fn a_playback_drawn_in_a_detached_window_stays_seen_when_only_the_panels_are_skipped() {
+    let ctx = egui::Context::default();
+    let h = playing(true, true);
+    preview(&ctx, 7, h.clone(), true, false);
+    update(&ctx, |a| a.in_root = false);
+    window_hidden(&ctx, true, true);
+    assert!(h.sent().is_empty(), "aucune pause : {:?}", h.sent());
+    assert!(!is_quiet(&ctx), "la fenêtre détachée se voit");
+    // GIF : même chose.
+    let gif = playing(true, false);
+    preview(&ctx, 8, gif.clone(), true, false);
+    update(&ctx, |a| {
+        a.gif = true;
+        a.in_root = false;
+    });
+    window_hidden(&ctx, true, true);
+    assert!(gif.sent().is_empty());
+    // Fenêtre principale réellement cachée : elle s'arrête comme le reste.
+    window_hidden(&ctx, true, false);
+    assert_eq!(gif.sent(), vec!["pause"]);
+}

@@ -42,12 +42,14 @@ pub mod t {
         END_UNAVAILABLE = "Le direct est indisponible (panne de Discord).", "The stream is unavailable (Discord outage).";
         NO_CAMERA = "Aucune caméra n'est branchée.", "No camera is plugged in.";
         ENCODER_MUTE = "il ne rend aucune image", "it outputs no frames";
+        ENCODER_UNAVAILABLE = "aucun encodeur matériel disponible", "no hardware encoder available";
         SHARE_REDUCED = "débit réduit (réseau)", "bitrate reduced (network)";
         ENC_HARD = "encodeur de la carte graphique", "graphics card encoder";
         ENC_SOFT = "encodeur logiciel (lent)", "software encoder (slow)";
         NO_ENCODER = "Cet ordinateur ne sait pas encoder la vidéo en H.264.", "This computer can't encode H.264 video.";
         NO_DECODER = "Cet ordinateur ne sait pas décoder la vidéo reçue (H.264).", "This computer can't decode the received video (H.264).";
         CAPTURE_BROKEN = "La capture s'est interrompue (erreur graphique). Relancez le partage.", "Capture was interrupted (graphics error). Start sharing again.";
+        CAMERA_STALLED = "Caméra éteinte\u{a0}: elle n'a envoyé aucune image depuis plusieurs secondes. Rallumez-la pour réessayer.", "Camera turned off: it hasn't sent a picture for several seconds. Turn it back on to try again.";
         SOURCE_ENDED = "La source partagée a disparu (fenêtre fermée, écran ou caméra débranché).", "The shared source is gone (window closed, screen or camera unplugged).";
     }
 }

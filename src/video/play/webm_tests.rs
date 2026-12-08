@@ -57,7 +57,7 @@ fn merged(mut a: Vec<Packet>, b: Vec<Packet>) -> Vec<Packet> {
 fn luma(f: &Frame) -> u8 {
     match &f.data {
         FrameData::I420 { y, .. } => y[y.len() / 2],
-        FrameData::Bgra(_) => 0,
+        FrameData::Bgra(_) | FrameData::Nv12 { .. } => 0,
     }
 }
 

@@ -606,9 +606,13 @@ sur six seulement : le travail restant frôle le seuil de 5 %.
   de fils tokio : un paquet coûte 0,5 à 6,5 µs ; tokio a déjà deux fils ;
   aucun fil ne se réveille en boucle hors des deux surveillances de fichiers
   corrigées ;
-- fenêtre réduite ou masquée : eframe 0.37 ne dessine déjà plus et endort sa
-  boucle (`sleep_if_invisible_or_minimized`) ; non mesuré ici (le banc ne
-  réduit pas la fenêtre) ;
+- fenêtre réduite ou masquée : eframe 0.37 ne dessine plus la fenêtre réduite
+  et endort sa boucle (`sleep_if_invisible_or_minimized`), mais la fenêtre
+  cachée dans la zone de notification est redessinée à 10 Hz (winit ne signale
+  pas l'occultation sous Windows). Depuis, les tuiles vidéo de la fenêtre
+  principale sortent alors du décodage (les fenêtres détachées continuent) et
+  le lecteur du fil se met en pause ; non mesuré ici (le banc ne réduit pas la
+  fenêtre) ;
 - envoi des textures par lots, cache des mises en page : déjà en place
   (lots C8 et M), le banc `--bench` reste sous 4 ms par image.
 
@@ -1134,6 +1138,21 @@ sur celles du vrai compte) ; la mémoire privée après plusieurs heures
   dévoilés, vues périmées) : quelques Ko par heure au pire.
 - Copie des textures gardée par le pilote graphique : hors de ce lot (rendu).
 
+#### Travail par image et par événement (état et réseau)
+
+- Le bouton « Suivre » d'un salon d'annonces lit un cache des salons cibles,
+  refait seulement quand les permissions changent.
+- Les recherches de salon (nom, type, existence) passent par la table salon
+  vers serveur, au lieu de parcourir tous les serveurs.
+- Une rafale de créations ou de mises à jour de salons ne recalcule le
+  serveur et le compte des non-lus qu'une fois par passe ; les listes de
+  membres ne sont refaites que pour un changement de rôles ou de langue,
+  et seulement pour le serveur concerné.
+- L'heure de Discord (en-tête `Date`) n'éveille plus l'interface ; la
+  présence voulue n'est recalculée qu'une fois par passe.
+- Le READY n'est plus relu pour les relations, états de lecture et MP :
+  ils viennent du même décodage que le reste.
+
 ### Lot « gl2 » : suites du rendu ANGLE (16 novembre 2026)
 
 Le lot « gl » avait laissé cinq écarts. Ce qui suit dit, pour chacun, ce qui a
@@ -1387,6 +1406,26 @@ quelques pour cent.
   change qu'à l'arrondi près (mêmes essais d'atténuation et de double
   parole). Le rééchantillonnage (périphérique qui n'est pas à 48 kHz) est
   une interpolation cubique : rien à y gagner.
+- Vocal, chaîne du micro (lot L08). La porte de voix et le vumètre décident
+  sur le niveau d'avant le gain automatique (`Processor::process` le rend) ;
+  le gain ne monte que sur une trame qui dépasse de 12 dB le bruit de fond
+  appris, et ne revient vers 0 dB que très lentement (0,5 dB/s) dans le
+  silence et le bruit constant : une voix faible qui alterne parole et
+  écoute garde son gain. La référence d'écho garde un âge borné (une trame
+  plus 0 à 480 échantillons après la prise ;
+  `Ring::pop_frame`, une trame jamais prise à moitié) et un changement de
+  retard décale les coefficients du filtre au lieu de les effacer. Un bloc de
+  micro à zéro exact ne fait qu'avancer l'historique du son joué (ni suivi du
+  retard, ni filtrage) ; le passe-haut rend nul un bloc de 1 ms nul et remet
+  son état à zéro (sa traîne de 180 ms ne fait pas effacer le filtre d'écho),
+  et lui comme les moyennes de l'écho ramènent à zéro les valeurs sous 1e-30
+  (plus de nombres sous-normaux). Micro coupé, ou trames brutes entièrement
+  nulles avec la porte de voix : la chaîne ne tourne plus, seul l'historique
+  du son joué avance (`Processor::idle`), la porte n'apprend aucun bruit de
+  fond. Sourdine ou personne rendue muette : le tampon de
+  gigue avance sans décoder (`Peer::skip`), le décodeur repart à neuf à la
+  reprise. Tampon de gigue : une pause ne remet plus à zéro le compteur de
+  stabilité, le délai redescend entre deux phrases.
 
 **Lot « textures » (0.1.50) : l'image vidéo n'est plus recopiée sur le fil
 d'interface.** Une fois la conversion ramenée à 0,3 ms, le poste le plus
@@ -1405,9 +1444,9 @@ par seconde, pris sur le fil qui dessine.
   l'a lâchée, et son tampon retourne au convertisseur
   (`VideoSink::give_back`). Deux tampons tournent par tuile, plus rien n'est
   alloué ni recopié par image (essai `call_view_uploads_only_visible_tiles`).
-- Lecteur vidéo : l'image convertie (ou réduite) part telle quelle vers
-  l'interface ; à la taille de la source, elle est convertie droit dans le
-  tampon qui part, sans passer par un tampon intermédiaire.
+- Lecteur vidéo : l'image convertie part vers l'interface, puis son tampon
+  revient au lecteur (voir « Lot L17 » plus bas) ; à la taille de la source,
+  elle est convertie droit dans le tampon qui part, sans tampon intermédiaire.
 
 Contrôle à l'œil : scènes `appel-direct` et `lecteur` de l'aperçu, mêmes
 couleurs qu'avant.
@@ -1497,6 +1536,45 @@ minuterie, le recadrage et un encodeur unique pour une fenêtre qui alterne
 entre deux hauteurs. À relire dans `partage.log` au prochain partage : 60
 images par seconde, le débit visé, et des images clés seulement aux arrivées.
 
+Vidéo qui n'est pas vue. Quatre cas où la vidéo n'a plus de raison de tourner,
+tous couverts par des essais mais pas encore mesurés par cycles :
+
+- fenêtre principale réduite ou cachée dans la zone de notification : ses
+  tuiles sortent d'un coup de la file d'images (définition 0 demandée, plus
+  aucune conversion), les textures restent pour le retour, les fenêtres
+  détachées gardent les leurs ; le lecteur du fil met en pause un GIF ou une
+  vidéo muette (relancés au retour s'ils l'ont été par la fenêtre) et, pour
+  une vidéo avec son, garde le son sans convertir ni publier d'image ;
+- page opaque ouverte (Paramètres, Paramètres du serveur, Modifier le salon) :
+  une fois l'ouverture finie (0,15 s), les panneaux de l'interface dessous ne
+  sont plus dessinés, donc ni tuiles vidéo, ni animations du fil, ni réveil ;
+- tuile en plein écran : les panneaux ne sont plus refaits à chaque image ;
+- réveils des images regroupés : la première image d'une tuile, et toute image
+  d'une source seule, réveillent tout de suite ; pour plusieurs sources, le
+  premier réveil suit l'image et les suivants attendent la fin d'une fenêtre
+  (les 7/8 de la période de la source la plus rapide, jamais sous 1/60 s, soit
+  au plus 60 passes par seconde), au lieu d'une passe par image de chaque
+  source. Aucune image ne reste sans demande de réveil : elle redemande la
+  passe déjà prévue, que l'interface ne garde qu'une fois.
+
+Le fil (GIF, vidéo muette) cesse d'être dessiné sous une page opaque ou une
+tuile en plein écran comme sous une fenêtre cachée : une seule cause pour le
+lecteur, qui met en pause ce qui est muet et ne touche ni le son ni une vidéo
+agrandie. Si la page se ferme pendant la passe qui sautait les panneaux, la
+passe est refaite pour ne pas montrer une fenêtre vide.
+
+Mesure hors ligne (aperçu `--view guild --scene appel-direct --compte-passes`,
+version de débogage, machine chargée, cinq mires poussées à 30 images par
+seconde) : 8 à 13 passes d'interface par seconde. En débogage sur une machine
+chargée, ce chiffre est borné par la durée d'une passe, pas par le regroupement
+(on attendrait 30 à 35 passes par seconde) : il ne prouve que la borne haute, sous
+les 60 permises. La mesure d'avant le lot, et celle en version optimisée, sont à
+refaire quand elles seront permises.
+
+À mesurer sur la machine : cycles des fils de décodage fenêtre réduite 60 s
+pendant un direct et page Paramètres ouverte sur un appel, sur un vrai appel,
+et les passes par seconde en version optimisée.
+
 Méthode : le temps processeur par fil de Windows (`GetThreadTimes`,
 `TotalProcessorTime`) est échantillonné toutes les 15,6 ms. Pour un travail
 court et répété à la cadence de l'écran, il s'est trompé d'un facteur 4 sur
@@ -1507,6 +1585,45 @@ prudence dès que la charge suit l'écran. Les durées d'image (`image`,
 
 Non vérifié : la fluidité à l'œil sur l'écran à 239 Hz, l'application réelle
 (mesures faites sur l'aperçu), le cas de plusieurs fenêtres.
+
+### Lot « copies » : la capture, l'encodeur et le décodeur (décembre 2026)
+
+Ce que fait la chaîne vidéo depuis ce lot, sans mesure chiffrée encore (les
+essais vérifient les valeurs produites et l'absence d'allocation en régime ;
+le gain en cycles reste à mesurer sur la machine) :
+
+- **Une seule réduction.** Le fil d'envoi dit à la capture la boîte de son
+  palier d'encodage (`CaptureHandle::fit_to`, un mot atomique lu à chaque
+  image) : un écran partagé à un palier abaissé, ou un écran large en
+  « Source » ramené dans 3840 × 2160, est réduit une fois, par moyenne de
+  zone, à la source. Le fil d'envoi ne réduit plus que l'image de la
+  transition. Les tampons de réduction viennent de la réserve de la capture
+  (`capture::spare`, six places, le plus juste d'abord) et y retournent.
+- **Cadence de la capture.** Quand la cadence voulue est un multiple entier
+  (à 2 % près) de la période de l'écran, Windows reçoit un intervalle minimal
+  de `k − ½` périodes : 14,6 ms pour 60 images par seconde sur un écran à
+  239 Hz, 31,4 ms pour 30, 12,5 ms à 120 Hz. Sinon (143 ou 144 Hz pour 60),
+  l'intervalle de Windows reste le sien et `keep` trie, ce qui garde une
+  cadence régulière.
+- **Caméra.** Les pixels sont lus droit dans le tampon verrouillé de l'image
+  (`IMemoryBufferByteAccess`), recopiés une fois dans des plans de la
+  réserve, et restent en NV12 jusqu'à l'encodeur matériel (`FrameData::Nv12`) :
+  plus de `CopyToBuffer`, de `DataReader`, de passage par l'I420 ni
+  d'entrelacement refait. L'aperçu local convertit depuis le NV12
+  (`nv12_to_rgba_into`) ; OpenH264 et VP8, qui veulent de l'I420, séparent
+  les plans à l'entrée. Une caméra hors du palier est réduite au plus proche
+  voisin par des tables d'indices gardées, dans des tampons recyclés.
+- **Entrée de l'encodeur matériel.** Trois échantillons d'entrée sont gardés
+  d'une image à l'autre (`SampleRing`) ; l'un n'est repris que si plus aucune
+  référence COM que la nôtre ne le tient (la transformée l'a rendu). Même
+  schéma pour l'entrée VP8. L'attente des événements de l'encodeur se fait par
+  pas d'une milliseconde au lieu de 250 µs.
+- **Décodeur.** L'échantillon de sortie est gardé tant que le type de sortie
+  ne change pas (remis à longueur nulle avant de resservir : sans cela la
+  transformée refuse avec 0x80004005), et les plans sont lus droit dans le
+  tampon verrouillé.
+- **VP8 et VP9.** Le verrou global n'est tenu que pendant les appels à la
+  transformée, pas pendant l'attente d'une image en retard (jusqu'à 100 ms).
 
 ### Taille sur disque
 
@@ -1552,6 +1669,119 @@ jour). Les dossiers ont été seulement parcourus, rien n'a été ouvert ni modi
 Au moment de la mesure, ni Discord ni Ferrocord ne tournaient : aucune
 mesure de processus en cours d'usage n'a pu être faite. C'est le rôle du
 script de la partie 2.
+
+### Retours RTCP du serveur vocal (audit 2, stab-video-09)
+
+`partage.log` (`%LOCALAPPDATA%\ferrocord`) reçoit, pour chaque connexion
+vocale (étiquette « connexion (appel) » ou « connexion (direct) »), au plus
+une ligne par minute commençant par « rtcp reçu en N s », plus une à la fin
+de la session quand quelque chose est arrivé ou parti. Elle compte les
+retours du serveur : rapports sur mes flux (pertes, gigue, aller-retour),
+REMB, battement de la passerelle, comparés aux NACK et aux paquets partis.
+Rien n'en est branché sur l'envoi : le relevé observe seulement. Aucune
+SSRC, adresse ni identifiant n'y est écrit. Au-delà de 2 Mio, le journal
+passe à `partage.1.log` au lancement suivant (un seul ancien est gardé) :
+lire les deux fichiers.
+
+Règle de lecture, au prochain audit. L'utilisateur n'a rien à faire hors de
+son usage ordinaire (appels avec caméra, directs). Une session regroupe les
+lignes d'une même étiquette jusqu'à sa ligne « coupée » ou « arrêt ». Seules
+comptent les lignes « rtcp reçu ». Une ligne est « avec vidéo » si « partis :
+vidéo » y dépasse 0. On décide quand les lignes avec vidéo totalisent au
+moins 30 min sur au moins 3 sessions ; sinon on attend l'audit suivant, et
+le relevé reste en place. Ordre de lecture :
+
+a) Des refusés SR ou RR dans une session où des NACK ou des PLI se
+   déchiffrent : ouvrir un constat sur le déchiffrement des rapports du
+   serveur, à régler avant tout le reste.
+b) Aucun bloc sur ma vidéo dans les lignes avec vidéo : clore l'étape 2 pour
+   les RR. Si des blocs « autres » y sont nombreux, vérifier d'abord la
+   correspondance des SSRC. S'il n'arrive de blocs que sur mon son, examiner
+   cela à part.
+c) Pertes : ne retenir que les lignes avec vidéo de 30 s ou plus, avec au
+   moins 500 paquets vidéo partis et au moins un bloc sur ma vidéo. Dans
+   chacune, RR = pertes moy et NACK = redemandés / partis × 100. Ne pas
+   prendre le % de la ligne « envoi », qui estime les paquets par
+   octets / 1100.
+   - Écart |RR − NACK| d'au plus 1 point dans au moins 90 % des lignes
+     retenues : clore l'étape 2.
+   - RR au-dessus de 2 % et NACK à 2 % ou moins, dans au moins 10 % des
+     lignes et au moins 3 lignes : passer à `Pace.step(max(NACK, RR))`, dans
+     un lot à part.
+   - NACK au-dessus de 2 % et RR à 1 % ou moins, dans au moins 10 % des
+     lignes et au moins 3 lignes : si ces lignes n'ont qu'un émetteur, régler
+     Pace sur les pertes RR et ne garder les NACK que pour les renvois ;
+     sinon, max(NACK, RR) au plus.
+   - Les deux motifs à 10 % ou plus : max(NACK, RR) seulement.
+   - Tout autre cas : clore l'étape 2.
+d) Délai : par session, la base est le plus petit minimum de ligne, pris sur
+   les lignes d'au moins 2 mesures ; lire l'aller-retour des RR si la session
+   en a, sinon le battement. Dans au moins 2 sessions, un minimum de ligne au
+   moins 100 ms au-dessus de la base, sur au moins 2 lignes avec vidéo de
+   suite, que des pertes suivent ou non : spécifier une baisse sur la hausse
+   du délai, dans un lot à part. Le maximum de ligne ne compte pas (biais
+   jusqu'à environ 250 ms : le SR est horodaté avant l'envoi étalé de
+   l'image). Sinon, rien.
+e) REMB visant ma vidéo : au moins un en 30 min de vidéo, plafonner
+   l'encodeur au REMB, avec l'hystérésis de la mise en attente du débit de l'encodeur (écart de plus
+   de 20 %, un changement au plus toutes les 6 s). Aucun : clore la partie REMB.
+f) Un TWCC reçu se note seulement : l'étape 4 reste un chantier à part.
+g) L'étape 3 (envoyer des RR) ne se décide pas ici : elle reste écartée faute
+   de fait public.
+
+#### op 15 reçue (audit 2, stab-video-03)
+
+Chaque op 15 reçue du serveur (ce qu'il demande à l'émetteur) écrit une ligne
+« op 15 reçue (n° K) » faite de nombres : valeur visant notre vidéo, `any`,
+valeur visant notre son, groupes d'autres clés, valeurs hors plage, pixels,
+vidéo annoncée, autres connectés. 60 lignes au plus par identification, puis
+une ligne « op 15 reçues sans ligne (plafond) » à la fin de la connexion. Elle
+n'a aucun effet. Relever ces lignes (les deux fichiers du journal) sur au
+moins 5 partages, puis trancher :
+
+a) Obéir à 0 seulement si deux conditions sont réunies : chaque 0 visant
+   notre vidéo (ou `any`, quand notre vidéo est absente) arrive sans pixels
+   pour notre vidéo (absents ou à 0), et la valeur remonte ensuite à 50 ou
+   100, avec des pixels, quand le spectateur regarde de nouveau. Coder alors
+   `Sending::set_want(q)` sur la mise en attente : 0, l'encodeur n'est plus
+   nourri (aperçu local et op 12 gardés, image clé à la reprise) ; 100,
+   qualité pleine. Un seul 0 accompagné de pixels > 0 pour notre vidéo
+   interdit d'obéir à 0 : chez un émetteur à une seule couche, la tuile
+   affichée se figerait.
+b) 50 : passer au palier inférieur seulement si 50 arrive avec des pixels,
+   pour notre vidéo, nettement sous la surface encodée. Sinon, ignorer 50.
+c) Notre vidéo toujours à 100, ou absente avec `any` à 100, sans valeur
+   « > 100 », « ≈ » ni illisible, sur au moins 5 partages avec vidéo annoncée :
+   clore et le noter dans `docs/passerelle-utilisateur.md`.
+d) Forme inattendue (pas un objet, champs inconnus seulement, valeurs au-delà
+   de 100 ou non entières) : la noter dans la documentation, puis clore.
+
+Portée : le journal ne contient aucune session caméra, la règle ne vaut pour
+elle que si des appels caméra y apparaissent ; sinon elle se limite au
+partage. Le nombre d'autres connectés ne dit pas si quelqu'un regarde. Après
+un éventuel `set_want(0)`, vérifier qu'aucune ligne « coupée » ou « arrêt » du
+direct ne suit une longue pause, et mesurer par cycles le fil d'envoi vidéo
+pendant un partage de 2 min sans spectateur, avant et après.
+
+### Lot L17 : conversion et réduction des images vidéo (lecteur et tuiles)
+
+- Seuil provisoire `convert::HALVE_AT` (½, à ajuster après la mesure des
+  textures). Taille affichée au-dessus de la moitié de la source : l'image est
+  convertie à la taille de la source et la carte graphique réduit seule
+  (texture en filtrage linéaire). Au plus la moitié : moyenne 2 × 2 des plans
+  (I420, NV12, BGRA), répétée tant que la taille affichée tient encore dans la
+  moitié de l'image réduite (`convert::halvings`), puis conversion ; la carte
+  ne réduit alors jamais de plus de 2 : 1 et ne saute aucune ligne.
+- Le tampon RGBA du lecteur revient par `Handle::give_back` après le
+  téléversement ; celui d'une image publiée mais non prise sert aussi. Les
+  plans décodés reviennent par `Source::recycle` (lecteur de fichier, WebM,
+  et images en retard remplacées), sans allocation par image en régime. Le
+  lecteur de fichier lit les plans dans le tampon verrouillé de Media
+  Foundation, sans recopie intermédiaire.
+- Banc : `cargo test --release --lib banc_conversion_du_lecteur -- --ignored
+  --nocapture` (1080p dans 1835 × 1032, puis 4K dans 1920 × 1080). Non lancé
+  dans ce lot : pas de compilation `--release` ; aucun chiffre n'est donc
+  donné ici, à relever à la main avant et après.
 
 ## 2. Le script `tools/mesures.ps1`
 
@@ -1665,6 +1895,23 @@ d'équivalent : ces lignes ne se comparent pas.
 
 Code : `src/perf.rs`, branché dans `src/lib.rs` (`run`). Tests :
 `perf::tests` (désactivé : aucun fichier ; activé : seulement des durées).
+
+### Rendu du texte : gamma et hinting
+
+Deux réglages d'epaint, sans coût par image (ils règlent l'atlas de glyphes) :
+`TEXT_GAMMA_LIGHT` (`src/theme/mod.rs`) pour les thèmes clairs, et
+`fonts::instructed` (`src/ui/fonts.rs`) pour les polices du système.
+
+Méthode de calibration (encre) : même phrase, même couleur, même taille, rendue
+dans l'aperçu hors ligne puis dans un navigateur ; somme des alphas par ligne de
+pixels ; recherche du gamma par dichotomie jusqu'à égaler l'encre du navigateur.
+Même mesure pour choisir entre l'auto-hinter et `hinting: Some(false)` sur Figtree.
+
+État : le gamma clair (0,85) et le maintien de l'auto-hinter pour Figtree sont des
+estimations prudentes ; la mesure d'encre contre un navigateur reste à faire à la
+main. Les thèmes sombres gardent leur fonction d'origine (images inchangées). Les
+avances d'une phrase de référence sont identiques avec et sans le hinting lissé
+(essai `light_hinting_does_not_move_advances`).
 
 ## 3. Limites
 

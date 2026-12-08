@@ -1,25 +1,27 @@
-//! Caméras par `Windows.Media.Capture` (WinRT, sans `unsafe`) : un
-//! `MediaCapture` en mémoire processeur, un `MediaFrameReader` qui convertit
-//! en NV12 (partage) ou BGRA (vignettes), les pixels copiés par
-//! `SoftwareBitmap::CopyToBuffer` puis lus par un `DataReader`.
+//! Caméras par `Windows.Media.Capture` (WinRT) : un `MediaCapture` en mémoire
+//! processeur, un `MediaFrameReader` qui convertit en NV12 (partage) ou BGRA
+//! (vignettes). Les pixels sont lus droit dans le tampon verrouillé de la
+//! `SoftwareBitmap` (`IMemoryBufferByteAccess`, un seul `unsafe`), et recopiés
+//! une fois dans des tampons recyclés : pas de `CopyToBuffer`, pas de
+//! `DataReader`, pas de détour par l'I420.
 //!
 //! `MediaCapture` ne passe pas d'un fil à l'autre : chaque caméra ouverte a
 //! son fil « ferrocord-camera », qui la ferme quand on lâche la capture.
 
-use super::pixels::{nv12_to_i420, scale_bgra, Plane};
-use super::{closest_format, fit, source_id, CamFormat, CaptureError, CaptureHandle, Quality, Source, SourceKind, E_ACCESSDENIED};
+use super::pixels::{nv12_split, scale_bgra, Plane};
+use super::{closest_format, fit, recycle, source_id, spare, CamFormat, CaptureError, CaptureHandle, Quality, Source, SourceKind, E_ACCESSDENIED};
 use crate::video::{Frame, FrameData};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{Ref, HSTRING};
+use windows::core::{IInspectable, Interface, Ref, HSTRING};
 use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Capture::Frames::{MediaFrameArrivedEventArgs, MediaFrameReader, MediaFrameReaderAcquisitionMode, MediaFrameReaderStartStatus, MediaFrameSource, MediaFrameSourceKind};
-use windows::Media::Capture::{MediaCapture, MediaCaptureFailedEventHandler, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, MediaCaptureSharingMode, MediaStreamType, StreamingCaptureMode};
+use windows::Media::Capture::{MediaCapture, MediaCaptureDeviceExclusiveControlStatusChangedEventArgs, MediaCaptureFailedEventHandler, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, MediaCaptureSharingMode, MediaStreamType, StreamingCaptureMode};
 use windows::Media::MediaProperties::MediaEncodingSubtypes;
-use windows::Storage::Streams::{Buffer, DataReader};
+use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 
 /// Une vignette attend que la caméra ait réglé son exposition.
 const WARM_UP: Duration = Duration::from_millis(400);
@@ -44,7 +46,7 @@ enum Sink {
 
 #[derive(Clone, Copy)]
 enum Out {
-    I420,
+    Nv12,
     Bgra { max_w: u32 },
 }
 
@@ -53,8 +55,6 @@ struct Frames {
     sink: Option<Sink>,
     out: Out,
     start: Option<Instant>,
-    buffer: Option<(Buffer, u32)>,
-    bytes: Vec<u8>,
 }
 
 impl Frames {
@@ -66,33 +66,49 @@ impl Frames {
         }
         let (w, h) = (bmp.PixelWidth()?.max(0) as u32, bmp.PixelHeight()?.max(0) as u32);
         let format = bmp.BitmapPixelFormat()?;
-        // Disposition des plans (début, pas, lignes) ; `CopyToBuffer` la garde.
-        let lock = bmp.LockBuffer(BitmapBufferAccessMode::Read)?;
-        let described = (0..lock.GetPlaneCount()?)
-            .map(|i| lock.GetPlaneDescription(i).map(|p| (Plane { offset: p.StartIndex.max(0) as usize, stride: p.Stride.max(0) as usize }, p.Height.max(0) as usize)))
-            .collect::<windows::core::Result<Vec<_>>>()?;
-        lock.Close()?;
-        let need = described.iter().map(|(p, rows)| p.offset + p.stride * rows).max().unwrap_or(0);
-        let need = u32::try_from(need).unwrap_or(u32::MAX);
-        let planes: Vec<Plane> = described.into_iter().map(|(p, _)| p).collect();
-        if self.buffer.as_ref().is_none_or(|(_, cap)| *cap < need) {
-            self.buffer = Some((Buffer::Create(need)?, need));
-        }
-        let Some((buffer, _)) = &self.buffer else { return Ok(()) };
-        bmp.CopyToBuffer(buffer)?;
-        let len = buffer.Length()? as usize;
-        self.bytes.resize(len, 0);
-        DataReader::FromBuffer(buffer)?.ReadBytes(&mut self.bytes)?;
         let pts_us = now.duration_since(start).as_micros() as u64;
-        let image = match (self.out, format, planes.as_slice()) {
-            (Out::I420, BitmapPixelFormat::Nv12, [y, uv, ..]) => nv12_to_i420(&self.bytes, w, h, *y, *uv).map(|(y, u, v)| Frame { width: w, height: h, pts_us, data: FrameData::I420 { y, u, v } }),
-            (Out::Bgra { max_w }, BitmapPixelFormat::Bgra8, [p, ..]) => {
-                let (dw, dh) = fit(w, h, Quality { width: max_w.max(2), height: u32::MAX / 2, fps: 30 });
-                let mut px = Vec::with_capacity(4 * dw as usize * dh as usize);
-                scale_bgra(&self.bytes[p.offset.min(self.bytes.len())..], w, h, p.stride, dw, dh, &mut px).then_some(Frame { width: dw, height: dh, pts_us, data: FrameData::Bgra(px) })
+        let out = self.out;
+        let lock = bmp.LockBuffer(BitmapBufferAccessMode::Read)?;
+        // Les pixels sont lus droit dans le tampon verrouillé ; il est refermé quoi qu'il arrive.
+        let built = (|| -> windows::core::Result<Option<Frame>> {
+            // Disposition des plans (début, pas) dans ce tampon.
+            let mut planes = [Plane { offset: 0, stride: 0 }; 3];
+            let count = lock.GetPlaneCount()?.clamp(0, 3) as usize;
+            for (i, plane) in planes.iter_mut().enumerate().take(count) {
+                let p = lock.GetPlaneDescription(i as i32)?;
+                *plane = Plane { offset: p.StartIndex.max(0) as usize, stride: p.Stride.max(0) as usize };
             }
-            _ => None,
-        };
+            let access: IMemoryBufferByteAccess = lock.CreateReference()?.cast()?;
+            let (mut data, mut capacity) = (std::ptr::null_mut::<u8>(), 0u32);
+            // SAFETY: tampon verrouillé en lecture ; `GetBuffer` rend `capacity`
+            // octets valides jusqu'à `lock.Close()`, qui n'a lieu qu'après la fin
+            // de `bytes` (l'image construite en recopie ce qu'il lui faut).
+            let bytes = unsafe {
+                access.GetBuffer(&mut data, &mut capacity)?;
+                if data.is_null() { &[][..] } else { std::slice::from_raw_parts(data, capacity as usize) }
+            };
+            Ok(match (out, format, &planes[..count]) {
+                (Out::Nv12, BitmapPixelFormat::Nv12, [y, uv, ..]) => {
+                    let (cw, ch) = ((w as usize).div_ceil(2), (h as usize).div_ceil(2));
+                    let (mut yb, mut uvb) = (spare(w as usize * h as usize), spare(2 * cw * ch));
+                    if nv12_split(bytes, w, h, *y, *uv, &mut yb, &mut uvb) {
+                        Some(Frame { width: w, height: h, pts_us, data: FrameData::Nv12 { y: yb, uv: uvb } })
+                    } else {
+                        // Tampon trop court : les plans reviennent à la réserve.
+                        recycle(Frame { width: w, height: h, pts_us, data: FrameData::Nv12 { y: yb, uv: uvb } });
+                        None
+                    }
+                }
+                (Out::Bgra { max_w }, BitmapPixelFormat::Bgra8, [p, ..]) => {
+                    let (dw, dh) = fit(w, h, Quality { width: max_w.max(2), height: u32::MAX / 2, fps: 30 });
+                    let mut px = Vec::with_capacity(4 * dw as usize * dh as usize);
+                    scale_bgra(&bytes[p.offset.min(bytes.len())..], w, h, p.stride, dw, dh, &mut px).then_some(Frame { width: dw, height: dh, pts_us, data: FrameData::Bgra(px) })
+                }
+                _ => None,
+            })
+        })();
+        let _ = lock.Close();
+        let image = built?;
         let Some(image) = image else { return Ok(()) };
         match &mut self.sink {
             Some(Sink::Stream(on_frame)) => on_frame(image),
@@ -131,6 +147,18 @@ fn init(device: &str, exclusive: bool) -> Result<MediaCapture, CaptureError> {
     let capture = MediaCapture::new().map_err(backend)?;
     capture.InitializeWithSettingsAsync(&settings).and_then(|op| op.join()).map_err(backend)?;
     Ok(capture)
+}
+
+/// Format courant de la source, pour le journal : `{l}x{h} à {i} images/s ({sous-type})`.
+fn current_format(source: &MediaFrameSource) -> String {
+    let read = || -> windows::core::Result<String> {
+        let format = source.CurrentFormat()?;
+        let video = format.VideoFormat()?;
+        let rate = format.FrameRate()?;
+        let fps = rate.Numerator()?.checked_div(rate.Denominator()?).unwrap_or(0);
+        Ok(format!("{}x{} à {fps} images/s ({})", video.Width()?, video.Height()?, format.Subtype()?))
+    };
+    read().unwrap_or_else(|_| "format inconnu".into())
 }
 
 /// Source couleur de la caméra, celle d'enregistrement de préférence.
@@ -189,8 +217,12 @@ fn start(device: &str, want: Option<Quality>, frames: Frames, ended: Arc<AtomicB
     if let (Some(want), true) = (want, exclusive) {
         set_format(&source, want);
     }
+    if want.is_some() {
+        let mode = if exclusive { "ouverte en contrôle exclusif" } else { "ouverte en lecture partagée (ouverture exclusive refusée)" };
+        crate::sharelog::line(format_args!("caméra : {mode}, {}", current_format(&source)));
+    }
     let subtype = match frames.out {
-        Out::I420 => MediaEncodingSubtypes::Nv12(),
+        Out::Nv12 => MediaEncodingSubtypes::Nv12(),
         Out::Bgra { .. } => MediaEncodingSubtypes::Bgra8(),
     }
     .map_err(backend)?;
@@ -216,6 +248,24 @@ fn start(device: &str, want: Option<Quality>, frames: Frames, ended: Arc<AtomicB
         ended.store(true, Ordering::Relaxed);
         Ok(())
     }));
+    // Journal seul, sans effet : ce que dit Windows du flux et du contrôle exclusif.
+    if want.is_some() {
+        let _ = capture.CameraStreamStateChanged(&TypedEventHandler::<MediaCapture, IInspectable>::new(|c: Ref<MediaCapture>, _: Ref<IInspectable>| {
+            let state = c.ok().ok().and_then(|c| c.CameraStreamState().ok()).map_or(-1, |s| s.0);
+            crate::sharelog::line(format_args!("caméra : état du flux {state} (0 arrêté, 1 en cours, 2 images retenues pour la confidentialité, 3 flux perdu)"));
+            Ok(())
+        }));
+        if !exclusive {
+            let _ = capture.CaptureDeviceExclusiveControlStatusChanged(&TypedEventHandler::<MediaCapture, MediaCaptureDeviceExclusiveControlStatusChangedEventArgs>::new(|_, args: Ref<MediaCaptureDeviceExclusiveControlStatusChangedEventArgs>| {
+                match args.ok().ok().and_then(|a| a.Status().ok()).map(|s| s.0) {
+                    Some(0) => crate::sharelog::line(format_args!("caméra : contrôle exclusif disponible")),
+                    Some(1) => crate::sharelog::line(format_args!("caméra : contrôle exclusif pris par une autre application")),
+                    _ => {}
+                }
+                Ok(())
+            }));
+        }
+    }
     let session = Session { capture, reader, token };
     match session.reader.StartAsync().and_then(|op| op.join()) {
         Ok(MediaFrameReaderStartStatus::Success) => Ok(session),
@@ -239,7 +289,7 @@ pub(super) fn open(device: &str, want: Quality, on_frame: Box<dyn FnMut(Frame) +
     let thread = std::thread::Builder::new()
         .name("ferrocord-camera".into())
         .spawn(move || {
-            let frames = Frames { sink: Some(Sink::Stream(on_frame)), out: Out::I420, start: None, buffer: None, bytes: Vec::new() };
+            let frames = Frames { sink: Some(Sink::Stream(on_frame)), out: Out::Nv12, start: None };
             match start(&device, Some(want), frames, ended_cam) {
                 Ok(session) => {
                     let _ = ready_tx.send(Ok(()));
@@ -273,9 +323,72 @@ pub(super) fn open(device: &str, want: Quality, on_frame: Box<dyn FnMut(Frame) +
 
 pub(super) fn snapshot(device: &str, max_w: u32) -> Result<Frame, CaptureError> {
     let (tx, rx) = mpsc::channel();
-    let frames = Frames { sink: Some(Sink::Once(tx)), out: Out::Bgra { max_w }, start: None, buffer: None, bytes: Vec::new() };
+    let frames = Frames { sink: Some(Sink::Once(tx)), out: Out::Bgra { max_w }, start: None };
     let session = start(device, None, frames, Arc::default())?;
     let got = rx.recv_timeout(SNAPSHOT_WAIT);
     session.close();
     got.map_err(|_| CaptureError::Backend("aucune image".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Image NV12 de synthèse (chaque octet différent) et ses plans serrés attendus.
+    fn synthetic(w: i32, h: i32) -> (SoftwareBitmap, Vec<u8>, Vec<u8>) {
+        let bmp = SoftwareBitmap::Create(BitmapPixelFormat::Nv12, w, h).unwrap_or_else(|e| panic!("bitmap : {e}"));
+        let lock = bmp.LockBuffer(BitmapBufferAccessMode::Write).unwrap_or_else(|e| panic!("verrou : {e}"));
+        let planes: Vec<(usize, usize)> = (0..lock.GetPlaneCount().unwrap_or(0))
+            .map(|i| {
+                let p = lock.GetPlaneDescription(i).unwrap_or_else(|e| panic!("plan : {e}"));
+                (p.StartIndex as usize, p.Stride as usize)
+            })
+            .collect();
+        let access: IMemoryBufferByteAccess = lock.CreateReference().and_then(|r| r.cast()).unwrap_or_else(|e| panic!("accès : {e}"));
+        let (mut data, mut capacity) = (std::ptr::null_mut::<u8>(), 0u32);
+        // SAFETY: tampon verrouillé en écriture, valide jusqu'à `Close` plus bas.
+        let buf = unsafe {
+            access.GetBuffer(&mut data, &mut capacity).unwrap_or_else(|e| panic!("tampon : {e}"));
+            std::slice::from_raw_parts_mut(data, capacity as usize)
+        };
+        let (wu, hu) = (w as usize, h as usize);
+        let (mut y, mut uv) = (Vec::new(), Vec::new());
+        for r in 0..hu {
+            for c in 0..wu {
+                let v = ((r * 31 + c * 7) % 251) as u8;
+                buf[planes[0].0 + r * planes[0].1 + c] = v;
+                y.push(v);
+            }
+        }
+        for r in 0..hu / 2 {
+            for c in 0..wu {
+                let v = ((r * 17 + c * 5 + 3) % 241) as u8;
+                buf[planes[1].0 + r * planes[1].1 + c] = v;
+                uv.push(v);
+            }
+        }
+        let _ = lock.Close();
+        (bmp, y, uv)
+    }
+
+    #[test]
+    fn a_nv12_bitmap_gives_its_planes_as_they_are() {
+        super::super::hold_spares();
+        let (tx, rx) = mpsc::channel();
+        let mut frames = Frames { sink: Some(Sink::Stream(Box::new(move |f| drop(tx.send(f))))), out: Out::Nv12, start: None };
+        for (w, h) in [(64, 36), (48, 20)] {
+            let (bmp, y, uv) = synthetic(w, h);
+            frames.on_bitmap(&bmp).unwrap_or_else(|e| panic!("image : {e}"));
+            let f = rx.try_recv().unwrap_or_else(|e| panic!("aucune image : {e}"));
+            assert_eq!((f.width, f.height), (w as u32, h as u32));
+            assert!(f.is_consistent());
+            match &f.data {
+                FrameData::Nv12 { y: gy, uv: guv } => assert_eq!((gy, guv), (&y, &uv), "plans identiques, sans bourrage"),
+                _ => panic!("NV12 attendu"),
+            }
+            // Les plans repartent à la réserve, d'où viendront ceux de l'image suivante.
+            recycle(f);
+        }
+        super::super::drop_spares();
+    }
 }

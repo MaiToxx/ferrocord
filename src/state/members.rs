@@ -599,6 +599,14 @@ impl Members {
         l.rev = l.rev.wrapping_add(1);
     }
 
+    /// Rôles d'un serveur changés : textes et couleurs de ses listes seulement.
+    pub fn relabel_guild(&mut self, guilds: &[Guild], lang: Lang, guild_id: u64) {
+        let Some(roles) = guilds.iter().find(|g| g.id == guild_id).map(|g| g.roles.as_slice()) else { return };
+        for l in self.lists.iter_mut().filter(|l| l.guild_id == guild_id) {
+            l.relabel(roles, lang);
+        }
+    }
+
     /// Langue changée, ou rôles changés : textes et couleurs refaits une fois.
     pub fn relabel(&mut self, guilds: &[Guild], lang: Lang) {
         for l in &mut self.lists {
@@ -740,6 +748,25 @@ mod tests {
         // La vue redescend en haut : la plage 100-199 est quittée et oubliée.
         m.want(Subscription { guild_id: 1, channel: Some((9, ranges_for(Some(0..20)))) });
         assert_eq!(m.list_for(1, 9).map(MemberList::loaded), Some(100));
+    }
+
+    /// Rôles changés dans un serveur : seules ses listes sont refaites.
+    #[test]
+    fn relabel_guild_touches_only_its_lists() {
+        let mut m = Members::default();
+        for g in [1, 2] {
+            let mut u = update(vec![ListOp::Sync { range: (0, 99), items: vec![member(1, "a")] }], vec![(GroupId::Online, 1)]);
+            u.guild_id = g;
+            m.apply(u, &[], Lang::Fr);
+        }
+        let rev = |m: &Members, g: u64| m.lists.iter().find(|l| l.guild_id == g).map(|l| l.rev);
+        let (r1, r2) = (rev(&m, 1), rev(&m, 2));
+        m.relabel_guild(&[], Lang::Fr, 1);
+        assert_eq!(rev(&m, 1), r1, "serveur inconnu : rien");
+        let g1 = Guild::new(1, "Un".into(), Vec::new());
+        m.relabel_guild(&[g1], Lang::Fr, 1);
+        assert_ne!(rev(&m, 1), r1);
+        assert_eq!(rev(&m, 2), r2);
     }
 
     #[test]

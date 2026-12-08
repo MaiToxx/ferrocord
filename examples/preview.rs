@@ -56,6 +56,9 @@
 //! - `--echelle <dpr>` : règle le zoom pour que l'écran donne `dpr` pixels par point (1,5 par
 //!   exemple), puis rend à la fenêtre sa taille en points (`--size`) ; l'écran doit pouvoir
 //!   contenir la fenêtre agrandie ;
+//! - `--compte-passes` : avec `--screenshot`, affiche le nombre de passes d'interface
+//!   faites entre 0,5 s et 1,5 s après le lancement (mesure des réveils des mires
+//!   d'une vue d'appel) ;
 //! - `--at <ms>` : avec `--screenshot`, capture à cet instant après le lancement sans
 //!   attendre une image stable (animations ; scènes `ecriture`, `ecriture-deux`,
 //!   `ecriture-plusieurs` : indicateur d'écriture et pastille qui écrit ; `transitions` :
@@ -90,6 +93,7 @@
 //!   `gifs` (sélecteur de GIF : favoris, tendances, catégories), `gifs-recherche`
 //!   (résultats de « chat »), `gifs-favoris` (favoris du compte ; lot G),
 //!   `super-reaction` (sélecteur de réaction d'un compte Nitro, super réaction active),
+//!   `sons-selecteur` (salon vocal, sélecteur de la saisie sur l'onglet « Sons »),
 //!   `selecteur` (sélecteur rapide ouvert sur « gen »), `boite` (boîte de réception : salons non lus en cartes),
 //!   `boite-cartes` (premières cartes repliées), `boite-programmes` (onglet « Programmés »),
 //!   `boite-mentions` (onglet « Mentions » de la boîte de
@@ -1218,7 +1222,7 @@ fn calls_store(s: &mut Store, scene: Option<Scene>) {
             }
             s.apply(me(CLUB_SCENE, true));
         }
-        Some(Scene::Sons) => {
+        Some(Scene::Sons | Scene::SonsSelecteur) => {
             for e in packet(&fixture("guild_create_stage")) {
                 s.apply(e);
             }
@@ -2081,6 +2085,8 @@ enum Scene {
     Conference,
     /// Salon vocal où je suis (lot V6) : statut, son joué par Alice, tableau de sons ouvert.
     Sons,
+    /// Même salon vocal, sélecteur de la saisie ouvert sur l'onglet « Sons ».
+    SonsSelecteur,
     /// Sélecteur de partage (lots M3 et « partage ») : barre d'onglets, grille de
     /// vignettes, préréglage de qualité. 0 : `partage` (Applications) ;
     /// 1 : `partage-ecrans` ; 2 : `partage-appareils` ; 3 : `partage-camera`
@@ -2570,7 +2576,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if let Some(sc @ (Scene::AppelMp | Scene::AppelSortant | Scene::AppelGroupe | Scene::AppelMpPartage)) = scene {
         dm_call_store(&mut s, sc);
     }
-    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons)) {
+    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons | Scene::SonsSelecteur)) {
         calls_store(&mut s, scene);
     }
     // Fenêtre « Paramètres du serveur » (phase 3) : droits inconnus, rien n'est
@@ -3236,7 +3242,7 @@ fn gifs_reply(cmd: ferrocord::state::gifs::GifCmd) -> Vec<Event> {
         }
         GifCmd::PatchFrecency { id, .. } => GifEvent::FrecencyWritten { id, result: Ok(ProtoReply { bytes: None, out_of_date: false }) },
         GifCmd::SuperReact { channel_id, message_id, emoji, add } => {
-            let echo = SocialEvent::Reaction { channel_id, message_id, user_id: ME, emoji: emoji.clone(), burst: true, add };
+            let echo = SocialEvent::Reaction { channel_id, message_id, user_id: ME, emoji: emoji.clone(), burst: true, add, colors: Vec::new() };
             return vec![Event::Social(echo), Event::Gifs(GifEvent::SuperReactDone { message_id, emoji, error: None })];
         }
     };
@@ -3267,7 +3273,8 @@ fn emojis_store(s: &mut Store) {
         if id.ends_with("950") {
             m["d"]["reactions"] = serde_json::json!([
                 { "emoji": { "id": null, "name": "🔥" }, "count": 3, "count_details": { "normal": 3, "burst": 0 }, "me": true, "me_burst": false },
-                { "emoji": { "id": "7000000000000000501", "name": "ferris" }, "count": 1, "count_details": { "normal": 1, "burst": 0 }, "me": false, "me_burst": false }
+                { "emoji": { "id": "7000000000000000501", "name": "ferris" }, "count": 1, "count_details": { "normal": 1, "burst": 0 }, "me": false, "me_burst": false },
+                { "emoji": { "id": null, "name": "🎉" }, "count": 2, "count_details": { "normal": 0, "burst": 2 }, "me": false, "me_burst": false, "burst_colors": ["#ff5a1f", "#ffd23f"] }
             ]);
         }
         for e in packet(&m) {
@@ -3899,6 +3906,8 @@ struct Args {
     screenshot: Option<PathBuf>,
     /// Capture prise à cet instant après le lancement, sans attendre une image stable (animations).
     at: Option<Duration>,
+    /// Compte les passes d'interface entre 0,5 s et 1,5 s après le lancement (`--compte-passes`).
+    count_passes: bool,
     audit: bool,
     /// Audit limité à ces jetons (`section.clé`).
     only: Vec<String>,
@@ -3960,6 +3969,7 @@ fn args() -> Result<Args, String> {
         hover_none: false,
         screenshot: None,
         at: None,
+        count_passes: false,
         audit: false,
         only: Vec::new(),
         pointer: None,
@@ -4049,6 +4059,7 @@ fn args() -> Result<Args, String> {
             }
             "--right-click" => a.right_click = true,
             "--notice" => a.notice = true,
+            "--compte-passes" => a.count_passes = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--profile" => a.profile = true,
             "--profile-full" => a.profile_full = true,
@@ -4246,6 +4257,7 @@ fn args() -> Result<Args, String> {
                     Some("appel-mp-partage") => Scene::AppelMpPartage,
                     Some("conference") => Scene::Conference,
                     Some("sons") => Scene::Sons,
+                    Some("sons-selecteur") => Scene::SonsSelecteur,
                     Some("partage") => Scene::Partage(0),
                     Some("partage-ecrans") => Scene::Partage(1),
                     Some("partage-appareils") => Scene::Partage(2),
@@ -4383,6 +4395,9 @@ struct Preview {
     shot: Option<PathBuf>,
     /// Instant de la capture (`--at`), sans attendre une image stable.
     at: Option<Duration>,
+    /// Passes d'interface comptées (`--compte-passes`) : actif, et nombre entre 0,5 s et 1,5 s.
+    count_passes: bool,
+    passes: u32,
     hover_none: bool,
     pointer: Option<egui::Pos2>,
     /// La position simulée a déjà été injectée.
@@ -4595,6 +4610,9 @@ impl Preview {
                 Err(e) => eprintln!("capture impossible ({}) : {e}", path.display()),
             }
         }
+        if self.count_passes {
+            eprintln!("passes d'interface en 1 s (de 0,5 s à 1,5 s) : {}", self.passes);
+        }
         self.done = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -4674,6 +4692,9 @@ impl eframe::App for Preview {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.count_passes && (Duration::from_millis(500)..Duration::from_millis(1500)).contains(&self.started.elapsed()) {
+            self.passes += 1;
+        }
         // Clic sur « Essayer le jeton du fichier » dès qu'il est proposé.
         if self.view == View::FileTry && self.app.offers_file_token() && self.app.login_error().is_some() {
             self.app.try_file_token();
@@ -5446,6 +5467,10 @@ fn main() -> eframe::Result {
                     app.open_voice_room(CLUB, CLUB_VOCAL);
                     app.show_soundboard(CLUB_VOCAL);
                 }
+                Some(Scene::SonsSelecteur) => {
+                    app.open_voice_room(CLUB, CLUB_VOCAL);
+                    app.open_sound_picker();
+                }
                 _ => {}
             }
             // Sélecteur de partage (lot M3) : sources et images synthétiques.
@@ -5694,6 +5719,8 @@ fn main() -> eframe::Result {
                 _rt: rt,
                 shot: args.screenshot,
                 at: args.at,
+                count_passes: args.count_passes,
+                passes: 0,
                 hover_none: args.hover_none || args.audit,
                 pointer: args.pointer,
                 pointer_sent: false,

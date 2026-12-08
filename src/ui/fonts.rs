@@ -229,6 +229,18 @@ pub(super) fn samples_ui(ui: &mut egui::Ui, t: &crate::theme::Tokens) {
     });
 }
 
+/// Réglage des polices du système, qui ont des instructions de hinting : cible lisse, verticale
+/// seulement (`light`), rendu dépendant de la position (`symmetric_rendering` faux : les
+/// instructions n'élargissent pas les hampes) et avances de la police gardées
+/// (`preserve_linear_metrics`) : la mise en page ne dépend pas du hinting. Réglage de
+/// Ferrocord, voir `docs/mesures.md`. Figtree, sans instructions, garde l'auto-hinter d'egui.
+fn instructed() -> egui::FontTweak {
+    egui::FontTweak {
+        hinting_target: egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting { light: true, symmetric_rendering: false, preserve_linear_metrics: true }),
+        ..Default::default()
+    }
+}
+
 /// Définitions d'egui avec, en tête de chaque famille, les fichiers lus
 /// (`data[i]` pour `FILES[i]`, absents : police intégrée) ; `figtree` : Figtree
 /// devant, les fichiers du système en repli pour les glyphes qu'elle n'a pas.
@@ -239,17 +251,19 @@ fn definitions(data: [Option<Bytes>; N], figtree: bool) -> (FontDefinitions, Rea
     for (i, bytes) in data.into_iter().enumerate() {
         if let Some(bytes) = bytes {
             let name = format!("segoe-{i}");
-            let mut font = FontData::from_blob(bytes, 0);
+            // Police de Windows, avec instructions : hinting lissé et vertical (voir `instructed`).
+            let mut tweak = instructed();
             if i == VARIABLE {
                 // Graisse 500, dessin « Text » (corps de 10,5 points) ; une police statique ignore ces axes.
-                font = font.tweak(egui::FontTweak { coords: egui::epaint::text::VariationCoords::new([(b"wght", 500.0), (b"opsz", 10.5)]), ..Default::default() });
+                tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 500.0), (b"opsz", 10.5)]);
             }
             if i == CODE && cfg!(not(target_os = "android")) {
                 // Consolas garde son interligne sous la ligne de base : dans une ligne de texte,
                 // le code montait de 3 points. Décalage qui pose sa ligne de base sur celle de la
                 // police d'interface (ascendantes et hauteurs de ligne lues dans les fichiers).
-                font = font.tweak(egui::FontTweak { y_offset_factor: if figtree { 0.19 } else { 0.25 }, ..Default::default() });
+                tweak.y_offset_factor = if figtree { 0.19 } else { 0.25 };
             }
+            let font = FontData::from_blob(bytes, 0).tweak(tweak);
             defs.font_data.insert(name.clone(), Arc::new(font));
             heads[i] = Some(name);
         }
@@ -567,7 +581,7 @@ fn read_fallbacks(dir: &Path) -> Extra {
     FALLBACKS
         .iter()
         .filter_map(|(file, index, y)| {
-            let tweak = egui::FontTweak { y_offset_factor: *y, ..Default::default() };
+            let tweak = egui::FontTweak { y_offset_factor: *y, ..instructed() };
             Some((format!("repli-{file}"), FontData::from_blob(read(dir, file, MAX_FALLBACK_BYTES)?, *index).tweak(tweak)))
         })
         .collect()
@@ -930,7 +944,7 @@ fn lead_names(defs: &mut FontDefinitions, names: u16) {
                 (n.data_name(), FontData::from_static(bytes).tweak(egui::FontTweak { coords, ..Default::default() }))
             }
             NameSource::Substitute(file) => match kept.iter().find(|(f, _)| *f == file) {
-                Some((_, bytes)) => (format!("nom-{file}"), FontData::from_blob(bytes.clone(), 0)),
+                Some((_, bytes)) => (format!("nom-{file}"), FontData::from_blob(bytes.clone(), 0).tweak(instructed())),
                 None => continue,
             },
             _ => continue,
@@ -1205,6 +1219,43 @@ mod tests {
         assert!(defs.font_data["segoe-5"].tweak.coords.as_ref().iter().any(|(_, v)| *v == 500.0));
         assert!(defs.font_data["segoe-0"].tweak.coords.as_ref().is_empty());
         assert_eq!(defs.families[&FontFamily::Monospace][0], "segoe-6");
+    }
+
+    /// Polices du système à instructions : hinting lissé, vertical, non symétrique, avances
+    /// gardées ; Figtree garde le réglage d'egui. La mise en page ne bouge pas.
+    #[test]
+    fn system_fonts_get_light_hinting_and_figtree_keeps_the_default() {
+        use egui::epaint::text::{HintingTarget, SmoothHinting};
+        let fake = || -> Option<Bytes> { Some(Arc::new(b"pas une vraie police".to_vec())) };
+        let (defs, _) = definitions([fake(), fake(), None, None, fake(), fake(), fake()], true);
+        let want = HintingTarget::Smooth(SmoothHinting { light: true, symmetric_rendering: false, preserve_linear_metrics: true });
+        for n in ["segoe-0", "segoe-1", "segoe-4", "segoe-5", "segoe-6"] {
+            assert_eq!(defs.font_data[n].tweak.hinting_target, want, "{n}");
+            assert_eq!(defs.font_data[n].tweak.hinting, None, "{n}");
+        }
+        assert_eq!(defs.font_data["figtree-400"].tweak.hinting_target, HintingTarget::default());
+        // Les réglages propres à chaque police restent posés.
+        assert!(defs.font_data["segoe-5"].tweak.coords.as_ref().iter().any(|(_, v)| *v == 500.0));
+        assert!(defs.font_data["segoe-6"].tweak.y_offset_factor != 0.0);
+    }
+
+    /// Avances d'une phrase : identiques avec et sans le hinting lissé (police intégrée d'egui,
+    /// qui a des instructions comme celles du système).
+    #[test]
+    fn light_hinting_does_not_move_advances() {
+        let width = |tweak: egui::FontTweak| {
+            let mut defs = FontDefinitions::default();
+            for d in defs.font_data.values_mut() {
+                let mut data = (**d).clone();
+                data.tweak = egui::FontTweak { coords: data.tweak.coords.clone(), y_offset_factor: data.tweak.y_offset_factor, ..tweak.clone() };
+                *d = Arc::new(data);
+            }
+            let mut fonts = egui::epaint::Fonts::new(Default::default(), defs);
+            let mut view = fonts.with_pixels_per_point(1.0);
+            view.layout_no_wrap("Une phrase de référence, avec des accents éàç : 0123456789.".into(), FontId::proportional(14.0), Color32::WHITE).size().x
+        };
+        let (plain, light) = (width(egui::FontTweak::default()), width(instructed()));
+        assert!((plain - light).abs() < 0.01, "{plain} / {light}");
     }
 
     /// Figtree : devant dans chaque famille de texte, à la bonne graisse ; le

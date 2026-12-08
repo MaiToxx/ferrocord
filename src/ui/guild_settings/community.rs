@@ -57,8 +57,10 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
     if ui.add(crate::ui::form::btn(t, tx::ENABLE_COMMUNITY.get(lang))).clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://discord.com/channels/{guild}")));
     }
-    if let Some(c) = open {
-        app.close_guild_settings();
+    // Un brouillon sale retient la fenêtre : le salon ne s'ouvre que si elle est fermée.
+    if let Some(c) = open
+        && app.request_close_guild_settings(ui.ctx())
+    {
         if app.store.guild != Some(guild) {
             app.store.select_guild(guild);
         }

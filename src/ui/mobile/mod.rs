@@ -368,6 +368,9 @@ impl App {
         self.admin_events_ui(ui);
         self.nav_ui(ui);
         self.calls_overlay(ui);
+        self.video_ui.keep_textures(false);
+        self.panels_skipped = false;
+        self.player_sync();
         self.video_frame_end(ui);
         self.share_picker_ui(ui);
 

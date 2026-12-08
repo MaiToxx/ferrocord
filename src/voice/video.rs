@@ -33,6 +33,15 @@ pub trait Capturing: Send {
     fn failed(&self) -> bool {
         false
     }
+    /// L'encodeur travaille dans la boîte `w` × `h` (son palier) : une capture
+    /// qui sait réduire y met ses images d'un coup. Sans effet par défaut.
+    fn fit_to(&self, _w: u32, _h: u32) {}
+    /// Taille native de la source, avant la réduction à la boîte de `fit_to` :
+    /// sans elle, un palier qui remonte se calculerait sur l'image déjà
+    /// réduite, qui n'est jamais agrandie. `None` : caméra, ou pas d'image encore.
+    fn source_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 impl Capturing for CaptureHandle {
@@ -41,6 +50,12 @@ impl Capturing for CaptureHandle {
     }
     fn failed(&self) -> bool {
         CaptureHandle::failed(self)
+    }
+    fn fit_to(&self, w: u32, h: u32) {
+        CaptureHandle::fit_to(self, w, h);
+    }
+    fn source_size(&self) -> Option<(u32, u32)> {
+        CaptureHandle::source_size(self)
     }
 }
 
@@ -56,6 +71,11 @@ pub trait VideoBackend: Send + Sync {
     /// panne) ; `None` : pas de repli.
     fn fallback_encoder(&self, _codec: Codec, _width: u32, _height: u32, _fps: u32, _bps: u32) -> Option<Box<dyn Encoder>> {
         None
+    }
+    /// Encodeur de la carte graphique seulement, sans le repli logiciel
+    /// d'[`encoder`](Self::encoder) : sert à savoir si le matériel est revenu.
+    fn hardware_encoder(&self, codec: Codec, width: u32, height: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
+        self.encoder(codec, width, height, fps, bps).filter(|e| !e.software())
     }
     fn decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>>;
     /// Codecs (encodables, décodables) à proposer à la passerelle vocale.
@@ -81,6 +101,9 @@ impl VideoBackend for WindowsVideo {
     }
     fn fallback_encoder(&self, codec: Codec, width: u32, height: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
         codec::fallback_encoder(codec, width, height, fps, bps)
+    }
+    fn hardware_encoder(&self, codec: Codec, width: u32, height: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
+        codec::hardware_only_encoder(codec, width, height, fps, bps)
     }
     fn decoder(&self, codec: Codec) -> Option<Box<dyn Decoder>> {
         codec::decoder(codec)
@@ -254,13 +277,68 @@ fn reframed(mut f: Frame, w: u32, h: u32) -> Option<Frame> {
     let ok = match &mut f.data {
         FrameData::Bgra(b) => reframe_plane(b, src, dst, 4),
         FrameData::I420 { y, u, v } => reframe_plane(y, src, dst, 1) && reframe_plane(u, half(src), half(dst), 1) && reframe_plane(v, half(src), half(dst), 1),
+        // Chrominance entrelacée : deux octets par point.
+        FrameData::Nv12 { y, uv } => reframe_plane(y, src, dst, 1) && reframe_plane(uv, half(src), half(dst), 2),
     };
     ok.then_some(Frame { width: w, height: h, pts_us: f.pts_us, data: f.data })
 }
 
-/// Image mise à `w`×`h` (plus proche voisin pour l'I420, bilinéaire pour le
-/// BGRA) ; à quelques pixels près, seulement recadrée ([`reframed`]).
-fn scaled(f: Frame, w: u32, h: u32, scaler: &mut crate::video::convert::Scaler) -> Option<Frame> {
+/// Colonnes et lignes source de chaque point d'un plan réduit au plus proche
+/// voisin, refaites seulement quand les tailles changent (une division par
+/// point et par image, c'était 1,4 million de divisions pour une caméra en 1080p).
+#[derive(Default)]
+struct Picks {
+    /// (largeur source, hauteur source, largeur de sortie, hauteur de sortie).
+    key: (usize, usize, usize, usize),
+    /// Colonne source de chaque colonne de sortie.
+    xs: Vec<u32>,
+    /// Début de la ligne source de chaque ligne de sortie.
+    rows: Vec<usize>,
+}
+
+impl Picks {
+    fn prepare(&mut self, (sw, sh): (usize, usize), (dw, dh): (usize, usize)) {
+        if self.key != (sw, sh, dw, dh) || self.xs.len() != dw || self.rows.len() != dh {
+            self.xs.clear();
+            self.xs.extend((0..dw).map(|ox| (ox * sw / dw) as u32));
+            self.rows.clear();
+            self.rows.extend((0..dh).map(|oy| (oy * sh / dh) * sw));
+            self.key = (sw, sh, dw, dh);
+        }
+    }
+
+    /// Plan de `src` (pixels de `N` octets) mis à la taille de sortie, écrit dans `out`
+    /// (un tampon recyclé : rien n'est alloué d'une image à l'autre).
+    fn plane<const N: usize>(&mut self, src: &[u8], from: (usize, usize), to: (usize, usize), out: &mut Vec<u8>) -> Option<()> {
+        if from.0 == 0 || from.1 == 0 || to.0 == 0 || to.1 == 0 || src.len() < from.0 * from.1 * N {
+            return None;
+        }
+        self.prepare(from, to);
+        out.clear();
+        out.reserve_exact(to.0 * to.1 * N);
+        for &row in &self.rows {
+            let line = &src[row * N..(row + from.0) * N];
+            for &x in &self.xs {
+                let x = x as usize * N;
+                out.extend_from_slice(&line[x..x + N]);
+            }
+        }
+        Some(())
+    }
+}
+
+/// Réduction des images du fil d'envoi : tables gardées d'une image à l'autre.
+#[derive(Default)]
+struct Reducer {
+    luma: Picks,
+    chroma: Picks,
+}
+
+/// Image mise à `w`×`h` : moyenne de zone pour le BGRA (une seule réduction,
+/// dans un tampon de la réserve), plus proche voisin par tables pour la
+/// caméra (NV12, I420) ; à quelques pixels près, seulement recadrée
+/// ([`reframed`]). Les tampons de l'image source sont rendus à la réserve de la capture.
+fn scaled(f: Frame, w: u32, h: u32, reducer: &mut Reducer) -> Option<Frame> {
     if (f.width, f.height) == (w, h) {
         return Some(f);
     }
@@ -268,24 +346,40 @@ fn scaled(f: Frame, w: u32, h: u32, scaler: &mut crate::video::convert::Scaler) 
         return reframed(f, w, h);
     }
     let (sw, sh, dw, dh) = (f.width as usize, f.height as usize, w as usize, h as usize);
+    let (scw, sch, dcw, dch) = (sw.div_ceil(2), sh.div_ceil(2), dw.div_ceil(2), dh.div_ceil(2));
     let data = match &f.data {
         FrameData::Bgra(b) => {
-            let mut out = Vec::new();
-            scaler.scale_rgba(b, sw, sh, &mut out, dw, dh).ok()?;
+            let mut out = capture::spare(4 * dw * dh);
+            if !crate::video::capture::pixels::scale_bgra(b, f.width, f.height, 4 * sw, w, h, &mut out) {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::Bgra(out) });
+                return None;
+            }
             FrameData::Bgra(out)
         }
         FrameData::I420 { y, u, v } => {
-            let plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Option<Vec<u8>> {
-                if src.len() < sw * sh {
-                    return None;
-                }
-                Some((0..dh).flat_map(|oy| (0..dw).map(move |ox| (oy * sh / dh) * sw + ox * sw / dw)).map(|i| src[i]).collect())
-            };
-            let (scw, sch, dcw, dch) = (sw.div_ceil(2), sh.div_ceil(2), dw.div_ceil(2), dh.div_ceil(2));
-            FrameData::I420 { y: plane(y, sw, sh, dw, dh)?, u: plane(u, scw, sch, dcw, dch)?, v: plane(v, scw, sch, dcw, dch)? }
+            let (mut oy, mut ou, mut ov) = (capture::spare(dw * dh), capture::spare(dcw * dch), capture::spare(dcw * dch));
+            let done = reducer.luma.plane::<1>(y, (sw, sh), (dw, dh), &mut oy).is_some()
+                && reducer.chroma.plane::<1>(u, (scw, sch), (dcw, dch), &mut ou).is_some()
+                && reducer.chroma.plane::<1>(v, (scw, sch), (dcw, dch), &mut ov).is_some();
+            if !done {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::I420 { y: oy, u: ou, v: ov } });
+                return None;
+            }
+            FrameData::I420 { y: oy, u: ou, v: ov }
+        }
+        FrameData::Nv12 { y, uv } => {
+            let (mut oy, mut ouv) = (capture::spare(dw * dh), capture::spare(2 * dcw * dch));
+            let done = reducer.luma.plane::<1>(y, (sw, sh), (dw, dh), &mut oy).is_some() && reducer.chroma.plane::<2>(uv, (scw, sch), (dcw, dch), &mut ouv).is_some();
+            if !done {
+                capture::recycle(Frame { width: w, height: h, pts_us: 0, data: FrameData::Nv12 { y: oy, uv: ouv } });
+                return None;
+            }
+            FrameData::Nv12 { y: oy, uv: ouv }
         }
     };
-    Some(Frame { width: w, height: h, pts_us: f.pts_us, data })
+    let pts_us = f.pts_us;
+    capture::recycle(f);
+    Some(Frame { width: w, height: h, pts_us, data })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -301,6 +395,12 @@ struct Slot {
     /// Nouveau codec d'envoi négocié, pas encore pris par l'encodeur.
     codec: Option<Codec>,
     stop: bool,
+    /// Image clé servie sans attendre [`MIN_KEY_GAP`] : l'envoi vient de redevenir possible.
+    urgent: bool,
+    /// Trou d'envoi (pas de clé de bout en bout) : l'encodeur n'est plus nourri.
+    held: bool,
+    /// Images livrées par la capture depuis le début de cette vidéo.
+    delivered: u32,
 }
 
 #[derive(Default)]
@@ -325,33 +425,83 @@ pub(super) struct SendCfg {
     pub tile: Tile,
     pub sink: VideoSink,
     pub net: tmpsc::Sender<VoiceCtl>,
+    /// Où dire la taille à annoncer (op 12) : la tâche qui possède cette vidéo
+    /// la relaie, ou non si elle a changé de vidéo entre-temps. `None` : le fil
+    /// l'envoie lui-même à la connexion (directs, où rien ne la coupe en cours de route).
+    pub announce: Option<tmpsc::UnboundedSender<Announce>>,
     pub report: Report,
     /// Comment annoncer un échec qui arrête tout (caméra éteinte, partage arrêté).
     pub fail: fn(String) -> VideoUp,
 }
 
+/// Taille et cadence d'une vidéo émise, à annoncer à la connexion (op 12),
+/// avec le numéro du [`Sending`] qui la dit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Announce {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// Numéros donnés aux vidéos émises, dans l'ordre de leur départ.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Une vidéo émise (caméra ou partage) ; tout s'arrête quand on la lâche.
 pub(super) struct Sending {
     mail: Arc<Mailbox>,
+    generation: u64,
 }
 
 impl Sending {
     pub fn start(cfg: SendCfg) -> Sending {
+        #[cfg(test)]
+        capture::hold_spares();
         let mail = Arc::new(Mailbox { slot: Mutex::new(Slot { keyframe: true, ..Default::default() }), ready: Condvar::new(), nacked: Default::default() });
         let m = mail.clone();
         let report = cfg.report.clone();
         let fail = cfg.fail;
-        let spawned = std::thread::Builder::new().name("ferrocord-video-envoi".into()).spawn(move || send_thread(cfg, m));
+        let generation = GENERATION.fetch_add(1, Relaxed);
+        let spawned = std::thread::Builder::new().name("ferrocord-video-envoi".into()).spawn(move || send_thread(cfg, m, generation));
         if let Err(e) = spawned {
             report(fail(vf::video_error(crate::i18n::language(), e)));
         }
-        Sending { mail }
+        Sending { mail, generation }
+    }
+
+    /// Numéro de cette vidéo, porté par ses [`Announce`].
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Image clé demandée (PLI, FIR) : la prochaine image en sera une.
     pub fn keyframe(&self) {
         lock(&self.mail.slot).keyframe = true;
         // Écran immobile : le fil d'envoi attend une image qui ne viendra pas.
+        self.mail.ready.notify_one();
+    }
+
+    /// Image clé tout de suite, sans attendre l'écart minimal entre deux images clés.
+    pub fn keyframe_now(&self) {
+        let mut s = lock(&self.mail.slot);
+        s.keyframe = true;
+        s.urgent = true;
+        drop(s);
+        self.mail.ready.notify_one();
+    }
+
+    /// Trou d'envoi : plus rien de ce qui serait encodé ne peut partir (clé de
+    /// bout en bout absente). `true` : l'encodeur n'est plus nourri (la capture
+    /// et l'aperçu continuent). `false` : l'envoi reprend sur une image clé
+    /// servie tout de suite.
+    pub fn hold(&self, on: bool) {
+        let mut s = lock(&self.mail.slot);
+        s.held = on;
+        if !on {
+            s.keyframe = true;
+            s.urgent = true;
+        }
+        drop(s);
         self.mail.ready.notify_one();
     }
 
@@ -392,6 +542,29 @@ struct Enc {
     /// Dernière panne à l'envoi : dite avec la définition réduite (sans elle,
     /// « la carte graphique refuse » ne disait pas pourquoi, 0.1.31).
     why: Option<String>,
+    /// Repli logiciel pris sans panne (l'encodeur de la carte graphique ne
+    /// s'est pas ouvert) : quand il faut réessayer le matériel, et combien de
+    /// fois c'est déjà arrivé.
+    soft_retry: Option<(Instant, u32)>,
+    /// Palier à retrouver si le matériel revient (avant que le repli le baisse).
+    restore: usize,
+}
+
+impl Enc {
+    fn new(codec: Codec, level: usize) -> Enc {
+        Enc { codec, level, size: (0, 0), enc: None, fallback: false, dry: 0, errors: 0, told: level, why: None, soft_retry: None, restore: level }
+    }
+}
+
+/// Attente avant de rouvrir l'encodeur de la carte graphique quand
+/// l'encodeur logiciel sert faute d'avoir pu l'ouvrir : 30 secondes d'abord,
+/// puis deux minutes à chaque nouvel essai (qui rouvre un encodeur sur le fil
+/// d'envoi : pas plus souvent).
+fn soft_retry_delay(tries: u32) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(150 * u64::from(tries + 1));
+    }
+    if tries == 0 { Duration::from_secs(30) } else { Duration::from_secs(120) }
 }
 
 /// Pannes de suite de l'encodeur ordinaire avant le repli logiciel : à la
@@ -429,6 +602,86 @@ const REFINE_SECS: u32 = 2;
 /// dixième de seconde avant d'être affinée.
 const STILL_AFTER: Duration = Duration::from_millis(100);
 
+/// Écart minimal entre deux relevés du garde-fou d'une caméra muette (et attente
+/// d'une première image). 100 ms pendant les essais.
+#[cfg(not(test))]
+const STALL_TICK: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const STALL_TICK: Duration = Duration::from_millis(100);
+
+/// Un relevé qui arrive plus de 3 s après le précédent ne compte pas, il
+/// réarme : fil d'envoi privé de processeur ou bloqué, veille.
+const STALL_GAP: Duration = Duration::from_secs(3);
+
+/// Relevés de suite sans aucune image avant d'agir (environ 5 s).
+const STALL_TICKS: u32 = 5;
+
+/// Au plus une réouverture par minute : un second blocage dans la minute
+/// éteint la caméra.
+const REOPEN_SPACING: Duration = Duration::from_secs(60);
+
+/// Ce que décide le garde-fou d'une caméra.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum StallVerdict {
+    Fine,
+    Reopen,
+    GiveUp,
+}
+
+/// Garde-fou d'une caméra qui cesse de livrer des images sans signaler
+/// d'erreur : pure, sans fil ni horloge interne.
+struct Stall {
+    /// Images livrées au dernier relevé.
+    seen: u32,
+    /// Relevés de suite sans image nouvelle.
+    quiet: u32,
+    /// Moment du dernier relevé.
+    tick: Instant,
+    /// Moment de la dernière réouverture décidée.
+    reopened_at: Option<Instant>,
+}
+
+impl Stall {
+    fn new(now: Instant, delivered: u32) -> Self {
+        Stall { seen: delivered, quiet: 0, tick: now, reopened_at: None }
+    }
+
+    fn rearm(&mut self, now: Instant, delivered: u32) {
+        self.seen = delivered;
+        self.quiet = 0;
+        self.tick = now;
+    }
+
+    fn check(&mut self, now: Instant, delivered: u32) -> StallVerdict {
+        let since = now.saturating_duration_since(self.tick);
+        if since < STALL_TICK {
+            return StallVerdict::Fine;
+        }
+        if delivered != self.seen || since > STALL_GAP {
+            self.rearm(now, delivered);
+            return StallVerdict::Fine;
+        }
+        self.tick = now;
+        self.quiet += 1;
+        if self.quiet < STALL_TICKS {
+            return StallVerdict::Fine;
+        }
+        self.quiet = 0;
+        if self.reopened_at.is_some_and(|t| now.saturating_duration_since(t) < REOPEN_SPACING) {
+            return StallVerdict::GiveUp;
+        }
+        self.reopened_at = Some(now);
+        StallVerdict::Reopen
+    }
+}
+
+/// Ferme la capture puis en ouvre une neuve. Jamais appelée verrou du slot
+/// tenu : le rappel de la capture le prend.
+fn reopen(capture: Box<dyn Capturing>, cfg: &SendCfg, source: &Source, make: &dyn Fn() -> Box<dyn FnMut(Frame) + Send>) -> Result<Box<dyn Capturing>, CaptureError> {
+    drop(capture);
+    cfg.backend.open(source, cfg.quality, make())
+}
+
 /// Attente, depuis la dernière image donnée à l'encodeur, avant de lui
 /// redonner la même : `repeats` déjà redonnées, `key` si une image clé est
 /// demandée (servie sans attendre, même si rien ne bouge).
@@ -451,6 +704,75 @@ fn repeat_wait(period: Duration, fps: u32, repeats: u32, key: bool) -> Duration 
 /// jusqu'à ce qu'il soit relancé (constaté par l'utilisateur, 0.1.33 ; cause
 /// supposée, non vérifiée sur une liaison réelle).
 const MIN_KEY_GAP: Duration = Duration::from_secs(1);
+
+/// Instant où la dernière image donnée à l'encodeur est redonnée. Une image
+/// clé demandée trop tôt est différée : elle attend l'écart minimal depuis la
+/// précédente (`last_key`) au lieu de faire repartir la minuterie d'une période,
+/// ce qui redonnait la même image à chaque période, doublons que la capture
+/// aurait dû seuls fournir, jusqu'à la seconde écoulée. `urgent` : l'écart ne
+/// compte pas (l'envoi vient de redevenir possible).
+fn repeat_due(last: Instant, last_key: Option<Instant>, period: Duration, fps: u32, repeats: u32, key: bool, urgent: bool) -> Instant {
+    let due = last + repeat_wait(period, fps, repeats, key);
+    match last_key {
+        Some(k) if key && !urgent => due.max(k + MIN_KEY_GAP),
+        _ => due,
+    }
+}
+
+/// Mesures de suite (de [`STATS_EVERY_MS`]) où la cadence reste sous les trois
+/// quarts de la cadence visée, sans image redonnée, avant d'en tenir compte.
+const SLOW_RUNS: u32 = 2;
+
+/// Un réglage du débit dû à la cadence au plus toutes les 6 secondes : Quick
+/// Sync est rouvert à chaque changement de débit.
+const TUNE_EVERY: Duration = Duration::from_secs(6);
+
+/// Débit réglé d'après la cadence réellement produite.
+///
+/// Une source à 30 images/s partagée avec 60 visées ne sortait que la moitié
+/// du débit voulu (journal : 4 021 kb/s pour 8 000, rapport de 0,50 sur 579
+/// mesures) : l'encodeur répartit son débit sur `fps` images, et la chaîne
+/// n'était pas « en retard » puisque aucune image de la capture n'était remplacée.
+#[derive(Default)]
+struct Tune {
+    /// Mesures de suite à cadence basse et sans image redonnée.
+    slow: u32,
+    /// Dernier réglage dû à la cadence (ou son retrait).
+    set_at: Option<Instant>,
+    /// Le débit réglé est relevé d'après la cadence.
+    boosted: bool,
+}
+
+impl Tune {
+    /// Débit à régler après une mesure, ou `None` : rien à changer.
+    /// `full` : débit plein, `cur` : débit réglé en ce moment, `base` : débit
+    /// plein après les pertes du réseau, `redone_pct` : part des images
+    /// données à l'encodeur qui étaient redonnées (écran immobile),
+    /// `falling` : le réseau fait baisser le débit (jamais retardé).
+    #[allow(clippy::too_many_arguments)]
+    fn step(&mut self, now: Instant, full: u32, cur: u32, base: u32, fps: u32, real: u32, behind: bool, redone_pct: u32, falling: bool) -> Option<u32> {
+        // Peu d'images neuves mais aucune redonnée : la source ne va pas plus vite, et l'écran ne dort pas.
+        let sparse = !behind && real > 0 && real * 4 < fps * 3 && redone_pct < 10;
+        self.slow = if sparse { self.slow + 1 } else { 0 };
+        let boost = self.slow >= SLOW_RUNS;
+        let want = tuned_bitrate(base, fps, real, behind || boost);
+        let slow_path = boost || self.boosted;
+        let ok = if slow_path && !falling {
+            // Écart de plus de 20 %, au plus un changement toutes les 6 s.
+            cur.abs_diff(want) > cur / 5 && self.set_at.is_none_or(|t| now.saturating_duration_since(t) >= TUNE_EVERY)
+        } else {
+            cur.abs_diff(want) > full / 10
+        };
+        if !ok {
+            return None;
+        }
+        if slow_path {
+            self.set_at = Some(now);
+        }
+        self.boosted = boost;
+        Some(want)
+    }
+}
 
 /// Part du débit gardée d'après les pertes chez ceux qui regardent.
 ///
@@ -519,7 +841,7 @@ const STATS_EVERY_MS: u64 = 2000;
 /// autant de suite.
 const DRY_FRAMES: u32 = 90;
 
-fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
+fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
     let lang = crate::i18n::language();
     let fail = |why: String| (cfg.report)((cfg.fail)(why));
     let source = match &cfg.source {
@@ -544,6 +866,9 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
         Box::new(move |f: Frame| {
             let mut s = lock(&m.slot);
             if !s.stop {
+                // On compte ce que livre la capture, jamais ce que prend l'encodeur :
+                // une pause de l'encodeur ne doit pas passer pour un blocage.
+                s.delivered = s.delivered.wrapping_add(1);
                 // Image pas encore prise par l'encodeur : remplacée, son tampon resservira.
                 if let Some(old) = s.frame.replace(f) {
                     capture::recycle(old);
@@ -573,18 +898,32 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
     }
     let _spares = Spares;
     let fps = cfg.quality.fps.clamp(1, 60);
-    let mut enc = Enc { codec: cfg.codec, level: first_level(cfg.quality), size: (0, 0), enc: None, fallback: false, dry: 0, errors: 0, told: first_level(cfg.quality), why: None };
-    let mut scaler = crate::video::convert::Scaler::new();
+    let mut enc = Enc::new(cfg.codec, first_level(cfg.quality));
+    let mut reducer = Reducer::default();
+    // Boîte d'encodage déjà dite à la capture (`None` : à redire, capture neuve).
+    let mut told_box: Option<(u32, u32)> = None;
     let mut announced = None;
     // Mesure de ce qui part vraiment : (début, images, octets, images perdues).
     let mut seen = (Instant::now(), 0u32, 0u64, 0u32);
     // Débit réglé sur l'encodeur en service (`None` : celui de son ouverture).
     let mut tuned: Option<u32> = None;
+    let mut tune = Tune::default();
+    // Images données à l'encodeur depuis la dernière mesure, dont les redonnées.
+    let (mut fed, mut redone) = (0u32, 0u32);
+    // Part du débit de la mesure précédente : une baisse due au réseau n'attend pas.
+    let mut last_pressure = 1.0f32;
     let period = Duration::from_micros(1_000_000 / u64::from(fps));
     // La capture a déjà été rouverte une fois après une erreur graphique.
     let mut reopened = false;
     // Décalage des horodatages de la capture rouverte : son horloge repart de zéro.
     let mut pts_shift = 0u64;
+    // Recaler `pts_shift` sur la première vraie image après une réouverture.
+    let mut rebase = false;
+    // Garde-fou d'une caméra qui ne livre plus d'images.
+    let camera = source.kind == SourceKind::Camera;
+    let mut stall = Stall::new(Instant::now(), lock(&mail.slot).delivered);
+    // Dire dans le journal que les images sont revenues après la réouverture.
+    let mut resumed_note = false;
     // Dernière image donnée à l'encodeur, redonnée tant que la source ne bouge pas.
     let mut still: Option<Frame> = None;
     // Images redonnées depuis la dernière image de la capture.
@@ -600,19 +939,20 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
     loop {
         // Une image de la capture, l'arrêt, ou la dernière image redonnée
         // (source immobile, ou image clé demandée alors que rien ne bouge).
-        let (mut frame, mut key, repeat) = {
+        let (mut frame, mut key, mut urgent, repeat, held) = {
             let mut s = lock(&mail.slot);
             loop {
                 if s.stop {
                     return;
                 }
                 if let Some(c) = s.codec.take().filter(|c| *c != enc.codec) {
-                    enc = Enc { codec: c, level: first_level(cfg.quality), size: (0, 0), enc: None, fallback: false, dry: 0, errors: 0, told: first_level(cfg.quality), why: None };
+                    enc = Enc::new(c, first_level(cfg.quality));
                 }
                 if let Some(f) = s.frame.take() {
-                    break (f, std::mem::take(&mut s.keyframe), false);
+                    break (f, std::mem::take(&mut s.keyframe), std::mem::take(&mut s.urgent), false, s.held);
                 }
-                let due = last.1 + if still.is_some() { repeat_wait(period, fps, repeats, s.keyframe) } else { Duration::from_secs(1) };
+                // Trou d'envoi : rien ne sert de redonner la dernière image à l'encodeur.
+                let due = if still.is_some() && !s.held { repeat_due(last.1, last_key, period, fps, repeats, s.keyframe, s.urgent) } else { last.1 + STALL_TICK };
                 let now = Instant::now();
                 if now >= due {
                     // Sans image depuis une seconde : la source a peut-être disparu.
@@ -621,16 +961,16 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                         // Erreur graphique : une seule réouverture, sur un périphérique neuf.
                         if capture.failed() && !reopened {
                             reopened = true;
-                            pts_shift = last.0.saturating_add(last.1.elapsed().as_micros() as u64);
+                            rebase = true;
                             crate::sharelog::line(format_args!("capture : réouverture après une erreur graphique"));
-                            drop(capture);
-                            match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
-                                Ok(c) => capture = c,
+                            capture = match reopen(capture, &cfg, &source, &make_on_frame) {
+                                Ok(c) => c,
                                 Err(e) => {
                                     fail(capture_text(&e));
                                     return;
                                 }
-                            }
+                            };
+                            told_box = None;
                             s = lock(&mail.slot);
                             last.1 = Instant::now();
                             continue;
@@ -639,8 +979,39 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                         fail(why.get(lang).to_string());
                         return;
                     }
-                    if let Some(f) = still.take() {
-                        break (f, std::mem::take(&mut s.keyframe), true);
+                    if camera {
+                        match stall.check(now, s.delivered) {
+                            StallVerdict::Fine => {}
+                            StallVerdict::Reopen => {
+                                drop(s);
+                                crate::sharelog::line(format_args!("caméra : aucune image depuis {} s, réouverture", (STALL_TICK * STALL_TICKS).as_secs()));
+                                capture = match reopen(capture, &cfg, &source, &make_on_frame) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        fail(capture_text(&e));
+                                        return;
+                                    }
+                                };
+                                told_box = None;
+                                rebase = true;
+                                resumed_note = true;
+                                s = lock(&mail.slot);
+                                stall.rearm(Instant::now(), s.delivered);
+                                last.1 = Instant::now();
+                                continue;
+                            }
+                            StallVerdict::GiveUp => {
+                                drop(s);
+                                crate::sharelog::line(format_args!("caméra : toujours aucune image après la réouverture, caméra éteinte"));
+                                fail(vt::CAMERA_STALLED.get(lang).to_string());
+                                return;
+                            }
+                        }
+                    }
+                    if !s.held
+                        && let Some(f) = still.take()
+                    {
+                        break (f, std::mem::take(&mut s.keyframe), std::mem::take(&mut s.urgent), true, false);
                     }
                     last.1 = now;
                     continue;
@@ -648,11 +1019,54 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                 s = mail.ready.wait_timeout(s, due - now).unwrap_or_else(PoisonError::into_inner).0;
             }
         };
+        // Après toute réouverture, l'horloge de la capture repart : celle d'une
+        // caméra de sa première image, celle d'un écran de son ouverture. L'image
+        // figée continue d'être redonnée entre la réouverture et la première
+        // image : un décalage fixé à la réouverture collerait les premières
+        // images à 1 µs, avec le même horodatage RTP. On le fixe donc ici.
+        if !repeat && rebase {
+            pts_shift = (last.0 + (last.1.elapsed().as_micros() as u64).max(1_000)).saturating_sub(frame.pts_us);
+            rebase = false;
+        }
+        if !repeat && resumed_note {
+            crate::sharelog::line(format_args!("caméra : images revenues après la réouverture"));
+            resumed_note = false;
+        }
         // Horodatages toujours croissants, images redonnées comprises.
         frame.pts_us = if repeat { last.0 + (last.1.elapsed().as_micros() as u64).max(1) } else { frame.pts_us.saturating_add(pts_shift).max(last.0 + 1) };
         last = (frame.pts_us, Instant::now());
         repeats = if repeat { repeats + 1 } else { 0 };
-        let mut size = level_size(frame.width, frame.height, enc.level);
+        // Taille de la source : celle des paliers, même si la capture livre déjà
+        // l'image réduite à la boîte d'un palier plus bas (jamais agrandie).
+        let native = capture.source_size().unwrap_or((frame.width, frame.height));
+        // L'encodeur logiciel sert faute d'avoir pu ouvrir celui de la carte
+        // graphique : celle-ci est réessayée de loin en loin, et reprend la
+        // main sur une image clé si elle s'ouvre.
+        if enc.fallback
+            && let Some((at, tries)) = enc.soft_retry
+            && Instant::now() >= at
+        {
+            let back = level_size(native.0, native.1, enc.restore);
+            match cfg.backend.hardware_encoder(enc.codec, back.0, back.1, fps, bitrate(back.0, back.1, fps, cfg.screen)) {
+                Some(e) => {
+                    crate::sharelog::line(format_args!("encodeur : {} rouvert en {}x{}, retour au matériel", e.name(), back.0, back.1));
+                    enc.enc = Some(e);
+                    enc.size = back;
+                    enc.level = enc.restore;
+                    enc.told = enc.level;
+                    enc.fallback = false;
+                    enc.soft_retry = None;
+                    enc.errors = 0;
+                    enc.dry = 0;
+                    tuned = None;
+                    tune.boosted = false;
+                    urgent = true;
+                    key = true;
+                }
+                None => enc.soft_retry = Some((Instant::now() + soft_retry_delay(tries + 1), tries + 1)),
+            }
+        }
+        let mut size = level_size(native.0, native.1, enc.level);
         // À quelques pixels près : l'encodeur ouvert est gardé, l'image y est recadrée.
         if enc.enc.is_some() && close_enough(size, enc.size) {
             size = enc.size;
@@ -662,22 +1076,50 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                 let bps = bitrate(size.0, size.1, fps, cfg.screen);
                 let made = if enc.fallback { cfg.backend.fallback_encoder(enc.codec, size.0, size.1, fps, bps) } else { None };
                 if let Some(e) = made.or_else(|| cfg.backend.encoder(enc.codec, size.0, size.1, fps, bps)) {
-                    crate::sharelog::line(format_args!("encodeur : {} ouvert en {}x{} à {fps} images/s, {} kb/s, logiciel : {}", e.name(), size.0, size.1, bps / 1000, enc.fallback));
+                    crate::sharelog::line(format_args!("encodeur : {} ouvert en {}x{} à {fps} images/s, {} kb/s, logiciel : {}", e.name(), size.0, size.1, bps / 1000, e.software()));
+                    // Ouvert logiciel sans que le repli ait été demandé : même traitement
+                    // qu'un repli après panne (palier ramené, message, matériel réessayé).
+                    let implicit = !enc.fallback && enc.codec == Codec::H264 && e.software();
                     enc.enc = Some(e);
                     enc.size = size;
                     tuned = None;
+                    if implicit {
+                        enc.fallback = true;
+                        enc.restore = enc.level;
+                        enc.soft_retry = Some((Instant::now() + soft_retry_delay(0), 0));
+                        enc.level = enc.level.max(SOFT_LEVEL);
+                        enc.told = enc.level;
+                        crate::sharelog::line(format_args!("encodeur : logiciel dès l'ouverture, repli au palier {}", enc.level));
+                        (cfg.report)(VideoUp::Problem(vf::soft_encoder(lang, vt::ENCODER_UNAVAILABLE.get(lang))));
+                        let reduced = level_size(native.0, native.1, enc.level);
+                        if reduced != size {
+                            // Rouvert à la définition que tient le logiciel.
+                            size = reduced;
+                            enc.enc = None;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 // Refusé : palier suivant, s'il réduit vraiment l'image.
-                let Some(next) = (enc.level + 1..LEVELS.len()).find(|l| level_size(frame.width, frame.height, *l) != size) else {
+                let Some(next) = (enc.level + 1..LEVELS.len()).find(|l| level_size(native.0, native.1, *l) != size) else {
                     fail(vt::NO_ENCODER.get(lang).to_string());
                     return;
                 };
                 enc.level = next;
-                size = level_size(frame.width, frame.height, next);
+                size = level_size(native.0, native.1, next);
             }
             key = true;
             last_key = None;
+        }
+        // L'envoi vient de redevenir possible : image clé tout de suite.
+        if urgent && !held {
+            key = true;
+            last_key = None;
+        }
+        // Trou d'envoi : aucune image clé n'est produite, ni gardée pour plus tard.
+        if held {
+            key = false;
         }
         // Image clé demandée trop tôt après la précédente : remise à plus tard.
         if key && last_key.is_some_and(|t| t.elapsed() < MIN_KEY_GAP) {
@@ -689,7 +1131,14 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
             // L'image clé coûte cher : l'encodeur a besoin des images suivantes pour l'affiner.
             repeats = 0;
         }
-        let Some(img) = scaled(frame, size.0, size.1, &mut scaler) else { continue };
+        // Palier de l'encodeur dit à la capture : elle réduit d'un coup, à la
+        // source, les images suivantes (celle-ci, déjà arrivée, l'est ici).
+        let boxed = LEVELS[enc.level.min(LEVELS.len() - 1)];
+        if told_box != Some(boxed) {
+            capture.fit_to(boxed.0, boxed.1);
+            told_box = Some(boxed);
+        }
+        let Some(img) = scaled(frame, size.0, size.1, &mut reducer) else { continue };
         // L'image précédente ne servira plus : son tampon retourne à la capture.
         if let Some(old) = still.take() {
             capture::recycle(old);
@@ -697,9 +1146,22 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
         let img = &*still.insert(img);
         if announced != Some(size) {
             announced = Some(size);
-            if cfg.net.blocking_send(VoiceCtl::VideoState { active: true, width: size.0, height: size.1, fps }).is_err() {
+            let a = Announce { generation, width: size.0, height: size.1, fps };
+            // Dite à la tâche qui possède la vidéo, qui la relaie si elle l'est encore (voir `Announce`).
+            let gone = match &cfg.announce {
+                Some(tx) => tx.send(a).is_err(),
+                None => cfg.net.blocking_send(VoiceCtl::VideoState { active: true, width: size.0, height: size.1, fps }).is_err(),
+            };
+            if gone {
                 return;
             }
+        }
+        // Trou d'envoi : l'aperçu local continue, l'encodeur n'est pas nourri.
+        if held {
+            if !repeat {
+                cfg.sink.push(cfg.tile.clone(), img);
+            }
+            continue;
         }
         let Some(e) = enc.enc.as_mut() else { continue };
         let (software, encoder) = (e.software(), e.name());
@@ -710,6 +1172,8 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                     enc.dry = if list.is_empty() { enc.dry + 1 } else { 0 };
                 }
                 logged.2 += u32::from(list.is_empty());
+                fed += 1;
+                redone += u32::from(repeat);
                 for f in &list {
                     logged.0 += u32::from(f.keyframe);
                     logged.1 = logged.1.max(f.data.len());
@@ -761,19 +1225,23 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>) {
                     let pressure = pace.pressure;
                     let full = bitrate(size.0, size.1, fps, cfg.screen);
                     let base = (f64::from(full) * f64::from(pressure)) as u32;
-                    let want = tuned_bitrate(base, fps, real, behind);
-                    if tuned.unwrap_or(full).abs_diff(want) > full / 10 {
-                        tuned = Some(want);
-                        e.set_bitrate(want);
+                    let redone_pct = (redone * 100).checked_div(fed).unwrap_or(100);
+                    if let Some(set) = tune.step(Instant::now(), full, tuned.unwrap_or(full), base, fps, real, behind, redone_pct, pressure < last_pressure) {
+                        tuned = Some(set);
+                        e.set_bitrate(set);
                     }
+                    last_pressure = pressure;
+                    (fed, redone) = (0, 0);
+                    let set_kbps = tuned.unwrap_or(base) / 1000;
                     {
                         use crate::sharelog::{GAP, PLI, SENT};
                         crate::sharelog::line(format_args!(
-                            "envoi : {}x{} {real} images/s {} kb/s (visé {} kb/s), clés {}, plus grosse image {} Ko, sans sortie {}, file pleine {}, paquets redemandés {lost_pct} %, parties {}, jetées par la connexion {}, images clés demandées par le serveur {}",
+                            "envoi : {}x{} {real} images/s {} kb/s (visé {} kb/s, réglé {} kb/s), clés {}, plus grosse image {} Ko, sans sortie {}, file pleine {}, paquets redemandés {lost_pct} %, parties {}, jetées par la connexion {}, images clés demandées par le serveur {}",
                             size.0,
                             size.1,
                             seen.2 * 8 / ms,
-                            want / 1000,
+                            base / 1000,
+                            set_kbps,
                             logged.0,
                             logged.1 / 1024,
                             logged.2,
@@ -862,6 +1330,8 @@ struct Dec {
     tx: mpsc::SyncSender<EncodedFrame>,
     /// Image jetée faute de place : le décodeur doit repartir d'une image clé.
     gap: Arc<AtomicBool>,
+    /// Images dans la file, pas encore prises par le fil de décodage.
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Images reçues : un décodeur par personne (ou par direct), sur son fil.
@@ -873,10 +1343,32 @@ pub(super) struct Receiving {
     users: HashMap<u64, Dec>,
 }
 
-/// Images en attente par décodeur : au-delà, elles sont jetées.
-const DECODE_QUEUE: usize = 8;
+/// Images en attente par décodeur : environ une demi-seconde à 60 images/s,
+/// au-delà elles sont jetées (et une image clé redemandée, en dernier recours).
+/// Une file en retard est vidée par des décodages sans conversion
+/// ([`Decoder::decode_skip`]) : la chaîne de référence reste intacte, seul
+/// l'affichage saute les images dépassées.
+const DECODE_QUEUE: usize = 32;
 /// Une demande d'image clé au plus par demi-seconde et par personne.
 const KEYFRAME_EVERY: Duration = Duration::from_millis(500);
+/// File de décodage à ce nombre d'images ou plus...
+const LAG_FRAMES: usize = 4;
+/// ... pendant ce temps : la qualité demandée pour cette tuile baisse (op 15).
+const LAG_FOR: Duration = Duration::from_secs(2);
+/// Qualité demandée à la place de la pleine qualité quand le décodage ne suit pas.
+const LAG_QUALITY: u8 = 50;
+/// File restée sous `LAG_FRAMES` pendant ce temps : la qualité voulue par
+/// l'interface est rendue. Doublé à chaque retour du retard (jusqu'à
+/// `RESTORE_MAX`) pour ne pas osciller.
+#[cfg(not(test))]
+const RESTORE_AFTER: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RESTORE_AFTER: Duration = Duration::from_millis(400);
+const RESTORE_MAX: Duration = Duration::from_secs(600);
+/// Si la dernière image montrée date de plus que cela, l'image en cours est
+/// montrée même quand d'autres attendent derrière : un décodeur trop lent pour
+/// le flux ne fige pas la tuile.
+const SHOW_AT_LEAST_EVERY: Duration = Duration::from_millis(100);
 
 impl Receiving {
     pub fn new(backend: Arc<dyn VideoBackend>, sink: VideoSink, net: tmpsc::Sender<VoiceCtl>, report: Report) -> Self {
@@ -888,16 +1380,22 @@ impl Receiving {
         if !self.users.contains_key(&user) {
             let (tx, rx) = mpsc::sync_channel(DECODE_QUEUE);
             let gap = Arc::new(AtomicBool::new(false));
-            let job = DecodeJob { user, tile, rx, gap: gap.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone() };
+            let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone() };
             if std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || decode_thread(job)).is_err() {
                 return;
             }
-            self.users.insert(user, Dec { tx, gap });
+            self.users.insert(user, Dec { tx, gap, waiting });
         }
         let Some(d) = self.users.get(&user) else { return };
+        // Comptée avant l'envoi : le fil de décodage ne la retranche qu'une fois l'image prise.
+        d.waiting.fetch_add(1, Relaxed);
         match d.tx.try_send(f) {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => d.gap.store(true, Relaxed),
+            Err(mpsc::TrySendError::Full(_)) => {
+                d.waiting.fetch_sub(1, Relaxed);
+                d.gap.store(true, Relaxed);
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.users.remove(&user);
             }
@@ -915,6 +1413,7 @@ struct DecodeJob {
     tile: Tile,
     rx: mpsc::Receiver<EncodedFrame>,
     gap: Arc<AtomicBool>,
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
     backend: Arc<dyn VideoBackend>,
     sink: VideoSink,
     net: tmpsc::Sender<VoiceCtl>,
@@ -926,6 +1425,15 @@ fn decode_thread(j: DecodeJob) {
     let mut need_key = true;
     let mut asked: Option<Instant> = None;
     let mut told = false;
+    // Depuis quand la file compte `LAG_FRAMES` images ou plus, et si la qualité a déjà été baissée.
+    let mut lagging: Option<Instant> = None;
+    let mut lowered = false;
+    // Depuis quand la file est calme après une baisse, délai avant de rendre la qualité, retours du retard.
+    let mut calm: Option<Instant> = None;
+    let mut restore_after = RESTORE_AFTER;
+    let mut lowered_before = false;
+    // Dernière image montrée : garantit un affichage même si le décodage est en retard.
+    let mut last_shown: Option<Instant> = None;
     let ask = |asked: &mut Option<Instant>| {
         if asked.is_none_or(|t| t.elapsed() >= KEYFRAME_EVERY) {
             *asked = Some(Instant::now());
@@ -933,6 +1441,38 @@ fn decode_thread(j: DecodeJob) {
         }
     };
     while let Ok(f) = j.rx.recv() {
+        // Images encore en attente derrière celle-ci.
+        let behind = j.waiting.fetch_sub(1, Relaxed).saturating_sub(1);
+        if behind >= LAG_FRAMES {
+            calm = None;
+            let since = *lagging.get_or_insert_with(Instant::now);
+            if !lowered && since.elapsed() >= LAG_FOR {
+                // Le décodage ne suit pas : une image plus petite plutôt qu'une image clé.
+                // Seulement pour une tuile visible dont la qualité voulue dépasse déjà celle-là.
+                let wanted = crate::state::video_link::sink_quality(j.sink.wanted_quality(&j.tile));
+                if wanted > LAG_QUALITY && j.net.try_send(VoiceCtl::SinkWants(vec![(j.user, LAG_QUALITY)])).is_ok() {
+                    lowered = true;
+                    if std::mem::replace(&mut lowered_before, true) {
+                        restore_after = (restore_after * 2).min(RESTORE_MAX);
+                    }
+                    crate::sharelog::line(format_args!("décodage en retard ({behind} images en file) : qualité demandée à {LAG_QUALITY}"));
+                }
+            }
+        } else {
+            lagging = None;
+            if lowered {
+                // Rattrapé depuis assez longtemps : la qualité voulue par l'interface revient.
+                let since = *calm.get_or_insert_with(Instant::now);
+                if since.elapsed() >= restore_after {
+                    let wanted = crate::state::video_link::sink_quality(j.sink.wanted_quality(&j.tile));
+                    if j.net.try_send(VoiceCtl::SinkWants(vec![(j.user, wanted)])).is_ok() {
+                        lowered = false;
+                        calm = None;
+                        crate::sharelog::line(format_args!("décodage rattrapé : qualité demandée à {wanted}"));
+                    }
+                }
+            }
+        }
         // Tuile hors champ : rien n'est décodé ; il faudra une image clé au retour.
         if !j.sink.is_visible(&j.tile) || j.gap.swap(false, Relaxed) {
             need_key = true;
@@ -951,9 +1491,27 @@ fn decode_thread(j: DecodeJob) {
             }
             continue;
         };
+        // Des images attendent derrière : celle-ci n'est pas montrée, seulement décodée,
+        // sauf si rien n'a été montré depuis `SHOW_AT_LEAST_EVERY`.
+        if behind > 0 && last_shown.is_some_and(|t| t.elapsed() < SHOW_AT_LEAST_EVERY) {
+            match d.decode_skip(&f) {
+                Ok(()) => need_key = false,
+                Err(CodecError::Corrupt(_)) => {
+                    need_key = true;
+                    ask(&mut asked);
+                }
+                Err(_) => {
+                    dec = None;
+                    need_key = true;
+                    ask(&mut asked);
+                }
+            }
+            continue;
+        }
         match d.decode(&f) {
             Ok(Some(img)) => {
                 need_key = false;
+                last_shown = Some(Instant::now());
                 j.sink.push(j.tile.clone(), &img);
                 // Convertie pour l'affichage : ses plans serviront à la suivante.
                 d.recycle(img);
@@ -976,6 +1534,8 @@ fn decode_thread(j: DecodeJob) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::AtomicU64;
 
     type Feed = Box<dyn FnMut(Frame) + Send>;
 
@@ -1068,6 +1628,7 @@ mod tests {
             tile: Tile::Stream("guild:1:2:3".into()),
             sink: VideoSink::default(),
             net,
+            announce: None,
             report,
             fail: VideoUp::ShareFailed,
         });
@@ -1153,6 +1714,7 @@ mod tests {
             tile: Tile::Stream("guild:1:2:3".into()),
             sink: VideoSink::default(),
             net,
+            announce: None,
             report,
             fail: VideoUp::ShareFailed,
         });
@@ -1230,6 +1792,7 @@ mod tests {
             tile: Tile::Stream("guild:1:2:3".into()),
             sink: VideoSink::default(),
             net,
+            announce: None,
             report,
             fail: VideoUp::ShareFailed,
         });
@@ -1269,6 +1832,199 @@ mod tests {
         for pair in pts[before - 1..].windows(2) {
             assert!(pair[1] >= pair[0] + 1_000, "images collées à quelques microsecondes : {:?}", &pts[before - 1..]);
         }
+    }
+
+    /// Instant `k` relevés après `t0`.
+    fn at(t0: Instant, k: u32) -> Instant {
+        t0 + STALL_TICK * k
+    }
+
+    #[test]
+    fn stall_is_fine_while_images_keep_coming() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for k in 1..=3 * STALL_TICKS {
+            assert_eq!(st.check(at(t0, k), k), StallVerdict::Fine);
+        }
+    }
+
+    #[test]
+    fn stall_reopens_after_the_silent_ticks_then_gives_up() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 7);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(t0, k), 7), StallVerdict::Fine, "relevé {k}");
+        }
+        assert_eq!(st.check(at(t0, STALL_TICKS), 7), StallVerdict::Reopen);
+        let now = at(t0, STALL_TICKS);
+        st.rearm(now, 7);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(now, k), 7), StallVerdict::Fine);
+        }
+        assert_eq!(st.check(at(now, STALL_TICKS), 7), StallVerdict::GiveUp);
+    }
+
+    #[test]
+    fn stall_reopens_again_when_the_next_block_is_a_minute_later() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for k in 1..=STALL_TICKS {
+            st.check(at(t0, k), 0);
+        }
+        let now = at(t0, STALL_TICKS);
+        st.rearm(now, 0);
+        // Des images reviennent, puis plus rien, bien plus d'une minute après.
+        let later = now + REOPEN_SPACING + Duration::from_secs(1);
+        assert_eq!(st.check(later, 5), StallVerdict::Fine);
+        let mut verdict = StallVerdict::Fine;
+        for k in 1..=STALL_TICKS {
+            verdict = st.check(at(later, k), 5);
+        }
+        assert_eq!(verdict, StallVerdict::Reopen);
+    }
+
+    #[test]
+    fn stall_ignores_readings_that_come_too_soon() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for q in 1..=4 * (STALL_TICKS - 1) {
+            assert_eq!(st.check(t0 + STALL_TICK * q / 4, 0), StallVerdict::Fine);
+        }
+    }
+
+    #[test]
+    fn stall_rearms_after_a_long_gap_between_readings() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        let gap = t0 + STALL_GAP + Duration::from_millis(1);
+        assert_eq!(st.check(gap, 0), StallVerdict::Fine);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(gap, k), 0), StallVerdict::Fine);
+        }
+        assert_eq!(st.check(at(gap, STALL_TICKS), 0), StallVerdict::Reopen);
+    }
+
+    /// Échecs rapportés : (caméra, texte).
+    type Said = Arc<Mutex<Vec<(bool, String)>>>;
+
+    /// Envoi d'une source sur le faux fond `Reopening` : rapport des échecs.
+    fn start_on(backend: &Arc<Reopening>, source: &str, screen: bool) -> (Sending, Said, tmpsc::Receiver<VoiceCtl>) {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| match u {
+            VideoUp::CameraFailed(t) => lock(&s).push((true, t)),
+            VideoUp::ShareFailed(t) => lock(&s).push((false, t)),
+            _ => {}
+        });
+        let (net, rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some(source.into()),
+            quality: if screen { Quality { width: 0, height: 0, fps: 60 } } else { Quality::HD_30 },
+            screen,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report,
+            fail: if screen { VideoUp::ShareFailed } else { VideoUp::CameraFailed },
+        });
+        (sending, said, rx)
+    }
+
+    fn reopening() -> Arc<Reopening> {
+        Arc::new(Reopening { feeds: Mutex::new(Vec::new()), flags: Mutex::new(Vec::new()), pts: Arc::new(Mutex::new(Vec::new())) })
+    }
+
+    fn wait_until(what: &str, ok: &dyn Fn() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn tiny(pts_us: u64) -> Frame {
+        Frame { width: 8, height: 4, pts_us, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }
+    }
+
+    fn feed_to(backend: &Reopening, index: usize, pts_us: u64) {
+        if let Some(f) = lock(&backend.feeds).get_mut(index) {
+            f(tiny(pts_us));
+        }
+    }
+
+    #[test]
+    fn a_camera_that_stops_sending_is_reopened_then_turned_off() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "camera:x", false);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        for n in 1..=10 {
+            feed_to(&backend, 0, n * 33_000);
+            wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
+        }
+        wait_until("caméra jamais éteinte", &|| !lock(&said).is_empty());
+        assert_eq!(lock(&said)[0], (true, vt::CAMERA_STALLED.get(crate::i18n::language()).to_string()));
+        assert_eq!(lock(&backend.feeds).len(), 2, "une réouverture, pas plus");
+        std::thread::sleep(STALL_TICK * STALL_TICKS * 2);
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        drop(sending);
+    }
+
+    #[test]
+    fn a_camera_that_never_sends_is_turned_off_with_a_message() {
+        let backend = reopening();
+        let (sending, said, mut rx) = start_on(&backend, "camera:x", false);
+        wait_until("caméra jamais éteinte", &|| !lock(&said).is_empty());
+        assert_eq!(lock(&said)[0], (true, vt::CAMERA_STALLED.get(crate::i18n::language()).to_string()));
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        drop(sending);
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, VoiceCtl::VideoState { active: true, .. }), "caméra annoncée sans image");
+        }
+    }
+
+    #[test]
+    fn a_camera_that_comes_back_after_the_reopen_keeps_running() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "camera:x", false);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        for n in 1..=10 {
+            feed_to(&backend, 0, n * 33_000);
+            wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
+        }
+        wait_until("réouverture", &|| lock(&backend.feeds).len() == 2);
+        // L'image figée est redonnée à l'encodeur pendant l'attente de la nouvelle caméra.
+        let before = lock(&backend.pts).len();
+        wait_until("images redonnées", &|| lock(&backend.pts).len() >= before + 2);
+        let from = lock(&backend.pts).len() - 1;
+        // Horloge de la nouvelle caméra : 0 à sa première image.
+        let start = Instant::now();
+        feed_to(&backend, 1, 0);
+        while start.elapsed() < STALL_TICK * 20 {
+            std::thread::sleep(STALL_TICK / 2);
+            feed_to(&backend, 1, start.elapsed().as_micros() as u64);
+        }
+        drop(sending);
+        assert!(lock(&said).is_empty(), "caméra éteinte : {:?}", lock(&said));
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        let pts = lock(&backend.pts).clone();
+        for pair in pts[from..].windows(2) {
+            assert!(pair[1] >= pair[0] + 1_000, "images collées : {:?}", &pts[from..]);
+        }
+    }
+
+    #[test]
+    fn a_still_screen_is_never_reopened() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "screen:1", true);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        feed_to(&backend, 0, 0);
+        std::thread::sleep(STALL_TICK * 20);
+        drop(sending);
+        assert_eq!(lock(&backend.feeds).len(), 1);
+        assert!(lock(&said).is_empty());
     }
 
     #[test]
@@ -1372,9 +2128,9 @@ mod tests {
         let bgra = |w: u32, h: u32| Frame { width: w, height: h, pts_us: 3, data: FrameData::Bgra((0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 0, 255])).collect()) };
         let at = |f: &Frame, x: u32, y: u32| match &f.data {
             FrameData::Bgra(b) => (b[((y * f.width + x) * 4) as usize], b[((y * f.width + x) * 4 + 1) as usize]),
-            FrameData::I420 { .. } => panic!("bgra attendu"),
+            FrameData::I420 { .. } | FrameData::Nv12 { .. } => panic!("bgra attendu"),
         };
-        let mut s = crate::video::convert::Scaler::new();
+        let mut s = Reducer::default();
         // Deux lignes de moins que l'encodeur : la dernière est répétée, rien n'est remis à l'échelle.
         let out = scaled(bgra(12, 6), 12, 8, &mut s).unwrap_or_else(|| panic!("bordée"));
         assert!(out.is_consistent() && out.pts_us == 3);
@@ -1399,7 +2155,7 @@ mod tests {
                 assert_eq!((&y[24..32], &y[32..40], &y[40..48]), (&y[24..32], &y[24..32], &y[24..32]));
                 assert_eq!((&u[..8], &u[8..12], &v[8..12]), (&(0..8).collect::<Vec<u8>>()[..], &[4u8, 5, 6, 7][..], &[12u8, 13, 14, 15][..]));
             }
-            FrameData::Bgra(_) => panic!("i420 attendu"),
+            FrameData::Bgra(_) | FrameData::Nv12 { .. } => panic!("i420 attendu"),
         }
         let short = Frame { width: 8, height: 4, pts_us: 0, data: FrameData::Bgra(vec![0; 8]) };
         assert!(scaled(short, 8, 6, &mut s).is_none());
@@ -1457,6 +2213,7 @@ mod tests {
             tile: Tile::Stream("guild:1:2:3".into()),
             sink: VideoSink::default(),
             net,
+            announce: None,
             report: Arc::new(|_| {}),
             fail: VideoUp::ShareFailed,
         });
@@ -1551,7 +2308,7 @@ mod tests {
 
     #[test]
     fn scaling_keeps_planes_consistent() {
-        let mut s = crate::video::convert::Scaler::new();
+        let mut s = Reducer::default();
         let i420 = Frame { width: 8, height: 4, pts_us: 7, data: FrameData::I420 { y: vec![9; 32], u: vec![1; 8], v: vec![2; 8] } };
         let out = scaled(i420, 4, 2, &mut s).unwrap_or_else(|| panic!("i420"));
         assert!(out.is_consistent() && out.pts_us == 7);
@@ -1560,5 +2317,709 @@ mod tests {
         assert!(out.is_consistent());
         let short = Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![], u: vec![], v: vec![] } };
         assert!(scaled(short, 4, 2, &mut s).is_none());
+    }
+
+    // ---- L14 : copies et allocations de la capture à l'encodeur ----
+
+    /// Réduction au plus proche voisin telle que l'écrivait l'ancienne version
+    /// (une division par point), pour comparer.
+    fn nearest(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), px: usize) -> Vec<u8> {
+        (0..dh).flat_map(|oy| (0..dw).map(move |ox| (oy * sh / dh) * sw + ox * sw / dw)).flat_map(|i| src[i * px..(i + 1) * px].to_vec()).collect()
+    }
+
+    /// Plan de `n` octets tous différents, pour suivre chaque point.
+    fn ramp(n: usize, seed: u8) -> Vec<u8> {
+        (0..n).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn the_camera_reduction_keeps_the_nearest_neighbour_planes() {
+        capture::hold_spares();
+        let (sw, sh, dw, dh) = (64usize, 36usize, 40usize, 22usize);
+        let (cw, ch, dcw, dch) = (sw / 2, sh / 2, dw / 2, dh / 2);
+        let mut r = Reducer::default();
+        // I420 : mêmes plans que le calcul d'origine.
+        let (y, u, v) = (ramp(sw * sh, 1), ramp(cw * ch, 2), ramp(cw * ch, 3));
+        let f = Frame { width: sw as u32, height: sh as u32, pts_us: 5, data: FrameData::I420 { y: y.clone(), u: u.clone(), v: v.clone() } };
+        let out = scaled(f, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("i420"));
+        assert!(out.is_consistent() && out.pts_us == 5);
+        match &out.data {
+            FrameData::I420 { y: oy, u: ou, v: ov } => {
+                assert_eq!(*oy, nearest(&y, (sw, sh), (dw, dh), 1));
+                assert_eq!(*ou, nearest(&u, (cw, ch), (dcw, dch), 1));
+                assert_eq!(*ov, nearest(&v, (cw, ch), (dcw, dch), 1));
+            }
+            _ => panic!("i420 attendu"),
+        }
+        // NV12 : la luminance comme avant, la chrominance par couples (U, V).
+        let uv = ramp(2 * cw * ch, 4);
+        let f = Frame { width: sw as u32, height: sh as u32, pts_us: 6, data: FrameData::Nv12 { y: y.clone(), uv: uv.clone() } };
+        let out = scaled(f, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+        assert!(out.is_consistent() && out.pts_us == 6);
+        match &out.data {
+            FrameData::Nv12 { y: oy, uv: ouv } => {
+                assert_eq!(*oy, nearest(&y, (sw, sh), (dw, dh), 1));
+                assert_eq!(*ouv, nearest(&uv, (cw, ch), (dcw, dch), 2));
+            }
+            _ => panic!("nv12 attendu"),
+        }
+        // Un plan trop court est refusé.
+        let short = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y: vec![0; 8], uv: vec![0; 8] } };
+        assert!(scaled(short, dw as u32, dh as u32, &mut r).is_none());
+    }
+
+    #[test]
+    fn the_reduction_draws_its_planes_from_the_reserve() {
+        capture::hold_spares();
+        capture::drop_spares();
+        // Réserve amorcée avec deux tampons connus, de la taille des plans de sortie
+        // (720p en NV12) : la réduction doit les reprendre, pas en allouer d'autres.
+        let (sw, sh, dw, dh) = (1920usize, 1080usize, 1280usize, 720usize);
+        let (known_y, known_uv) = (Vec::<u8>::with_capacity(dw * dh), Vec::<u8>::with_capacity(dw * dh / 2));
+        let wanted = [known_y.as_ptr() as usize, known_uv.as_ptr() as usize];
+        capture::recycle(Frame { width: 0, height: 0, pts_us: 0, data: FrameData::Nv12 { y: known_y, uv: known_uv } });
+        let mut r = Reducer::default();
+        // Une image source, de tampons à part (la réserve est amorcée à l'identique).
+        let src = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y: vec![9; sw * sh], uv: vec![128; sw * sh / 2] } };
+        let out = scaled(src, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+        let FrameData::Nv12 { y, uv } = &out.data else { panic!("nv12 attendu") };
+        let mut got = [y.as_ptr() as usize, uv.as_ptr() as usize];
+        got.sort_unstable();
+        let mut wanted = wanted;
+        wanted.sort_unstable();
+        assert_eq!(got, wanted, "les plans de sortie viennent de la réserve");
+        // Rendus, ils resservent à l'image suivante : cent images sans nouveau tampon de sortie.
+        capture::recycle(out);
+        for _ in 0..100 {
+            let (mut y, mut uv) = (capture::spare(sw * sh), capture::spare(sw * sh / 2));
+            y.resize(sw * sh, 9);
+            uv.resize(sw * sh / 2, 128);
+            let src = Frame { width: sw as u32, height: sh as u32, pts_us: 0, data: FrameData::Nv12 { y, uv } };
+            let out = scaled(src, dw as u32, dh as u32, &mut r).unwrap_or_else(|| panic!("nv12"));
+            capture::recycle(out);
+        }
+        assert!(capture::spare_count() <= 6);
+        capture::drop_spares();
+    }
+
+    #[test]
+    fn a_screen_frame_is_reduced_in_one_pass() {
+        capture::hold_spares();
+        capture::drop_spares();
+        let f = crate::state::video::test_pattern(128, 72, 0, 1);
+        let mut r = Reducer::default();
+        let out = scaled(f, 64, 36, &mut r).unwrap_or_else(|| panic!("bgra"));
+        assert!(out.is_consistent() && (out.width, out.height) == (64, 36));
+        capture::drop_spares();
+    }
+
+    /// Capture d'essai : note les boîtes d'encodage que le fil d'envoi lui dit.
+    struct Boxes(Arc<Mutex<Vec<(u32, u32)>>>);
+
+    impl Capturing for Boxes {
+        fn ended(&self) -> bool {
+            false
+        }
+        fn fit_to(&self, w: u32, h: u32) {
+            lock(&self.0).push((w, h));
+        }
+    }
+
+    /// Carte graphique qui refuse d'ouvrir au-delà de `max_w` de large.
+    struct Narrow {
+        max_w: u32,
+        feed: Mutex<Option<Feed>>,
+        boxes: Arc<Mutex<Vec<(u32, u32)>>>,
+        tries: Arc<Mutex<Vec<(u32, bool)>>>,
+    }
+
+    impl VideoBackend for Narrow {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            *lock(&self.feed) = Some(on_frame);
+            Ok(Box::new(Boxes(self.boxes.clone())))
+        }
+        fn encoder(&self, _: Codec, w: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            (w <= self.max_w).then(|| Box::new(FakeEnc { fail: false, soft: false, tries: self.tries.clone() }) as Box<dyn Encoder>)
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_lowered_level_is_told_to_the_capture() {
+        let (boxes, tries) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let backend = Arc::new(Narrow { max_w: 1300, feed: Mutex::new(None), boxes: boxes.clone(), tries: tries.clone() });
+        let report: Report = Arc::new(|_| {});
+        let (net, mut rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 60 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let wait = |ok: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le fil d'envoi ne suit pas");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| lock(&backend.feed).is_some());
+        let feed = |w: usize, h: usize| {
+            let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Bgra(vec![0; 4 * w * h]) };
+            if let Some(f) = lock(&backend.feed).as_mut() {
+                f(frame);
+            }
+        };
+        // Écran en 1440p : la carte refuse 1440p et 1080p, tient 720p.
+        feed(2560, 1440);
+        wait(&|| !lock(&tries).is_empty());
+        assert_eq!(*lock(&boxes), [(1280, 720)], "le palier retenu est dit à la capture, une seule fois");
+        // La capture livre désormais à cette taille : rien n'est remis à l'échelle, rien n'est redit.
+        feed(1280, 720);
+        wait(&|| lock(&tries).len() >= 2);
+        assert_eq!(*lock(&tries), [(1280, false), (1280, false)]);
+        assert_eq!(*lock(&boxes), [(1280, 720)]);
+        drop(sending);
+        while rx.try_recv().is_ok() {}
+        capture::drop_spares();
+    }
+
+    // ---- L07 : trous d'envoi, images clés différées, débit, repli, retard de décodage ----
+
+    /// Fond d'essai : chaque image encodée est notée (moment, clé) ; l'encodeur
+    /// de la carte graphique s'ouvre ou non selon `hardware`, sinon c'est un
+    /// encodeur logiciel qui sert. Les ouvertures sont notées (largeur, hauteur, logiciel).
+    struct Probe {
+        feed: Mutex<Option<Feed>>,
+        hardware: AtomicBool,
+        opened: Mutex<Vec<(u32, u32, bool)>>,
+        coded: Arc<Mutex<Vec<(Instant, bool)>>>,
+    }
+
+    struct ProbeEnc {
+        soft: bool,
+        coded: Arc<Mutex<Vec<(Instant, bool)>>>,
+    }
+
+    impl Encoder for ProbeEnc {
+        fn encode(&mut self, _: &Frame, key: bool) -> Result<Vec<EncodedFrame>, CodecError> {
+            lock(&self.coded).push((Instant::now(), key));
+            Ok(vec![EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: 0, data: vec![0; 100] }])
+        }
+        fn set_bitrate(&mut self, _: u32) {}
+        fn software(&self) -> bool {
+            self.soft
+        }
+    }
+
+    impl Probe {
+        fn new(hardware: bool) -> Arc<Probe> {
+            Arc::new(Probe { feed: Mutex::new(None), hardware: AtomicBool::new(hardware), opened: Mutex::new(Vec::new()), coded: Arc::new(Mutex::new(Vec::new())) })
+        }
+        fn frame(&self, w: u32, h: u32) {
+            let (w, h) = (w as usize, h as usize);
+            let f = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] } };
+            if let Some(feed) = lock(&self.feed).as_mut() {
+                feed(f);
+            }
+        }
+        fn coded(&self) -> Vec<(Instant, bool)> {
+            lock(&self.coded).clone()
+        }
+    }
+
+    impl VideoBackend for Probe {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            *lock(&self.feed) = Some(on_frame);
+            Ok(Box::new(Alive))
+        }
+        fn encoder(&self, _: Codec, w: u32, h: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            let soft = !self.hardware.load(Relaxed);
+            lock(&self.opened).push((w, h, soft));
+            Some(Box::new(ProbeEnc { soft, coded: self.coded.clone() }))
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    fn start_probe(backend: &Arc<Probe>, quality: Quality, report: Report) -> (Sending, tmpsc::Receiver<VoiceCtl>) {
+        let (net, rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality,
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report,
+            fail: VideoUp::ShareFailed,
+        });
+        let t0 = Instant::now();
+        while lock(&backend.feed).is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "la capture ne s'ouvre pas");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (sending, rx)
+    }
+
+    fn until(what: &str, secs: u64, ok: &dyn Fn() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(secs), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_held_send_feeds_no_encoder_and_resumes_on_a_key_frame_without_waiting() {
+        let backend = Probe::new(true);
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 30 }, Arc::new(|_| {}));
+        backend.frame(640, 360);
+        until("première image", 20, &|| !backend.coded().is_empty());
+        assert!(backend.coded()[0].1, "la première image est une image clé");
+        // Pas de clé de bout en bout : l'encodeur n'est plus nourri, même par les images redonnées ni les demandes d'image clé.
+        sending.hold(true);
+        std::thread::sleep(Duration::from_millis(30));
+        let before = backend.coded().len();
+        for _ in 0..15 {
+            backend.frame(640, 360);
+            sending.keyframe();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(backend.coded().len(), before, "rien n'est encodé pendant le trou");
+        // La clé arrive : une image clé tout de suite, bien avant l'écart minimal de MIN_KEY_GAP.
+        let at = Instant::now();
+        sending.hold(false);
+        backend.frame(640, 360);
+        until("image clé de reprise", 5, &|| backend.coded().len() > before);
+        let (when, key) = backend.coded()[before];
+        assert!(key, "la reprise est une image clé");
+        assert!(when.duration_since(at) < Duration::from_millis(250) && at.elapsed() < MIN_KEY_GAP + Duration::from_millis(400), "servie sans attendre MIN_KEY_GAP");
+        drop(sending);
+    }
+
+    #[test]
+    fn urgent_key_frame_skips_the_minimum_gap_but_an_ordinary_one_waits() {
+        let backend = Probe::new(true);
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 30 }, Arc::new(|_| {}));
+        backend.frame(640, 360);
+        until("première image", 20, &|| !backend.coded().is_empty());
+        let n = backend.coded().len();
+        sending.keyframe();
+        backend.frame(640, 360);
+        until("image suivante", 5, &|| backend.coded().len() > n);
+        assert!(!backend.coded()[n].1, "demande ordinaire : différée");
+        let n = backend.coded().len();
+        sending.keyframe_now();
+        backend.frame(640, 360);
+        until("image clé urgente", 5, &|| backend.coded().len() > n);
+        assert!(backend.coded()[n].1, "demande urgente : servie tout de suite");
+        drop(sending);
+    }
+
+    #[test]
+    fn a_deferred_key_frame_does_not_double_the_images() {
+        // Capture à 30 images/s pour 60 visées (la minuterie de répétition, à
+        // +16,7 ms, bat donc toujours la capture, quelle que soit l'horloge du
+        // système) et image clé redemandée toutes les 100 ms : pas plus de
+        // quelques images encodées de plus que la capture, et peu d'images clés.
+        let backend = Probe::new(true);
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 60 }, Arc::new(|_| {}));
+        let t0 = Instant::now();
+        let mut fed = 0u32;
+        let mut next_key = t0;
+        while t0.elapsed() < Duration::from_millis(2500) {
+            backend.frame(320, 180);
+            fed += 1;
+            if Instant::now() >= next_key {
+                sending.keyframe();
+                next_key += Duration::from_millis(100);
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let coded = backend.coded();
+        let keys = coded.iter().filter(|c| c.1).count();
+        assert!(coded.len() as u32 <= fed + 3, "{} images encodées pour {fed} de la capture", coded.len());
+        assert!(keys <= 3, "{keys} images clés en 2,5 s");
+        drop(sending);
+    }
+
+    #[test]
+    fn the_deferred_key_frame_keeps_its_own_due_time() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 30);
+        let last = t0 + Duration::from_millis(300);
+        let last_key = Some(t0 + Duration::from_millis(250));
+        // Demandée trop tôt : l'échéance est celle de l'écart minimal, pas une période après la dernière image.
+        assert_eq!(repeat_due(last, last_key, period, 30, 0, true, false), t0 + Duration::from_millis(250) + MIN_KEY_GAP);
+        // Urgente, ou sans image clé précédente : servie à la période.
+        assert_eq!(repeat_due(last, last_key, period, 30, 0, true, true), last + period);
+        assert_eq!(repeat_due(last, None, period, 30, 0, true, false), last + period);
+        // Pas de demande : la minuterie ordinaire.
+        assert_eq!(repeat_due(last, last_key, period, 30, 0, false, false), last + repeat_wait(period, 30, 0, false));
+        // Écart déjà écoulé : rien à attendre de plus.
+        let old = Some(t0 - Duration::from_secs(5));
+        assert_eq!(repeat_due(last, old, period, 30, 0, true, false), last + period);
+    }
+
+    #[test]
+    fn a_content_at_30_images_for_60_is_tuned_up_with_hysteresis() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (full, fps) = (8_000_000u32, 60u32);
+        let mut t = Tune::default();
+        // 30 images neuves par seconde, aucune redonnée : à la deuxième mesure, le double.
+        assert_eq!(t.step(at(2), full, full, full, fps, 30, false, 0, false), None, "une seule mesure ne suffit pas");
+        assert_eq!(t.step(at(4), full, full, full, fps, 30, false, 0, false), Some(16_000_000));
+        // Déjà réglé : plus rien.
+        assert_eq!(t.step(at(6), full, 16_000_000, full, fps, 30, false, 0, false), None);
+        assert_eq!(t.step(at(8), full, 16_000_000, full, fps, 31, false, 0, false), None, "écart sous 20 %");
+        // 60 images par seconde : aucun changement pour un encodeur au débit plein.
+        let mut t = Tune::default();
+        for s in [2, 4, 6, 8] {
+            assert_eq!(t.step(at(s), full, full, full, fps, 60, false, 0, false), None);
+        }
+        // Écran immobile : beaucoup d'images redonnées, rien ne change.
+        let mut t = Tune::default();
+        for s in [2, 4, 6, 8] {
+            assert_eq!(t.step(at(s), full, full, full, fps, 12, false, 80, false), None);
+        }
+        // Retour au plein débit : pas avant 6 s après le dernier réglage, sauf si le réseau fait baisser le débit.
+        let mut t = Tune::default();
+        t.step(at(2), full, full, full, fps, 30, false, 0, false);
+        assert_eq!(t.step(at(4), full, full, full, fps, 30, false, 0, false), Some(16_000_000));
+        assert_eq!(t.step(at(6), full, 16_000_000, full, fps, 60, false, 0, false), None, "moins de 6 s depuis le réglage");
+        assert_eq!(t.step(at(10), full, 16_000_000, full, fps, 60, false, 0, false), Some(full));
+        let mut t = Tune::default();
+        t.step(at(2), full, full, full, fps, 30, false, 0, false);
+        t.step(at(4), full, full, full, fps, 30, false, 0, false);
+        assert_eq!(t.step(at(6), full, 16_000_000, full / 2, fps, 60, false, 0, true), Some(full / 2), "une baisse due au réseau n'attend pas");
+        // Le comportement d'une chaîne en retard est inchangé.
+        let mut t = Tune::default();
+        assert_eq!(t.step(at(2), full, full, full, fps, 30, true, 0, false), Some(16_000_000));
+    }
+
+    #[test]
+    fn a_software_encoder_opened_without_a_fallback_is_reported_and_the_hardware_retried() {
+        let backend = Probe::new(false);
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| {
+            if let VideoUp::Problem(t) = u {
+                lock(&s).push(t);
+            }
+        });
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 30 }, report);
+        // Source en 1080p : le logiciel ne tient que 720p, le palier est ramené et dit.
+        backend.frame(1920, 1080);
+        until("encodeur logiciel en 720p", 20, &|| lock(&backend.opened).contains(&(1280, 720, true)));
+        until("message", 5, &|| !lock(&said).is_empty());
+        assert_eq!(lock(&said)[0], vf::soft_encoder(crate::i18n::language(), vt::ENCODER_UNAVAILABLE.get(crate::i18n::language())));
+        // Le matériel revient : l'image clé suivante repart en 1080p dessus (avec un délai d'essai, 150 ms ici).
+        backend.hardware.store(true, Relaxed);
+        let n = backend.coded().len();
+        for _ in 0..60 {
+            backend.frame(1920, 1080);
+            std::thread::sleep(Duration::from_millis(20));
+            if lock(&backend.opened).contains(&(1920, 1080, false)) {
+                break;
+            }
+        }
+        assert!(lock(&backend.opened).contains(&(1920, 1080, false)), "{:?}", lock(&backend.opened));
+        until("image clé du retour", 5, &|| backend.coded().len() > n);
+        backend.frame(1920, 1080);
+        until("image après le retour", 5, &|| backend.coded().len() > n + 1);
+        let after: Vec<bool> = backend.coded()[n..].iter().map(|c| c.1).collect();
+        assert!(after.contains(&true), "le matériel reprend sur une image clé : {after:?}");
+        drop(sending);
+    }
+
+    /// Capture d'essai qui réduit vraiment à la boîte dite par `fit_to`, comme
+    /// celle de l'écran, et connaît la taille native de sa source.
+    struct Reducing {
+        boxed: Arc<Mutex<(u32, u32)>>,
+        native: (u32, u32),
+    }
+
+    impl Capturing for Reducing {
+        fn ended(&self) -> bool {
+            false
+        }
+        fn fit_to(&self, w: u32, h: u32) {
+            *lock(&self.boxed) = (w, h);
+        }
+        fn source_size(&self) -> Option<(u32, u32)> {
+            Some(self.native)
+        }
+    }
+
+    /// Fond dont la capture réduit vraiment ; les ouvertures sont notées (largeur, hauteur, logiciel).
+    struct Shrinking {
+        probe: Arc<Probe>,
+        boxed: Arc<Mutex<(u32, u32)>>,
+        native: (u32, u32),
+    }
+
+    impl VideoBackend for Shrinking {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, s: &Source, q: Quality, on_frame: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            self.probe.open(s, q, on_frame)?;
+            Ok(Box::new(Reducing { boxed: self.boxed.clone(), native: self.native }))
+        }
+        fn encoder(&self, c: Codec, w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn Encoder>> {
+            self.probe.encoder(c, w, h, fps, bps)
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_hardware_comes_back_once_at_the_size_of_the_restored_level() {
+        // Écran 1080p, encodeur logiciel faute de matériel : palier ramené à 720p,
+        // et la capture, qui réduit à la boîte dite, livre du 720p.
+        let probe = Probe::new(false);
+        let boxed = Arc::new(Mutex::new((0, 0)));
+        let backend = Arc::new(Shrinking { probe: probe.clone(), boxed: boxed.clone(), native: (1920, 1080) });
+        let (net, _rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some("screen:1".into()),
+            quality: Quality { width: 0, height: 0, fps: 30 },
+            screen: true,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report: Arc::new(|_| {}),
+            fail: VideoUp::ShareFailed,
+        });
+        until("capture ouverte", 20, &|| lock(&probe.feed).is_some());
+        let feed = || {
+            let (bw, bh) = *lock(&boxed);
+            let (w, h) = if bw == 0 { (1920, 1080) } else { capture::fit(1920, 1080, Quality { width: bw, height: bh, fps: 30 }) };
+            probe.frame(w, h);
+        };
+        feed();
+        until("encodeur logiciel en 720p", 20, &|| lock(&probe.opened).contains(&(1280, 720, true)));
+        until("boîte du palier dite", 5, &|| *lock(&boxed) == (1280, 720));
+        // Le matériel revient : une seule ouverture matérielle, à la taille du palier restauré.
+        probe.hardware.store(true, Relaxed);
+        for _ in 0..100 {
+            feed();
+            std::thread::sleep(Duration::from_millis(20));
+            if lock(&probe.opened).iter().any(|o| !o.2) && *lock(&boxed) == (3840, 2160) {
+                break;
+            }
+        }
+        for _ in 0..10 {
+            feed();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hardware: Vec<_> = lock(&probe.opened).iter().filter(|o| !o.2).copied().collect();
+        assert_eq!(hardware, [(1920, 1080, false)], "une seule ouverture matérielle, en 1080p : {:?}", lock(&probe.opened));
+        assert_eq!(*lock(&boxed), (3840, 2160), "boîte du palier restauré");
+        drop(sending);
+        capture::drop_spares();
+    }
+
+    #[test]
+    fn a_hardware_encoder_that_opens_is_not_reported_as_a_fallback() {
+        let backend = Probe::new(true);
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| {
+            if let VideoUp::Problem(t) = u {
+                lock(&s).push(t);
+            }
+        });
+        let (sending, _rx) = start_probe(&backend, Quality { width: 0, height: 0, fps: 30 }, report);
+        backend.frame(1920, 1080);
+        until("encodeur", 20, &|| !backend.coded().is_empty());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*lock(&backend.opened), vec![(1920, 1080, false)]);
+        assert!(lock(&said).is_empty());
+        drop(sending);
+    }
+
+    // ---- Retard de décodage ----
+
+    /// Décodeur d'essai : `stall` à la première image, puis `each` par image
+    /// décodée, comme les images passées sans conversion (`decode_skip`),
+    /// que le décodage lui-même retarde. Note les `ts90k` montrés et sautés.
+    struct SlowDec {
+        stall: Duration,
+        /// Temps par image, en microsecondes ; l'essai peut le changer en route.
+        each: Arc<AtomicU64>,
+        seen: Arc<Mutex<(Vec<u64>, Vec<u64>)>>,
+        shown_at: Arc<Mutex<Vec<Instant>>>,
+        first: bool,
+    }
+
+    impl SlowDec {
+        fn each(&self) -> Duration {
+            Duration::from_micros(self.each.load(Relaxed))
+        }
+    }
+
+    impl Decoder for SlowDec {
+        fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
+            std::thread::sleep(if std::mem::take(&mut self.first) { self.stall } else { self.each() });
+            lock(&self.seen).0.push(u64::from(f.ts90k));
+            lock(&self.shown_at).push(Instant::now());
+            Ok(Some(Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }))
+        }
+        fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+            std::thread::sleep(self.each());
+            lock(&self.seen).1.push(u64::from(f.ts90k));
+            Ok(())
+        }
+    }
+
+    struct Slow {
+        stall: Duration,
+        each: Arc<AtomicU64>,
+        seen: Arc<Mutex<(Vec<u64>, Vec<u64>)>>,
+        shown_at: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl VideoBackend for Slow {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, _: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            Err(CaptureError::NotFound)
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            None
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            Some(Box::new(SlowDec { stall: self.stall, each: self.each.clone(), seen: self.seen.clone(), shown_at: self.shown_at.clone(), first: true }))
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    /// Ce qu'une réception d'essai a vu passer.
+    struct Got {
+        asked: Vec<VoiceCtl>,
+        shown: Vec<u64>,
+        skipped: Vec<u64>,
+        shown_at: Vec<Instant>,
+        sink: VideoSink,
+        tile: Tile,
+    }
+
+    /// `n` images à 30 par seconde reçues d'une personne, affichée en grand ;
+    /// `each_us` est le temps de décodage par image, que `speed` peut changer
+    /// avant chaque image (son rang en argument).
+    fn receive_with(stall: u64, each_us: u64, n: u64, mut speed: impl FnMut(u64, &AtomicU64)) -> Got {
+        let seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let shown_at = Arc::new(Mutex::new(Vec::new()));
+        let each = Arc::new(AtomicU64::new(each_us));
+        let backend = Arc::new(Slow { stall: Duration::from_millis(stall), each: each.clone(), seen: seen.clone(), shown_at: shown_at.clone() });
+        let sink = VideoSink::default();
+        let tile = Tile::Camera(7);
+        sink.show(&[(tile.clone(), (1920, 1080))]);
+        let (net, mut rx) = tmpsc::channel(256);
+        let mut r = Receiving::new(backend, sink.clone(), net, Arc::new(|_| {}));
+        for i in 0..n {
+            speed(i, &each);
+            r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe: i == 0, ts90k: (i + 1) as u32, data: vec![1; 10] });
+            std::thread::sleep(Duration::from_micros(33_333));
+        }
+        // Le fil de décodage finit ce qui est en file.
+        until("file vidée", 30, &|| {
+            let s = lock(&seen);
+            s.0.len() + s.1.len() >= n as usize
+        });
+        drop(r);
+        let mut asked = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            asked.push(m);
+        }
+        let (shown, skipped) = lock(&seen).clone();
+        let shown_at = lock(&shown_at).clone();
+        Got { asked, shown, skipped, shown_at, sink, tile }
+    }
+
+    fn receive(stall: u64, each_us: u64, n: u64) -> Got {
+        receive_with(stall, each_us, n, |_, _| {})
+    }
+
+    #[test]
+    fn a_300_ms_stall_of_the_decoder_asks_no_key_frame_and_catches_up() {
+        let g = receive(300, 2_700, 45);
+        assert!(!g.asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{:?}", g.asked);
+        assert_eq!(g.shown.len() + g.skipped.len(), 45, "aucune image jetée");
+        assert!(!g.skipped.is_empty(), "le retard se rattrape sans convertir");
+        assert_eq!(g.shown.last(), Some(&45), "la dernière image est montrée");
+    }
+
+    #[test]
+    fn a_decoder_slower_than_the_stream_lowers_the_requested_quality_instead_of_asking_a_key_frame() {
+        // 45 ms par image pour 33 ms d'arrivée : la file grossit sans déborder.
+        let g = receive(0, 45_000, 90);
+        assert!(!g.asked.iter().any(|m| matches!(m, VoiceCtl::RequestKeyframe(_))), "{:?}", g.asked);
+        assert!(g.asked.contains(&VoiceCtl::SinkWants(vec![(7, LAG_QUALITY)])), "{:?}", g.asked);
+        assert_eq!(g.shown.len() + g.skipped.len(), 90);
+    }
+
+    #[test]
+    fn a_decoder_slower_than_the_stream_still_shows_an_image_every_150_ms() {
+        let g = receive(0, 45_000, 90);
+        assert!(g.shown.len() >= 15, "la tuile ne reste pas figée : {} images montrées sur 90", g.shown.len());
+        for w in g.shown_at.windows(2) {
+            let gap = w[1].duration_since(w[0]);
+            assert!(gap <= Duration::from_millis(250), "tuile figée {gap:?}");
+        }
+    }
+
+    #[test]
+    fn a_passing_decoder_lag_lowers_the_quality_then_gives_it_back() {
+        // Lent (45 ms) pendant 3 s, puis rapide : la file se vide et la qualité voulue revient.
+        let g = receive_with(0, 45_000, 150, |i, each| {
+            if i == 90 {
+                each.store(3_000, Relaxed);
+            }
+        });
+        let wants: Vec<u8> = g.asked.iter().filter_map(|m| if let VoiceCtl::SinkWants(w) = m { w.first().map(|x| x.1) } else { None }).collect();
+        let full = crate::state::video_link::sink_quality(g.sink.wanted_quality(&g.tile));
+        assert!(full > LAG_QUALITY);
+        assert_eq!(wants, vec![LAG_QUALITY, full], "baisse puis qualité rendue : {:?}", g.asked);
     }
 }

@@ -26,7 +26,7 @@ const AUTO_MAX_DB: f32 = -30.0;
 const FLOOR_RISE_DB: f32 = 0.03;
 /// Trames gardées ouvertes après la dernière trame forte (300 ms) : les
 /// fins de mots ne sont pas coupées.
-const HOLD_FRAMES: u32 = 15;
+pub(crate) const HOLD_FRAMES: u32 = 15;
 
 /// Porte de la détection de la voix, une décision par trame.
 #[derive(Clone, Debug)]
@@ -60,6 +60,23 @@ impl VoiceGate {
             return true;
         }
         false
+    }
+
+    /// Trame sans niveau exploitable (zéros exacts) : le maintien décroît
+    /// sans que le bruit de fond appris ni le seuil bougent. Vrai tant que
+    /// la porte reste maintenue ouverte.
+    pub fn coast(&mut self) -> bool {
+        if self.hold > 0 {
+            self.hold -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Oublie le maintien (micro coupé) : au retour, une trame faible ne
+    /// passe pas sur le reste d'un mot d'avant la coupure.
+    pub fn reset_hold(&mut self) {
+        self.hold = 0;
     }
 }
 

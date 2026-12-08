@@ -475,6 +475,59 @@ pub(crate) fn tab(ui: &mut Ui, t: &Tokens, text: &str, active: bool) -> Response
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Vrai dans les préréglages calqués : les listes déroulantes y suivent le champ du client.
+fn calque(ctx: &egui::Context) -> bool {
+    super::settings::shell::check_ink(ctx).is_some()
+}
+
+/// Liste déroulante des réglages. Dans les préréglages calqués : le champ de
+/// sélection du client (hauteur, fond et filet viennent du fournisseur de style
+/// du thème), un chevron discret retourné quand la liste est ouverte, des
+/// options de la hauteur d'un champ et une marge de 4. Dans les autres, la liste
+/// d'egui, inchangée (triangle compris).
+pub(crate) fn combo<'a>(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, selected: impl egui::IntoAtoms<'a>) -> egui::ComboBox<'a> {
+    let combo = egui::ComboBox::from_id_salt(id).selected_text(selected);
+    if !calque(ui.ctx()) {
+        return combo;
+    }
+    combo
+        .icon(|ui, rect, visuals, open| {
+            let ink = super::settings::shell::chevron_ink(ui.ctx()).unwrap_or(visuals.fg_stroke.color);
+            let side = rect.width().min(16.0);
+            icons::paint(if open { Icon::ChevronUp } else { Icon::ChevronDown }, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), ink);
+        })
+        .popup_style(egui::style::StyleModifier::new(|style| {
+            style.spacing.interact_size.y = 40.0;
+            style.spacing.menu_margin = Margin::same(4);
+        }))
+}
+
+/// Option d'une liste déroulante (ou d'un menu de choix). Dans les préréglages
+/// calqués, une coche en texte fort à droite marque l'option choisie ; ailleurs,
+/// c'est l'étiquette sélectionnable d'egui.
+pub(crate) fn option<'a>(ui: &mut Ui, selected: bool, text: impl egui::IntoAtoms<'a>) -> Response {
+    let Some(ink) = super::settings::shell::check_ink(ui.ctx()) else {
+        return ui.selectable_label(selected, text);
+    };
+    // La place de la coche est toujours réservée : la liste garde sa largeur quel que soit le choix.
+    let check = egui::Atom::paint(Vec2::splat(16.0), move |ui, args| {
+        if selected {
+            icons::paint(Icon::Check, ui.painter(), args.rect, ink);
+        }
+    });
+    ui.add(egui::Button::selectable(selected, (text, egui::Atom::grow(), check)))
+}
+
+/// [`option`] qui range `value` dans `current` au clic, comme `selectable_value`.
+pub(crate) fn option_value<'a, V: PartialEq>(ui: &mut Ui, current: &mut V, value: V, text: impl egui::IntoAtoms<'a>) -> Response {
+    let mut response = option(ui, *current == value, text);
+    if response.clicked() && *current != value {
+        *current = value;
+        response.mark_changed();
+    }
+    response
+}
+
 /// Ancre d'un texte centré dans un rectangle (raccourci des pastilles et étiquettes).
 pub(crate) fn centered(p: &egui::Painter, rect: Rect, text: &str, font: egui::FontId, color: Color32) {
     p.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
@@ -488,6 +541,94 @@ mod tests {
     fn pass(ctx: &egui::Context, f: impl FnMut(&mut Ui)) {
         let mut out = ctx.run_ui(egui::RawInput::default(), f);
         out.textures_delta.clear();
+    }
+
+    /// Hauteur d'une liste déroulante fermée sous ce préréglage.
+    fn combo_height(p: Preset) -> f32 {
+        let ctx = egui::Context::default();
+        let t = p.tokens();
+        t.apply(&ctx);
+        crate::ui::settings::shell::remember(&ctx, &t);
+        let mut height = 0.0;
+        pass(&ctx, |ui| {
+            height = combo(ui, "liste", "Français").show_ui(ui, |_| {}).response.rect.height();
+        });
+        // Deuxième image : les styles du thème sont lus.
+        pass(&ctx, |ui| {
+            height = combo(ui, "liste", "Français").show_ui(ui, |_| {}).response.rect.height();
+        });
+        height
+    }
+
+    /// Formes d'une liste fermée, par `combo` ou (`plain`) par la liste d'egui telle quelle.
+    fn closed_list_look(p: Preset, plain: bool) -> String {
+        let ctx = egui::Context::default();
+        let t = p.tokens();
+        t.apply(&ctx);
+        crate::ui::settings::shell::remember(&ctx, &t);
+        let mut look = String::new();
+        // Deuxième image : les styles du thème sont lus.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if plain {
+                    egui::ComboBox::from_id_salt("liste").selected_text("Français").show_ui(ui, |_| {});
+                } else {
+                    combo(ui, "liste", "Français").show_ui(ui, |_| {});
+                }
+            });
+            out.textures_delta.clear();
+            look = format!("{:?}", out.shapes);
+        }
+        look
+    }
+
+    /// Hors des préréglages calqués, `combo` rend exactement la liste d'egui (triangle compris) ;
+    /// dans les calqués, le chevron et la hauteur la distinguent.
+    #[test]
+    fn combo_keeps_the_egui_list_outside_calque_presets() {
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(closed_list_look(p, false), closed_list_look(p, true), "{p:?}");
+        }
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_ne!(closed_list_look(p, false), closed_list_look(p, true), "{p:?}");
+        }
+    }
+
+    /// Option d'une liste : l'étiquette d'egui hors des calqués ; dans les calqués, la place de la
+    /// coche est réservée, choisie ou non (la liste garde sa largeur).
+    #[test]
+    fn option_reserves_the_check_in_calque_presets_only() {
+        let option_width = |p: Preset, selected: bool, plain: bool| {
+            let ctx = egui::Context::default();
+            let t = p.tokens();
+            t.apply(&ctx);
+            crate::ui::settings::shell::remember(&ctx, &t);
+            let mut width = 0.0;
+            pass(&ctx, |ui| {
+                width = if plain { ui.selectable_label(selected, "Français").rect.width() } else { option(ui, selected, "Français").rect.width() };
+            });
+            width
+        };
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert_eq!(option_width(p, true, false), option_width(p, true, true), "{p:?} : étiquette d'egui");
+        }
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(option_width(p, true, false), option_width(p, false, false), "{p:?}");
+            assert!(option_width(p, true, false) > option_width(p, true, true), "{p:?} : place de la coche");
+        }
+    }
+
+    /// Dans les préréglages calqués, la liste déroulante a la hauteur d'un champ (40) ;
+    /// les autres préréglages gardent celle d'egui.
+    #[test]
+    fn combo_has_the_field_height_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(combo_height(p), p.tokens().field_height(), "{p:?}");
+            assert_eq!(combo_height(p), 40.0, "{p:?}");
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert!(combo_height(p) < 40.0, "{p:?} : inchangée");
+        }
     }
 
     /// Chaque bouton plein porte un texte lisible, au repos comme survolé, dans tous les préréglages.

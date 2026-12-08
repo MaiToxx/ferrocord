@@ -53,6 +53,9 @@ pub struct Frame {
 pub enum FrameData {
     /// Plans Y (`width * height`), U et V (`ceil(width / 2) * ceil(height / 2)`).
     I420 { y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
+    /// Plan Y (`width * height`), puis plan UV entrelacé (`2 * ceil(width / 2) * ceil(height / 2)`) :
+    /// ce que donnent les caméras, et ce que veut l'encodeur de la carte graphique.
+    Nv12 { y: Vec<u8>, uv: Vec<u8> },
     /// Octets B, G, R, A, ligne après ligne, sans bourrage (`width * height * 4`).
     Bgra(Vec<u8>),
 }
@@ -86,6 +89,7 @@ impl Frame {
                 let c = w.div_ceil(2) * h.div_ceil(2);
                 y.len() == w * h && u.len() == c && v.len() == c
             }
+            FrameData::Nv12 { y, uv } => y.len() == w * h && uv.len() == 2 * w.div_ceil(2) * h.div_ceil(2),
             FrameData::Bgra(b) => b.len() == w * h * 4,
         }
     }

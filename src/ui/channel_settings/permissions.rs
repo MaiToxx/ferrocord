@@ -365,7 +365,11 @@ impl App {
             ui.label(RichText::new(tx::LOSE_ACCESS.get(lang)).color(t.colors.danger));
         }
         let label = if loses && confirm { tx::SAVE_ANYWAY } else { tx::SAVE };
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, label.get(lang));
+        let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, label.get(lang), guard);
+        if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
+            e.guard.clear();
+        }
         let Some(d) = self.chan_ui.edit.as_mut().and_then(|e| e.perms.as_mut()) else { return };
         if reset {
             *d = Draft::new(&base, guild);

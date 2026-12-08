@@ -54,7 +54,6 @@ pub mod t {
         BADGES_UNLOCKABLE = "Peut être déverrouillé", "Can be unlocked";
         BADGE_PROGRESS = "Progression", "Progress";
         GAME_COLLECTION = "Collection de jeux", "Game Collection";
-        ROLES = "Rôles", "Roles";
         BADGE_ACCOUNT_AGE = "Ancienneté du compte", "Account Age";
         BADGE_SUBSCRIBER_SINCE = "Abonné depuis", "Subscriber since";
         BADGE_BOOST_SINCE = "Boost de serveur depuis", "Server boosting since";

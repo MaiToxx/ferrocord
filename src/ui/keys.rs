@@ -164,6 +164,12 @@ pub(super) fn with_chord(lang: Lang, b: &Bindings, a: Action, label: &str) -> St
 }
 
 /// Combinaison d'une touche pressée (Ctrl et Commande confondues).
+/// Alt tenu, ou une touche appuyée avec Alt dans cette image : Ctrl+Alt (faux
+/// Ctrl d'AltGr) n'est pas Ctrl, la touche morte `~` ou `` ` `` n'a pas de texte.
+pub(super) fn ctrl_alt_held(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.alt || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.alt)))
+}
+
 pub(super) fn chord_of(key: Key, m: egui::Modifiers) -> Chord {
     Chord { ctrl: m.ctrl || m.command, alt: m.alt, shift: m.shift, key: key.name().to_string() }
 }
@@ -389,6 +395,12 @@ impl App {
     /// Début de l'image : combinaisons avec Ctrl ou Alt, et boutons 4 et 5
     /// de la souris. Seul « Paramètres » vaut hors de la session.
     pub(super) fn shortcuts_early(&mut self, ui: &egui::Ui) {
+        // Ctrl+Alt (AltGr de beaucoup de claviers) qui tape un caractère dans un champ : le
+        // texte l'emporte. La touche est retirée avant tout raccourci, y compris ceux d'egui
+        // (`consume_key` ignore un Alt en trop : `@` ferait Ctrl+0, `#` Ctrl+3).
+        if ui.ctx().text_edit_focused() {
+            ui.input_mut(|i| drop_altgr_keys_before_text(&mut i.events));
+        }
         let main = self.online();
         // F6 et Maj+F6 (zones de la fenêtre), menu ouvert au clavier (`zones.rs`).
         super::zones::begin_frame(ui, main && !self.covered());
@@ -437,6 +449,10 @@ impl App {
 
     /// Ctrl+1 à 9 : messages privés, puis les serveurs dans l'ordre du rail.
     fn guild_number_keys(&mut self, ui: &egui::Ui) {
+        // Ctrl+Alt+chiffre (touche morte d'AltGr : `~`, `` ` ``) n'est pas Ctrl+chiffre.
+        if ctrl_alt_held(ui) {
+            return;
+        }
         const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         let hit = ui.input_mut(|i| NUMS.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k)));
         if let Some(g) = hit.and_then(|n| nav::guild_order(&self.store).get(n).copied())
@@ -807,6 +823,20 @@ impl App {
     }
 }
 
+/// Retire les appuis Ctrl+Alt immédiatement suivis d'un `Event::Text` (egui-winit pousse les
+/// deux à la suite quand AltGr tape un caractère).
+fn drop_altgr_keys_before_text(events: &mut Vec<egui::Event>) {
+    let mut i = 0;
+    while i + 1 < events.len() {
+        let altgr = matches!(&events[i], egui::Event::Key { pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.alt);
+        if altgr && matches!(events[i + 1], egui::Event::Text(_)) {
+            events.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1007,6 +1037,44 @@ pub(super) mod tests {
         assert!(app.ctx.text_edit_focused(), "la saisie a le clavier");
         frame(&mut app, vec![key(Key::N, egui::Modifiers::NONE)]);
         assert_eq!(app.store.channel, Some(11));
+    }
+
+    /// Ctrl+Alt qui tape un caractère (AltGr) : dans la saisie, le texte l'emporte sur
+    /// un raccourci Ctrl+Alt+touche ; sans texte, le raccourci joue.
+    #[test]
+    fn ctrl_alt_text_in_the_composer_types_instead_of_firing_a_shortcut() {
+        let mut app = app();
+        frame(&mut app, Vec::new());
+        app.set_shortcut(Action::NextChannel, Chord::parse("Ctrl+Alt+A"));
+        let ctrl_alt = egui::Modifiers { ctrl: true, command: true, ..ALT };
+        app.ctx.memory_mut(|m| m.request_focus(Id::unique("composer")));
+        frame(&mut app, Vec::new());
+        assert!(app.ctx.text_edit_focused());
+        frame(&mut app, vec![key(Key::A, ctrl_alt), egui::Event::Text("@".into())]);
+        assert_eq!(app.store.channel, Some(10), "le caractère l'emporte : pas de navigation");
+        frame(&mut app, vec![egui::Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: ctrl_alt }]);
+        frame(&mut app, vec![key(Key::A, ctrl_alt)]);
+        assert_eq!(app.store.channel, Some(11), "sans texte, le raccourci joue");
+    }
+
+    /// AZERTY : `#` (Ctrl+Alt+3) ne change pas de serveur et `@` (Ctrl+Alt+0) ne remet pas
+    /// le zoom de la discussion à 100 % quand la saisie a le clavier.
+    #[test]
+    fn altgr_characters_in_the_composer_do_not_fire_ctrl_digit_shortcuts() {
+        let mut app = app();
+        frame(&mut app, Vec::new());
+        let ctrl_alt = egui::Modifiers { ctrl: true, command: true, ..ALT };
+        app.set_channel_zoom(10, 120);
+        app.ctx.memory_mut(|m| m.request_focus(Id::unique("composer")));
+        frame(&mut app, Vec::new());
+        assert!(app.ctx.text_edit_focused());
+        frame(&mut app, vec![key(Key::Num3, ctrl_alt), egui::Event::Text("#".into())]);
+        assert_eq!(app.store.guild, Some(9), "pas de changement de serveur");
+        frame(&mut app, vec![key(Key::Num0, ctrl_alt), egui::Event::Text("@".into())]);
+        assert_eq!(app.channel_zoom(10), 120, "zoom de la discussion inchangé");
+        // Touche morte (aucun texte à l'appui) : Ctrl+Alt+chiffre n'est pas Ctrl+chiffre.
+        frame(&mut app, vec![key(Key::Num3, ctrl_alt)]);
+        assert_eq!(app.store.guild, Some(9));
     }
 
     /// Touche maintenue (lot « fiable ») : la répétition du système ne fait

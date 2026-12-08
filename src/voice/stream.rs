@@ -137,6 +137,7 @@ fn start_sending(s: &StreamStart, source_id: &str, quality: Quality, codec: crat
         tile: tile.clone(),
         sink: s.sink.clone(),
         net: net.clone(),
+        announce: None,
         report: s.report.clone(),
         fail: VideoUp::ShareFailed,
     })
@@ -169,6 +170,8 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
     // Dernière arrivée sur mon partage et rang de la prochaine image clé de
     // rattrapage ([`CATCH_UP_KEYS`]) ; rien hors de ces arrivées.
     let mut catch_up: Option<(tokio::time::Instant, usize)> = None;
+    // Trou d'envoi signalé par la connexion : un partage relancé le garde.
+    let mut held = false;
     loop {
         tokio::select! {
             m = joined(&mut sound_opening) => {
@@ -210,6 +213,9 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         && sending.is_none()
                     {
                         sending = Some(start_sending(&s, source_id, *quality, send_codec, &tile, &net));
+                        if held && let Some(v) = &sending {
+                            v.hold(true);
+                        }
                         if *audio && sound_opening.is_none() {
                             sound_opening = start_sound(&s, source_id, &net);
                             sound_src = Some(source_id.clone());
@@ -226,6 +232,19 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                 Some(NetEvent::KeyframeRequested) => {
                     if let Some(v) = &sending {
                         v.keyframe();
+                    }
+                }
+                Some(NetEvent::KeyframeNow) => {
+                    if let Some(v) = &sending {
+                        v.keyframe_now();
+                    }
+                }
+                // Pas de clé de bout en bout avant le premier spectateur : l'encodeur
+                // ne produit rien d'inutile, et sert une image clé dès que la clé est là.
+                Some(NetEvent::VideoHeld(on)) => {
+                    held = on;
+                    if let Some(v) = &sending {
+                        v.hold(on);
                     }
                 }
                 Some(NetEvent::VideoLoss(n)) => {
@@ -291,6 +310,9 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         // la première image de la nouvelle est une image clé.
                         drop(sending.take());
                         sending = Some(start_sending(&s, &source_id, quality, send_codec, &tile, &net));
+                        if held && let Some(v) = &sending {
+                            v.hold(true);
+                        }
                     }
                     if old.0 != source_id || old.2 != audio {
                         if let Some(m) = sound.take() {

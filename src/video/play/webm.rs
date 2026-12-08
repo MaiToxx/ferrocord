@@ -123,6 +123,12 @@ impl Source for WebmSource {
         Ok(None)
     }
 
+    fn recycle(&mut self, frame: Frame) {
+        if let Some((_, dec)) = self.picture.as_mut() {
+            dec.recycle(frame);
+        }
+    }
+
     fn audio(&mut self) -> Result<Option<Chunk>, String> {
         let delay = self.file.audio.as_ref().map_or(0, |t| t.delay_us);
         while let Some(&b) = self.file.audio_blocks.get(self.audio_at) {

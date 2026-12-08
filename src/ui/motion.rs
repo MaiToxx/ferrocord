@@ -218,7 +218,7 @@ struct Clock {
 
 const MAX_SHOTS: usize = 32;
 /// Avance donnée à une apparition à sa deuxième image (une image à 60 Hz).
-const FIRST_FRAME: f64 = 1.0 / 60.0;
+pub(crate) const FIRST_FRAME: f64 = 1.0 / 60.0;
 
 fn clock_id() -> Id {
     Id::unique("ferrocord.motion.horloge")

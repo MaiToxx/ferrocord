@@ -474,6 +474,15 @@ pub struct App {
     verify: Option<verification::VerifyWindow>,
     /// Notifications de bureau, pastille, zone de notification (lot S5).
     desk: desk::DeskUi,
+    /// Fenêtre principale réduite ou cachée dans la zone de notification (vue au dernier passage de logique).
+    main_hidden: bool,
+    /// Page plein écran en cours : instant (secondes d'egui) où son fondu d'ouverture
+    /// a commencé, et s'il attend encore sa deuxième image (comme l'horloge de `motion`).
+    covered_since: Option<(f64, bool)>,
+    /// Les panneaux de l'interface ne sont pas dessinés (page opaque posée, tuile en plein écran).
+    panels_skipped: bool,
+    /// Dernier état donné au lecteur du fil : (fil non vu, fenêtre principale vue).
+    player_state: (bool, bool, bool),
     /// Fils et forums (lot T10).
     threads: threads::ThreadsUi,
 
@@ -660,6 +669,10 @@ impl App {
             summaries_open: None,
             verify: None,
             desk: Default::default(),
+            main_hidden: false,
+            covered_since: None,
+            panels_skipped: false,
+            player_state: (false, true, false),
             threads: Default::default(),
 
             local: Default::default(),
@@ -1036,7 +1049,14 @@ impl App {
     }
 
     fn poll_events(&mut self) {
+        // Les changements de salons d'une même passe ne recalculent un serveur qu'une fois.
+        self.store.begin_batch();
         for e in self.backend.poll() {
+            // Tout autre événement lit les permissions : celles en attente sont d'abord refaites.
+            if !matches!(e, Event::ChannelUpsert { .. }) {
+                let eff = self.store.flush_batch();
+                self.handle(eff);
+            }
             // Export (lot E1) : une page d'historique demandée pour lui ne va pas au magasin.
             if self.export_before(&e) {
                 continue;
@@ -1063,8 +1083,11 @@ impl App {
                 self.local_log(crate::i18n::table::s2::t::LOG_READY.get(self.lang));
             }
             self.handle(eff);
-            self.flush_commands();
         }
+        let eff = self.store.end_batch();
+        self.handle(eff);
+        // Commandes des événements de la passe : un seul passage (leur ordre est gardé).
+        self.flush_commands();
         self.thread_failures();
         self.interactions_tick();
         self.lot13_notices();
@@ -1210,6 +1233,7 @@ impl App {
         self.keys_tick();
         self.global_keys_tick();
         self.deck_tick();
+        self.window_seen_tick();
         crate::voice::set_extra_codecs(self.local.prefs.audio.extra_codecs);
         // Quêtes « jouer » : battement tant que le jeu détecté tourne, et
         // réveil pour le suivant (aucun réveil sans quête en cours).
@@ -1224,6 +1248,35 @@ impl App {
         self.crash_tick();
         self.news_tick();
         self.mica_tick();
+    }
+
+    /// La fenêtre principale est-elle vue ? Réduite ou cachée dans la zone de
+    /// notification, elle ne l'est pas : plus de vidéo décodée pour ses
+    /// tuiles, plus de lecture de GIF ou de vidéo muette dans le fil. Les
+    /// passages de logique tournent même fenêtre réduite.
+    fn window_seen_tick(&mut self) {
+        let hidden = self.desk.hidden || self.ctx.input(|i| i.viewport().minimized == Some(true));
+        self.set_main_hidden(hidden);
+    }
+
+    fn set_main_hidden(&mut self, hidden: bool) {
+        if hidden == self.main_hidden {
+            return;
+        }
+        self.main_hidden = hidden;
+        self.video_ui.set_main_hidden(hidden, &self.store.video.sink);
+        self.player_sync();
+    }
+
+    /// Le lecteur du fil n'est plus vu quand la fenêtre est cachée ou quand
+    /// ses panneaux ne sont plus dessinés : une seule cause, qui n'agit qu'à
+    /// ses changements. Une vidéo agrandie reste vue tant que la fenêtre l'est.
+    fn player_sync(&mut self) {
+        let state = (self.main_hidden || self.panels_skipped, !self.main_hidden, player::is_full(&self.ctx));
+        if state != self.player_state {
+            self.player_state = state;
+            player::window_hidden(&self.ctx, state.0, state.1);
+        }
     }
 
     /// Une page plein écran (Paramètres, Paramètres du serveur, « Modifier le
@@ -1292,6 +1345,8 @@ impl App {
             self.main_ui(under);
         } else {
             self.login_ui(under);
+            self.panels_skipped = false;
+            self.player_sync();
         }
 
         // Les réglages du panneau s'appliquent dès cette image (langue comprise).
@@ -1391,19 +1446,8 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn main_ui(&mut self, ui: &mut egui::Ui) {
-        profile::install(ui.ctx(), &self.store.people);
-        cosmetics::install(ui.ctx(), &self.store);
-        // Lien de message cliqué, saut abandonné (lot T12).
-        self.search_tick(ui.ctx());
-        // Onglets (lot E2) : l'onglet actif suit l'endroit affiché.
-        self.tabs_sync();
-        self.zoom_tick();
-        self.panes_begin();
-        // Mode streamer actif : bandeau en haut, au-dessus de tout (lot C5).
-        self.streamer_banner(ui);
-        // Message programmé arrivé à échéance : il attend un clic (lot E3).
-        self.scheduled_banner(ui);
+    /// Rail, colonne des salons, listes, zone centrale et filets (l'interface sous les fenêtres).
+    fn main_panels(&mut self, ui: &mut egui::Ui) {
         let t = &self.theme;
         // Rail et colonne des salons : en voile quand Mica est derrière (lot E5).
         let (rail_frame, channels_frame, chat_frame) = (
@@ -1485,6 +1529,58 @@ impl App {
         // Le filet du rail s'arrête à la carte du panneau utilisateur, qui passe dessous.
         let rail_line = self.place.card.map_or(rail_rect, |c| rail_rect.with_max_y(c.top()));
         self.theme.paint_panel_borders(ui.painter(), rail_line, channels_rect, ui.ctx().content_rect());
+    }
+
+    /// Une page opaque couvre l'interface et son ouverture est finie : le
+    /// dessous n'est plus dessiné (ni ses animations, ni ses vidéos). Pendant
+    /// l'ouverture (0,15 s) il se voit encore à travers le fondu.
+    fn covered_settled(&mut self, ctx: &egui::Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        self.covered_settled_at(ctx, now)
+    }
+
+    fn covered_settled_at(&mut self, ctx: &egui::Context, now: f64) -> bool {
+        if !self.covered() || settings::shell::page_fill(&self.theme).a() != 255 {
+            self.covered_since = None;
+            return false;
+        }
+        // Le fondu de la page part de sa deuxième image (`motion::appear`) : l'attente aussi.
+        let (since, fresh) = self.covered_since.get_or_insert((now, true));
+        if *fresh && now > *since {
+            (*since, *fresh) = (now - motion::FIRST_FRAME, false);
+        }
+        let left = f64::from(motion::dur::PAGE) - (now - *since);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left + 0.01));
+            return false;
+        }
+        true
+    }
+
+    fn main_ui(&mut self, ui: &mut egui::Ui) {
+        profile::install(ui.ctx(), &self.store.people);
+        cosmetics::install(ui.ctx(), &self.store);
+        // Lien de message cliqué, saut abandonné (lot T12).
+        self.search_tick(ui.ctx());
+        // Onglets (lot E2) : l'onglet actif suit l'endroit affiché.
+        self.tabs_sync();
+        self.zoom_tick();
+        self.panes_begin();
+        // Mode streamer actif : bandeau en haut, au-dessus de tout (lot C5).
+        self.streamer_banner(ui);
+        // Message programmé arrivé à échéance : il attend un clic (lot E3).
+        self.scheduled_banner(ui);
+        // Sous une page opaque, ou sous une tuile en plein écran, les panneaux
+        // ne sont plus dessinés : leur contenu ne se voit pas. Ce qui se pose
+        // par-dessus (pages, fenêtres, appel entrant) reste dessiné.
+        let covered = self.covered_settled(ui.ctx());
+        self.video_ui.keep_textures(covered);
+        let skipped = covered || self.video_ui.fullscreen_open();
+        self.panels_skipped = skipped;
+        self.player_sync();
+        if !skipped {
+            self.main_panels(ui);
+        }
         // Par-dessus le reste, après les zones qui ont pu l'ouvrir à cette image.
         self.profile_ui(ui);
         self.badge_window(ui.ctx());
@@ -1508,8 +1604,21 @@ impl App {
         self.share_picker_ui(ui);
         // Discussions dans leur propre fenêtre (plugin, lot E2).
         self.detached_ui();
+        // La page ou la tuile plein écran s'est fermée pendant cette passe, après
+        // la décision de sauter les panneaux : la passe ne montrerait que le fond.
+        // Elle est refaite (les événements ne sont pas rejoués), sinon l'image suivante suit.
+        if skipped && !self.covered() && !self.video_ui.fullscreen_open() {
+            let ctx = ui.ctx();
+            ctx.request_discard("panneaux sautés sous une page fermée dans la même passe");
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
+        }
     }
 }
+
+#[cfg(test)]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1791,6 +1900,15 @@ mod tests {
             let ctx = self.app.ctx.clone();
             self.app.images.begin_frame();
             pass(&ctx, |ui| self.app.main_ui(ui));
+            self.app.images.end_frame();
+        }
+
+        /// Une image complète à l'instant `time` (secondes d'egui).
+        fn frame_at(&mut self, time: f64) {
+            let ctx = self.app.ctx.clone();
+            self.app.images.begin_frame();
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() }, |ui| self.app.main_ui(ui));
+            out.textures_delta.clear();
             self.app.images.end_frame();
         }
 
@@ -2262,5 +2380,301 @@ mod tests {
         assert!(!sink.is_visible(&Tile::Camera(7)));
         sink.push(Tile::Camera(7), &test_pattern(64, 36, 2, 7));
         assert_eq!(wakes.load(Ordering::Relaxed), woken, "hors champ : aucun réveil");
+    }
+
+    /// Appel avec la caméra d'Alice (tuile 7), déjà dessiné une fois.
+    fn call_with_camera() -> Harness {
+        use crate::state::voice::{VoiceEvent, VoiceState};
+        let mut h = harness(Preset::Rouille.tokens());
+        let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        h.app.store.apply(joined(1, false));
+        h.app.store.apply(joined(7, true));
+        h.app.show_call(None, 50);
+        h.frame();
+        h
+    }
+
+    /// Images poussées puis dessinées : la génération de la file monte au-dessus de 1.
+    fn feed(h: &mut Harness, frames: u32, time: &mut f64) {
+        use crate::state::video::{test_pattern, Tile};
+        let sink = h.app.video_sink();
+        for step in 0..frames {
+            sink.push(Tile::Camera(7), &test_pattern(64, 36, step, 7));
+            *time += 0.02;
+            h.frame_at(*time);
+        }
+    }
+
+    /// Fenêtre réduite ou cachée : les tuiles sortent du décodage (définition 0,
+    /// aucune image convertie) et gardent leur texture ; au retour, les images
+    /// repartent, même si la file a recommencé à zéro.
+    #[test]
+    fn a_hidden_window_stops_decoding_and_gets_its_tiles_back() {
+        use crate::state::video::{test_pattern, Tile};
+        let mut h = call_with_camera();
+        let sink = h.app.video_sink();
+        let tile = Tile::Camera(7);
+        let mut time = 1.0;
+        feed(&mut h, 4, &mut time);
+        assert_eq!(h.app.video_textures(), 1);
+        h.app.set_main_hidden(true);
+        assert!(!sink.is_visible(&tile), "la tuile sort de la file tout de suite");
+        assert_eq!(sink.wanted_quality(&tile), (0, 0));
+        assert_eq!(h.app.video_textures(), 1, "la dernière image reste pour le retour");
+        sink.push(tile.clone(), &test_pattern(64, 36, 9, 7));
+        assert!(sink.take(&tile, 0).is_none(), "rien n'est converti");
+        // Un passage complet à 10 Hz sous la fenêtre cachée ne réinscrit rien.
+        h.frame();
+        assert!(!sink.is_visible(&tile));
+        assert_eq!(h.app.video_textures(), 1);
+        h.app.set_main_hidden(false);
+        h.frame();
+        assert!(sink.is_visible(&tile));
+        assert_ne!(sink.wanted_quality(&tile), (0, 0));
+        sink.push(tile.clone(), &test_pattern(64, 36, 10, 7));
+        h.frame();
+        assert!(sink.take(&tile, 0).is_none(), "la première image du retour est prise par la texture");
+        assert_eq!(h.app.video_textures(), 1);
+    }
+
+    /// Le passage de logique lit l'état de la fenêtre : cachée dans la zone de notification.
+    #[test]
+    fn logic_pass_reads_the_window_state() {
+        use crate::state::video::Tile;
+        let mut h = call_with_camera();
+        let sink = h.app.video_sink();
+        h.app.desk.hidden = true;
+        h.app.window_seen_tick();
+        assert!(h.app.main_hidden && !sink.is_visible(&Tile::Camera(7)));
+        h.app.desk.hidden = false;
+        h.app.window_seen_tick();
+        assert!(!h.app.main_hidden);
+    }
+
+    /// Sous une page opaque dont l'ouverture est finie, rien n'est dessiné
+    /// dessous : tuiles hors de la file, aucune image convertie, aucun réveil ;
+    /// à la fermeture la dernière image est encore là et les images repartent.
+    #[test]
+    fn an_opaque_page_stops_the_tiles_under_it() {
+        use crate::state::video::{test_pattern, Tile};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut h = call_with_camera();
+        let sink = h.app.video_sink();
+        let tile = Tile::Camera(7);
+        let mut time = 1.0;
+        feed(&mut h, 4, &mut time);
+        assert!(h.app.chat_rect.is_some());
+        h.app.params.open = true;
+        // Fondu d'ouverture : le dessous se voit encore.
+        h.app.chat_rect = None;
+        h.frame_at(time + 0.02);
+        h.frame_at(time + 0.05);
+        assert!(sink.is_visible(&tile) && h.app.chat_rect.is_some(), "pendant l'ouverture");
+        // Ouverture finie.
+        h.app.chat_rect = None;
+        h.frame_at(time + 0.3);
+        assert!(h.app.chat_rect.is_none(), "main_ui ne dessine plus ses panneaux");
+        assert!(!sink.is_visible(&tile));
+        assert_eq!(sink.wanted_quality(&tile), (0, 0));
+        assert_eq!(h.app.video_textures(), 1, "la texture attend la fermeture");
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        sink.set_wake(std::sync::Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }));
+        sink.push(tile.clone(), &test_pattern(64, 36, 5, 7));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "aucun réveil sous la page");
+        assert!(sink.take(&tile, 0).is_none());
+        h.app.params.open = false;
+        h.frame_at(time + 0.4);
+        assert!(sink.is_visible(&tile) && h.app.chat_rect.is_some());
+        assert_eq!(h.app.video_textures(), 1);
+        sink.push(tile.clone(), &test_pattern(64, 36, 6, 7));
+        h.frame_at(time + 0.5);
+        assert!(sink.take(&tile, 0).is_none(), "image de retour prise");
+    }
+
+    /// Plein écran vidéo : les panneaux de l'interface principale ne sont plus
+    /// refaits, la tuile reste dessinée.
+    #[test]
+    fn video_fullscreen_skips_the_panels() {
+        use crate::state::calls::{Call, CallEvent};
+        use crate::state::video::Tile;
+        let mut h = call_with_camera();
+        let sink = h.app.video_sink();
+        let tile = Tile::Camera(7);
+        // Dans l'appel : sans quoi la tuile en plein écran n'est pas résolue.
+        h.app.store.voice_join_call(50);
+        h.frame_at(1.0);
+        h.app.chat_rect = None;
+        h.app.set_fullscreen(Some(tile.clone()));
+        // Un appel entrant sonne pendant le plein écran : sa fenêtre reste dessinée.
+        h.app.store.apply(crate::state::Event::Calls(CallEvent::Upsert { call: Call { channel_id: 60, message_id: Some(1 << 30), ringing: vec![1], ..Default::default() }, voice_states: None }));
+        h.frame_at(1.1);
+        h.frame_at(1.12);
+        assert!(h.app.chat_rect.is_none(), "panneaux non dessinés");
+        assert!(sink.is_visible(&tile), "la tuile plein écran est dessinée");
+        assert_eq!(h.app.ringing_calls(), [60], "l'appel entrant est servi sous le plein écran");
+        h.app.set_fullscreen(None);
+        h.frame_at(1.2);
+        assert!(h.app.chat_rect.is_some());
+    }
+
+    /// Une passe d'interface à l'instant `time` avec ces événements ; rend le nombre d'appels de l'interface.
+    fn frame_events(h: &mut Harness, time: f64, events: Vec<egui::Event>) -> u32 {
+        let ctx = h.app.ctx.clone();
+        let mut calls = 0;
+        h.app.images.begin_frame();
+        let raw = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            calls += 1;
+            h.app.main_ui(ui);
+        });
+        out.textures_delta.clear();
+        h.app.images.end_frame();
+        calls
+    }
+
+    fn escape() -> Vec<egui::Event> {
+        vec![egui::Event::Key { key: egui::Key::Escape, physical_key: Some(egui::Key::Escape), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
+    }
+
+    /// « Paramètres du serveur » se ferme sur Échap dans la passe où les panneaux
+    /// étaient sautés : la passe est refaite, la fenêtre n'est pas vide.
+    #[test]
+    fn closing_a_page_in_the_pass_that_skipped_the_panels_redraws_it() {
+        use crate::state::model::{Guild, Member, Role, User};
+        use crate::state::perms::Permissions;
+        let mut h = harness(Preset::Rouille.tokens());
+        // Propriétaire du serveur : la page des paramètres s'ouvre.
+        let mut guild = Guild::new(9, "Alpha".into(), Vec::new());
+        guild.owner_id = Some(1);
+        guild.roles = vec![Role { id: 9, name: "@everyone".into(), color: 0, position: 0, permissions: Permissions::default(), mentionable: false }];
+        guild.me = Some(Member::default());
+        h.app.store.apply(crate::state::Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![guild], dms: Vec::new() });
+        h.app.open_guild_settings(9, None);
+        h.frame_at(1.0);
+        h.app.chat_rect = None;
+        // La page est posée depuis longtemps : les panneaux ne sont pas dessinés.
+        h.app.covered_since = Some((0.0, false));
+        assert_eq!(frame_events(&mut h, 1.1, Vec::new()), 1);
+        assert!(h.app.covered(), "page ouverte (droit sur le serveur ?)");
+        assert!(h.app.panels_skipped && h.app.chat_rect.is_none());
+        let calls = frame_events(&mut h, 1.2, escape());
+        assert!(!h.app.covered(), "la page s'est fermée");
+        assert_eq!(calls, 2, "passe refaite");
+        assert!(h.app.chat_rect.is_some(), "les panneaux sont dessinés à la sortie");
+    }
+
+    /// Même chose quand la tuile en plein écran disparaît pendant la passe.
+    #[test]
+    fn a_fullscreen_tile_that_vanishes_redraws_the_pass() {
+        use crate::state::video::Tile;
+        let mut h = call_with_camera();
+        h.frame_at(1.0);
+        h.app.chat_rect = None;
+        // Tuile absente de l'appel : elle ne se résout pas, le plein écran se referme.
+        h.app.set_fullscreen(Some(Tile::Camera(99)));
+        assert_eq!(frame_events(&mut h, 1.1, Vec::new()), 2);
+        assert!(h.app.chat_rect.is_some());
+    }
+
+    /// Fenêtre réduite : le passage de logique la lit dans l'état des fenêtres, puis à son retour.
+    #[test]
+    fn logic_pass_reads_a_minimized_window() {
+        use crate::state::video::Tile;
+        let mut h = call_with_camera();
+        let sink = h.app.video_sink();
+        let ctx = h.app.ctx.clone();
+        let with = |minimized: bool| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(minimized), ..Default::default() });
+            raw
+        };
+        let mut out = ctx.run_ui(with(true), |_| {});
+        out.textures_delta.clear();
+        h.app.window_seen_tick();
+        assert!(h.app.main_hidden && !sink.is_visible(&Tile::Camera(7)), "réduite");
+        let mut out = ctx.run_ui(with(false), |_| {});
+        out.textures_delta.clear();
+        h.app.window_seen_tick();
+        assert!(!h.app.main_hidden, "de retour");
+    }
+
+    /// Sous une page opaque, une vidéo avec son du fil continue (images coupées) et
+    /// un GIF est mis en pause puis relancé ; une vidéo agrandie n'est pas touchée.
+    #[test]
+    fn a_page_over_the_thread_quiets_the_player_without_stopping_it() {
+        use crate::video::play::{Handle, Info, Phase};
+        let mut h = call_with_camera();
+        let ctx = h.app.ctx.clone();
+        let info = |audio| Info { duration_us: 1_000_000, video: Some((4, 2)), rotation: 0, audio };
+        let sound = Handle::fixed(Phase::Playing, info(true), 0, None);
+        super::player::preview(&ctx, 7, sound.clone(), true, false);
+        h.frame_at(1.0);
+        h.app.params.open = true;
+        h.app.covered_since = Some((0.0, false));
+        h.frame_at(1.1);
+        assert!(h.app.panels_skipped);
+        assert!(super::player::is_quiet(&ctx), "images coupées");
+        assert!(sound.sent().is_empty(), "le son n'est pas mis en pause");
+        h.app.params.open = false;
+        h.frame_at(1.2);
+        assert!(!h.app.panels_skipped && !super::player::is_quiet(&ctx));
+        assert!(sound.sent().is_empty());
+        // GIF.
+        let gif = Handle::fixed(Phase::Playing, info(false), 0, None);
+        super::player::preview(&ctx, 8, gif.clone(), true, false);
+        super::player::mark_gif(&ctx);
+        h.app.params.open = true;
+        h.app.covered_since = Some((0.0, false));
+        h.frame_at(1.3);
+        assert_eq!(gif.sent(), vec!["pause"]);
+        h.app.params.open = false;
+        h.frame_at(1.4);
+        assert_eq!(gif.sent(), vec!["lecture"]);
+    }
+
+    /// Le réglage de disposition change sous une page : les panneaux sautés ne
+    /// restent pas comptés, le GIF repart.
+    #[test]
+    fn a_layout_change_under_a_page_releases_the_player() {
+        use crate::video::play::{Handle, Info, Phase};
+        let mut h = call_with_camera();
+        let ctx = h.app.ctx.clone();
+        let info = Info { duration_us: 1_000_000, video: Some((4, 2)), rotation: 0, audio: false };
+        let gif = Handle::fixed(Phase::Playing, info, 0, None);
+        super::player::preview(&ctx, 8, gif.clone(), true, false);
+        super::player::mark_gif(&ctx);
+        h.frame_at(1.0);
+        h.app.params.open = true;
+        h.app.covered_since = Some((0.0, false));
+        h.frame_at(1.1);
+        assert!(h.app.panels_skipped);
+        assert_eq!(gif.sent(), vec!["pause"]);
+        // La page se ferme et la disposition mobile s'impose dans la même passe.
+        h.app.params.open = false;
+        let mut prefs = h.app.local_prefs();
+        prefs.mobile.layout = crate::state::mobile::Layout::Mobile;
+        h.app.set_local_prefs(prefs);
+        h.app.images.begin_frame();
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(1.2), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() }, |ui| h.app.mobile_ui(ui));
+        out.textures_delta.clear();
+        h.app.images.end_frame();
+        assert!(!h.app.panels_skipped);
+        assert_eq!(gif.sent(), vec!["lecture"]);
+    }
+
+    /// Le fondu d'ouverture de la page part de sa deuxième image : l'attente aussi.
+    #[test]
+    fn the_wait_for_a_page_counts_from_its_second_frame() {
+        let mut h = call_with_camera();
+        let ctx = h.app.ctx.clone();
+        h.app.params.open = true;
+        // Une première image de 100 ms : le fondu n'a pas encore commencé.
+        assert!(!h.app.covered_settled_at(&ctx, 1.0));
+        assert!(!h.app.covered_settled_at(&ctx, 1.1));
+        assert!(!h.app.covered_settled_at(&ctx, 1.1 + 0.12), "le fondu n'est pas fini");
+        assert!(h.app.covered_settled_at(&ctx, 1.1 + 0.15));
     }
 }

@@ -4,7 +4,7 @@
 //! rapport d'émetteur toutes les 5 s (docs.discord.food, Voice Connections).
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use super::super::rtp;
 use super::{h264, rtcp, vp8};
@@ -18,7 +18,6 @@ pub const MAX_PAYLOAD: usize = 1100;
 /// dépasse 500 paquets : avec un historique plus court, ses paquets perdus
 /// ne pouvaient plus être renvoyés et le direct ne chargeait jamais).
 pub const HISTORY: usize = 4096;
-const SR_EVERY: Duration = Duration::from_secs(5);
 
 /// Paquet à chiffrer puis envoyer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,20 +121,12 @@ impl Sender {
 
     /// Rapport d'émetteur s'il est dû (envoyé avec les images, sans minuterie).
     pub fn sender_report(&mut self, now: Instant) -> Option<Vec<u8>> {
-        if self.last_sr.is_some_and(|t| now.saturating_duration_since(t) < SR_EVERY) {
+        if self.last_sr.is_some_and(|t| now.saturating_duration_since(t) < rtcp::SR_EVERY) {
             return None;
         }
         self.last_sr = Some(now);
-        Some(rtcp::sender_report(self.ssrc, ntp_now(), self.last_ts, self.packets, self.octets))
+        Some(rtcp::sender_report(self.ssrc, rtcp::ntp_now(), self.last_ts, self.packets, self.octets))
     }
-}
-
-/// Heure NTP (secondes depuis 1900 en virgule fixe 32.32).
-fn ntp_now() -> u64 {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs() + 2_208_988_800;
-    let frac = (u64::from(d.subsec_nanos()) << 32) / 1_000_000_000;
-    secs << 32 | frac
 }
 
 /// RTX reçu : numéro de séquence d'origine et charge d'origine.
@@ -147,6 +138,7 @@ pub fn unwrap_rtx(payload: &[u8]) -> Option<(u16, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn paquets_marqueur_et_rtx() {

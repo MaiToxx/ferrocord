@@ -212,6 +212,9 @@ impl Interest {
         }
         let v = match e {
             Event::TypingStart { channel_id, .. } if self.elsewhere(*channel_id) => Verdict::Drop,
+            // Heure de Discord (en-tête `Date` de toute réponse REST) : seul l'écart d'horloge
+            // s'en trouve changé, rien d'affiché ne dépend de ce réveil.
+            Event::ServerTime(_) => Verdict::Defer,
             Event::MessageUpdate { channel_id, id, .. } | Event::MessageMedia { channel_id, id, .. } if self.unseen(*channel_id, *id) => Verdict::Defer,
             Event::Social(
                 SocialEvent::Reaction { channel_id, message_id, .. }
@@ -466,6 +469,18 @@ mod tests {
             assert_eq!(counters(&s), before, "compteurs inchangés");
         }
         assert_eq!(deferred, 21);
+    }
+
+    /// L'heure de Discord (en-tête `Date` de chaque réponse REST) attend l'image suivante
+    /// au lieu de réveiller l'interface ; sans filtre actif, elle réveille toujours.
+    #[test]
+    fn server_time_waits_without_waking() {
+        let i = Interest::default();
+        assert_eq!(i.verdict(&Event::ServerTime(1)), Verdict::Wake, "filtre inactif : tout réveille");
+        i.show(Some(10), Some(1));
+        assert_eq!(i.verdict(&Event::ServerTime(1)), Verdict::Defer);
+        let woken = (0..DEFER_FLUSH * 3).filter(|_| i.verdict(&Event::ServerTime(1)) == Verdict::Wake).count();
+        assert_eq!(woken, 3, "la file reste bornée");
     }
 
     /// La file d'attente est bornée : au plus `DEFER_FLUSH` événements sans réveil.

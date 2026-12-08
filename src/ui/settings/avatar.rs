@@ -97,10 +97,10 @@ impl App {
         let mut guild = d.guild;
         super::super::appearance::row(ui, s2::IMAGE_TARGET.get(lang), s2::IMAGE_TARGET_TIP.get(lang), |ui| {
             let shown = guild.and_then(|g| guilds.iter().find(|x| x.0 == g)).map_or(s2::TARGET_ACCOUNT.get(lang), |x| x.1.as_str());
-            egui::ComboBox::from_id_salt("image_cible").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-                ui.selectable_value(&mut guild, None, s2::TARGET_ACCOUNT.get(lang));
+            crate::ui::widgets::combo(ui, "image_cible", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                crate::ui::widgets::option_value(ui, &mut guild, None, s2::TARGET_ACCOUNT.get(lang));
                 for (id, name) in &guilds {
-                    ui.selectable_value(&mut guild, Some(*id), name);
+                    crate::ui::widgets::option_value(ui, &mut guild, Some(*id), name);
                 }
             });
         });

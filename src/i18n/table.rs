@@ -185,7 +185,6 @@ pub mod t {
         PROFILE_ACTIVITY = "Activité", "Activity";
         PROFILE_SEND_MESSAGE = "Envoyer un message", "Send message";
         PROFILE_COPY_ID = "Copier l'identifiant", "Copy user ID";
-        PROFILE_ID = "Identifiant", "User ID";
         PROFILE_BOT = "Bot", "Bot";
         PROFILE_SYSTEM = "Système", "System";
         PROFILE_OPEN = "Voir le profil", "View profile";

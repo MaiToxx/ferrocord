@@ -72,13 +72,20 @@ impl App {
         // Emojis seuls ici : l'onglet du sélecteur de la saisie est gardé de côté.
         let tab = std::mem::replace(&mut emojis.tab, Tab::Emojis);
         let shown = area.show(ctx, |ui| {
-            t.window_frame().inner_margin(t.embed_margin()).show(ui, |ui| {
+            t.picker_frame().show(ui, |ui| {
                 ui.set_width(emoji_picker::width(ui.ctx(), &t));
-                if has && ui.button(rt::STATUS_EMOJI_CLEAR.get(lang)).clicked() {
-                    clear = true;
+                if has {
+                    // Calqué, le cadre n'a pas de marge sur les côtés : le bouton prend la sienne.
+                    let side = if t.calque() { 16 } else { 0 };
+                    egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 0, bottom: if t.calque() { 8 } else { 0 } }).show(ui, |ui| {
+                        if ui.button(rt::STATUS_EMOJI_CLEAR.get(lang)).clicked() {
+                            clear = true;
+                        }
+                    });
                 }
                 // Hors d'un salon : pas de super réaction, pas d'autocollants.
-                let src = Sources { super_ok: false, ..Sources::of(store, 0, false) };
+                let mut src = Sources::of(store, 0, false);
+                src.super_ok = false;
                 chosen = emoji_picker::body(ui, &t, lang, emojis, &mut p.query, &src, images);
             });
         });

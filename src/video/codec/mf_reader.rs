@@ -17,8 +17,8 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING, Interface};
 
-use super::{HNS_PER_US, Shape, hr, i420_frame, ready, sample_bytes, shape_of, video_type};
-use crate::video::Frame;
+use super::{HNS_PER_US, Planes, Shape, hr, i420_frame, ready, sample_bytes, shape_of, with_sample_bytes, video_type};
+use crate::video::{Frame, FrameData};
 use crate::video::codec::CodecError;
 use crate::video::play::{Chunk, Info, Source};
 
@@ -44,6 +44,8 @@ pub struct FileReader {
     shape: Option<Shape>,
     audio: Option<AudioFmt>,
     bytes: Vec<u8>,
+    /// Plans d'une image déjà montrée, repris pour la suivante (trois allocations de moins par image).
+    spare: Planes,
 }
 
 /// Flux mémoire COM contenant une copie de `data`, curseur au début.
@@ -103,7 +105,7 @@ impl FileReader {
             })()
         }
         .map_err(|e| CodecError::Corrupt(format!("ouverture {:#010x}", e.code().0)))?;
-        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new() };
+        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new(), spare: Planes::default() };
         r.select_video();
         r.select_audio();
         if r.shape.is_none() && r.audio.is_none() {
@@ -213,10 +215,14 @@ impl Source for FileReader {
         if self.shape.is_none() {
             return Ok(None);
         }
-        let Some((s, pts_us)) = self.read(VIDEO)? else { return Ok(None) };
-        sample_bytes(&s, &mut self.bytes).map_err(|e| format!("{:#010x}", e.code().0))?;
         let Some(shape) = self.shape else { return Ok(None) };
-        i420_frame(&self.bytes, shape, pts_us, Default::default()).map(Some).ok_or_else(|| "image".to_string())
+        let Some((s, pts_us)) = self.read(VIDEO)? else { return Ok(None) };
+        // Les plans sont lus dans le tampon verrouillé, sans recopie intermédiaire.
+        let spare = std::mem::take(&mut self.spare);
+        with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare))
+            .map_err(|e| format!("{:#010x}", e.code().0))?
+            .map(Some)
+            .ok_or_else(|| "image".to_string())
     }
 
     fn audio(&mut self) -> Result<Option<Chunk>, String> {
@@ -229,6 +235,12 @@ impl Source for FileReader {
             self.bytes.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect()
         };
         Ok(Some(Chunk { pts_us, rate: fmt.rate, channels: fmt.channels, samples }))
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let FrameData::I420 { y, u, v } = frame.data {
+            self.spare = [y, u, v];
+        }
     }
 
     fn seek(&mut self, us: u64) -> Result<(), String> {

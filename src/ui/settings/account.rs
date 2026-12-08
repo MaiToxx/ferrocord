@@ -270,12 +270,11 @@ impl App {
         let d = &mut self.params.drafts;
         let current = d.nick_guild.and_then(|id| guilds.iter().find(|g| g.0 == id));
         let mut pick = None;
-        egui::ComboBox::from_id_salt("pseudo_serveur")
-            .selected_text(current.map(|g| g.1.as_str()).unwrap_or(st::CHOOSE_SERVER.get(lang)))
+        crate::ui::widgets::combo(ui, "pseudo_serveur", current.map(|g| g.1.as_str()).unwrap_or(st::CHOOSE_SERVER.get(lang)))
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for g in &guilds {
-                    if ui.selectable_label(d.nick_guild == Some(g.0), &g.1).clicked() {
+                    if crate::ui::widgets::option(ui, d.nick_guild == Some(g.0), &g.1).clicked() {
                         pick = Some(g);
                     }
                 }

@@ -87,7 +87,7 @@ impl Jitter {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.count
     }
 
@@ -202,7 +202,9 @@ impl Jitter {
                 self.starve = 0;
                 return Next::Silent;
             }
-            self.stable = 0;
+            // `stable` n'est pas remis à zéro : une pause (fin de phrase) n'est
+            // pas une instabilité ; un vrai manque suivi d'une reprise passe
+            // par `grow`, qui le fait.
             return Next::Conceal;
         }
         if self.span() > self.delay + CATCH_UP_MARGIN {
@@ -356,6 +358,26 @@ mod tests {
             j.insert(0, &pkt(0));
         }
         assert_eq!(j.delay(), MAX_DELAY);
+    }
+
+    /// Des phrases séparées de pauses : le délai redescend, ce qui n'arrivait
+    /// pas quand chaque pause remettait le compteur de stabilité à zéro.
+    #[test]
+    fn delai_redescend_malgre_les_pauses() {
+        let mut j = Jitter::new();
+        j.delay = MAX_DELAY;
+        let mut s = 0u16;
+        for _ in 0..20 {
+            // Une phrase de 2 s (100 trames)…
+            for _ in 0..100 {
+                j.insert(s, &pkt(s));
+                s = s.wrapping_add(1);
+                j.pop();
+            }
+            // …puis 1 s sans paquet.
+            drain(&mut j, 50);
+        }
+        assert!(j.delay() < MAX_DELAY, "délai {}", j.delay());
     }
 
     #[test]

@@ -60,6 +60,8 @@ pub(super) struct EditWindow {
     perms: Option<permissions::Draft>,
     /// Fenêtre étroite : la liste des pages est affichée à la place de la page.
     nav_shown: bool,
+    /// Fermeture refusée à cause d'un brouillon : la barre rougit et tremble.
+    guard: shell::Guard,
 }
 
 #[derive(Default)]
@@ -107,12 +109,13 @@ fn primary(t: &Tokens, text: &str) -> egui::Button<'static> {
 }
 
 /// Bandeau « modifications non enregistrées » : (réinitialiser, enregistrer).
-fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: &str) -> (bool, bool) {
+fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: &str, guard: shell::Guard) -> (bool, bool) {
     let (mut reset, mut save) = (false, false);
     ui.add_space(t.spacing.category_gap);
-    egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).show(ui, |ui| {
+    let shift = guard.offset(ui.ctx());
+    egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tx::UNSAVED.get(lang)).color(t.colors.text_strong));
+            ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
             reset = ui.add_enabled(!busy, egui::Button::new(tx::RESET.get(lang)).frame(false)).clicked();
             save = ui.add_enabled(!busy, primary(t, save_label)).clicked();
             if busy {
@@ -131,7 +134,7 @@ impl App {
         }
         let same = self.chan_ui.edit.as_ref().is_some_and(|e| e.channel == channel);
         if !same {
-            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false });
+            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false, guard: Default::default() });
             self.store.load_channel(channel);
             // Salon vocal : sa page propose les régions.
             if self.store.voice.channel(channel).is_some() {
@@ -204,9 +207,15 @@ impl App {
             return;
         }
         let modal_open = self.chan_ui.delete.is_some() || self.chan_ui.create.is_some() || self.chan_ui.clone.is_some() || self.servers.invites.is_open();
-        if !modal_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.close_channel_settings();
+        // Une liste déroulante ou un menu ouvert la prend avant : le premier Échap le ferme, le second la fenêtre.
+        if !modal_open && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && self.request_close_channel_settings(ui.ctx()) {
             return;
+        }
+        if self.chan_ui.edit.as_ref().is_some_and(|e| e.guard.warned)
+            && self.channel_draft_page().is_none()
+            && let Some(e) = self.chan_ui.edit.as_mut()
+        {
+            e.guard.clear();
         }
         let t = self.theme.clone();
         let g = SETTINGS_WINDOW;
@@ -224,6 +233,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .frame(frame)
             .show(ui.ctx(), |ui| {
+                crate::ui::motion::pop_window(ui);
                 ui.set_min_size(size);
                 ui.set_max_size(size);
                 if !shell::wide(ui.ctx()) {
@@ -256,13 +266,41 @@ impl App {
                 close = shell::close_button(ui, &t, self.lang, zones.close);
             });
         if close {
-            self.close_channel_settings();
+            self.request_close_channel_settings(ui.ctx());
         }
     }
 
+    /// Fermeture forcée (salon supprimé, droit perdu, autre fenêtre à ouvrir) : le brouillon est jeté.
     fn close_channel_settings(&mut self) {
         self.chan_ui.edit = None;
         self.store.chan_admin.forget();
+    }
+
+    /// Page qui porte un brouillon non enregistré (vue d'ensemble ou permissions), sinon `None` ;
+    /// la page affichée passe la première. Un enregistrement en vol ne retient rien.
+    pub(super) fn channel_draft_page(&self) -> Option<Page> {
+        let e = self.chan_ui.edit.as_ref()?;
+        if self.store.chan_admin.pending(ChanAction::Save) {
+            return None;
+        }
+        let pages = [(Page::Overview, e.overview.as_ref().is_some_and(|d| !d.patch().is_empty())), (Page::Permissions, e.perms.as_ref().is_some_and(permissions::Draft::changed))];
+        pages.iter().find(|(p, dirty)| *dirty && *p == e.page).or_else(|| pages.iter().find(|(_, dirty)| *dirty)).map(|(p, _)| *p)
+    }
+
+    /// Demande de fermeture (Échap, croix, « X ») : refusée s'il reste un brouillon, auquel cas la
+    /// fenêtre revient à la page qui le porte, liste des pages cachée, et sa barre tremble.
+    /// `true` si la fenêtre est fermée.
+    fn request_close_channel_settings(&mut self, ctx: &egui::Context) -> bool {
+        let Some(page) = self.channel_draft_page() else {
+            self.close_channel_settings();
+            return true;
+        };
+        if let Some(e) = self.chan_ui.edit.as_mut() {
+            e.page = page;
+            e.nav_shown = false;
+            e.guard.refuse(ctx);
+        }
+        false
     }
 
     /// Pages proposées pour ce salon, selon ses permissions et son type.
@@ -319,6 +357,12 @@ impl App {
             let del = if category { tx::DELETE_CATEGORY } else { tx::DELETE_CHANNEL };
             ask_delete = entry_row(ui, t, Icon::Trash, del.get(lang), None, Some(t.colors.danger), false).clicked();
         }
+        // « Intégrations » ferme la fenêtre : refusé comme Échap tant qu'un brouillon est sale.
+        if go == Some(Page::Integrations) && self.channel_draft_page().is_some() {
+            let ctx = ui.ctx().clone();
+            self.request_close_channel_settings(&ctx);
+            go = None;
+        }
         if let Some(p) = go
             && let Some(e) = self.chan_ui.edit.as_mut()
         {
@@ -338,12 +382,13 @@ impl App {
             page = Page::Overview;
         }
         if shell::header(ui, t, lang, page.title().get(lang)) {
-            self.chan_ui.edit = None;
+            self.request_close_channel_settings(ui.ctx());
         }
         if self.chan_ui.edit.is_none() {
-            self.store.chan_admin.forget();
             return;
         }
+        // La demande refusée a pu changer de page : la page affichée est celle du brouillon.
+        let page = self.chan_ui.edit.as_ref().map_or(page, |e| e.page);
         // Bandeau d'enregistrement fixé en bas : visible quelle que soit la longueur de la page.
         let dirty = self.chan_ui.edit.as_ref().is_some_and(|e| match page {
             Page::Overview => e.overview.as_ref().is_some_and(|d| !d.patch().is_empty()),
@@ -366,6 +411,7 @@ impl App {
                 // Renvoi vers les webhooks de « Paramètres du serveur ».
                 Page::Integrations => integrations::open(self, channel),
             }
+            shell::page_end(ui);
         });
     }
 }
@@ -478,6 +524,87 @@ mod tests {
         let cmds = sent(&net);
         let [ChanCmd::Modify { channel_id: TEXT, patch }] = cmds.as_slice() else { panic!("{cmds:?}") };
         assert_eq!((patch.slowmode, patch.name.clone(), patch.topic.clone()), (Some(30), None, None));
+    }
+
+    /// « Intégrations » ferme la fenêtre : avec un brouillon sale, le choix de la page est refusé.
+    #[test]
+    fn integrations_page_does_not_drop_a_dirty_draft() {
+        let net = Online::default();
+        let mut a = app(net);
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
+            d.set_slowmode(30);
+        }
+        click_exact(&mut a, tx::PAGE_INTEGRATIONS.get(Lang::Fr));
+        let e = a.chan_ui.edit.as_ref().expect("la fenêtre reste ouverte");
+        assert!(e.guard.warned, "la barre est avertie");
+        assert_eq!(e.page, Page::Overview);
+        assert!(e.overview.as_ref().is_some_and(|d| !d.patch().is_empty()), "brouillon intact");
+        assert!(a.guild_settings.win.is_none(), "les webhooks ne se sont pas ouverts");
+    }
+
+    /// Un brouillon non enregistré retient la fenêtre (Échap, croix) : elle revient à la page qui le
+    /// porte et la barre rougit ; « Réinitialiser » libère ; une fermeture forcée ferme toujours.
+    #[test]
+    fn unsaved_draft_holds_the_window_back() {
+        use crate::ui::keys::tests::key;
+        let esc = || vec![key(egui::Key::Escape, egui::Modifiers::NONE)];
+        let net = Online::default();
+        let mut a = app(net.clone());
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        // Rien de modifié : Échap ferme.
+        frame(&mut a, esc());
+        assert!(a.chan_ui.edit.is_none(), "sans brouillon, Échap ferme");
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
+            d.set_slowmode(30);
+        }
+        // Depuis la page des permissions, Échap refuse et ramène à la vue d'ensemble.
+        if let Some(e) = a.chan_ui.edit.as_mut() {
+            e.page = Page::Permissions;
+        }
+        frame(&mut a, esc());
+        let e = a.chan_ui.edit.as_ref().expect("la fenêtre reste ouverte");
+        assert_eq!(e.page, Page::Overview);
+        assert!(e.guard.warned, "la barre est avertie");
+        assert!(e.overview.as_ref().is_some_and(|d| !d.patch().is_empty()), "brouillon intact");
+        // « Réinitialiser » libère, puis Échap ferme.
+        click_exact(&mut a, tx::RESET.get(Lang::Fr));
+        assert!(a.chan_ui.edit.as_ref().is_some_and(|e| !e.guard.warned));
+        frame(&mut a, esc());
+        assert!(a.chan_ui.edit.is_none());
+        // Fermeture forcée : brouillon sale, fenêtre fermée quand même.
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
+            d.set_slowmode(30);
+        }
+        a.close_channel_settings();
+        assert!(a.chan_ui.edit.is_none());
+    }
+
+    /// Une liste déroulante ouverte prend Échap : la fenêtre reste, le second Échap la ferme.
+    #[test]
+    fn escape_closes_an_open_list_before_the_window() {
+        use crate::ui::keys::tests::key;
+        let esc = || vec![key(egui::Key::Escape, egui::Modifiers::NONE)];
+        let mut a = app(Online::default());
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        shown(&mut a);
+        egui::Popup::open_id(&a.ctx, egui::Id::unique("liste-d-essai"));
+        assert!(egui::Popup::is_any_open(&a.ctx));
+        frame(&mut a, esc());
+        assert!(a.chan_ui.edit.is_some(), "la liste ouverte prend Échap");
+        egui::Popup::close_all(&a.ctx);
+        frame(&mut a, esc());
+        assert!(a.chan_ui.edit.is_none(), "sans liste ouverte, Échap ferme");
     }
 
     #[test]

@@ -54,6 +54,10 @@ const MAX_RTX: usize = 256;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
 /// Trames d'écart à partir desquelles l'horodatage audio saute le silence.
 const AUDIO_GAP_FRAMES: u64 = 4;
+/// Écart minimal avec le paquet audio précédent pour qu'un rapport d'émetteur
+/// parte avec lui : en dessous, la trame sort en rafale de la file et son heure
+/// d'envoi ne dit pas l'heure de son contenu.
+const AUDIO_SR_MIN_GAP: Duration = Duration::from_millis(10);
 /// Sans émission, une trame de silence part à ce rythme : sans trafic
 /// sortant, les routeurs (NAT) oublient la correspondance UDP et plus rien
 /// n'arrive pendant les silences.
@@ -151,12 +155,30 @@ struct State {
     last_rtp: Option<Instant>,
     /// Dernier paquet audio parti : mesure les silences pour l'horodatage.
     last_audio: Option<Instant>,
+    /// Paquets et octets de son partis depuis cette identification (rapport
+    /// d'émetteur du son d'un direct) ; propres à la SSRC, donc remis à zéro
+    /// avec elle, gardés par une reprise.
+    audio_packets: u32,
+    audio_octets: u32,
+    /// Dernier rapport d'émetteur du son parti.
+    audio_sr: Option<Instant>,
+    /// La ligne du journal sur le rapport du son est écrite (une par identification).
+    audio_sr_logged: bool,
+    /// `audio_held` a décalé `last_audio` : la prochaine trame sort en rafale
+    /// avec les autres, elle n'est pas « à l'heure » pour le rapport du son.
+    audio_late: bool,
     video: video::Link,
     /// Vidéo annoncée par `VoiceCtl::VideoState` : (largeur, hauteur, images/s).
     want_video: Option<(u32, u32, u32)>,
     /// Une image n'a pas pu partir (connexion ou DAVE pas prêts) : rien ne
     /// part plus avant une image clé, que les suivantes ne se décodent pas sans elle.
     video_gap: bool,
+    /// `VideoHeld(true)` dit à l'encodeur de ne plus rien produire : la clé de
+    /// bout en bout manque. Levé (`VideoHeld(false)`) quand elle arrive.
+    video_held: bool,
+    /// Image clé déjà demandée pour ce trou : une seule demande par trou, les
+    /// images clés suivantes seraient jetées de la même façon.
+    key_asked: bool,
     /// Mise en forme des images H.264 envoyées (SPS conforme, SPS et PPS aux images clés).
     h264: video::h264::Normalizer,
     /// Dernier état du chiffrement de bout en bout annoncé à l'appelant
@@ -165,9 +187,76 @@ struct State {
     /// « Je parle » a changé sans que le serveur l'ait appris (coupure) : à
     /// la reprise, les silences de fin partent avant l'annonce.
     speaking_moved: bool,
+    /// Relevé des retours RTCP du serveur vocal (stab-video-09), pour le
+    /// journal : observe sans agir. Remis à zéro à chaque ligne.
+    rtcp: video::rtcp::Census,
+    rtcp_since: Option<Instant>,
+    /// Plafond des lignes sur l'op 15 reçue (stab-video-03) ; remis à zéro
+    /// avec l'identification, gardé par les reprises.
+    server_wants: ServerWantsLog,
 }
 
+/// Intervalle entre deux lignes du relevé RTCP, par connexion.
+const RTCP_EVERY: Duration = Duration::from_secs(60);
+
 impl State {
+    /// Ligne du relevé RTCP, si elle est due. `end` : fin de session, le
+    /// relevé est toujours remis à zéro, et la ligne n'est rendue que si
+    /// quelque chose est arrivé ou parti. Sinon : une par `RTCP_EVERY`, s'il
+    /// est arrivé du RTCP ou parti de la vidéo (le son seul ne la déclenche pas).
+    fn rtcp_due(&mut self, now: Instant, end: bool) -> Option<String> {
+        let Some(since) = self.rtcp_since else {
+            if end {
+                self.rtcp = video::rtcp::Census::default();
+            }
+            return None;
+        };
+        let active = self.rtcp.received() || self.rtcp.video_sent > 0;
+        let due = if end {
+            active || self.rtcp.audio_sent > 0
+        } else {
+            now.saturating_duration_since(since) >= RTCP_EVERY && active
+        };
+        if !due && !end {
+            return None;
+        }
+        let line = due.then(|| self.rtcp.text(now.saturating_duration_since(since).as_secs()));
+        self.rtcp = video::rtcp::Census::default();
+        self.rtcp_since = None;
+        line
+    }
+
+    /// Rapport d'émetteur du son, s'il est dû : un par `rtcp::SR_EVERY` au
+    /// plus, parti avec une trame à l'heure (`gap` : écart avec le paquet
+    /// audio précédent). Juste après un envoi, `rtp_ts` est l'horodatage du
+    /// paquet suivant, donc l'instant présent sur l'horloge du son (RFC 3550,
+    /// 6.4.1) ; après un silence, il est déjà recalé par la règle d'écart.
+    fn audio_report(&mut self, now: Instant, ntp: u64, gap: Duration) -> Option<Vec<u8>> {
+        if self.audio_packets == 0 || gap < AUDIO_SR_MIN_GAP {
+            return None;
+        }
+        if self.audio_sr.is_some_and(|t| now.saturating_duration_since(t) < video::rtcp::SR_EVERY) {
+            return None;
+        }
+        self.audio_sr = Some(now);
+        Some(video::rtcp::sender_report(self.ssrc, ntp, self.rtp_ts, self.audio_packets, self.audio_octets))
+    }
+
+    /// L'envoi étalé d'une image a bloqué la file du son pendant `busy` : les
+    /// trames y ont attendu puis sortent en rafale. L'horloge du son avance de
+    /// ce temps, que la règle d'écart ne le prenne pas pour un silence.
+    fn audio_held(&mut self, start: Instant, busy: Duration) {
+        if busy < AUDIO_FRAME {
+            return;
+        }
+        if let Some(t) = self.last_audio.as_mut()
+            && start.saturating_duration_since(*t) <= AUDIO_FRAME * 3
+        {
+            *t += busy;
+            self.audio_late = true;
+        }
+    }
+
     /// Message de contrôle reçu hors session (ouverture du WebSocket, attente
     /// avant une reprise) : le son et les images à envoyer sont jetés, le
     /// reste est retenu pour la session qui suit. Rend la raison de l'arrêt
@@ -290,6 +379,196 @@ fn label(kind: &ConnKind) -> &'static str {
     }
 }
 
+/// L'op 15 reçue (Media Sink Wants, du serveur vers l'émetteur) a-t-elle sa
+/// ligne générique « opération N reçue » ? Non : la parole (5), les battements
+/// (6), l'accueil (8) et l'op 15, qui a son résumé en nombres.
+fn generic_op_line(op: u8) -> bool {
+    !matches!(op, 5 | 6 | 8 | 15)
+}
+
+/// Une valeur de l'op 15 : part de qualité voulue, de 0 à 100.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WantValue {
+    Val(u8),
+    /// Non entière, arrondie.
+    Approx(u8),
+    /// Au-dessus de 100.
+    Over,
+    /// Pas un nombre, non fini ou négatif.
+    Bad,
+}
+
+fn read_want(v: &Value) -> WantValue {
+    match v.as_f64() {
+        Some(f) if f.is_finite() && f >= 0.0 => {
+            if f > 100.0 {
+                WantValue::Over
+            } else if f.fract() != 0.0 {
+                WantValue::Approx(f.round() as u8)
+            } else {
+                WantValue::Val(f as u8)
+            }
+        }
+        _ => WantValue::Bad,
+    }
+}
+
+/// Valeurs entières ou arrondies d'un groupe de clés.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WantGroup {
+    n: u32,
+    /// Sans sens si `n` vaut 0.
+    min: u8,
+    max: u8,
+}
+
+impl WantGroup {
+    fn add(&mut self, v: WantValue) {
+        let (WantValue::Val(x) | WantValue::Approx(x)) = v else { return };
+        if self.n == 0 {
+            (self.min, self.max) = (x, x);
+        } else {
+            self.min = self.min.min(x);
+            self.max = self.max.max(x);
+        }
+        self.n = self.n.saturating_add(1);
+    }
+}
+
+/// Résumé en nombres d'une op 15 reçue : jamais une SSRC ni un texte reçu.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ServerWants {
+    ours: Option<WantValue>,
+    audio: Option<WantValue>,
+    any: Option<WantValue>,
+    remote: WantGroup,
+    other: WantGroup,
+    over: u32,
+    approx: u32,
+    bad: u32,
+    unknown: u32,
+    pixels: u32,
+    our_pixels: Option<u64>,
+    not_object: bool,
+}
+
+/// Lit une op 15 (Media Sink Wants) sans rien en faire d'autre : un seul
+/// passage, ni `unwrap` ni indexation.
+fn read_server_wants(d: &Value, video_ssrc: u32, audio_ssrc: u32, is_remote: impl Fn(u32) -> bool) -> ServerWants {
+    let mut w = ServerWants::default();
+    let Some(obj) = d.as_object() else {
+        w.not_object = true;
+        return w;
+    };
+    for (key, v) in obj {
+        if key == "pixelCounts" {
+            match v.as_object() {
+                Some(px) => {
+                    w.pixels = u32::try_from(px.len()).unwrap_or(u32::MAX);
+                    if video_ssrc != 0
+                        && let Some(p) = px.get(&video_ssrc.to_string())
+                    {
+                        match p.as_f64() {
+                            Some(f) if f.is_finite() && f >= 0.0 => w.our_pixels = Some(f.round() as u64),
+                            _ => w.bad = w.bad.saturating_add(1),
+                        }
+                    }
+                }
+                None => w.unknown = w.unknown.saturating_add(1),
+            }
+            continue;
+        }
+        let val = read_want(v);
+        if key == "any" {
+            w.any = Some(val);
+        } else if let Ok(s) = key.parse::<u32>() {
+            if video_ssrc != 0 && s == video_ssrc {
+                w.ours = Some(val);
+            } else if audio_ssrc != 0 && s == audio_ssrc {
+                w.audio = Some(val);
+            } else if is_remote(s) {
+                w.remote.add(val);
+            } else {
+                w.other.add(val);
+            }
+        } else {
+            w.unknown = w.unknown.saturating_add(1);
+            continue;
+        }
+        match val {
+            WantValue::Over => w.over = w.over.saturating_add(1),
+            WantValue::Approx(_) => w.approx = w.approx.saturating_add(1),
+            WantValue::Bad => w.bad = w.bad.saturating_add(1),
+            WantValue::Val(_) => {}
+        }
+    }
+    w
+}
+
+/// Plafond des lignes de l'op 15 par identification.
+const SERVER_WANTS_LINES: u32 = 60;
+
+/// Lignes écrites pour l'op 15 reçue, et celles que le plafond a fait taire.
+#[derive(Default)]
+struct ServerWantsLog {
+    written: u32,
+    skipped: u32,
+}
+
+fn want_text(v: Option<WantValue>, absent: &str) -> String {
+    match v {
+        None => absent.to_owned(),
+        Some(WantValue::Val(n)) => n.to_string(),
+        Some(WantValue::Approx(n)) => format!("≈ {n}"),
+        Some(WantValue::Over) => "> 100".to_owned(),
+        Some(WantValue::Bad) => "illisible".to_owned(),
+    }
+}
+
+fn group_text(g: WantGroup) -> String {
+    if g.n == 0 { "0".to_owned() } else { format!("{} ({} à {})", g.n, g.min, g.max) }
+}
+
+impl ServerWantsLog {
+    /// Ligne du journal pour cette op 15, ou `None` au-delà du plafond.
+    fn note(&mut self, w: &ServerWants, announced: Option<(u32, u32)>, others: usize) -> Option<String> {
+        if self.written >= SERVER_WANTS_LINES {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.written += 1;
+        let ann = announced.map_or_else(|| "non".to_owned(), |(w, h)| format!("{w}x{h}"));
+        let mut s = if w.not_object {
+            format!("op 15 reçue (n° {}) : forme inattendue (pas un objet) ; vidéo annoncée {ann} ; autres connectés {others}", self.written)
+        } else {
+            let px = w.our_pixels.map_or_else(|| "absente".to_owned(), |p| p.to_string());
+            format!(
+                "op 15 reçue (n° {}) : notre vidéo {} ; any {} ; notre son {} ; vidéos d'autres {} ; autres clés {} ; au-delà de 100 : {} ; non entières : {} ; illisibles : {} ; champs inconnus : {} ; pixels : {} entrées, notre vidéo {px} ; vidéo annoncée {ann} ; autres connectés {others}",
+                self.written,
+                want_text(w.ours, "absente"),
+                want_text(w.any, "absent"),
+                want_text(w.audio, "absent"),
+                group_text(w.remote),
+                group_text(w.other),
+                w.over,
+                w.approx,
+                w.bad,
+                w.unknown,
+                w.pixels
+            )
+        };
+        if self.written == SERVER_WANTS_LINES {
+            s.push_str(" ; plafond atteint, les suivantes sont seulement comptées");
+        }
+        Some(s)
+    }
+
+    /// Ligne qui dit combien d'op 15 le plafond a fait taire, une seule fois.
+    fn take_skipped(&mut self) -> Option<String> {
+        (self.skipped > 0).then(|| format!("op 15 reçues sans ligne (plafond) : {}", std::mem::take(&mut self.skipped)))
+    }
+}
+
 /// Attente avant l'essai suivant, `failures` échecs d'affilée : doublée à
 /// chaque échec jusqu'à 32 fois la base. Après un refus HTTP d'un appel qui
 /// a déjà été établi, bien plus longue (240 fois la base, 2 minutes avec les
@@ -364,6 +643,13 @@ async fn drive(p: &VoiceParams, e2ee: &mut dyn FrameCrypto, cfg: &VoiceConfig, c
             }
             Err(_) => End::Lost(Cause::BadRequest),
         };
+        // Fin de session : le relevé des retours RTCP, puis les op 15 non écrites.
+        if let Some(l) = cx.st.rtcp_due(Instant::now(), true) {
+            crate::sharelog::line(format_args!("{lbl} : {l}"));
+        }
+        if let Some(l) = cx.st.server_wants.take_skipped() {
+            crate::sharelog::line(format_args!("{lbl} : {l}"));
+        }
         let cause = match end {
             End::Stop(reason) => {
                 crate::sharelog::line(format_args!("{lbl} : arrêt ({reason:?}) après {} s", began.elapsed().as_secs()));
@@ -487,7 +773,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         // l'ouverture, elles étaient oubliées ici : un direct regardé restait
         // sans image, et une caméra pouvait commencer par une image partielle.
         video.inherit_wants(&mut cx.st.video);
-        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, told_e2ee: cx.st.told_e2ee, ..State::default() };
+        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap, video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
         let mut v = json!({"op": 0, "d": {
             "server_id": cx.server_id(),
             "user_id": cx.p.user_id.to_string(),
@@ -655,8 +941,9 @@ impl Ctx<'_> {
             self.st.seq_ack = s;
         }
         let d = &env.d;
-        // Journal : tout sauf la parole (5), les battements (6) et l'accueil (8).
-        if !matches!(env.op, 5 | 6 | 8) {
+        // Journal : tout sauf la parole (5), les battements (6), l'accueil (8)
+        // et l'op 15, qui a sa ligne de résumé (plafonnée).
+        if generic_op_line(env.op) {
             crate::sharelog::line(format_args!("{} : opération {} reçue", label(&self.p.kind), env.op));
         }
         match env.op {
@@ -708,7 +995,19 @@ impl Ctx<'_> {
                 {
                     h.pending = None;
                     let ms = u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let now = Instant::now();
+                    self.st.rtcp.beat(ms);
+                    self.st.rtcp_since.get_or_insert(now);
+                    self.rtcp_line(now);
                     self.emit(VoiceEvent::Ping(ms)).await?;
+                }
+            }
+            15 => {
+                // Media Sink Wants : lu pour le journal, sans aucun effet.
+                let w = read_server_wants(d, self.st.video.video_ssrc(), self.st.ssrc, |s| self.st.video.owns(s));
+                let announced = self.st.want_video.map(|(width, height, _)| (width, height));
+                if let Some(l) = self.st.server_wants.note(&w, announced, self.st.users.len()) {
+                    crate::sharelog::line(format_args!("{} : {l}", label(&self.p.kind)));
                 }
             }
             9 => {
@@ -845,6 +1144,13 @@ impl Ctx<'_> {
     /// Annonce l'état du chiffrement de bout en bout quand il a changé.
     async fn tell_e2ee(&mut self) -> Step {
         let now = self.e2ee.end_to_end();
+        // La clé est arrivée : l'encodeur reprend, sur une image clé servie tout de suite.
+        if self.st.video_held && now != EndToEnd::Pending {
+            self.st.video_held = false;
+            self.st.key_asked = false;
+            crate::sharelog::line(format_args!("vidéo : la clé de bout en bout est là, l'envoi reprend"));
+            self.emit(VoiceEvent::VideoHeld(false)).await?;
+        }
         if now == self.st.told_e2ee {
             return Ok(());
         }
@@ -931,7 +1237,14 @@ impl Ctx<'_> {
         if self.st.video.screen() && !self.st.speaking {
             Self::send(ws, json!({"op": 5, "d": {"speaking": SPEAKING_SOUNDSHARE, "delay": 0, "ssrc": self.st.ssrc}})).await?;
         }
-        Self::send(ws, self.st.video.set_state(true, w, h, fps)).await
+        Self::send(ws, self.st.video.set_state(true, w, h, fps)).await?;
+        // Des images ont été jetées faute de vidéo annoncée : la première image
+        // clé qui suit n'attend pas l'écart minimal entre deux images clés.
+        if self.st.video_gap && !self.st.video_held {
+            self.st.key_asked = false;
+            self.emit(VoiceEvent::KeyframeNow).await?;
+        }
+        Ok(())
     }
 
     /// Paquet vidéo ou RTX : extension de délai de lecture ajoutée, puis scellé.
@@ -998,36 +1311,61 @@ impl Ctx<'_> {
             self.st.speaking = true;
             self.send_speaking(ws, true).await?;
         }
-        if let Some(frame) = self.e2ee.encrypt(opus) {
-            self.send_rtp(&frame).await;
+        if let Some(frame) = self.e2ee.encrypt(opus)
+            && let Some(gap) = self.send_rtp(&frame).await
+            && self.st.video.screen()
+            && let Some(sr) = self.st.audio_report(Instant::now(), video::rtcp::ntp_now(), gap)
+        {
+            self.send_rtcp(&sr).await;
+            if !std::mem::replace(&mut self.st.audio_sr_logged, true) {
+                crate::sharelog::line(format_args!("{} : rapport d'émetteur du son envoyé (toutes les 5 s)", label(&self.p.kind)));
+            }
         }
         Ok(())
     }
 
-    async fn send_rtp(&mut self, payload: &[u8]) {
-        let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return };
+    /// Envoie un paquet audio. Rend l'écart avec le paquet audio précédent
+    /// (`Duration::MAX` pour le premier), ou `None` si rien n'est parti.
+    async fn send_rtp(&mut self, payload: &[u8]) -> Option<Duration> {
+        let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return None };
         // L'horodatage suit l'horloge du micro, silences compris : après un
         // silence (porte de voix fermée, DTX d'Opus), il saute la durée
         // écoulée. Sans ce saut, chaque reprise de parole paraît très en
         // retard à ceux qui écoutent, et leur tampon de lecture s'allonge :
         // ma voix leur arrivait avec un délai (constaté par l'utilisateur, 0.1.23).
         let now = Instant::now();
+        let mut gap = Duration::MAX;
         if let Some(prev) = self.st.last_audio {
-            let frames = (now.saturating_duration_since(prev).as_millis() as u64 + 10) / AUDIO_FRAME.as_millis() as u64;
+            gap = now.saturating_duration_since(prev);
+            let frames = (gap.as_millis() as u64 + 10) / AUDIO_FRAME.as_millis() as u64;
             if frames >= AUDIO_GAP_FRAMES {
                 let skipped = u32::try_from(frames - 1).unwrap_or(u32::MAX);
                 self.st.rtp_ts = self.st.rtp_ts.wrapping_add(skipped.wrapping_mul(rtp::FRAME_SAMPLES));
             }
         }
         self.st.last_audio = Some(now);
+        // Première trame après une image étalée : sortie en rafale, refusée
+        // pour le rapport (l'écart réel a servi à la règle de saut ci-dessus).
+        if std::mem::take(&mut self.st.audio_late) {
+            gap = Duration::ZERO;
+        }
         let header = rtp::header(self.st.rtp_seq, self.st.rtp_ts, self.st.ssrc);
-        if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce) {
-            let _ = sock.send(&pkt).await;
+        let mut sent = None;
+        if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce)
+            && sock.send(&pkt).await.is_ok()
+        {
+            // Comptés pour le rapport d'émetteur : charge reçue, avant le chiffrement de transport.
+            self.st.audio_packets = self.st.audio_packets.wrapping_add(1);
+            self.st.audio_octets = self.st.audio_octets.wrapping_add(payload.len() as u32);
+            self.st.rtcp.audio_sent = self.st.rtcp.audio_sent.saturating_add(1);
+            self.st.rtcp_since.get_or_insert_with(Instant::now);
+            sent = Some(gap);
         }
         self.st.last_rtp = Some(Instant::now());
         self.st.rtp_seq = self.st.rtp_seq.wrapping_add(1);
         self.st.rtp_ts = self.st.rtp_ts.wrapping_add(rtp::FRAME_SAMPLES);
         self.st.nonce = self.st.nonce.wrapping_add(1);
+        sent
     }
 
     /// Paquet RTP vidéo ou RTX déjà construit : chiffrement de transport et envoi.
@@ -1072,9 +1410,19 @@ impl Ctx<'_> {
         // est demandée à l'encodeur, et les images intermédiaires sont jetées.
         if self.st.video_gap && !f.keyframe {
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Une seule demande par trou : l'encodeur la garde, les suivantes
+            // ne feraient que lui faire produire des images clés jetées aussi.
+            if self.st.key_asked {
+                return Ok(());
+            }
+            // Posée seulement si la demande est partie : file d'événements pleine, la suivante réessaie.
             return match self.ev.try_send(VoiceEvent::KeyframeRequested) {
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(End::Stop(CloseReason::Requested)),
-                _ => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Ok(()) => {
+                    self.st.key_asked = true;
+                    Ok(())
+                }
             };
         }
         // DAVE pas encore prêt : l'image ne part pas (jamais en clair).
@@ -1090,14 +1438,24 @@ impl Ctx<'_> {
             }
             crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.st.video_gap = true;
+            // L'encodeur cesse de produire des images que rien ne peut emporter,
+            // mais seulement faute de clé : tout autre échec garde l'ancien trou.
+            if self.e2ee.end_to_end() == EndToEnd::Pending && !std::mem::replace(&mut self.st.video_held, true) {
+                return self.emit(VoiceEvent::VideoHeld(true)).await;
+            }
             return Ok(());
         };
+        self.st.key_asked = false;
         if self.st.video_gap {
             crate::sharelog::line(format_args!("vidéo : l'envoi reprend sur une image clé de {} octets", f.data.len()));
         }
         crate::sharelog::SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.st.video_gap = false;
         let (pkts, sr) = self.st.video.send_frame(f.codec, f.ts90k, &data, std::time::Instant::now());
+        if !pkts.is_empty() {
+            self.st.rtcp.video_sent = self.st.rtcp.video_sent.saturating_add(pkts.len() as u64);
+            self.st.rtcp_since.get_or_insert_with(Instant::now);
+        }
         // Envoi étalé : les premiers octets d'un trait, la suite au rythme permis.
         let rate = self.st.video.pace_rate().max(1);
         let (start, mut sent) = (Instant::now(), 0usize);
@@ -1112,17 +1470,37 @@ impl Ctx<'_> {
                 }
             }
         }
+        // La file du son n'a pas été lue pendant cet envoi : l'attente n'est pas un silence.
+        self.st.audio_held(start, start.elapsed());
         if let Some(sr) = sr {
             self.send_rtcp(&sr).await;
         }
         Ok(())
     }
 
-    /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo comptent ; le reste
-    /// (rapports de réception de l'audio, RTCP non authentifié) est ignoré.
+    /// Écrit la ligne du relevé RTCP si elle est due (au plus une par minute).
+    fn rtcp_line(&mut self, now: Instant) {
+        if let Some(l) = self.st.rtcp_due(now, false) {
+            crate::sharelog::line(format_args!("{} : {l}", label(&self.p.kind)));
+        }
+    }
+
+    /// RTCP : seuls les NACK, PLI et FIR visant notre vidéo agissent ; le reste
+    /// (rapports de réception, REMB, RTCP non authentifié) n'agit sur rien,
+    /// mais est compté pour le journal (`Census`).
     async fn on_rtcp(&mut self, pkt: &[u8]) -> Step {
-        let Some(plain) = self.st.cipher.as_ref().and_then(|c| video::rtcp::open(c, pkt)) else { return Ok(()) };
+        let now = Instant::now();
+        self.st.rtcp_since.get_or_insert(now);
+        let Some(plain) = self.st.cipher.as_ref().and_then(|c| video::rtcp::open(c, pkt)) else {
+            self.st.rtcp.refused(pkt);
+            self.rtcp_line(now);
+            return Ok(());
+        };
+        let mine = video::rtcp::Mine { audio: self.st.ssrc, video: self.st.video.video_ssrc(), rtx: self.st.video.rtx_ssrc() };
+        self.st.rtcp.opened(&plain, mine, video::rtcp::ntp_now());
         let fb = self.st.video.on_rtcp(&plain);
+        self.st.rtcp.nacked = self.st.rtcp.nacked.saturating_add(fb.retransmit.len() as u64);
+        self.rtcp_line(now);
         // Plafond par demande : sous de fortes pertes, tout renvoyer d'un
         // trait (des milliers de paquets) ne fait qu'aggraver l'engorgement.
         for r in fb.retransmit.iter().take(MAX_RTX) {
@@ -1281,5 +1659,169 @@ mod route_tests {
         // Cinq secondes écoulées : la ligne est due, les compteurs repartent de zéro.
         h.tick(t0 + Duration::from_millis(5300));
         assert_eq!((h.gaps, h.longest), (0, Duration::ZERO));
+    }
+
+    #[test]
+    fn rapport_du_son_toutes_les_5_s() {
+        let (t, n) = (Instant::now(), 123u64);
+        let mut st = State { ssrc: 7, rtp_ts: 4800, ..State::default() };
+        assert_eq!(st.audio_report(t, n, Duration::MAX), None, "rien n'est parti");
+        st.audio_packets = 5;
+        st.audio_octets = 100;
+        let sr = video::rtcp::sender_report(7, n, 4800, 5, 100);
+        assert_eq!(st.audio_report(t, n, Duration::from_millis(20)), Some(sr));
+        assert_eq!(st.audio_report(t + Duration::from_secs(1), n, Duration::from_millis(20)), None);
+        assert_eq!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(2)), None, "trame en rafale");
+        assert!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(20)).is_some());
+    }
+
+    #[test]
+    fn son_retenu_pendant_une_image_etalee() {
+        let t0 = Instant::now();
+        let mut st = State { last_audio: Some(t0), ..State::default() };
+        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(150));
+        assert_eq!(st.last_audio, Some(t0 + Duration::from_millis(150)));
+        assert!(st.audio_late, "la trame suivante sort en rafale");
+        let mut st = State { last_audio: Some(t0), ..State::default() };
+        st.audio_held(t0 + Duration::from_millis(100), Duration::from_millis(150));
+        assert_eq!(st.last_audio, Some(t0), "le son était déjà arrêté");
+        assert!(!st.audio_late);
+        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(10));
+        assert_eq!(st.last_audio, Some(t0));
+        let mut st = State::default();
+        st.audio_held(t0, Duration::from_millis(150));
+        assert_eq!(st.last_audio, None);
+    }
+
+    /// Pose un événement du relevé RTCP à `t`.
+    fn touch(st: &mut State, t: Instant) {
+        st.rtcp_since.get_or_insert(t);
+    }
+
+    #[test]
+    fn releve_rtcp_une_ligne_par_minute() {
+        let t0 = Instant::now();
+        let mut st = State::default();
+        st.rtcp.beat(40);
+        touch(&mut st, t0);
+        st.rtcp.video_sent = 10;
+        assert_eq!(st.rtcp_due(t0, false), None);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(59), false), None);
+        let line = st.rtcp_due(t0 + Duration::from_secs(60), false).expect("ligne due");
+        assert!(line.starts_with("rtcp reçu en 60 s"), "{line}");
+        assert!(st.rtcp_since.is_none() && !st.rtcp.received() && st.rtcp.video_sent == 0);
+        // Un RTCP à 60 s donne aussi la ligne.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.refused(&[0x80, 201, 0, 0]);
+        assert!(st.rtcp_due(t0 + Duration::from_secs(60), false).is_some());
+    }
+
+    #[test]
+    fn releve_rtcp_video_sans_retour_puis_son_seul() {
+        let t0 = Instant::now();
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.video_sent = 3;
+        st.rtcp.beat(30);
+        assert!(st.rtcp_due(t0 + Duration::from_secs(61), false).is_some());
+        // Du son seul : pas de ligne à la minute, une ligne « aucun » à la fin.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.audio_sent = 100;
+        st.rtcp.beat(30);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(61), false), None);
+        let end = st.rtcp_due(t0 + Duration::from_secs(62), true).expect("ligne de fin");
+        assert!(end.contains(": aucun"), "{end}");
+        assert!(st.rtcp_since.is_none());
+        // Seulement des battements : rien, mais remis à zéro.
+        let mut st = State::default();
+        touch(&mut st, t0);
+        st.rtcp.beat(30);
+        assert_eq!(st.rtcp_due(t0 + Duration::from_secs(5), true), None);
+        assert!(st.rtcp_since.is_none() && st.rtcp.text(0).contains("battement 0"));
+    }
+
+    const OURS: u32 = 3_735_928_559;
+    const REMOTE: u32 = 2_882_400_001;
+
+    fn wants_json() -> Value {
+        json!({"3735928559": 0, "any": 50, "pixelCounts": {"3735928559": 921600.4, "2882400001": 1000.0}, "2882400001": 100, "77": 250, "78": "x", "79": 42.6, "99999999999": 5, "zarbi": 1})
+    }
+
+    #[test]
+    fn op_15_lue_en_nombres() {
+        let w = read_server_wants(&wants_json(), OURS, 10, |s| s == REMOTE);
+        assert_eq!(w.ours, Some(WantValue::Val(0)));
+        assert_eq!(w.any, Some(WantValue::Val(50)));
+        assert_eq!(w.audio, None);
+        assert_eq!(w.remote, WantGroup { n: 1, min: 100, max: 100 });
+        assert_eq!(w.other, WantGroup { n: 1, min: 43, max: 43 });
+        assert_eq!((w.over, w.approx, w.bad, w.unknown, w.pixels), (1, 1, 1, 2, 2));
+        assert_eq!(w.our_pixels, Some(921_600));
+        assert!(!w.not_object);
+    }
+
+    #[test]
+    fn op_15_cas_limites() {
+        let read = |d: Value, v: u32| read_server_wants(&d, v, 10, |_| false);
+        assert!(read(json!([1, 2]), OURS).not_object);
+        assert!(read(Value::Null, OURS).not_object);
+        let w = read(json!({"3735928559": -1}), OURS);
+        assert_eq!((w.ours, w.bad), (Some(WantValue::Bad), 1));
+        let w = read(json!({"3735928559": 50.0}), OURS);
+        assert_eq!((w.ours, w.approx), (Some(WantValue::Val(50)), 0));
+        let w = read(json!({"3735928559": 0.4}), OURS);
+        assert_eq!((w.ours, w.approx), (Some(WantValue::Approx(0)), 1));
+        let w = read(json!({"pixelCounts": {"3735928559": 0.0}}), OURS);
+        assert_eq!((w.our_pixels, w.bad, w.pixels), (Some(0), 0, 1));
+        let w = read(json!({"pixelCounts": 5}), OURS);
+        assert_eq!((w.unknown, w.pixels, w.our_pixels), (1, 0, None));
+        let w = read(json!({"0": 100}), 0);
+        assert_eq!((w.ours, w.other), (None, WantGroup { n: 1, min: 100, max: 100 }));
+    }
+
+    #[test]
+    fn op_15_plafonnee_et_sans_identifiant() {
+        let w = read_server_wants(&wants_json(), OURS, 10, |s| s == REMOTE);
+        let mut log = ServerWantsLog::default();
+        let first = log.note(&w, Some((1280, 720)), 1).expect("première ligne");
+        for k in ["n° 1", "notre vidéo 0", "any 50", "au-delà de 100 : 1", "vidéo annoncée 1280x720", "autres connectés 1"] {
+            assert!(first.contains(k), "{k} absent de {first}");
+        }
+        assert!(log.note(&w, None, 0).expect("deuxième").contains("vidéo annoncée non"));
+        let mut lines = vec![first];
+        for n in 3..=SERVER_WANTS_LINES {
+            lines.push(log.note(&w, None, 0).unwrap_or_else(|| panic!("ligne {n}")));
+        }
+        assert!(lines.last().is_some_and(|l| l.contains("plafond atteint")));
+        assert_eq!(log.note(&w, None, 0), None);
+        assert_eq!(log.note(&w, None, 0), None);
+        let skipped = log.take_skipped().expect("lignes tues");
+        assert!(skipped.ends_with(": 2"), "{skipped}");
+        assert_eq!(log.take_skipped(), None);
+        assert!(ServerWantsLog::default().note(&w, None, 0).is_some_and(|l| l.contains("n° 1")));
+        // Aucune valeur reçue n'est écrite.
+        let odd = read_server_wants(&json!([1]), OURS, 10, |_| false);
+        let mut fresh = ServerWantsLog::default();
+        let mut all = lines;
+        all.extend(fresh.note(&odd, None, 2));
+        assert!(all.last().is_some_and(|l| l.contains("forme inattendue")));
+        all.push(skipped);
+        for l in &all {
+            for bad in ["3735928559", "2882400001", "99999999999", "zarbi", "pixelCounts"] {
+                assert!(!l.contains(bad), "{bad} dans {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn lignes_generiques_des_operations() {
+        for op in [5, 6, 8, 15] {
+            assert!(!generic_op_line(op), "op {op}");
+        }
+        for op in [4, 11, 12, 13] {
+            assert!(generic_op_line(op), "op {op}");
+        }
     }
 }

@@ -404,7 +404,7 @@ impl App {
 
     /// Bouton « Suivre » de l'en-tête d'un salon d'annonces.
     pub(super) fn follow_button(&mut self, ui: &mut egui::Ui, cid: u64) {
-        if !self.store.is_announcement(cid) || self.store.follow_targets(cid).is_empty() {
+        if !self.store.is_announcement(cid) || !self.store.has_follow_target(cid) {
             return;
         }
         let busy = self.store.announce.following(cid);

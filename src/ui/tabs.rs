@@ -214,12 +214,14 @@ impl App {
             return;
         }
         const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        // Ctrl+Alt+chiffre (touches mortes d'AltGr) n'est pas Ctrl+chiffre.
+        let alt = super::keys::ctrl_alt_held(ui);
         let (back, forward, close, number) = ui.input_mut(|i| {
             // Avec Maj d'abord : egui tient Ctrl+Tab pour vrai aussi quand Maj est enfoncée.
             let back = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab);
             let forward = !back && i.consume_key(Modifiers::COMMAND, Key::Tab);
             let close = i.consume_key(Modifiers::COMMAND, Key::W);
-            let number = NUMS.iter().position(|k| i.consume_key(Modifiers::COMMAND, *k));
+            let number = if alt { None } else { NUMS.iter().position(|k| i.consume_key(Modifiers::COMMAND, *k)) };
             (back, forward, close, number)
         });
         if back || forward {
@@ -578,6 +580,21 @@ mod tests {
         // Revenu à un onglet : la mise en page d'avant, au pixel près.
         on.tabs_apply(Act::Close(1));
         assert_eq!(layout(&mut on), a);
+    }
+
+    /// Ctrl+Alt+chiffre sans texte (touche morte d'AltGr) ne change pas d'onglet.
+    #[test]
+    fn ctrl_alt_digit_does_not_select_a_tab() {
+        let mut a = app();
+        frame(&mut a, Vec::new());
+        a.tab_open(at(9, 11));
+        assert!(a.tabs_shown());
+        a.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("composer")));
+        frame(&mut a, Vec::new());
+        let before = a.tab_places();
+        let ctrl_alt = Modifiers { alt: true, ..CTRL };
+        frame(&mut a, vec![key(Key::Num2, ctrl_alt)]);
+        assert_eq!(a.tab_places(), before, "l'onglet actif ne change pas");
     }
 
     #[test]

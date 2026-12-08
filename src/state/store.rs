@@ -101,6 +101,36 @@ impl Default for Rev {
     }
 }
 
+/// Événements qui ne touchent ni les serveurs, ni leurs emojis, rôles ou salons, ni le profil : les plus
+/// fréquents (messages, frappe, réactions, voix, historique) ne font pas refaire l'empreinte du sélecteur.
+fn leaves_picker_alone(ev: &Event) -> bool {
+    match ev {
+        Event::Social(s) => !matches!(s, super::social::SocialEvent::GuildEmojis { .. }),
+        Event::MessageCreate(_)
+        | Event::MessageUpdate { .. }
+        | Event::MessageDelete { .. }
+        | Event::MessageMedia { .. }
+        | Event::History { .. }
+        | Event::HistoryAfter { .. }
+        | Event::HistoryError { .. }
+        | Event::HistoryCancelled { .. }
+        | Event::SendError { .. }
+        | Event::SendUnconfirmed { .. }
+        | Event::SendConfirmed { .. }
+        | Event::TypingStart { .. }
+        | Event::MemberList(_)
+        | Event::Voice(_)
+        | Event::Calls(_)
+        | Event::Upload(_)
+        | Event::Search(_)
+        | Event::Inbox(_)
+        | Event::Polls(_)
+        | Event::Interactions(_)
+        | Event::Stage(_) => true,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct ChanState {
     pub msgs: VecDeque<Message>,
@@ -312,6 +342,18 @@ pub enum SendBlock {
     Official,
 }
 
+/// Compteurs des essais : ce que le magasin a refait, sans rien changer à ce qu'il fait.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Probes {
+    pub recomputes: std::cell::Cell<u32>,
+    pub unread_rebuilds: std::cell::Cell<u32>,
+    pub follow_scans: std::cell::Cell<u32>,
+    pub activity_calls: std::cell::Cell<u32>,
+    /// Salons examinés par les recherches de salon (`channel_of`).
+    pub visited: std::cell::Cell<usize>,
+}
+
 /// Permissions calculées pour un serveur. Un salon absent de `perms` a des
 /// permissions inconnues (et se comporte comme avant ce calcul).
 #[derive(Default)]
@@ -345,6 +387,11 @@ pub struct Store {
     /// Version des non-lus, de leurs comptes et de la liste des MP : le rail en
     /// tire ses MP non lus sans reparcourir les MP à chaque image (`rail_dms`).
     unread_rev: Rev,
+    /// Version de ce dont dépend [`Store::picker_stamp`] : bougée par tout événement qui peut toucher
+    /// serveurs, emojis, rôles, salons ou profil, jamais par les messages, la frappe ou la voix.
+    pub(crate) picker_rev: Rev,
+    /// Dernière empreinte du sélecteur : (version, salon, empreinte), pour ne la refaire qu'après un tel événement.
+    pub(crate) picker_memo: std::cell::Cell<Option<(Rev, u64, u64)>>,
     pub status: Status,
     /// Heures des balises `<t:…>` en 12 h plutôt qu'en 24 h.
     clock12: bool,
@@ -357,6 +404,18 @@ pub struct Store {
     access: HashMap<u64, GuildAccess>,
     /// Serveur de chaque salon de serveur.
     chan_guild: HashMap<u64, u64>,
+    /// Version des permissions : relevée à chaque recalcul d'un serveur, elle
+    /// garde valables les résultats qui n'en dépendent que (`follow_memo`).
+    perm_rev: u64,
+    /// Salons où une publication peut être suivie, avec la version des permissions qui les a donnés.
+    follow_memo: std::cell::RefCell<Option<(u64, Vec<u64>)>>,
+    /// Passe de lecture des événements en cours : les `CHANNEL_CREATE`/`UPDATE` d'un même
+    /// serveur ne recalculent ses permissions qu'une fois, à la fin de la passe.
+    batching: bool,
+    /// Serveurs dont un salon a changé pendant la passe, à recalculer.
+    pending_channels: Vec<u64>,
+    #[cfg(test)]
+    pub(crate) probes: Probes,
     /// Fin de la plus proche exclusion temporaire en cours (tiré de `access`).
     timeout_end: Option<i64>,
     /// Par serveur : (salons non lus visibles, salons mentionnés visibles).
@@ -524,6 +583,7 @@ impl Store {
         self.me = None;
         self.guilds.clear();
         self.unread_rev.bump();
+        self.picker_rev.bump();
         self.dms.clear();
         self.chans.clear();
         self.unread.clear();
@@ -534,6 +594,8 @@ impl Store {
         self.outbox.clear();
         self.access.clear();
         self.chan_guild.clear();
+        self.perm_rev = self.perm_rev.wrapping_add(1);
+        self.pending_channels.clear();
         self.timeout_end = None;
         self.unread_index.clear();
         self.unread_from.clear();
@@ -603,6 +665,9 @@ impl Store {
     }
 
     pub fn apply(&mut self, ev: Event) -> Option<Effect> {
+        if !leaves_picker_alone(&ev) {
+            self.picker_rev.bump();
+        }
         match ev {
             Event::Status(s) => {
                 // Retour de la connexion (reprise ou session neuve) : ce que la
@@ -788,7 +853,7 @@ impl Store {
                         None => g.channels.push(channel),
                     }
                     super::model::sort_channels(&mut g.channels);
-                    return self.guild_changed(guild_id);
+                    return self.channels_changed(guild_id);
                 }
             }
             Event::ChannelDelete { guild_id, id } => {
@@ -799,7 +864,7 @@ impl Store {
                     Some(gid) => {
                         if let Some(g) = self.guild_mut(gid) {
                             g.channels.retain(|c| c.id != id);
-                            self.guild_changed(gid);
+                            self.channels_changed(gid);
                         }
                     }
                     None => {
@@ -1138,21 +1203,27 @@ impl Store {
     }
 
     pub fn channel_exists(&self, id: u64) -> bool {
-        self.dms.iter().any(|d| d.id == id) || self.guilds.iter().any(|g| g.channels.iter().any(|c| c.id == id)) || self.threads.get(id).is_some()
+        self.chan_guild.contains_key(&id) || self.dms.iter().any(|d| d.id == id) || self.threads.get(id).is_some()
+    }
+
+    /// Le salon de serveur `id` : son serveur par `chan_guild`, puis ses salons
+    /// seulement (jamais ceux des autres serveurs).
+    pub(super) fn channel_of(&self, id: u64) -> Option<&super::model::Channel> {
+        let gid = *self.chan_guild.get(&id)?;
+        let g = self.guilds.iter().find(|g| g.id == gid)?;
+        let i = g.channels.iter().position(|c| c.id == id);
+        #[cfg(test)]
+        self.probes.visited.set(self.probes.visited.get() + i.map_or(g.channels.len(), |i| i + 1));
+        i.map(|i| &g.channels[i])
     }
 
     pub fn channel_name(&self, id: u64) -> Option<&str> {
-        self.guilds
-            .iter()
-            .flat_map(|g| g.channels.iter())
-            .find(|c| c.id == id)
-            .map(|c| c.name.as_str())
-            .or_else(|| self.threads.get(id).map(|t| t.name.as_str()))
+        self.channel_of(id).map(|c| c.name.as_str()).or_else(|| self.threads.get(id).map(|t| t.name.as_str()))
     }
 
     /// Salon d'annonces ? (choisit son symbole)
     pub fn is_announcement(&self, id: u64) -> bool {
-        self.guilds.iter().flat_map(|g| g.channels.iter()).any(|c| c.id == id && c.kind == ChannelKind::Announcement)
+        self.channel_of(id).is_some_and(|c| c.kind == ChannelKind::Announcement)
     }
 
     pub fn current_guild(&self) -> Option<&Guild> {
@@ -1173,6 +1244,10 @@ impl Store {
     }
 
     /// Permissions effectives en cache (`None` = inconnues).
+    ///
+    /// Pendant une passe (`begin_batch`), le recalcul d'un serveur dont les salons ont changé
+    /// est différé : cette lecture ne le force pas. La justesse tient à `poll_events`, qui
+    /// appelle `flush_batch` avant tout événement autre qu'un `ChannelUpsert`.
     pub fn channel_perms(&self, channel: u64) -> Option<Permissions> {
         let g = self.chan_guild.get(&channel)?;
         self.access.get(g)?.perms.get(&channel).copied()
@@ -1299,6 +1374,8 @@ impl Store {
     pub fn refresh_permissions(&mut self) -> Option<Effect> {
         self.access.clear();
         self.chan_guild.clear();
+        self.perm_rev = self.perm_rev.wrapping_add(1);
+        self.pending_channels.clear();
         let ids: Vec<u64> = self.guilds.iter().map(|g| g.id).collect();
         for id in ids {
             self.recompute_guild(id);
@@ -1351,13 +1428,56 @@ impl Store {
 
     fn guild_changed(&mut self, id: u64) -> Option<Effect> {
         self.recompute_guild(id);
-        // Rôles changés : noms des groupes et couleurs de la liste des membres.
-        self.members.relabel(&self.guilds, self.lang);
+        // Rôles changés : noms des groupes et couleurs des listes de ce serveur.
+        self.members.relabel_guild(&self.guilds, self.lang, id);
         self.after_permissions_change()
+    }
+
+    /// Salons d'un serveur changés (création, mise à jour, suppression) : ni
+    /// rôles ni langue n'ont bougé, les listes de membres restent telles quelles.
+    /// Pendant une passe ([`Store::begin_batch`]) le recalcul attend sa fin.
+    fn channels_changed(&mut self, id: u64) -> Option<Effect> {
+        if self.batching {
+            if !self.pending_channels.contains(&id) {
+                self.pending_channels.push(id);
+            }
+            return None;
+        }
+        self.recompute_guild(id);
+        self.after_permissions_change()
+    }
+
+    /// Début d'une passe de lecture des événements : les changements de salons
+    /// sont regroupés jusqu'à [`Store::flush_batch`].
+    pub fn begin_batch(&mut self) {
+        self.batching = true;
+    }
+
+    /// Recalcule, une fois, les serveurs dont des salons ont changé depuis le
+    /// dernier appel. À appeler avant tout événement d'une autre sorte et à la
+    /// fin de la passe : rien ne lit de permissions périmées entre-temps.
+    pub fn flush_batch(&mut self) -> Option<Effect> {
+        if self.pending_channels.is_empty() {
+            return None;
+        }
+        for id in std::mem::take(&mut self.pending_channels) {
+            self.recompute_guild(id);
+        }
+        self.after_permissions_change()
+    }
+
+    /// Fin de la passe : recalculs en attente faits, retour au calcul immédiat.
+    pub fn end_batch(&mut self) -> Option<Effect> {
+        let eff = self.flush_batch();
+        self.batching = false;
+        eff
     }
 
     /// Recalcule le cache d'un serveur (ou l'efface s'il n'existe plus).
     fn recompute_guild(&mut self, id: u64) {
+        self.perm_rev = self.perm_rev.wrapping_add(1);
+        #[cfg(test)]
+        self.probes.recomputes.set(self.probes.recomputes.get() + 1);
         if let Some(old) = self.access.remove(&id) {
             for c in old.chans {
                 if self.chan_guild.get(&c) == Some(&id) {
@@ -1795,6 +1915,8 @@ impl Store {
     /// Reconstruit `unread_index` (après un changement de permissions ou de
     /// salons) : parcourt les non-lus, pas les salons.
     fn rebuild_unread_index(&mut self) {
+        #[cfg(test)]
+        self.probes.unread_rebuilds.set(self.probes.unread_rebuilds.get() + 1);
         let mut index: HashMap<u64, (u32, u32)> = HashMap::new();
         for c in &self.unread {
             if let Some(g) = self.counted_in(*c) {
@@ -3474,5 +3596,122 @@ mod tests {
             assert_eq!(s.guilds[0].owner_id, None);
             assert!(!s.is_hidden(SECRET) && s.send_block(READONLY).is_none());
         }
+    }
+    /// Serveur dont je suis propriétaire : permissions complètes, calculées au READY.
+    fn owned_guild(id: u64, channels: u64) -> Guild {
+        let ch = |c: u64, kind| Channel { id: c, name: format!("c{c}"), kind, position: i32::try_from(c % 1000).unwrap_or(0), parent: None, overwrites: None, slowmode: 0 };
+        let list = (0..channels).map(|i| ch(id * 1000 + i, if i == 1 { ChannelKind::Announcement } else { ChannelKind::Text })).collect();
+        let mut g = Guild::new(id, format!("G{id}"), list);
+        g.owner_id = Some(ME);
+        g
+    }
+
+    /// Recherches de salon : le serveur du salon seulement, jamais tous les serveurs.
+    #[test]
+    fn channel_lookups_read_one_guild() {
+        let mut s = Store::new();
+        let guilds: Vec<Guild> = (1..=100).map(|g| owned_guild(g, 30)).collect();
+        s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds, dms: vec![Dm::new(7, "Ami".into(), 0)] });
+        let known = 77 * 1000 + 1;
+        // Chaque recherche d'un salon connu passe par `channel_of`, donc par un seul
+        // serveur : le compteur est remis à zéro avant chacune, puis doit avoir bougé
+        // sans dépasser la taille d'un serveur. Un parcours de tous les serveurs
+        // le ferait rester à 0 (non compté) ou dépasser 30.
+        let one_guild = |s: &Store, what: &str| {
+            let n = s.probes.visited.get();
+            assert!((1..=30).contains(&n), "{what} : {n} salons examinés");
+            s.probes.visited.set(0);
+        };
+        s.probes.visited.set(0);
+        assert!(s.is_announcement(known));
+        one_guild(&s, "is_announcement");
+        assert!(!s.is_announcement(77 * 1000 + 2));
+        one_guild(&s, "is_announcement (texte)");
+        assert!(s.channel_exists(known));
+        assert_eq!(s.channel_name(known), Some(format!("c{known}").as_str()));
+        one_guild(&s, "channel_name");
+        assert!(s.lists_threads(known));
+        one_guild(&s, "lists_threads");
+        assert!(!s.is_forum(known));
+        one_guild(&s, "is_forum");
+        // MP et identifiant inconnu : réponses justes, jamais plus d'un serveur lu.
+        assert!(s.channel_exists(7) && !s.channel_exists(999_999_999) && !s.lists_threads(7));
+        assert!(!s.is_announcement(7) && !s.is_announcement(999_999_999), "MP et identifiant inconnu");
+        assert_eq!(s.channel_name(7), None);
+        assert_eq!(s.channel_name(999_999_999), None);
+        // Une dizaine d'appels sur un serveur de 30 salons : jamais les 3 000 salons.
+        assert!(s.probes.visited.get() <= 10 * 30, "{} salons examinés", s.probes.visited.get());
+    }
+
+    /// Une rafale de CHANNEL_CREATE/UPDATE ne recalcule le serveur qu'une fois et donne les
+    /// mêmes permissions qu'événement par événement.
+    #[test]
+    fn channel_burst_recomputes_once() {
+        let burst = |batched: bool| {
+            let mut s = Store::new();
+            s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![owned_guild(1, 5), owned_guild(2, 5)], dms: Vec::new() });
+            // Une liste de membres du serveur 1 : la rafale ne doit pas refaire ses libellés.
+            use crate::state::members::{GroupId, ListItem, ListMember, ListOp, ListUpdate};
+            let member = ListMember {
+                user_id: 5,
+                name: "a".into(),
+                avatar: crate::state::model::Avatar::default_for(5),
+                roles: Vec::new(),
+                status: crate::state::members::MemberStatus::Online,
+                activity: None,
+                bot: false,
+                color: 0,
+                line: None,
+            };
+            s.apply(Event::MemberList(ListUpdate {
+                guild_id: 1,
+                id: "everyone".into(),
+                member_count: 1,
+                online_count: 1,
+                groups: vec![(GroupId::Online, 1)],
+                ops: vec![ListOp::Sync { range: (0, 99), items: vec![ListItem::Member(member)] }],
+            }));
+            let rev_before = s.members.list_for(1, 0).map(|l| l.rev);
+            assert!(rev_before.is_some());
+            s.probes.recomputes.set(0);
+            s.probes.unread_rebuilds.set(0);
+            if batched {
+                s.begin_batch();
+            }
+            for i in 0..100u64 {
+                let kind = if i % 2 == 0 { ChannelKind::Text } else { ChannelKind::Announcement };
+                let channel = Channel { id: 1000 + i, name: format!("n{i}"), kind, position: 0, parent: None, overwrites: None, slowmode: 0 };
+                s.apply(Event::ChannelUpsert { guild_id: 1, channel });
+            }
+            if batched {
+                s.end_batch();
+            }
+            assert_eq!(s.members.list_for(1, 0).map(|l| l.rev), rev_before, "libellés des membres intacts (groupé : {batched})");
+            s
+        };
+        let one_by_one = burst(false);
+        assert_eq!(one_by_one.probes.recomputes.get(), 100);
+        let s = burst(true);
+        assert_eq!((s.probes.recomputes.get(), s.probes.unread_rebuilds.get()), (1, 1));
+        let ids: Vec<u64> = s.guilds[0].channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, one_by_one.guilds[0].channels.iter().map(|c| c.id).collect::<Vec<_>>());
+        for id in ids {
+            assert_eq!(s.channel_perms(id), one_by_one.channel_perms(id), "salon {id}");
+            assert_eq!(s.is_hidden(id), one_by_one.is_hidden(id));
+        }
+        assert!(s.channel_perms(1050).is_some());
+    }
+
+    /// Un autre événement lit les permissions : celles en attente sont d'abord refaites.
+    #[test]
+    fn pending_channels_are_flushed_on_demand() {
+        let mut s = Store::new();
+        s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![owned_guild(1, 3)], dms: Vec::new() });
+        s.begin_batch();
+        s.apply(Event::ChannelUpsert { guild_id: 1, channel: Channel { id: 1500, name: "x".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: None, slowmode: 0 } });
+        assert!(s.channel_perms(1500).is_none(), "en attente");
+        s.flush_batch();
+        assert!(s.channel_perms(1500).is_some());
+        assert!(s.flush_batch().is_none());
     }
 }

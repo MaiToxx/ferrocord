@@ -125,12 +125,12 @@ impl App {
         ui.horizontal(|ui| {
             let shown = filter.map_or_else(|| tx::ALL_CHANNELS_HOOKS.get(lang).to_string(), |c| f::channel_hooks(lang, name_of(c)));
             let hooks = &mut self.guild_settings.hooks;
-            egui::ComboBox::from_id_salt("webhooks_filtre").selected_text(shown).show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "webhooks_filtre", shown).show_ui(ui, |ui| {
                 if whole {
-                    ui.selectable_value(&mut hooks.channel, None, tx::ALL_CHANNELS_HOOKS.get(lang));
+                    crate::ui::widgets::option_value(ui, &mut hooks.channel, None, tx::ALL_CHANNELS_HOOKS.get(lang));
                 }
                 for (id, name) in &allowed {
-                    ui.selectable_value(&mut hooks.channel, Some(*id), f::channel(lang, name));
+                    crate::ui::widgets::option_value(ui, &mut hooks.channel, Some(*id), f::channel(lang, name));
                 }
             });
             refresh = ui.add(crate::ui::form::btn(t, tx::REFRESH.get(lang))).clicked();
@@ -169,9 +169,9 @@ impl App {
         });
         row(ui, tx::WEBHOOK_CHANNEL.get(lang), "", |ui| {
             let shown = h.new_channel.and_then(|c| allowed.iter().find(|a| a.0 == c)).map(|a| f::channel(lang, &a.1)).unwrap_or_default();
-            egui::ComboBox::from_id_salt("webhook_nouveau_salon").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "webhook_nouveau_salon", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for (id, name) in allowed {
-                    ui.selectable_value(&mut h.new_channel, Some(*id), f::channel(lang, name));
+                    crate::ui::widgets::option_value(ui, &mut h.new_channel, Some(*id), f::channel(lang, name));
                 }
             });
         });
@@ -272,9 +272,9 @@ impl App {
         });
         row(ui, tx::WEBHOOK_CHANNEL.get(lang), "", |ui| {
             let shown = e.channel.and_then(|c| allowed.iter().find(|a| a.0 == c)).map(|a| f::channel(lang, &a.1)).unwrap_or_default();
-            egui::ComboBox::from_id_salt("webhook_salon").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "webhook_salon", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for (id, name) in allowed {
-                    ui.selectable_value(&mut e.channel, Some(*id), f::channel(lang, name));
+                    crate::ui::widgets::option_value(ui, &mut e.channel, Some(*id), f::channel(lang, name));
                 }
             });
         });

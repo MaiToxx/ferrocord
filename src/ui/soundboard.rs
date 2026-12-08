@@ -13,10 +13,10 @@ use super::emoji::Img;
 use eframe::egui::{self, FontId, Id, Rect, RichText, Sense, Vec2};
 
 /// Ce qu'un clic demande : (son, serveur du son ; `None` pour un son par défaut).
-type Pick = (u64, Option<u64>);
+pub(super) type Pick = (u64, Option<u64>);
 
 /// Une tuile par son : emoji (image), nom ; grisée quand on ne peut pas jouer.
-fn sound_grid(ui: &mut egui::Ui, t: &Tokens, list: &[Sound], guild: Option<u64>, enabled: bool, pick: &mut Option<Pick>) {
+pub(super) fn sound_grid(ui: &mut egui::Ui, t: &Tokens, list: &[Sound], guild: Option<u64>, enabled: bool, pick: &mut Option<Pick>) {
     let font = FontId::proportional(t.typography.body);
     let side = t.typography.body * 1.4;
     let pad = t.spacing.item_x;

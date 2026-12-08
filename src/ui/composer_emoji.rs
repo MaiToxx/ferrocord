@@ -157,6 +157,13 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Ouvre le sélecteur de la saisie sur les sons (aperçu ; en vocal seulement).
+    pub fn open_sound_picker(&mut self) {
+        self.emojis.composer_open = true;
+        self.emojis.show_tab(Tab::Sounds);
+        self.ctx.request_repaint();
+    }
+
     /// Ouvre le sélecteur de la saisie sur les autocollants (Ctrl+S).
     pub fn open_sticker_picker(&mut self) {
         self.emojis.composer_open = true;
@@ -297,19 +304,20 @@ impl App {
                     self.store.gifs_open(locale);
                     Ok(())
                 }
+                Act::Opened(Tab::Sounds) => {
+                    // Sons du serveur et sons par défaut : demandés à l'ouverture de l'onglet.
+                    if let Some(my) = self.store.voice.me {
+                        let guild = self.store.voice_room(my.channel_id).map(|r| r.guild_id);
+                        self.store.load_soundboard(guild);
+                        self.flush_commands();
+                    }
+                    Ok(())
+                }
                 Act::Opened(_) => {
                     self.store.expressions_open();
                     Ok(())
                 }
                 Act::FavEmoji(key) => self.store.toggle_fav_emoji(&key),
-                Act::Sounds => {
-                    self.emojis.composer_open = false;
-                    self.emojis.closed();
-                    if let Some(my) = self.store.voice.me {
-                        self.open_soundboard(my.channel_id);
-                    }
-                    Ok(())
-                }
                 Act::Gif(GifAct::Typed(q)) => {
                     self.store.gifs_typed(&q, Instant::now());
                     Ok(())
@@ -362,14 +370,13 @@ impl App {
         let store = &self.store;
         let images = &self.images;
         // Jamais plus haut que la place au-dessus de la saisie (fenêtre basse).
-        let margin = 2.0 * (f32::from(t.embed_margin().top) + t.shapes.border.max(1.0));
-        self.emojis.room = Some(anchor.top() - ui.ctx().content_rect().top() - margin - t.spacing.item_y);
+        self.emojis.room = Some(anchor.top() - ui.ctx().content_rect().top() - emoji_picker::frame_height(&t) - t.spacing.item_y);
         let st = &mut self.emojis;
         let mut query = std::mem::take(&mut st.query);
         let mut chosen = None;
         let shown = area.show(ui.ctx(), |ui| {
             crate::sonde!(ui, "emojis.carte", crate::ui::releve::sonde::carte(ui));
-            t.window_frame().inner_margin(t.embed_margin()).show(ui, |ui| {
+            t.picker_frame().show(ui, |ui| {
                 ui.set_width(emoji_picker::width(ui.ctx(), &t));
                 let src = Sources::of(store, cid, true);
                 chosen = emoji_picker::body(ui, &t, lang, st, &mut query, &src, images);
@@ -404,6 +411,13 @@ impl App {
                         self.notify(tx::CANNOT_SEND);
                     } else {
                         self.scroll_to_bottom = true;
+                    }
+                }
+                Pick::Sound { id, guild } => {
+                    // Un clic joue le son pour tout le salon, le sélecteur reste ouvert.
+                    if let Some(my) = self.store.voice.me {
+                        self.store.play_sound(my.channel_id, id, guild);
+                        self.flush_commands();
                     }
                 }
                 Pick::Gif { id, url } => {

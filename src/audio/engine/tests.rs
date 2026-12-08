@@ -227,13 +227,145 @@ struct Probe {
 }
 
 impl crate::audio::Processor for Probe {
-    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) {
+    fn process(&mut self, mono: &mut [f32], far_end: &[f32]) -> f32 {
         assert_eq!(mono.len(), FRAME);
         if let Ok(mut g) = self.far_energy.lock() {
             *g = rms(far_end);
         }
         mono.fill(0.0);
+        FLOOR_DB
     }
+}
+
+/// Compte les appels de la chaîne : traitée, ou seulement tenue à l'heure.
+#[derive(Default)]
+struct Counter {
+    processed: Arc<Mutex<(u32, u32)>>,
+}
+
+impl crate::audio::Processor for Counter {
+    fn process(&mut self, mono: &mut [f32], _far_end: &[f32]) -> f32 {
+        self.processed.lock().unwrap().0 += 1;
+        rms_db(mono)
+    }
+
+    fn idle(&mut self, _far_end: &[f32]) {
+        self.processed.lock().unwrap().1 += 1;
+    }
+}
+
+/// Micro coupé : la chaîne ne tourne pas (elle ne fait qu'avancer l'historique
+/// du son joué), rien ne part, le niveau reste mesuré, et à la reprise tout
+/// repart.
+#[test]
+fn micro_coupe_n_appelle_pas_la_chaine() {
+    let counts = Arc::new(Mutex::new((0, 0)));
+    let mut e = Engine::new();
+    e.set_processor(Some(Box::new(Counter { processed: counts.clone() })));
+    let loud = sine(200.0, 0.5, 0, FRAME * 10);
+    e.push_capture(&loud[..FRAME]);
+    assert_eq!(*counts.lock().unwrap(), (1, 0));
+    e.set_muted(true);
+    assert!(e.push_capture(&loud).is_empty());
+    assert_eq!(*counts.lock().unwrap(), (1, 10), "dix trames tenues à l'heure, aucune traitée");
+    assert!(e.input_level_db() > -20.0, "le niveau reste mesuré");
+    e.set_muted(false);
+    assert_eq!(e.push_capture(&loud).len(), 10);
+    assert_eq!(*counts.lock().unwrap(), (11, 10));
+}
+
+/// Trames brutes entièrement nulles (coupure au matériel, volume d'entrée à 0) :
+/// traitées comme un micro coupé, sans chaîne ni porte, et rien ne part.
+#[test]
+fn trames_nulles_sont_un_micro_coupe() {
+    let counts = Arc::new(Mutex::new((0, 0)));
+    let mut e = Engine::new();
+    e.set_processor(Some(Box::new(Counter { processed: counts.clone() })));
+    assert!(e.push_capture(&vec![0.0; FRAME * 10]).is_empty());
+    assert_eq!(*counts.lock().unwrap(), (0, 10), "un idle par trame, aucun traitement");
+    assert_eq!(e.input_level_db(), FLOOR_DB);
+    // Le micro revient : la chaîne reprend.
+    let loud = sine(200.0, 0.5, 0, FRAME * 5);
+    assert_eq!(e.push_capture(&loud).len(), 5);
+    assert_eq!(*counts.lock().unwrap(), (5, 10));
+}
+
+/// Sourdine aussitôt après un mot : le maintien de la porte ne survit pas à la
+/// coupure, et un bruit faible au retour n'ouvre rien.
+#[test]
+fn sourdine_apres_un_mot_n_arme_pas_la_porte() {
+    use crate::audio::dsp::level::HOLD_FRAMES;
+    let mut e = Engine::new();
+    e.set_gate(Gate::Voice { auto: false, threshold_db: -40.0 });
+    assert_eq!(e.push_capture(&sine(200.0, 0.5, 0, FRAME)).len(), 1);
+    assert!(e.speaking_now());
+    e.set_muted(true);
+    assert!(e.push_capture(&vec![0.0005; FRAME * 50]).is_empty());
+    assert!(!e.speaking_now());
+    e.set_muted(false);
+    let quiet = sine(200.0, 0.001, 0, FRAME);
+    for _ in 0..HOLD_FRAMES + 2 {
+        assert!(e.push_capture(&quiet).is_empty(), "le bruit de pièce ne part pas");
+        assert!(!e.speaking_now());
+    }
+}
+
+/// Trames nulles après un mot (micro virtuel à porte) : la porte reste ouverte
+/// le temps du maintien, sans chaîne ni apprentissage du seuil.
+#[test]
+fn trames_nulles_gardent_le_maintien_sans_apprendre() {
+    use crate::audio::dsp::level::HOLD_FRAMES;
+    let counts = Arc::new(Mutex::new((0, 0)));
+    let mut e = Engine::new();
+    e.set_gate(Gate::Voice { auto: true, threshold_db: -40.0 });
+    e.set_processor(Some(Box::new(Counter { processed: counts.clone() })));
+    e.push_capture(&sine(200.0, 0.5, 0, FRAME));
+    assert!(e.speaking_now());
+    let seuil = e.cap.threshold_db();
+    let zero = vec![0.0; FRAME];
+    for i in 0..HOLD_FRAMES {
+        e.push_capture(&zero);
+        assert!(e.speaking_now(), "maintien à la trame nulle {i}");
+    }
+    e.push_capture(&zero);
+    assert!(!e.speaking_now(), "le maintien est épuisé");
+    assert_eq!(counts.lock().unwrap().0, 1, "la chaîne n'a traité que le mot");
+    assert_eq!(e.cap.threshold_db(), seuil, "le seuil n'a pas bougé");
+}
+
+/// Sourdine : le tampon de gigue avance sans que rien ne soit décodé ; à la
+/// reprise, le son revient au paquet suivant, sans valeur non finie.
+#[test]
+fn sourdine_n_decode_pas_et_la_reprise_est_propre() {
+    let pk = packets(300.0, 0.3, 200);
+    let mut e = Engine::new();
+    let mut out = vec![0.0; FRAME * 2];
+    let feed = |e: &mut Engine, i: usize, out: &mut [f32]| {
+        e.receive(1, i as u16, 0, &pk[i]);
+        e.pull_playback(out);
+    };
+    for i in 0..20 {
+        feed(&mut e, i, &mut out);
+    }
+    assert!(rms(&out) > 0.05);
+    e.set_deafened(true);
+    for i in 20..120 {
+        feed(&mut e, i, &mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+    }
+    // Le tampon est resté à l'heure : une personne qui parle n'accumule rien.
+    let peer = &e.play.peers[&1];
+    assert!(peer.stale, "rien n'a été décodé pendant la sourdine");
+    assert!(peer.jitter.len() <= 4, "gigue à l'heure : {}", peer.jitter.len());
+    e.set_deafened(false);
+    let mut back = Vec::new();
+    for i in 120..140 {
+        feed(&mut e, i, &mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        back.push(rms(&out));
+    }
+    assert!(!e.play.peers[&1].stale);
+    assert!(back[..2].iter().any(|r| *r > 0.05), "le son revient dès les deux premières trames : {back:?}");
 }
 
 #[test]

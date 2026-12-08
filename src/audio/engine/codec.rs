@@ -41,6 +41,11 @@ impl VoiceEncoder {
     }
 }
 
+/// Échantillons par voie d'un paquet, sans le décoder (0 s'il est invalide).
+pub fn packet_samples(packet: &[u8]) -> usize {
+    opus::packet::get_nb_samples(packet, SAMPLE_RATE).unwrap_or(0).min(MAX_DECODED)
+}
+
 /// Décodeur stéréo d'une personne. Chaque méthode écrit dans `out` (stéréo
 /// entrelacé) et rend le nombre d'échantillons par voie, 0 en cas d'erreur.
 pub struct VoiceDecoder {
@@ -50,6 +55,11 @@ pub struct VoiceDecoder {
 impl VoiceDecoder {
     pub fn new() -> Option<Self> {
         Some(Self { dec: Decoder::new(SAMPLE_RATE, Channels::Stereo).ok()? })
+    }
+
+    /// Remet le décodeur à neuf (après des paquets avancés sans être décodés).
+    pub fn reset_state(&mut self) {
+        let _ = self.dec.reset_state();
     }
 
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> usize {

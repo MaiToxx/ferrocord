@@ -111,10 +111,10 @@ impl App {
         let none = tx::WIDGET_NO_INVITE.get(lang);
         let shown = w.channel_id.and_then(|id| channels.iter().find(|c| c.0 == id)).map_or(none, |c| c.1.as_str());
         ui.add_enabled_ui(!busy, |ui| {
-            egui::ComboBox::from_id_salt("widget-salon").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-                ui.selectable_value(&mut next.channel_id, None, none);
+            crate::ui::widgets::combo(ui, "widget-salon", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                crate::ui::widgets::option_value(ui, &mut next.channel_id, None, none);
                 for (id, name) in &channels {
-                    ui.selectable_value(&mut next.channel_id, Some(*id), name);
+                    crate::ui::widgets::option_value(ui, &mut next.channel_id, Some(*id), name);
                 }
             });
         });

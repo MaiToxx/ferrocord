@@ -7,7 +7,7 @@
 
 use super::super::appearance::row;
 use super::super::settings::avatar::{crop_view, Picked};
-use super::super::settings::{in_discord, note, section};
+use super::super::settings::{in_discord, note, section, shell};
 use super::{loading_or_failed, App};
 use crate::avatar::{Avatar, Done};
 use crate::i18n::table::admin::{f, p, t as tx};
@@ -98,6 +98,30 @@ impl Draft {
             preferred_locale: diff(&self.locale, &p.preferred_locale),
             premium_progress_bar_enabled: None,
         }
+    }
+
+    /// Le brouillon porte du travail non enregistré : une valeur qui diffère de celles de
+    /// Discord (le profil chargé et celui d'où le brouillon est parti), ou une image en
+    /// recadrage ou en encodage. Un enregistrement en vol (`saving`) ne retient rien.
+    pub(super) fn dirty(&self, now: &GuildProfile, saving: bool) -> bool {
+        if saving {
+            return false;
+        }
+        let edited = self.base.as_ref().is_some_and(|b| !self.edit(b).is_empty()) && !self.edit(now).is_empty();
+        edited || self.cropping.is_some() || self.encoding.is_some()
+    }
+
+    /// Essais : une image est en cours d'encodage.
+    #[cfg(test)]
+    pub(super) fn encode_for_test(&mut self) {
+        self.encoding = Some(ImageKind::GuildIcon);
+    }
+
+    /// Essais : le brouillon part de `p`, puis le nom est tapé.
+    #[cfg(test)]
+    pub(super) fn type_name(&mut self, p: &GuildProfile, name: &str) {
+        self.follow(p, false);
+        self.name = name.into();
     }
 
     fn image(&mut self, kind: ImageKind) -> &mut Img {
@@ -239,10 +263,10 @@ impl App {
         section(ui, t, tx::SYSTEM_CHANNEL.get(lang));
         row(ui, tx::SYSTEM_CHANNEL.get(lang), tx::SYSTEM_TIP.get(lang), |ui| {
             let shown = d.system_channel.and_then(|c| channels.iter().find(|x| x.0 == c)).map_or_else(|| tx::NO_CHANNEL.get(lang).to_string(), |c| format!("#{}", c.1));
-            egui::ComboBox::from_id_salt("serveur_salon_systeme").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-                ui.selectable_value(&mut d.system_channel, None, tx::NO_CHANNEL.get(lang));
+            crate::ui::widgets::combo(ui, "serveur_salon_systeme", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                crate::ui::widgets::option_value(ui, &mut d.system_channel, None, tx::NO_CHANNEL.get(lang));
                 for (id, name) in &channels {
-                    ui.selectable_value(&mut d.system_channel, Some(*id), format!("#{name}"));
+                    crate::ui::widgets::option_value(ui, &mut d.system_channel, Some(*id), format!("#{name}"));
                 }
             });
         });
@@ -260,20 +284,20 @@ impl App {
         row(ui, tx::AFK_CHANNEL.get(lang), tx::AFK_TIP.get(lang), |ui| {
             let name_of = |c: u64| voice_channels.iter().find(|x| x.0 == c).map_or_else(|| f::voice_channel(lang, c), |x| x.1.clone());
             let shown = d.afk_channel.map_or_else(|| tx::NO_CHANNEL.get(lang).to_string(), name_of);
-            egui::ComboBox::from_id_salt("serveur_salon_afk").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-                ui.selectable_value(&mut d.afk_channel, None, tx::NO_CHANNEL.get(lang));
+            crate::ui::widgets::combo(ui, "serveur_salon_afk", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                crate::ui::widgets::option_value(ui, &mut d.afk_channel, None, tx::NO_CHANNEL.get(lang));
                 for (id, name) in &voice_channels {
-                    ui.selectable_value(&mut d.afk_channel, Some(*id), name);
+                    crate::ui::widgets::option_value(ui, &mut d.afk_channel, Some(*id), name);
                 }
                 if let Some(c) = p.afk_channel_id.filter(|c| !voice_channels.iter().any(|x| x.0 == *c)) {
-                    ui.selectable_value(&mut d.afk_channel, Some(c), f::voice_channel(lang, c));
+                    crate::ui::widgets::option_value(ui, &mut d.afk_channel, Some(c), f::voice_channel(lang, c));
                 }
             });
         });
         row(ui, tx::AFK_TIMEOUT.get(lang), "", |ui| {
-            egui::ComboBox::from_id_salt("serveur_delai_afk").selected_text(afk_label(lang, d.afk_timeout)).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "serveur_delai_afk", afk_label(lang, d.afk_timeout)).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for s in AFK_TIMEOUTS {
-                    ui.selectable_value(&mut d.afk_timeout, s, afk_label(lang, s));
+                    crate::ui::widgets::option_value(ui, &mut d.afk_timeout, s, afk_label(lang, s));
                 }
             });
         });
@@ -285,9 +309,9 @@ impl App {
 
         section(ui, t, tx::LOCALE.get(lang));
         row(ui, tx::LOCALE.get(lang), tx::LOCALE_TIP.get(lang), |ui| {
-            egui::ComboBox::from_id_salt("serveur_langue").selected_text(d.locale.clone()).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "serveur_langue", d.locale.clone()).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for l in LOCALES {
-                    ui.selectable_value(&mut d.locale, (*l).to_string(), *l);
+                    crate::ui::widgets::option_value(ui, &mut d.locale, (*l).to_string(), *l);
                 }
             });
         });
@@ -410,23 +434,37 @@ impl App {
         let lang = self.lang;
         let saving = self.store.guild_admin.saving;
         let edit = self.guild_settings.overview.edit(p);
-        if edit.is_empty() && !saving {
+        // Une image en recadrage ou en encodage retient aussi la fenêtre : la barre (et son « Réinitialiser ») s'affiche.
+        if edit.is_empty() && !saving && !self.guild_settings.overview.dirty(p, saving) {
             return;
         }
         ui.add_space(t.spacing.category_gap);
         let (mut reset, mut save) = (false, false);
-        egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).show(ui, |ui| {
+        let guard = self.guild_settings.guard;
+        let shift = guard.offset(ui.ctx());
+        let bar = egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(tx::UNSAVED.get(lang)).color(t.colors.text_strong));
+                ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
                 reset = ui.add_enabled(!saving, crate::ui::form::btn(t, tx::RESET.get(lang))).clicked();
                 let b = crate::ui::form::primary(t, if saving { tx::SAVING } else { tx::SAVE }.get(lang));
                 save = ui.add_enabled(!saving && name_ok && !edit.is_empty(), b).clicked();
             });
         });
+        // Fermeture refusée : la barre, au bas d'une longue page, est amenée en vue.
+        if std::mem::take(&mut self.guild_settings.guard.reveal) {
+            ui.scroll_to_rect(bar.response.rect, Some(egui::Align::BOTTOM));
+        }
         if reset {
-            self.guild_settings.overview.reset(p);
+            let d = &mut self.guild_settings.overview;
+            d.reset(p);
+            // Ici seulement (pas dans `Draft::reset`, que `follow` appelle) : l'image en recadrage ou en encodage est abandonnée.
+            d.cropping = None;
+            d.encoding = None;
+            d.error = None;
+            self.guild_settings.guard.clear();
         } else if save && self.store.save_guild(guild, edit) {
             self.guild_settings.overview.sent = true;
+            self.guild_settings.guard.clear();
         }
     }
 }

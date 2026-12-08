@@ -3,7 +3,9 @@
 //!
 //! Textures : une par tuile affichée, mise à jour seulement quand
 //! `VideoSink` a une image plus récente ; une tuile qui n'est plus dessinée
-//! perd sa texture à la fin de l'image (`VideoUi::end_frame`).
+//! perd sa texture à la fin de l'image (`VideoUi::end_frame`), sauf quand la
+//! fenêtre principale n'est pas vue ou qu'une page opaque la couvre : les
+//! textures attendent alors le retour, sans que rien soit décodé.
 
 use super::icons::{self, Glyph};
 use crate::i18n::table::video::{p as vp, t as vt};
@@ -107,17 +109,41 @@ pub(super) struct Screens {
     textures: HashMap<Tile, Shown>,
     /// Tuiles à vidéo dessinées à cette image, taille en pixels physiques.
     pub drawn: Vec<(Tile, (u32, u32))>,
+    /// Pour chaque tuile de `drawn` : dessinée dans la fenêtre principale
+    /// (sinon, seulement dans une fenêtre détachée). Les deux vecteurs gardent
+    /// leur capacité d'une image à l'autre.
+    in_root: Vec<bool>,
+    /// Tuiles des fenêtres détachées à la dernière image : les seules qui
+    /// restent affichées quand la fenêtre principale n'est plus vue.
+    detached: Vec<(Tile, (u32, u32))>,
+    /// Fenêtre principale réduite ou cachée : ses tuiles ne sont plus dessinées.
+    hidden: bool,
+    /// Une page opaque couvre la fenêtre principale : les tuiles n'y sont plus
+    /// dessinées, leurs textures restent.
+    pub keep: bool,
 }
 
 impl Screens {
     /// Texture de la tuile, mise à jour si une image plus récente attend.
     fn texture(&mut self, ctx: &egui::Context, sink: &VideoSink, tile: &Tile, rect: Rect) -> Option<(egui::TextureId, Vec2)> {
+        let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+        if root && self.hidden {
+            // Fenêtre principale non vue : ni inscription, ni image prise, la dernière texture reste.
+            return self.textures.get(tile).map(|e| (e.tex.id(), e.tex.size_vec2()));
+        }
         let ppp = ctx.pixels_per_point();
         let px = ((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
-        match self.drawn.iter_mut().find(|(t, _)| t == tile) {
+        match self.drawn.iter().position(|(t, _)| t == tile) {
             // Dessinée deux fois (grille sous le plein écran) : la plus grande taille compte.
-            Some((_, s)) => *s = (s.0.max(px.0), s.1.max(px.1)),
-            None => self.drawn.push((tile.clone(), px)),
+            Some(i) => {
+                let s = &mut self.drawn[i].1;
+                *s = (s.0.max(px.0), s.1.max(px.1));
+                self.in_root[i] |= root;
+            }
+            None => {
+                self.drawn.push((tile.clone(), px));
+                self.in_root.push(root);
+            }
         }
         let seen = self.textures.get(tile).map_or(0, |e| e.generation);
         if let Some((generation, img)) = sink.take(tile, seen) {
@@ -143,14 +169,47 @@ impl Screens {
 
     /// Fin d'image : seules les tuiles dessinées gardent une texture et reçoivent des images.
     pub(super) fn end_frame(&mut self, sink: &VideoSink) {
-        let drawn = std::mem::take(&mut self.drawn);
-        self.textures.retain(|t, _| drawn.iter().any(|(d, _)| d == t));
-        sink.show(&drawn);
+        let Self { textures, drawn, in_root, detached, keep, hidden, .. } = self;
+        detached.clear();
+        detached.extend(drawn.iter().zip(in_root.iter()).filter(|(_, root)| !**root).map(|(d, _)| d.clone()));
+        if *keep || *hidden {
+            rewind_unshown(textures, drawn);
+        } else {
+            textures.retain(|t, _| drawn.iter().any(|(d, _)| d == t));
+        }
+        sink.show(drawn);
+        drawn.clear();
+        in_root.clear();
+    }
+
+    /// La fenêtre principale n'est plus vue, ou l'est de nouveau. Quand elle
+    /// ne l'est plus, ses tuiles sortent d'un coup de la file d'images
+    /// (décodage arrêté, définition 0 demandée) sans attendre une image qui ne
+    /// viendra pas : seules restent celles des fenêtres détachées.
+    pub(super) fn set_main_hidden(&mut self, hidden: bool, sink: &VideoSink) {
+        if hidden == self.hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            rewind_unshown(&mut self.textures, &self.detached);
+            sink.show(&self.detached);
+        }
     }
 
     #[cfg(test)]
     pub(super) fn textures(&self) -> usize {
         self.textures.len()
+    }
+}
+
+/// Les textures des tuiles qui ne sont plus affichées sont gardées, mais
+/// leur file d'images repart de zéro au retour : la génération aussi.
+fn rewind_unshown(textures: &mut HashMap<Tile, Shown>, shown: &[(Tile, (u32, u32))]) {
+    for (t, e) in textures {
+        if !shown.iter().any(|(d, _)| d == t) {
+            e.generation = 0;
+        }
     }
 }
 
@@ -442,6 +501,26 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fenêtre principale réduite avec une fenêtre détachée ouverte : la tuile
+    /// détachée garde sa définition, celle de la fenêtre principale passe à (0, 0).
+    #[test]
+    fn hiding_the_main_window_keeps_only_detached_tiles() {
+        let (root, popped) = (Tile::Camera(7), Tile::Camera(8));
+        let sink = VideoSink::default();
+        sink.show(&[(root.clone(), (640, 360)), (popped.clone(), (320, 180))]);
+        let mut screens = Screens { detached: vec![(popped.clone(), (320, 180))], ..Default::default() };
+        screens.set_main_hidden(true, &sink);
+        assert_eq!(sink.wanted_quality(&root), (0, 0));
+        assert!(!sink.is_visible(&root));
+        assert!(sink.is_visible(&popped));
+        assert_eq!(sink.wanted_quality(&popped), (320, 180));
+        // Une seconde demande ne change rien, et le retour n'invente aucune tuile.
+        screens.set_main_hidden(true, &sink);
+        screens.set_main_hidden(false, &sink);
+        assert!(!sink.is_visible(&root));
+        assert!(sink.is_visible(&popped));
+    }
 
     fn view(paused: bool, connecting: bool, kind: TileKind) -> TileView {
         TileView {

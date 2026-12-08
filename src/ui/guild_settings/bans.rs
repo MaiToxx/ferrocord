@@ -122,9 +122,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(tx::DELETE_HISTORY.get(lang)).small().color(t.colors.muted));
         let label = |s: u32| if s == 0 { tx::DONT_DELETE.get(lang).to_string() } else { crate::ui::moderation::span(lang, u64::from(s)) };
-        egui::ComboBox::from_id_salt("bannissement-masse-historique").selected_text(label(BAN_DELETE[st.bulk_delete.min(BAN_DELETE.len() - 1)])).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "bannissement-masse-historique", label(BAN_DELETE[st.bulk_delete.min(BAN_DELETE.len() - 1)])).show_ui(ui, |ui| {
             for (i, s) in BAN_DELETE.iter().enumerate() {
-                ui.selectable_value(&mut st.bulk_delete, i, label(*s));
+                crate::ui::widgets::option_value(ui, &mut st.bulk_delete, i, label(*s));
             }
         });
     });

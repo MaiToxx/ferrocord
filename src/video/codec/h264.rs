@@ -100,6 +100,11 @@ impl Encoder for H264Encoder {
                 convert::bgra_to_i420(w, h, b, &mut self.y, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("BGRA incohérent"))?;
                 (&self.y, &self.u, &self.v)
             }
+            // Caméra en NV12 : le repli logiciel veut de l'I420.
+            FrameData::Nv12 { y, uv } => {
+                convert::nv12_planes(w, h, uv, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("NV12 incohérent"))?;
+                (y, &self.u, &self.v)
+            }
         };
         // H.264 en 4:2:0 veut des dimensions paires : on rogne la dernière
         // colonne ou ligne impaire en gardant le pas d'origine.
@@ -147,6 +152,17 @@ fn pack(src: &[u8], stride: usize, w: usize, h: usize) -> Option<Vec<u8>> {
 }
 
 impl Decoder for H264Decoder {
+    fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+        if f.codec != Codec::H264 {
+            return Err(CodecError::WrongCodec(f.codec));
+        }
+        if f.data.is_empty() {
+            return Err(CodecError::Corrupt("image vide".into()));
+        }
+        // Image décodée pour la chaîne de référence, jamais copiée en plans.
+        self.dec.decode(&f.data).map(|_| ()).map_err(|e| CodecError::Corrupt(e.to_string()))
+    }
+
     fn decode(&mut self, f: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
         if f.codec != Codec::H264 {
             return Err(CodecError::WrongCodec(f.codec));

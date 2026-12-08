@@ -3,6 +3,7 @@
 use crate::state::model::{Emoji, Guild};
 use crate::state::perms::{Permissions, Verdict};
 use crate::state::Store;
+use std::hash::{Hash, Hasher};
 
 use super::GuildSticker;
 
@@ -62,6 +63,58 @@ impl Store {
             .collect()
     }
 
+    /// Empreinte de tout ce dont dépend ce que le sélecteur propose dans `channel` : abonnement,
+    /// permission des emojis d'ailleurs, et pour chaque serveur ses emojis (identifiant,
+    /// disponibilité, rôles demandés) et mes rôles. Elle change quand [`Store::picker_emojis`] ou
+    /// [`Store::locked_emojis`] changeraient ; un simple repliement d'entiers, sans allocation.
+    pub fn picker_stamp(&self, channel: u64) -> u64 {
+        if let Some((rev, chan, stamp)) = self.picker_memo.get()
+            && rev == self.picker_rev
+            && chan == channel
+        {
+            return stamp;
+        }
+        let stamp = self.picker_stamp_fresh(channel);
+        self.picker_memo.set(Some((self.picker_rev, channel, stamp)));
+        stamp
+    }
+
+    /// Le calcul de [`Store::picker_stamp`], sans la mémoire.
+    fn picker_stamp_fresh(&self, channel: u64) -> u64 {
+        fn mix(h: u64, v: u64) -> u64 {
+            (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23)
+        }
+        let here = self.guild_of(channel);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = mix(h, u64::from(self.has_nitro()) | u64::from(self.account.profile.ready().is_some()) << 1);
+        h = mix(h, here.unwrap_or(0));
+        h = mix(h, u64::from(self.can(channel, Permissions::USE_EXTERNAL_EMOJIS) == Verdict::Refuse));
+        for g in &self.guilds {
+            h = mix(h, g.id);
+            // Nom et icône : ils titrent la section du serveur.
+            let mut named = std::collections::hash_map::DefaultHasher::new();
+            (&g.name, g.icon).hash(&mut named);
+            h = mix(h, named.finish());
+            h = mix(h, g.emojis.len() as u64);
+            for e in &g.emojis {
+                h = mix(h, e.id ^ u64::from(e.available) << 63 ^ u64::from(e.animated) << 62 ^ (e.roles.len() as u64) << 56);
+                // Le nom : un emoji renommé se cherche et s'inspecte sous son nouveau nom.
+                for b in e.name.bytes() {
+                    h = mix(h, u64::from(b));
+                }
+                for r in &e.roles {
+                    h = mix(h, *r);
+                }
+            }
+            if let Some(me) = &g.me {
+                for r in &me.roles {
+                    h = mix(h, *r);
+                }
+            }
+        }
+        h
+    }
+
     /// Autocollants du serveur de `channel` (disponibles) : ceux qu'on peut
     /// envoyer sans Nitro. Hors serveur : aucun.
     pub fn picker_stickers(&self, channel: u64) -> Vec<&GuildSticker> {
@@ -92,6 +145,50 @@ mod tests {
 
     fn emoji(id: u64, roles: Vec<u64>) -> Emoji {
         Emoji { id, name: format!("e{id}"), animated: false, available: id != 3, roles }
+    }
+
+    /// L'empreinte ne bouge pas tant que rien de ce que le sélecteur montre ne change, et bouge sinon.
+    #[test]
+    fn picker_stamp_follows_what_the_picker_shows() {
+        let mut s = Store::new();
+        let chan = Channel { id: 100, name: "g".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(Vec::new()), slowmode: 0 };
+        let mut g = Guild::new(9, "Ici".into(), vec![chan]);
+        g.emojis = vec![emoji(1, Vec::new())];
+        s.apply(Event::Ready { me: User::new(1, "moi".into()), guilds: vec![g], dms: Vec::new() });
+        let first = s.picker_stamp(100);
+        assert_eq!(first, s.picker_stamp(100), "rien n'a changé");
+        assert_ne!(first, s.picker_stamp(101), "un autre salon");
+        s.apply(Event::GuildEmojis { guild_id: 9, emojis: vec![emoji(1, Vec::new()), emoji(2, Vec::new())] });
+        let added = s.picker_stamp(100);
+        assert_ne!(first, added, "un emoji ajouté");
+        s.apply(Event::GuildEmojis { guild_id: 9, emojis: vec![emoji(1, Vec::new()), emoji(3, Vec::new())] });
+        assert_ne!(added, s.picker_stamp(100), "un emoji remplacé, même nombre");
+        s.apply(Event::GuildEmojis { guild_id: 9, emojis: vec![emoji(1, vec![5]), emoji(3, Vec::new())] });
+        let roles = s.picker_stamp(100);
+        s.apply(Event::GuildEmojis { guild_id: 9, emojis: vec![emoji(1, vec![6]), emoji(3, Vec::new())] });
+        assert_ne!(roles, s.picker_stamp(100), "un autre rôle demandé");
+    }
+
+    #[test]
+    fn picker_stamp_is_kept_between_events() {
+        let mut s = Store::new();
+        let guilds: Vec<Guild> = (0..200u64)
+            .map(|i| {
+                let chan = Channel { id: 1000 + i, name: "g".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(Vec::new()), slowmode: 0 };
+                let mut g = Guild::new(9 + i, format!("Serveur {i}"), vec![chan]);
+                g.emojis = (0..100).map(|k| emoji(i * 1000 + k + 10, Vec::new())).collect();
+                g
+            })
+            .collect();
+        s.apply(Event::Ready { me: User::new(1, "moi".into()), guilds, dms: Vec::new() });
+        assert!(s.picker_stamp(1000) == s.picker_stamp_fresh(1000));
+        // Un événement de message ne refait pas l'empreinte ; un événement de serveur, si.
+        let before = s.picker_rev;
+        s.apply(Event::TypingStart { channel_id: 1000, user_id: 2, name: None });
+        assert!(s.picker_rev == before);
+        s.apply(Event::GuildEmojis { guild_id: 9, emojis: vec![emoji(5, Vec::new())] });
+        assert!(s.picker_rev != before);
+        assert!(s.picker_stamp(1000) == s.picker_stamp_fresh(1000));
     }
 
     #[test]

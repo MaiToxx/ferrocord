@@ -29,6 +29,8 @@ impl Store {
     }
 
     pub(super) fn activity_commands(&mut self) -> Vec<ActivityCmd> {
+        #[cfg(test)]
+        self.probes.activity_calls.set(self.probes.activity_calls.get() + 1);
         let connected = self.status == Status::Connected && self.me.is_some();
         let show = self.account.bool(Key::ShowCurrentGame);
         let presence = if connected { self.own_presence() } else { None };

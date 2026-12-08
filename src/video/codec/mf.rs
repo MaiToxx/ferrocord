@@ -85,13 +85,27 @@ pub(super) fn sample_bytes(s: &IMFSample, out: &mut Vec<u8>) -> windows::core::R
     }
 }
 
-/// Échantillon d'entrée de `len` octets remplis par `fill`.
-pub(super) fn new_sample(len: usize, pts_hns: i64, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<IMFSample> {
+/// Lit le contenu d'un échantillon sans le recopier : `read` voit les octets
+/// du tampon verrouillé (rendu contigu), qui ne sont pas gardés au-delà.
+pub(super) fn with_sample_bytes<R>(s: &IMFSample, read: impl FnOnce(&[u8]) -> R) -> windows::core::Result<R> {
+    // SAFETY: entre Lock et Unlock, `p` désigne `len` octets lisibles ; la
+    // tranche n'est vue que par `read`, et le pointeur n'est pas gardé.
+    unsafe {
+        let buf = s.ConvertToContiguousBuffer()?;
+        let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+        buf.Lock(&mut p, None, Some(&mut len))?;
+        let r = if p.is_null() { read(&[]) } else { read(std::slice::from_raw_parts(p, len as usize)) };
+        buf.Unlock()?;
+        Ok(r)
+    }
+}
+
+/// Remplit un tampon mémoire de `len` octets avec `fill`, puis en fixe la longueur.
+fn fill_buffer(buf: &IMFMediaBuffer, len: usize, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<()> {
     let len32 = u32::try_from(len).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-    // SAFETY: le tampon neuf fait au moins `len` octets ; `p` n'est utilisé
+    // SAFETY: le tampon fait au moins `len` octets ; `p` n'est utilisé
     // qu'entre Lock et Unlock, sur `len` octets.
     unsafe {
-        let buf = MFCreateMemoryBuffer(len32)?;
         let mut p = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
         if p.is_null() {
@@ -100,10 +114,84 @@ pub(super) fn new_sample(len: usize, pts_hns: i64, fill: impl FnOnce(&mut [u8]))
         }
         fill(std::slice::from_raw_parts_mut(p, len));
         buf.Unlock()?;
-        buf.SetCurrentLength(len32)?;
+        buf.SetCurrentLength(len32)
+    }
+}
+
+/// Échantillon d'entrée de `len` octets remplis par `fill`.
+pub(super) fn new_sample(len: usize, pts_hns: i64, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<IMFSample> {
+    let len32 = u32::try_from(len).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    // SAFETY: objets neufs.
+    unsafe {
+        let buf = MFCreateMemoryBuffer(len32)?;
+        fill_buffer(&buf, len, fill)?;
         let s = MFCreateSample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(pts_hns)?;
+        Ok(s)
+    }
+}
+
+/// Références COM tenues sur l'objet, la nôtre comprise.
+fn refs<T: windows::core::Interface>(s: &T) -> u32 {
+    use windows::core::IUnknown_Vtbl;
+    let raw = s.as_raw();
+    // SAFETY: tout objet COM commence par un pointeur vers sa table
+    // IUnknown ; `s` est valide pendant l'appel, et la référence prise par
+    // AddRef est rendue aussitôt.
+    unsafe {
+        let vtbl = &**raw.cast::<*const IUnknown_Vtbl>();
+        let n = (vtbl.AddRef)(raw);
+        (vtbl.Release)(raw);
+        n.saturating_sub(1)
+    }
+}
+
+/// Échantillons d'entrée gardés d'une image à l'autre : en 1080p, un tampon
+/// neuf à chaque image, c'était plus de 3 Mo demandés à Windows (pages neuves,
+/// mises à zéro) soixante fois par seconde. Un échantillon n'est repris que
+/// quand plus personne d'autre n'en tient une référence : la transformée l'a
+/// rendu (une transformée asynchrone garde le sien jusqu'à la fin de
+/// l'encodage). Sinon, un neuf est fait, hors de l'anneau s'il est plein.
+#[derive(Default)]
+pub(super) struct SampleRing {
+    len: usize,
+    slots: Vec<IMFSample>,
+    /// Échantillons fabriqués depuis le début (pour les essais).
+    made: u32,
+}
+
+/// Échantillons gardés au plus : une image en cours d'encodage, une qui
+/// attend sa sortie, une libre.
+const RING_SLOTS: usize = 3;
+
+impl SampleRing {
+    /// Échantillon de `len` octets remplis par `fill`, d'horodatage `pts_hns`.
+    pub(super) fn take(&mut self, len: usize, pts_hns: i64, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<IMFSample> {
+        if self.len != len {
+            // Autre taille : les anciens ne servent plus.
+            self.slots.clear();
+            self.len = len;
+        }
+        // Libre : ni l'échantillon ni son tampon ne sont tenus par la transformée
+        // (une transformée peut rendre l'échantillon et garder le tampon, qu'elle
+        // lirait alors pendant qu'on le réécrit). `GetBufferByIndex` ajoute une
+        // référence, la nôtre : le tampon n'en a que deux quand il est libre.
+        // SAFETY: échantillon valide, à un seul tampon (voir `new_sample`).
+        let free = |s: &&IMFSample| refs(*s) == 1 && unsafe { s.GetBufferByIndex(0) }.is_ok_and(|b| refs(&b) <= 2);
+        if let Some(s) = self.slots.iter().find(free) {
+            // SAFETY: échantillon valide, à un seul tampon (voir `new_sample`).
+            unsafe {
+                fill_buffer(&s.GetBufferByIndex(0)?, len, fill)?;
+                s.SetSampleTime(pts_hns)?;
+            }
+            return Ok(s.clone());
+        }
+        let s = new_sample(len, pts_hns, fill)?;
+        self.made += 1;
+        if self.slots.len() < RING_SLOTS {
+            self.slots.push(s.clone());
+        }
         Ok(s)
     }
 }
@@ -169,6 +257,8 @@ pub struct MfEncoder {
     credits: u32,
     ready: Vec<EncodedFrame>,
     bytes: Vec<u8>,
+    /// Échantillons d'entrée gardés d'une image à l'autre.
+    ring: SampleRing,
     /// Après une baisse de débit : (images, octets) sortis depuis, images clés à part.
     watch: Option<(u32, u64)>,
     /// La transformée ne suit pas un changement de débit en cours de route :
@@ -177,6 +267,13 @@ pub struct MfEncoder {
     /// Débit changé sur une transformée sourde : à rouvrir avant la prochaine image.
     reopen: bool,
 }
+
+/// Pas d'attente entre deux lectures des événements de l'encodeur : une
+/// milliseconde (le sommeil de Rust est à haute résolution sous Windows), au
+/// lieu de 250 µs, soit quatre fois moins de réveils pendant les 6 à 11 ms
+/// d'un encodage en 1080p ou 1440p, pour une image sortie en moyenne 0,375 ms
+/// plus tard (jusqu'à un pas entier, plus le jeu de la minuterie).
+const EVENT_POLL: Duration = Duration::from_millis(1);
 
 /// Dépassement toléré du débit après une baisse (trois demis) : au-delà,
 /// mesuré sur une seconde d'images, la transformée est tenue pour sourde.
@@ -339,6 +436,7 @@ impl MfEncoder {
             credits: 0,
             ready: Vec::new(),
             bytes: Vec::new(),
+            ring: SampleRing::default(),
             watch: None,
             deaf: DEAF.lock().is_ok_and(|d| d.contains(&name)),
             reopen: false,
@@ -496,7 +594,7 @@ impl Encoder for MfEncoder {
         let deadline = Instant::now() + wait;
         while self.ready.is_empty() && Instant::now() < deadline {
             if !self.pump()? {
-                std::thread::sleep(Duration::from_micros(250));
+                std::thread::sleep(EVENT_POLL);
             }
         }
         while self.pump()? {}
@@ -530,6 +628,41 @@ impl Encoder for MfEncoder {
     }
 }
 
+/// Écrit `f` en NV12 de `ew` × `eh` (dimensions paires, tenant dans l'image)
+/// dans `dst` (`ew * eh * 3 / 2` octets) ; `false` si l'image est incohérente.
+/// Un écran (BGRA) est converti droit dans le tampon de la transformée ; une
+/// caméra (NV12) est recopiée telle quelle, ligne à ligne ; l'I420 est entrelacé.
+fn fill_nv12(f: &Frame, ew: usize, eh: usize, dst: &mut [u8]) -> bool {
+    let w = f.width as usize;
+    let cw = w.div_ceil(2);
+    match &f.data {
+        FrameData::Bgra(b) => b.len() == w * f.height as usize * 4 && convert::bgra_to_nv12(w, b, ew, eh, dst).is_ok(),
+        FrameData::Nv12 { y, uv } => {
+            let (dy, duv) = dst.split_at_mut(ew * eh);
+            for (row, d) in dy.chunks_exact_mut(ew).enumerate() {
+                d.copy_from_slice(&y[row * w..row * w + ew]);
+            }
+            for (row, d) in duv.chunks_exact_mut(ew).enumerate() {
+                d.copy_from_slice(&uv[row * cw * 2..row * cw * 2 + ew]);
+            }
+            true
+        }
+        FrameData::I420 { y, u, v } => {
+            let (dy, duv) = dst.split_at_mut(ew * eh);
+            for (row, d) in dy.chunks_exact_mut(ew).enumerate() {
+                d.copy_from_slice(&y[row * w..row * w + ew]);
+            }
+            for (row, d) in duv.chunks_exact_mut(ew).enumerate() {
+                let (us, vs) = (&u[row * cw..row * cw + ew / 2], &v[row * cw..row * cw + ew / 2]);
+                for ((p, &a), &b) in d.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs) {
+                    *p = [a, b];
+                }
+            }
+            true
+        }
+    }
+}
+
 impl MfEncoder {
     fn encode_now(&mut self, f: &Frame, force_keyframe: bool) -> Result<Vec<EncodedFrame>, CodecError> {
         if !f.is_consistent() {
@@ -540,28 +673,11 @@ impl MfEncoder {
             // Nouvelle taille : nouvelle transformée (la première image est une image clé).
             *self = Self::with_codec(self.codec, f.width, f.height, self.fps, self.asked)?;
         }
-        let (w, h) = (f.width as usize, f.height as usize);
         // NV12 aux dimensions paires : dernière colonne ou ligne impaire rognée.
-        let (ew, eh, cw) = (self.width as usize, self.height as usize, w.div_ceil(2));
+        let (ew, eh) = (self.width as usize, self.height as usize);
         let pts = i64::try_from(f.pts_us).unwrap_or(i64::MAX / HNS_PER_US) * HNS_PER_US;
         let mut bad = false;
-        let sample = new_sample(ew * eh * 3 / 2, pts, |dst| match &f.data {
-            // Image d'écran : convertie droit dans le tampon de la transformée.
-            FrameData::Bgra(b) => bad = b.len() != w * h * 4 || convert::bgra_to_nv12(w, b, ew, eh, dst).is_err(),
-            FrameData::I420 { y, u, v } => {
-                let (dy, duv) = dst.split_at_mut(ew * eh);
-                for (row, d) in dy.chunks_exact_mut(ew).enumerate() {
-                    d.copy_from_slice(&y[row * w..row * w + ew]);
-                }
-                for (row, d) in duv.chunks_exact_mut(ew).enumerate() {
-                    let (us, vs) = (&u[row * cw..row * cw + ew / 2], &v[row * cw..row * cw + ew / 2]);
-                    for ((p, &a), &b) in d.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs) {
-                        *p = [a, b];
-                    }
-                }
-            }
-        })
-        .map_err(hr)?;
+        let sample = self.ring.take(ew * eh * 3 / 2, pts, |dst| bad = !fill_nv12(f, ew, eh, dst)).map_err(hr)?;
         if bad {
             return Err(CodecError::BadFrame("BGRA incohérent"));
         }
@@ -580,7 +696,7 @@ impl MfEncoder {
                 if Instant::now() > deadline {
                     return Err(CodecError::Internal("l'encodeur matériel ne réclame plus d'images".into()));
                 }
-                std::thread::sleep(Duration::from_micros(250));
+                std::thread::sleep(EVENT_POLL);
             }
         }
         // SAFETY: échantillon valide, demandé par la transformée (crédit).
@@ -589,7 +705,7 @@ impl MfEncoder {
         let deadline = Instant::now() + period;
         while self.ready.is_empty() && Instant::now() < deadline {
             if !self.pump()? {
-                std::thread::sleep(Duration::from_micros(250));
+                std::thread::sleep(EVENT_POLL);
             }
         }
         while self.pump()? {}
@@ -629,6 +745,8 @@ pub struct MfVp8Encoder {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    /// Échantillons d'entrée gardés d'une image à l'autre.
+    ring: SampleRing,
 }
 
 // SAFETY: comme `MfEncoder` (créé dans le MTA, accès exclusif par `&mut self`).
@@ -702,7 +820,7 @@ impl MfVp8Encoder {
                 return Err(hr(e));
             }
         };
-        Ok(Self { codec, activate, mft, api, width: w, height: h, fps, bps, pending_bps: None, bytes: Vec::new(), y: Vec::new(), u: Vec::new(), v: Vec::new() })
+        Ok(Self { codec, activate, mft, api, width: w, height: h, fps, bps, pending_bps: None, bytes: Vec::new(), y: Vec::new(), u: Vec::new(), v: Vec::new(), ring: SampleRing::default() })
     }
 
     /// Tout ce que la transformée a de prêt.
@@ -751,11 +869,16 @@ impl Encoder for MfVp8Encoder {
                 convert::bgra_to_i420(w, h, b, &mut self.y, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("BGRA incohérent"))?;
                 (&self.y, &self.u, &self.v)
             }
+            // Caméra en NV12 : l'IYUV veut U et V séparés.
+            FrameData::Nv12 { y, uv } => {
+                convert::nv12_planes(w, h, uv, &mut self.u, &mut self.v).map_err(|_| CodecError::BadFrame("NV12 incohérent"))?;
+                (y, &self.u, &self.v)
+            }
         };
         // IYUV aux dimensions paires : dernière colonne ou ligne impaire rognée.
         let (ew, eh, cw) = (self.width as usize, self.height as usize, w.div_ceil(2));
         let pts = i64::try_from(f.pts_us).unwrap_or(i64::MAX / HNS_PER_US) * HNS_PER_US;
-        let sample = new_sample(ew * eh * 3 / 2, pts, |dst| {
+        let sample = self.ring.take(ew * eh * 3 / 2, pts, |dst| {
             let (dy, dc) = dst.split_at_mut(ew * eh);
             let (du, dv) = dc.split_at_mut(ew * eh / 4);
             for (row, d) in dy.chunks_exact_mut(ew).enumerate() {
@@ -811,15 +934,18 @@ pub struct MfDecoder {
     activate: Option<IMFActivate>,
     /// Dimensions affichées, et pas de ligne et hauteur des plans décodés (alignées sur 16).
     shape: Option<Shape>,
+    /// Échantillon de sortie, gardé d'une image à l'autre tant que le type de
+    /// sortie ne change pas (voir `drain`).
     out: Option<IMFSample>,
     /// Rien n'est confié au décodeur avant une image clé (début ou erreur).
     need_key: bool,
     /// VP8 : taille de la dernière image clé, posée sur le type d'entrée
     /// (`None` : type d'entrée pas encore posé).
     key_size: Option<(u32, u32)>,
-    bytes: Vec<u8>,
     /// Plans de la dernière image rendue ([`Decoder::recycle`]).
     spare: Planes,
+    /// Décodage « sans montrer » en cours ([`Decoder::decode_skip`]) : la sortie n'est ni copiée ni convertie.
+    skip: bool,
 }
 
 /// Les trois plans d'une image I420 : Y, U, V.
@@ -945,7 +1071,7 @@ impl MfDecoder {
     }
 
     fn with(codec: Codec, mft: IMFTransform, activate: Option<IMFActivate>) -> Self {
-        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, bytes: Vec::new(), spare: Planes::default() }
+        Self { codec, mft, activate, shape: None, out: None, need_key: true, key_size: None, spare: Planes::default(), skip: false }
     }
 
     /// VP8 : type d'entrée à la taille de l'image clé (posé au premier
@@ -1010,10 +1136,6 @@ impl MfDecoder {
         self.need_key = true;
     }
 
-    /// Plans I420 contigus aux dimensions affichées, depuis `self.bytes`.
-    fn frame(&mut self, s: Shape, pts_us: u64) -> Option<Frame> {
-        i420_frame(&self.bytes, s, pts_us, std::mem::take(&mut self.spare))
-    }
 }
 
 /// Géométrie d'un type de sortie décodé ; `None` tant que la taille n'est pas
@@ -1079,6 +1201,17 @@ impl MfDecoder {
     fn drain(&mut self, pts_us: u64) -> Result<Option<Frame>, CodecError> {
         let mut last = None;
         loop {
+            // L'échantillon de sortie sert d'une image à l'autre : la transformée
+            // le rend à `ProcessOutput`, et l'image en est copiée avant l'appel
+            // suivant. Si elle en gardait une référence, un neuf est fait.
+            if self.out.as_ref().is_some_and(|s| refs(s) > 1) {
+                self.out = None;
+            }
+            if let Some(s) = &self.out {
+                // Tampon vidé avant de resservir : la transformée en remplit la longueur.
+                // SAFETY: échantillon valide, à un seul tampon.
+                let _ = unsafe { s.GetBufferByIndex(0).and_then(|b| b.SetCurrentLength(0)) };
+            }
             if self.out.is_none() {
                 self.out = output_sample(&self.mft).map_err(hr)?;
             }
@@ -1095,15 +1228,23 @@ impl MfDecoder {
                         self.flush();
                         return Err(e);
                     }
-                    sample_bytes(&s, &mut self.bytes).map_err(hr)?;
-                    self.out = None;
+                    if self.skip {
+                        // Décodée pour la chaîne de référence, jamais copiée : une image vide dit seulement « sortie ».
+                        last = Some(Frame { width: 0, height: 0, pts_us, data: FrameData::I420 { y: Vec::new(), u: Vec::new(), v: Vec::new() } });
+                        continue;
+                    }
                     // Deux images sorties d'un coup : seule la dernière est montrée.
                     if let Some(old) = last.take() {
                         self.recycle(old);
                     }
-                    last = Some(self.frame(shape, pts_us).ok_or_else(|| CodecError::Internal("image décodée plus courte qu'annoncé".into()))?);
+                    // Les plans sont lus droit dans le tampon verrouillé, sans copie intermédiaire.
+                    let spare = std::mem::take(&mut self.spare);
+                    let frame = with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare)).map_err(hr)?;
+                    last = Some(frame.ok_or_else(|| CodecError::Internal("image décodée plus courte qu'annoncé".into()))?);
                 }
                 Err(e) => {
+                    // Un tampon devenu trop petit n'est pas gardé : le prochain tour en refait un.
+                    self.out = None;
                     self.flush();
                     return Err(CodecError::Corrupt(format!("sortie {:#010x}", e.code().0)));
                 }
@@ -1113,6 +1254,13 @@ impl MfDecoder {
 }
 
 impl Decoder for MfDecoder {
+    fn decode_skip(&mut self, f: &EncodedFrame) -> Result<(), CodecError> {
+        self.skip = true;
+        let r = self.decode(f);
+        self.skip = false;
+        r.map(|_| ())
+    }
+
     fn recycle(&mut self, frame: Frame) {
         if let FrameData::I420 { y, u, v } = frame.data {
             self.spare = [y, u, v];
@@ -1126,8 +1274,9 @@ impl Decoder for MfDecoder {
         if f.data.is_empty() {
             return Err(CodecError::Corrupt("image vide".into()));
         }
-        // Un seul décodage VP8 ou VP9 à la fois dans le processus (voir `VPX_ONE`).
-        let _one = matches!(self.codec, Codec::Vp8 | Codec::Vp9).then(|| VPX_ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // Un seul appel à une transformée VP8 ou VP9 à la fois dans le processus
+        // (voir `VPX_ONE`) ; le verrou est rendu pendant l'attente d'une image en retard.
+        let mut one = vpx_guard(self.codec);
         let vp8_key = match self.codec {
             Codec::Vp8 => vp8::keyframe_size(&f.data),
             Codec::Vp9 => vp8::vp9_keyframe_size(&f.data),
@@ -1197,11 +1346,7 @@ impl Decoder for MfDecoder {
             _ => has_picture(&data),
         };
         if got.is_none() && picture {
-            let until = std::time::Instant::now() + LATE_OUTPUT;
-            while got.is_none() && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                got = self.drain(pts_us)?;
-            }
+            got = wait_late(&mut one, self.codec, Instant::now() + LATE_OUTPUT, || self.drain(pts_us))?;
         }
         Ok(got)
     }
@@ -1223,7 +1368,30 @@ impl Drop for MfDecoder {
 /// Mesuré : 3 échecs sur 72 passes des tests VP8 en parallèle, 0 sur 120 avec ce
 /// verrou ; jamais d'échec avec un seul décodeur. Le décodage d'une image dure
 /// bien moins qu'une milliseconde à ces tailles : l'attente est sans effet visible.
+/// Le verrou couvre chaque appel à la transformée (entrée, sortie), pas l'attente
+/// d'une image en retard (jusqu'à `LATE_OUTPUT`) : pendant celle-ci, les autres
+/// décodeurs travaillent.
 static VPX_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Attend, jusqu'à `until`, que `poll` rende quelque chose. Le verrou VP8/VP9
+/// (`one`) est rendu pendant chaque sommeil, et repris avant chaque `poll` :
+/// l'attente d'une image en retard ne bloque pas les autres décodeurs.
+fn wait_late<T>(one: &mut Option<std::sync::MutexGuard<'static, ()>>, codec: Codec, until: Instant, mut poll: impl FnMut() -> Result<Option<T>, CodecError>) -> Result<Option<T>, CodecError> {
+    while Instant::now() < until {
+        drop(one.take());
+        std::thread::sleep(Duration::from_millis(1));
+        *one = vpx_guard(codec);
+        if let Some(t) = poll()? {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
+/// Le verrou [`VPX_ONE`], pour les codecs qui en ont besoin.
+fn vpx_guard(codec: Codec) -> Option<std::sync::MutexGuard<'static, ()>> {
+    matches!(codec, Codec::Vp8 | Codec::Vp9).then(|| VPX_ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
 
 /// Attente au plus d'une image décodée en retard sur son entrée.
 const LATE_OUTPUT: std::time::Duration = std::time::Duration::from_millis(100);
@@ -1241,4 +1409,144 @@ pub(super) fn vp8_support() -> (bool, bool) {
     let enc = !transforms(MFT_CATEGORY_VIDEO_ENCODER, SOFTWARE, &MFVideoFormat_IYUV, Some(&MFVideoFormat_VP80)).is_empty();
     let dec = !transforms(MFT_CATEGORY_VIDEO_DECODER, SOFTWARE, &MFVideoFormat_VP80, None).is_empty();
     (enc, dec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::codec::tests::{pattern, psnr};
+
+    fn i420_and_nv12(w: u32, h: u32) -> (Frame, Frame) {
+        let (wu, hu) = (w as usize, h as usize);
+        let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
+        let y: Vec<u8> = (0..wu * hu).map(|i| (i * 7 % 200) as u8 + 20).collect();
+        let u: Vec<u8> = (0..cw * ch).map(|i| (i * 13 % 200) as u8 + 20).collect();
+        let v: Vec<u8> = (0..cw * ch).map(|i| (i * 29 % 200) as u8 + 20).collect();
+        let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(a, b)| [*a, *b]).collect();
+        (Frame { width: w, height: h, pts_us: 0, data: FrameData::I420 { y: y.clone(), u, v } }, Frame { width: w, height: h, pts_us: 0, data: FrameData::Nv12 { y, uv } })
+    }
+
+    #[test]
+    fn the_camera_nv12_gives_the_sample_the_i420_path_gave() {
+        // Dimensions paires, puis impaires (dernière colonne et dernière ligne rognées).
+        for (w, h) in [(64u32, 36u32), (7, 5), (2, 2)] {
+            let (a, b) = i420_and_nv12(w, h);
+            let (ew, eh) = ((w & !1) as usize, (h & !1) as usize);
+            let (mut da, mut db) = (vec![0u8; ew * eh * 3 / 2], vec![1u8; ew * eh * 3 / 2]);
+            assert!(fill_nv12(&a, ew, eh, &mut da) && fill_nv12(&b, ew, eh, &mut db));
+            assert_eq!(da, db, "{w}x{h} : octet pour octet");
+        }
+    }
+
+    #[test]
+    fn the_input_ring_reuses_free_samples_only() {
+        if !ready() {
+            eprintln!("Media Foundation absent : sauté");
+            return;
+        }
+        let mut ring = SampleRing::default();
+        let a = ring.take(1000, 10, |d| d.fill(1)).unwrap_or_else(|e| panic!("{e}"));
+        let first = a.as_raw() as usize;
+        drop(a);
+        // Rendu par son porteur : repris, contenu et horodatage refaits.
+        let b = ring.take(1000, 20, |d| d.fill(2)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(b.as_raw() as usize, first);
+        assert!(with_sample_bytes(&b, |x| x.len() == 1000 && x.iter().all(|&v| v == 2)).unwrap_or(false));
+        // SAFETY: échantillon valide.
+        assert_eq!(unsafe { b.GetSampleTime() }.unwrap_or(0), 20);
+        // Encore tenu (par la transformée, ici par `b`) : jamais réécrit.
+        let c = ring.take(1000, 30, |d| d.fill(3)).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(c.as_raw(), b.as_raw());
+        assert!(with_sample_bytes(&b, |x| x.iter().all(|&v| v == 2)).unwrap_or(false), "l'échantillon tenu n'a pas bougé");
+        drop((b, c));
+        // En régime : cent images, aucun échantillon de plus.
+        let made = ring.made;
+        for i in 0..100 {
+            let s = ring.take(1000, i, |d| d.fill(i as u8)).unwrap_or_else(|e| panic!("{e}"));
+            drop(s);
+        }
+        assert_eq!(ring.made, made, "aucune allocation par image en régime");
+        // Autre taille : l'anneau repart de zéro.
+        let d = ring.take(2000, 0, |d| d.fill(4)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(with_sample_bytes(&d, |x| x.len() == 2000).unwrap_or(false));
+        assert_eq!(ring.made, made + 1);
+    }
+
+    #[test]
+    fn the_decoder_keeps_its_output_sample_between_frames() {
+        let Some(mut enc) = crate::video::codec::software_encoder(320, 240, 30, 1_500_000) else { return };
+        let Ok(mut dec) = MfDecoder::new() else {
+            eprintln!("décodeur H.264 de Windows absent : sauté");
+            return;
+        };
+        let mut samples = Vec::new();
+        let mut decoded = 0;
+        for t in 0..6u32 {
+            let src = pattern(320, 240, t);
+            for e in enc.encode(&src, t == 0).unwrap_or_default() {
+                if let Some(f) = dec.decode(&e).unwrap_or_else(|e| panic!("décodage : {e}")) {
+                    assert!(f.is_consistent());
+                    assert!(psnr(&src, &f) > 20.0, "image {t} fidèle");
+                    decoded += 1;
+                    samples.push(dec.out.as_ref().map(|s| s.as_raw() as usize));
+                    dec.recycle(f);
+                }
+            }
+        }
+        assert!(decoded >= 4, "{decoded} images décodées");
+        // La transformée ne fournit pas ses échantillons : le nôtre sert à chaque image.
+        let first = samples.first().copied().flatten();
+        assert!(first.is_some(), "un échantillon de sortie est gardé après chaque image : {samples:?}");
+        assert!(samples.iter().all(|s| *s == first), "un seul échantillon de sortie : {samples:?}");
+    }
+
+    #[test]
+    fn the_hardware_encoder_takes_camera_nv12_and_reuses_its_input_samples() {
+        let Ok(mut enc) = MfEncoder::new(320, 240, 30, 1_500_000) else {
+            eprintln!("encodeur matériel absent : sauté");
+            return;
+        };
+        let Ok(mut dec) = MfDecoder::new() else { return };
+        let mut decoded = 0;
+        for t in 0..30u32 {
+            let src = pattern(320, 240, t);
+            let FrameData::I420 { y, u, v } = &src.data else { panic!("I420 attendu") };
+            let uv: Vec<u8> = u.iter().zip(v).flat_map(|(a, b)| [*a, *b]).collect();
+            let cam = Frame { width: 320, height: 240, pts_us: u64::from(t) * 33_333, data: FrameData::Nv12 { y: y.clone(), uv } };
+            for e in enc.encode(&cam, t == 0).unwrap_or_else(|e| panic!("encodage : {e}")) {
+                if let Some(f) = dec.decode(&e).unwrap_or_else(|e| panic!("décodage : {e}")) {
+                    assert!(psnr(&src, &f) > 20.0, "image {t} fidèle");
+                    decoded += 1;
+                }
+            }
+        }
+        assert!(decoded >= 20, "{decoded} images décodées");
+        // Trente images, au plus l'anneau d'échantillons (jamais un neuf par image).
+        assert!(enc.ring.made as usize <= RING_SLOTS + 2, "{} échantillons fabriqués", enc.ring.made);
+    }
+
+    #[test]
+    fn the_vpx_lock_is_free_while_a_late_image_is_awaited() {
+        let mut one = vpx_guard(Codec::Vp8);
+        assert!(one.is_some());
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = taken.clone();
+        // Un autre décodeur VP8 veut le verrou pendant que celui-ci attend.
+        let other = std::thread::spawn(move || {
+            drop(VPX_ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let got = wait_late(&mut one, Codec::Vp8, t0 + Duration::from_secs(10), || Ok(taken.load(std::sync::atomic::Ordering::SeqCst).then_some(()))).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, Some(()), "l'autre décodeur a pris le verrou pendant l'attente");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(one.is_some(), "le verrou est repris avant d'appeler la transformée");
+        let _ = other.join();
+        // Rien ne vient : l'attente est bornée.
+        let t0 = Instant::now();
+        let none: Option<()> = wait_late(&mut one, Codec::Vp8, t0 + Duration::from_millis(30), || Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(none.is_none() && t0.elapsed() < Duration::from_secs(2));
+        // H.264 : pas de verrou du tout.
+        assert!(vpx_guard(Codec::H264).is_none());
+    }
 }

@@ -48,6 +48,24 @@ pub(super) struct VideoUi {
     wake_set: bool,
 }
 
+impl VideoUi {
+    /// Une tuile occupe toute la fenêtre : l'interface dessous n'est plus dessinée.
+    pub(super) fn fullscreen_open(&self) -> bool {
+        self.fullscreen.is_some()
+    }
+
+    /// Fenêtre principale réduite ou cachée (ou de nouveau vue).
+    pub(super) fn set_main_hidden(&mut self, hidden: bool, sink: &VideoSink) {
+        self.screens.set_main_hidden(hidden, sink);
+    }
+
+    /// Une page opaque couvre la fenêtre principale : les textures des tuiles
+    /// non dessinées sont gardées pour le retour.
+    pub(super) fn keep_textures(&mut self, keep: bool) {
+        self.screens.keep = keep;
+    }
+}
+
 /// Bouton rond de la barre de contrôle ; `fill` : fond, `color` : icône.
 fn round_button(ui: &mut egui::Ui, t: &Tokens, side: f32, tip: &str, fill: Color32, color: Color32, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> bool {
     pill_button(ui, t, Vec2::splat(side), tip, fill, color, paint)
@@ -445,6 +463,9 @@ impl App {
             self.video_ui.wake_set = true;
             let ctx = ui.ctx().clone();
             self.store.video.sink.set_wake(std::sync::Arc::new(move || ctx.request_repaint()));
+            // Les images des sources déphasées se regroupent : une passe par période de la plus rapide.
+            let ctx = ui.ctx().clone();
+            self.store.video.sink.set_wake_after(std::sync::Arc::new(move |d| ctx.request_repaint_after(d)));
         }
         if let Some((_, reason)) = self.store.stream.take_ended() {
             let text = match reason {
@@ -608,6 +629,12 @@ impl App {
         if guild.is_none() {
             self.calls_ui.band.wide = Some(channel);
         }
+    }
+
+    /// Met une tuile en plein écran (tests).
+    #[cfg(test)]
+    pub(super) fn set_fullscreen(&mut self, tile: Option<Tile>) {
+        self.video_ui.fullscreen = tile;
     }
 
     /// Nombre de textures vidéo vivantes (tests).

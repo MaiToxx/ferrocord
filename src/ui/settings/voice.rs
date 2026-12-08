@@ -146,8 +146,8 @@ fn device_combo(ui: &mut egui::Ui, lang: Lang, id: &str, (label, detail): (&str,
     let mut out = None;
     super::super::appearance::row(ui, label, detail, |ui| {
         let shown = device_label(lang, current, list);
-        egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_none(), at::DEFAULT_DEVICE.get(lang)).clicked() {
+        crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+            if crate::ui::widgets::option(ui, current.is_none(), at::DEFAULT_DEVICE.get(lang)).clicked() {
                 out = Some(None);
             }
             match list {
@@ -156,7 +156,7 @@ fn device_combo(ui: &mut egui::Ui, lang: Lang, id: &str, (label, detail): (&str,
                 }
                 Some(list) => {
                     for d in list {
-                        if ui.selectable_label(current == Some(d.id.as_str()), &d.name).clicked() {
+                        if crate::ui::widgets::option(ui, current == Some(d.id.as_str()), &d.name).clicked() {
                             out = Some(Some(d.id.clone()));
                         }
                     }

@@ -95,6 +95,9 @@ pub struct Frecency {
     /// Usage fait dans Ferrocord, gardé sur cet ordinateur (F5).
     pub local: super::emoji_usage::LocalUse,
     next_id: u64,
+    /// Change chaque fois que les favoris ou les fréquents sont refaits : le
+    /// sélecteur d'emojis ne refait ses sections que lorsqu'il bouge.
+    pub emoji_rev: u64,
 }
 
 fn text(m: &Msg, num: u32) -> Option<String> {
@@ -196,6 +199,7 @@ impl Frecency {
             }
         }
         self.frequent = out;
+        self.emoji_rev = self.emoji_rev.wrapping_add(1);
     }
 
     /// Compte affiché (`None` : aucun) : son usage local est relu s'il a changé.
