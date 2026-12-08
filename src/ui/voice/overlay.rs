@@ -357,7 +357,6 @@ mod tests {
     const ME: u64 = 1;
     const BOB: u64 = 2;
     const EVE: u64 = 3;
-    const G: u64 = 10;
     const VOC: u64 = 20;
 
     struct Offline;
@@ -390,7 +389,7 @@ mod tests {
     }
 
     fn state(user_id: u64) -> VoiceState {
-        VoiceState { user_id, guild_id: Some(G), channel_id: VOC, name: Some(format!("personne {user_id}")), ..Default::default() }
+        VoiceState { user_id, guild_id: None, channel_id: VOC, name: Some(format!("personne {user_id}")), ..Default::default() }
     }
 
     fn in_call() -> App {
@@ -398,7 +397,7 @@ mod tests {
         s.apply(Event::Ready { me: crate::state::model::User { id: ME, name: "moi".into(), avatar: Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
         s.apply(Event::Voice(VoiceEvent::States(vec![state(BOB)])));
         s.voice_join_call(VOC);
-        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME)), session_id: Some("sess".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(state(ME)), session_id: Some("sess".into()) }));
         s.apply(Event::Voice(VoiceEvent::Connected));
         s.take_commands();
         let ctx = egui::Context::default();
@@ -451,18 +450,18 @@ mod tests {
         app.store.apply(Event::Voice(VoiceEvent::Speaking { user_id: BOB, speaking: false }));
         frame(&mut app);
         assert_eq!(app.voice_overlay_counts().0, 3, "Bob se tait");
-        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: EVE, state: Some(state(EVE)), session_id: None }));
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: EVE, state: Some(state(EVE)), session_id: None }));
         frame(&mut app);
         frame(&mut app);
         assert_eq!(app.voice_overlay_counts().0, 4, "Ève entre");
         assert_eq!(rows(&app).len(), 3);
-        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: EVE, state: None, session_id: None }));
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: EVE, state: None, session_id: None }));
         frame(&mut app);
         assert_eq!(app.voice_overlay_counts().0, 5, "Ève sort");
 
         // Hors appel : fermée, modèle rendu.
         app.store.voice_leave();
-        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: None, session_id: None }));
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: None, session_id: None }));
         frame(&mut app);
         assert!(!app.voice_overlay_open());
         assert!(clear_color().is_none() || app.store.voice.me.is_some());

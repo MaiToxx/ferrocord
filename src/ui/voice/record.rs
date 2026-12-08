@@ -369,7 +369,6 @@ mod tests {
 
     const ME: u64 = 1;
     const BOB: u64 = 2;
-    const G: u64 = 10;
     const VOC: u64 = 20;
 
     struct Offline;
@@ -412,10 +411,10 @@ mod tests {
     fn in_call() -> (App, Fake) {
         let mut s = Store::new();
         s.apply(Event::Ready { me: crate::state::model::User { id: ME, name: "moi".into(), avatar: crate::state::model::Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
-        let st = |user_id| VoiceState { user_id, guild_id: Some(G), channel_id: VOC, name: Some(format!("personne {user_id}")), ..Default::default() };
+        let st = |user_id| VoiceState { user_id, guild_id: None, channel_id: VOC, name: Some(format!("personne {user_id}")), ..Default::default() };
         s.apply(Event::Voice(VoiceEvent::States(vec![st(BOB)])));
         s.voice_join_call(VOC);
-        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(st(ME)), session_id: Some("sess".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(st(ME)), session_id: Some("sess".into()) }));
         s.apply(Event::Voice(VoiceEvent::Connected));
         s.take_commands();
         let ctx = egui::Context::default();

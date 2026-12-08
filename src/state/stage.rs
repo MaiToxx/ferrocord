@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn voice_status_needs_permission_and_presence() {
         let mut s = store(Permissions::VIEW_CHANNEL | Permissions::SET_VOICE_CHANNEL_STATUS);
-        assert_eq!(s.set_voice_status(VOICE, "On joue"), Err(Invalid::Forbidden), "pas connecté");
+        assert_eq!(s.set_voice_status(VOICE, "On joue"), Err(Invalid::Forbidden), "pas rejoint : la présence de l'autre appareil (liste du salon) est éprouvée ci-dessous");
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(VoiceState { guild_id: Some(G), channel_id: VOICE, user_id: ME, ..Default::default() }), session_id: None }));
         assert_eq!(s.set_voice_status(VOICE, &"x".repeat(501)), Err(Invalid::Status));
         assert_eq!(s.set_voice_status(VOICE, "  "), Ok(()));

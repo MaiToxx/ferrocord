@@ -872,7 +872,6 @@ mod video_tests {
     use std::sync::{Arc, Mutex};
 
     const ME: u64 = 1;
-    const G: u64 = 10;
     const VOC: u64 = 20;
 
     struct Offline;
@@ -1087,11 +1086,11 @@ mod video_tests {
     }
 
     fn in_call() -> (App, Spy, FakeCapture) {
-        let state = |user_id| VoiceState { user_id, guild_id: Some(G), channel_id: VOC, ..Default::default() };
+        let state = |user_id| VoiceState { user_id, guild_id: None, channel_id: VOC, ..Default::default() };
         let mut s = Store::new();
         s.apply(Event::Ready { me: crate::state::model::User { id: ME, name: "moi".into(), avatar: crate::state::model::Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
         s.voice_join_call(VOC);
-        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME)), session_id: Some("sess".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(state(ME)), session_id: Some("sess".into()) }));
         s.apply(Event::Voice(VoiceEvent::Connected));
         s.take_commands();
         let (mut app, _) = app_with(s);

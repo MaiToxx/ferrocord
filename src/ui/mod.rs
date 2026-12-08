@@ -2349,6 +2349,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut h = harness(Preset::Rouille.tokens());
         let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        h.app.store.voice_join_call(50);
         h.app.store.apply(joined(1, false));
         h.app.store.apply(joined(7, true));
         h.app.show_call(None, 50);
@@ -2396,6 +2397,7 @@ mod tests {
         use crate::state::voice::{VoiceEvent, VoiceState};
         let mut h = harness(Preset::Rouille.tokens());
         let joined = |user_id: u64, self_video: bool| crate::state::Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id, state: Some(VoiceState { user_id, channel_id: 50, self_video, ..Default::default() }), session_id: None });
+        h.app.store.voice_join_call(50);
         h.app.store.apply(joined(1, false));
         h.app.store.apply(joined(7, true));
         h.app.show_call(None, 50);
