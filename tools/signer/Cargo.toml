@@ -13,3 +13,5 @@ description = "Clé et signature des manifestes de mise à jour de Ferrocord (ou
 # comme dans Ferrocord (où rustls les active).
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 serde_json = "1.0.154"
+# Compression de l'exécutable publié (deflate brut, niveau 9) : même version que Ferrocord.
+flate2 = "1.1.11"

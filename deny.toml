@@ -1,0 +1,82 @@
+# Licences, doublons et sources des dépendances de Ferrocord, vérifiés par
+# `cargo deny` à chaque fabrication d'une version (tools\publier.ps1), et par
+# `tools\licences.ps1 -Verifier`, qui lit cette liste (une seule liste à tenir).
+#
+#   cargo deny --offline check licenses bans sources
+#
+# Une licence hors liste arrête la publication. Pour en accepter une nouvelle :
+# la relire, puis l'ajouter ici avec sa raison.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+exclude-dev = true
+
+[licenses]
+confidence-threshold = 0.95
+unused-allowed-license = "warn"
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# MPL-2.0, épinglé à la version exacte : chaque montée de version se relit
+# (le texte de la licence est dans À propos, tools\licences\MPL-2.0.txt).
+[[licenses.exceptions]]
+name = "option-ext"
+version = "=0.2.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia-bundle-mp3"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia-codec-vorbis"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia-core"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia-metadata"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "symphonia-utils-xiph"
+version = "=0.5.5"
+allow = ["MPL-2.0"]
+
+# Polices intégrées d'egui.
+[[licenses.exceptions]]
+name = "epaint_default_fonts"
+version = "=0.37.0"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

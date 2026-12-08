@@ -1832,6 +1832,27 @@ pendant un partage de 2 min sans spectateur, avant et après.
   salons, puis un brouillon de 4 000 caractères et un curseur qui clignote
   pendant 30 s, avant et après.
 
+### Lot L102 : mise à jour compressée et décodeurs secoués
+
+- Mise à jour compressée : le manifeste signé propose, en plus de
+  l'exécutable brut, le même exécutable en deflate brut (niveau 9). Les
+  octets téléchargés sont ceux du fichier compressé, décompressés au fil de
+  l'arrivée ; l'empreinte SHA-256 porte sur le résultat décompressé.
+- Mesure faite sans compilation `--release` : sur le seul gros exécutable
+  disponible, un exemple en profil de débogage de 97 203 712 octets
+  (`preview.exe`), `tools/signer` écrit un fichier compressé de
+  30 872 541 octets (31,8 % de l'original) ; la décompression en flux de ce
+  fichier prend environ 0,4 s sur cette machine (lecture par
+  `DeflateStream` de .NET, comparable à celle de `flate2`), sous la seconde
+  visée. L'exécutable de la version publiée (profil `release`, environ
+  52 Mo) n'a pas été mesuré ici : le gain réel, taille brute et taille
+  compressée, est à relever à la fabrication de la prochaine version
+  (`tools\publier.ps1` affiche les deux).
+- Essais de décodeurs (`tests/e2e/mutations.rs`) : 98 paquets de passerelle,
+  2 000 déformations chacune (196 000 au total), soit environ 17 à 22 s en
+  profil de débogage sur une machine chargée, dans le budget de 60 s. Aucune
+  panique trouvée dans les décodeurs actuels.
+
 ## 2. Le script `tools/mesures.ps1`
 
 ### Commande

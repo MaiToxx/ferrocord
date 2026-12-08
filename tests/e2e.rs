@@ -23,6 +23,8 @@ mod images;
 mod profiles;
 #[path = "e2e/compression.rs"]
 mod compression;
+#[path = "e2e/mutations.rs"]
+mod mutations;
 #[path = "e2e/markdown.rs"]
 mod markdown;
 #[path = "e2e/social.rs"]

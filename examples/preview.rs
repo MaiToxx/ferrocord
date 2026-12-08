@@ -1643,7 +1643,7 @@ impl ferrocord::install::Installer for PreviewInstall {
         if std::mem::replace(&mut self.sent, true) {
             return Vec::new();
         }
-        let m = update::Manifest { version: update::Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [0; 32], size: 21 << 20, notes: "Démarrage avec Windows, liens Discord, licences complètes.".into() };
+        let m = update::Manifest { version: update::Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [0; 32], size: 21 << 20, notes: "Démarrage avec Windows, liens Discord, licences complètes.".into(), deflate: None };
         vec![
             InstallEvent::Registry { autostart: Autostart::On { minimized: true }, protocol: Protocol::Other(r#""C:\Users\moi\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#.into()) },
             InstallEvent::Update(update::Status::Available(m)),
