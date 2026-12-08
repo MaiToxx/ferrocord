@@ -175,3 +175,28 @@ async fn an_acceptance_and_a_direct_message_are_replayed_too() {
     assert_eq!(sent.len(), 2);
     assert!(has_replay_headers(&sent[1]), "{:?}", sent[1].headers);
 }
+
+#[tokio::test]
+async fn two_challenged_acceptances_keep_their_own_gesture() {
+    const DAVE: u64 = 1000000000000000006;
+    let mut s = connected(USER_TOKEN, "ready_user_social").await;
+    let first = format!("/api/v10/users/@me/relationships/{CAROL}");
+    let second = format!("/api/v10/users/@me/relationships/{DAVE}");
+    s.http.on("PUT", &first, [challenge(), no_content()]);
+    s.http.on("PUT", &second, [challenge()]);
+    s.client.send(Cmd::Relations(RelationsCmd::Accept { user_id: CAROL }));
+    s.client.until("premier défi posé", offered).await;
+    // Le second défi arrive pendant que le premier attend : repli d'avant pour lui seul.
+    s.client.send(Cmd::Relations(RelationsCmd::Accept { user_id: DAVE }));
+    s.client.until("second défi refusé par le magasin", offered).await;
+    assert_eq!(s.client.store.relations.take_notice(), Some(RelationsNotice::Captcha { action: RelationsAction::Accept }));
+    assert_eq!(pending(&s).0, Target::Accept { user_id: CAROL });
+    solve(&mut s);
+    s.client.until("premier accepté", |e| matches!(e, Event::Relations(RelationsEvent::Done { .. }))).await;
+    let sent: Vec<_> = s.http.requests().into_iter().filter(|r| r.path == first).collect();
+    assert_eq!(sent.len(), 2);
+    assert!(!has_replay_headers(&sent[0]));
+    assert!(has_replay_headers(&sent[1]), "{:?}", sent[1].headers);
+    let other: Vec<_> = s.http.requests().into_iter().filter(|r| r.path == second).collect();
+    assert_eq!(other.len(), 1, "le second n'est pas rejoué");
+}

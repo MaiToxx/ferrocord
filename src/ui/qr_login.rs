@@ -246,6 +246,9 @@ impl App {
                     } else {
                         // Pas de vue pour l'afficher : la tâche s'arrête, le repli est dit.
                         self.qr_answer(None);
+                        // La tentative est lâchée (la tâche s'arrête) : son « annulé » ne doit pas
+                        // écraser à l'image suivante le repli dit ici.
+                        self.qr.attempt = None;
                         self.qr.step = Step::Ended(End::Failed(RemoteProblem::Captcha));
                     }
                 }
@@ -490,6 +493,51 @@ mod tests {
         assert_eq!(countdown(Lang::Fr, Duration::from_millis(60_000)), ("Expire dans 60\u{a0}s".into(), Duration::from_millis(1000)));
         assert_eq!(countdown(Lang::En, Duration::from_millis(41_200)), ("Expires in 42 s".into(), Duration::from_millis(200)));
         assert_eq!(countdown(Lang::Fr, Duration::ZERO).0, "Expire dans 0\u{a0}s");
+    }
+
+    /// Faux réseau : la tentative lit les événements que l'essai pose.
+    struct Net(std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::state::remote_auth::RemoteEvent>>>>);
+
+    impl super::super::Backend for Net {
+        fn set_wake(&mut self, _: crate::net::Wake) {}
+        fn connect(&mut self, _: crate::account::Token) {}
+        fn disconnect(&mut self) {}
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Vec<crate::state::Event> {
+            Vec::new()
+        }
+        fn send(&mut self, _: Vec<crate::state::Cmd>) {}
+        fn remote_auth(&mut self) -> Option<RemoteLogin> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (answers, _kept) = tokio::sync::mpsc::channel(1);
+            *self.0.lock().unwrap() = Some(tx);
+            Some(RemoteLogin::new(rx, answers, Box::new(())))
+        }
+    }
+
+    #[test]
+    fn a_challenge_without_a_view_keeps_the_fallback_text_after_the_task_is_dropped() {
+        use super::super::tests::{frame, offline_boot};
+        let wire = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ctx = egui::Context::default();
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut app = App::with_context(ctx, offline_boot(Box::new(Net(wire.clone())), crate::state::Store::new(), images));
+        app.set_phase(Phase::Login);
+        app.captcha = super::super::captcha::CaptchaUi::fixed(false);
+        app.qr_auto = false;
+        app.qr_start();
+        let challenge = crate::net::captcha::Challenge::new("cle-fictive".into(), None, None, None, false).unwrap();
+        let tx = wire.lock().unwrap().clone().unwrap();
+        tx.send(RemoteEvent::Captcha(challenge)).unwrap();
+        frame(&mut app, Vec::new());
+        assert!(app.qr.attempt.is_none(), "la tentative est lâchée");
+        assert!(matches!(app.qr.step, Step::Ended(End::Failed(RemoteProblem::Captcha))));
+        // Le « annulé » que la tâche aurait rendu n'écrase plus le repli.
+        let _ = tx.send(RemoteEvent::Failed(RemoteProblem::CaptchaAbandoned));
+        frame(&mut app, Vec::new());
+        assert!(matches!(app.qr.step, Step::Ended(End::Failed(RemoteProblem::Captcha))));
     }
 
     #[test]

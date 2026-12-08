@@ -191,6 +191,7 @@ async fn the_password_logs_in_with_the_experiments_fingerprint_and_no_token() {
     assert!(!login.head.contains("authorization"), "aucun jeton n'est envoyé");
     assert!(login.head.contains("ferrocord/"), "User-Agent de Ferrocord");
     assert_eq!(f.count("/experiments"), 1, "l'empreinte est lue une seule fois");
+    assert_eq!(f.count("/auth/location-metadata"), 0, "aucune requête de lieu");
     assert!(wakes.load(Ordering::SeqCst) >= 1);
     assert_no_secret(&log, &[shown]);
 }
@@ -244,6 +245,7 @@ async fn a_challenge_is_given_to_the_person_then_replayed_once_with_its_headers(
     assert!(matches!(event, LoginEvent::Step(Ok(LoginStep::Token(_)))), "{shown2}");
     let sent = f.of("/auth/login");
     assert_eq!(sent.len(), 2, "un envoi et un seul rejeu");
+    assert_eq!(f.count("/experiments"), 1, "l'empreinte est lue une seule fois pour les deux envois");
     let replay = &sent[1].head;
     assert!(replay.contains("x-captcha-rqtoken: rqtoken-de-test") && replay.contains("x-captcha-session-id: session-de-test"), "{replay}");
     assert!(!sent[0].head.contains("x-captcha-key"));
@@ -413,4 +415,53 @@ async fn dropping_the_attempt_stops_it() {
     let before = f.count("/auth/login");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(f.count("/auth/login"), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_answer_is_never_sent() {
+    let f = fake(Box::new(|s, _| if s.path == "/experiments" { experiments() } else { captcha() })).await;
+    let (session, ..) = open(&f);
+    assert!(session.send(password(None)));
+    let LoginEvent::Step(Ok(LoginStep::Captcha(_))) = next(&session).await else { panic!("défi attendu") };
+    let old = std::time::Instant::now().checked_sub(Duration::from_secs(301)).expect("horloge assez avancée");
+    let stale = ferrocord::net::captcha::Challenge::new_at("cle-fictive".into(), None, None, None, false, old).unwrap();
+    assert!(session.send(password(Some(Solved::new(stale, Solution::new(ANSWER.into()).unwrap())))));
+    assert!(matches!(next(&session).await, LoginEvent::Step(Err(LoginError::CaptchaAbandoned))));
+    assert_eq!(f.count("/auth/login"), 1, "la réponse périmée ne part pas");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_key_alone_is_unsupported_but_with_an_app_code_the_code_is_offered() {
+    let f = fake(Box::new(|s, _| {
+        if s.path == "/experiments" {
+            experiments()
+        } else {
+            Reply::json(200, json!({ "mfa": true, "ticket": FAKE_TICKET, "totp": false, "sms": false, "backup": false, "webauthn": "demande" }))
+        }
+    }))
+    .await;
+    let (session, ..) = open(&f);
+    assert!(session.send(password(None)));
+    assert!(matches!(next(&session).await, LoginEvent::Step(Err(LoginError::UnsupportedMfa))));
+
+    let f = fake(Box::new(|s, _| {
+        if s.path == "/experiments" {
+            experiments()
+        } else {
+            Reply::json(200, json!({ "mfa": true, "ticket": FAKE_TICKET, "totp": true, "sms": false, "backup": false, "webauthn": "demande" }))
+        }
+    }))
+    .await;
+    let (session, ..) = open(&f);
+    assert!(session.send(password(None)));
+    let LoginEvent::Step(Ok(LoginStep::Mfa(challenge))) = next(&session).await else { panic!("A2F attendue") };
+    assert_eq!(challenge.default_method(), Some(MfaMethod::Totp));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_over_64_kib_is_a_protocol_error() {
+    let f = fake(Box::new(|s, _| if s.path == "/experiments" { experiments() } else { Reply { body: "x".repeat(70_000), ..Reply::json(200, json!({})) } })).await;
+    let (session, ..) = open(&f);
+    assert!(session.send(password(None)));
+    assert!(matches!(next(&session).await, LoginEvent::Step(Err(LoginError::Protocol))));
 }

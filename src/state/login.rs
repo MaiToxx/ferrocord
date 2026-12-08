@@ -168,7 +168,9 @@ impl LoginSession {
         Self { requests, events, _guard: guard }
     }
 
-    /// Met la demande en file ; `false` si une demande est déjà en cours (rien ne part).
+    /// Met la demande en file ; `false` si la tâche est arrêtée ou si la file d'une place est pleine
+    /// (elle se vide dès que la tâche prend la demande : le garde réel d'« une tentative à la fois »
+    /// est l'étape de l'interface).
     pub fn send(&self, request: LoginRequest) -> bool {
         self.requests.try_send(request).is_ok()
     }

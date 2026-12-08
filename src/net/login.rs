@@ -256,7 +256,8 @@ async fn read(mut resp: reqwest::Response, max: usize) -> Option<Zeroizing<Vec<u
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return None;
     }
-    let mut bytes = Zeroizing::new(Vec::new());
+    // Réservé d'avance (au plus la borne) : pas de réallocation qui laisserait une copie non effacée.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(resp.content_length().map_or(4096, |n| n as usize).min(max)));
     while let Some(chunk) = resp.chunk().await.ok()? {
         if bytes.len() + chunk.len() > max {
             return None;

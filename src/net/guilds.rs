@@ -243,7 +243,7 @@ async fn run_with(ctx: Arc<Ctx>, cmd: ServerCmd, replay: Option<(Solved, u64)>) 
         Err(ApiError::Challenge(challenge)) => match &cmd {
             ServerCmd::Join { code } => {
                 let target = Target::Invite { code: code.clone() };
-                ctx.challenged(target, Cmd::Servers(cmd), challenge, replay.map(|(_, request)| request));
+                ctx.challenged(target, Cmd::Servers(cmd), *challenge, replay.map(|(_, request)| request));
                 return;
             }
             _ => failed(Failure::Captcha),

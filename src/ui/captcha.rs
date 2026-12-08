@@ -157,8 +157,9 @@ impl App {
                 } else if opening {
                     crate::ui::spinner::tinted(ui, t.colors.accent);
                     ui.label(RichText::new(lt::VERIFY_PREPARING.get(lang)).color(t.colors.text));
-                } else if let Some(e) = failed {
-                    let text = if e == ViewError::Unavailable { lt::VERIFY_NO_VIEW } else { lt::VERIFY_FAILED };
+                } else if failed.is_some() {
+                    // Seul « Annuler » reste : le texte dit le repli (vue absente ou refusée à l'ouverture).
+                    let text = if matches!(target, Target::Login | Target::Qr) { lt::E_NO_CAPTCHA_VIEW } else { lt::VERIFY_NO_VIEW };
                     ui.add(egui::Label::new(RichText::new(text.get(lang)).color(t.colors.danger)).wrap());
                 } else {
                     ui.add(egui::Label::new(RichText::new(lt::VERIFY_CONSENT.get(lang)).small().color(t.colors.muted)).wrap());
@@ -208,7 +209,7 @@ impl App {
             Target::Login | Target::Qr => lt::VERIFY_LOGIN.get(lang).into(),
             Target::Invite { code } => lf::verify_join(lang, code),
             Target::Friend { name } => lf::verify_friend(lang, name),
-            Target::Accept { user_id } => lf::verify_friend(lang, name(*user_id)),
+            Target::Accept { user_id } => lf::verify_accept(lang, name(*user_id)),
             Target::Dm { user_id } => lf::verify_dm(lang, name(*user_id)),
         }
     }

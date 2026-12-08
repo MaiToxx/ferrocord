@@ -169,7 +169,7 @@ async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)
             _ => {}
         },
         Err(ApiError::Challenge(challenge)) => match target(&cmd) {
-            Some(target) => ctx.challenged(target, Cmd::Relations(cmd), challenge, replay.map(|(_, request)| request)),
+            Some(target) => ctx.challenged(target, Cmd::Relations(cmd), *challenge, replay.map(|(_, request)| request)),
             None => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),
         },
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action })),

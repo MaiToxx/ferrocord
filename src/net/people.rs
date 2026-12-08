@@ -490,7 +490,7 @@ async fn open_dm_with(ctx: Arc<Ctx>, user_id: u64, replay: Option<(Solved, u64)>
             ctx.out.send(Event::DmUpsert { dm, known: DmKnown::ALL });
             ctx.out.send(Event::DmOpened { channel_id });
         }
-        Err(ApiError::Challenge(challenge)) => ctx.challenged(Target::Dm { user_id }, Cmd::OpenDm { user_id }, challenge, replay.map(|(_, request)| request)),
+        Err(ApiError::Challenge(challenge)) => ctx.challenged(Target::Dm { user_id }, Cmd::OpenDm { user_id }, *challenge, replay.map(|(_, request)| request)),
         // Le repli d'avant : dit par le message de vérification, pas par une erreur générale.
         Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action: RelationsAction::OpenDm })),
         Err(e) => ctx.out.send(e.into_event(Event::Error)),

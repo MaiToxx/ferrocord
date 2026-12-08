@@ -42,7 +42,7 @@ pub mod t {
         VERIFY_RISK = "Discord peut ensuite demander à un compte récent de vérifier un numéro de téléphone\u{a0}; faire cette vérification dans l'application officielle est plus sûr.", "Discord may then ask a recent account to verify a phone number; doing that check in the official app is safer.";
         VERIFY_INVISIBLE = "Cette vérification se lance d'un clic.", "This verification starts with a click.";
         VERIFY_FAILED = "La vérification n'a pas abouti. Réessayez.", "The verification did not complete. Try again.";
-        VERIFY_NO_VIEW = "Discord demande une vérification que Ferrocord ne peut pas afficher ici (WebView2 absent). Faites cette action dans l'application officielle.", "Discord is asking for a verification that Ferrocord cannot show here (WebView2 missing). Do this action in the official app.";
+        VERIFY_NO_VIEW = "Discord demande une vérification que Ferrocord ne peut pas afficher ici. Faites cette action dans l'application officielle.", "Discord is asking for a verification that Ferrocord cannot show here. Do this action in the official app.";
         VERIFY_DONE = "Vérification terminée.", "Verification complete.";
         // Cas de refus de la connexion.
         E_INVALID_LOGIN = "Identifiant ou mot de passe incorrect.", "Wrong login or password.";
@@ -55,7 +55,7 @@ pub mod t {
         E_UNSUPPORTED_MFA = "Ce compte n'accepte ici qu'une clé de sécurité ou une clé d'accès. Utilisez le QR code ou un jeton.", "This account only accepts a security key or passkey here. Use the QR code or a token.";
         E_REQUIRED_ACTION = "Terminez cette étape sur le site de Discord, puis reconnectez-vous.", "Finish this step on Discord's website, then log in again.";
         E_UNSUPPORTED_CAPTCHA = "Discord demande une vérification que Ferrocord ne sait pas afficher. Utilisez le QR code ou un jeton.", "Discord is asking for a verification Ferrocord cannot show. Use the QR code or a token.";
-        E_NO_CAPTCHA_VIEW = "Discord demande une vérification que Ferrocord ne peut pas afficher ici (WebView2 absent). Utilisez le QR code ou un jeton.", "Discord is asking for a verification Ferrocord cannot show here (WebView2 missing). Use the QR code or a token.";
+        E_NO_CAPTCHA_VIEW = "Discord demande une vérification que Ferrocord ne peut pas afficher ici. Utilisez le QR code ou un jeton.", "Discord is asking for a verification Ferrocord cannot show here. Use the QR code or a token.";
         E_RESTRICTED = "Discord a arrêté cette connexion pour une raison liée au compte. Consultez l'application officielle.", "Discord stopped this login for an account-related reason. Check the official app.";
         E_BLOCKED = "Discord a bloqué cette demande. Patientez avant de réessayer.", "Discord blocked this request. Wait before trying again.";
         E_NETWORK = "Impossible de joindre Discord. Vérifiez votre connexion et réessayez.", "Could not reach Discord. Check your connection and try again.";
@@ -75,6 +75,7 @@ pub mod f {
         e_rejected(status) = "Discord a répondu {status} à la connexion.", "Discord answered the login with {status}.";
         verify_join(name) = "Rejoindre le serveur {name}", "Join the server {name}";
         verify_friend(name) = "Demande d'ami à {name}", "Friend request to {name}";
+        verify_accept(name) = "Accepter la demande de {name}", "Accept the request from {name}";
         verify_dm(name) = "Message privé à {name}", "Direct message to {name}";
     }
 }
