@@ -233,11 +233,19 @@ impl Receiver {
             self.abandon_oldest(out);
         }
         self.watch_block(now);
+        // Un paquet accepté (média ou RTX) d'indice >= `next` est un progrès :
+        // l'âge de l'image en tête repart de là, une grosse image clé étalée
+        // par l'émetteur n'est pas coupée en pleine arrivée.
+        if let Some((n, t)) = self.block.as_mut()
+            && ext >= *n
+        {
+            *t = now;
+        }
         self.repair(now, out);
     }
 
     /// Minuterie : à appeler à intervalle court (de l'ordre de 40 ms) sans
-    /// attendre de paquet. Abandonne l'image bloquée depuis 500 ms d'horloge,
+    /// attendre de paquet. Abandonne l'image bloquée sans progrès depuis 500 ms,
     /// relance les NACK dus et redemande une image clé au rythme borné.
     /// L'idée d'une minuterie de réception vient de Serein (© 2026 Serein
     /// contributors) ; la structure ici est propre à Ferrocord.
@@ -254,14 +262,8 @@ impl Receiver {
         self.repair(now, out);
     }
 
-    /// Le flux a du travail pour la minuterie : un trou suivi, une image
-    /// bloquée ou une image clé attendue.
-    pub fn needs_tick(&self) -> bool {
-        self.need_key || self.block.is_some() || !self.missing.is_empty()
-    }
-
-    /// Suit l'âge réel de l'image en tête : elle est bloquée tant que des
-    /// paquets de `next` attendent un trou ou un marqueur.
+    /// Suit l'âge de l'image en tête (remis à chaque progrès) : elle est
+    /// bloquée tant que des paquets de `next` attendent un trou ou un marqueur.
     fn watch_block(&mut self, now: Instant) {
         let blocked = self.next.filter(|&n| self.buf.range(n..).next().is_some());
         self.block = match (blocked, self.block) {
@@ -770,6 +772,28 @@ mod tests {
         assert!(o.frames.last().is_some_and(|f| f.keyframe));
     }
 
+    /// Grosse image clé étalée par l'émetteur sur près d'une seconde : tant que
+    /// ses paquets arrivent, elle n'est pas abandonnée à 500 ms.
+    #[test]
+    fn minuterie_n_abandonne_pas_une_image_qui_progresse() {
+        let t0 = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, t0);
+        let mut frames = Vec::new();
+        for (k, p) in big_frame(0, 30, 0, true).into_iter().enumerate() {
+            // Un paquet par 30 ms, un tic toutes les 10 ms entre deux.
+            let at = t0 + Duration::from_millis(30 * k as u64);
+            let mut o = Output::default();
+            r.push(p, at, &mut o);
+            for d in [10, 20] {
+                r.tick(at + Duration::from_millis(d), &mut o);
+            }
+            frames.append(&mut o.frames);
+        }
+        assert_eq!(frames.len(), 1, "image rendue entière");
+        assert!(frames[0].keyframe);
+    }
+
     /// Un flux complet et au repos n'a rien à faire pour la minuterie.
     #[test]
     fn minuterie_ne_touche_pas_un_flux_complet() {
@@ -777,7 +801,6 @@ mod tests {
         let mut r = Receiver::new(Codec::Vp8);
         primed(&mut r, 0, t0);
         feed(&mut r, big_frame(0, 2, 0, true), t0);
-        assert!(!r.needs_tick());
         let mut o = Output::default();
         r.tick(t0 + Duration::from_secs(10), &mut o);
         assert!(!o.pli && o.nack.is_empty() && o.frames.is_empty());

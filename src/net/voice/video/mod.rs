@@ -476,7 +476,10 @@ impl Link {
                     dogs.push(media);
                 }
             }
-            if let Some(rx) = r.rx.as_mut() {
+            // Qualité voulue explicitement à 0 : flux non regardé, ni PLI ni NACK
+            // (pas de préchargement). Une entrée absente reste traitée comme avant.
+            let unwatched = self.wants.get(&r.user) == Some(&0);
+            if !unwatched && let Some(rx) = r.rx.as_mut() {
                 let mut out = recv::Output::default();
                 rx.tick(now, &mut out);
                 if !out.frames.is_empty() {

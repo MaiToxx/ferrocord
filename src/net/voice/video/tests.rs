@@ -425,3 +425,22 @@ fn minuterie_relance_les_nack_sans_nouveau_paquet() {
     assert_eq!(again.received[0].user_id, A);
     assert!(rtcp::parse(&again.received[0].rtcp[0]).iter().any(|f| matches!(f, rtcp::Feedback::Nack { media: 100, .. })));
 }
+
+#[test]
+fn minuterie_se_tait_pour_une_qualite_voulue_a_zero() {
+    let (mut a, mut b) = pair();
+    let t = Instant::now();
+    let (pkts, _) = a.send_frame(Codec::H264, 0, &h264_image(1, 9_000, false), t);
+    let first = u16::from_be_bytes([pkts[0].header[2], pkts[0].header[3]]);
+    b.on_rtp(RtpMeta { ssrc: 100, payload_type: 103, seq: first.wrapping_sub(1), ts: 0, marker: true }, &[0x41, 1], t);
+    // Quelques paquets d'une image P, sans image clé : le récepteur attend une clé.
+    for p in pkts.iter().take(3) {
+        deliver(&mut b, p, t);
+    }
+    // Tuile sortie du champ : plus de NACK ni de PLI vers un flux non regardé.
+    b.set_wants(&[(A, 0)]);
+    for s in [1, 2] {
+        let tk = b.tick(t + Duration::from_secs(s));
+        assert!(tk.received.is_empty() && tk.rtcp.is_empty(), "{s} s");
+    }
+}
