@@ -564,11 +564,13 @@ impl Player<'_> {
         // Le tampon part avec l'image : l'interface le passe à la carte
         // graphique sans le recopier, puis le rend (`Handle::give_back`).
         let mut pixels = std::mem::take(&mut self.shared.lock().spare);
-        let (pw, ph) = if convert::halves(f.width, f.height, w, h) {
-            // Rapport ≤ ½ : moyenne 2 × 2 des plans, puis conversion (les traits
-            // fins survivent, et la carte n'a plus que la fin de la réduction).
-            let (hw, hh) = convert::half_size(sw, sh);
-            if convert::frame_to_rgba_halved_into(f, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh)).is_err() {
+        let n = convert::halvings(f.width, f.height, w, h);
+        let (pw, ph) = if n > 0 {
+            // Rapport ≤ ½ : moyenne 2 × 2 des plans, répétée tant que l'affichage
+            // tient dans la moitié de l'image réduite, puis conversion (les traits
+            // fins survivent, et la carte réduit de moins de 2 : 1).
+            let (hw, hh) = convert::halved_size(sw, sh, n);
+            if convert::frame_to_rgba_halved_into(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh)).is_err() {
                 return;
             }
             (hw as u32, hh as u32)
@@ -597,9 +599,15 @@ impl Player<'_> {
         let mut last = None;
         for _ in 0..MAX_SKIP {
             match self.src.video()? {
-                Some(f) if f.pts_us < us => last = Some(f),
+                Some(f) if f.pts_us < us => {
+                    if let Some(old) = last.replace(f) {
+                        self.src.recycle(old);
+                    }
+                }
                 Some(f) => {
-                    last = Some(f);
+                    if let Some(old) = last.replace(f) {
+                        self.src.recycle(old);
+                    }
                     break;
                 }
                 None => {
@@ -686,7 +694,12 @@ impl Player<'_> {
                 }
             }
             match self.pending.take() {
-                Some(f) if f.pts_us <= pos => due = Some(f),
+                Some(f) if f.pts_us <= pos => {
+                    // Image en retard remplacée : ses plans servent à la suivante.
+                    if let Some(old) = due.replace(f) {
+                        self.src.recycle(old);
+                    }
+                }
                 other => {
                     self.pending = other;
                     break;

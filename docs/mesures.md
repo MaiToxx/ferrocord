@@ -1444,9 +1444,9 @@ par seconde, pris sur le fil qui dessine.
   l'a lâchée, et son tampon retourne au convertisseur
   (`VideoSink::give_back`). Deux tampons tournent par tuile, plus rien n'est
   alloué ni recopié par image (essai `call_view_uploads_only_visible_tiles`).
-- Lecteur vidéo : l'image convertie (ou réduite) part telle quelle vers
-  l'interface ; à la taille de la source, elle est convertie droit dans le
-  tampon qui part, sans passer par un tampon intermédiaire.
+- Lecteur vidéo : l'image convertie part vers l'interface, puis son tampon
+  revient au lecteur (voir « Lot L17 » plus bas) ; à la taille de la source,
+  elle est convertie droit dans le tampon qui part, sans tampon intermédiaire.
 
 Contrôle à l'œil : scènes `appel-direct` et `lecteur` de l'aperçu, mêmes
 couleurs qu'avant.
@@ -1762,6 +1762,26 @@ partage. Le nombre d'autres connectés ne dit pas si quelqu'un regarde. Après
 un éventuel `set_want(0)`, vérifier qu'aucune ligne « coupée » ou « arrêt » du
 direct ne suit une longue pause, et mesurer par cycles le fil d'envoi vidéo
 pendant un partage de 2 min sans spectateur, avant et après.
+
+### Lot L17 : conversion et réduction des images vidéo (lecteur et tuiles)
+
+- Seuil provisoire `convert::HALVE_AT` (½, à ajuster après la mesure des
+  textures). Taille affichée au-dessus de la moitié de la source : l'image est
+  convertie à la taille de la source et la carte graphique réduit seule
+  (texture en filtrage linéaire). Au plus la moitié : moyenne 2 × 2 des plans
+  (I420, NV12, BGRA), répétée tant que la taille affichée tient encore dans la
+  moitié de l'image réduite (`convert::halvings`), puis conversion ; la carte
+  ne réduit alors jamais de plus de 2 : 1 et ne saute aucune ligne.
+- Le tampon RGBA du lecteur revient par `Handle::give_back` après le
+  téléversement ; celui d'une image publiée mais non prise sert aussi. Les
+  plans décodés reviennent par `Source::recycle` (lecteur de fichier, WebM,
+  et images en retard remplacées), sans allocation par image en régime. Le
+  lecteur de fichier lit les plans dans le tampon verrouillé de Media
+  Foundation, sans recopie intermédiaire.
+- Banc : `cargo test --release --lib banc_conversion_du_lecteur -- --ignored
+  --nocapture` (1080p dans 1835 × 1032, puis 4K dans 1920 × 1080). Non lancé
+  dans ce lot : pas de compilation `--release` ; aucun chiffre n'est donc
+  donné ici, à relever à la main avant et après.
 
 ## 2. Le script `tools/mesures.ps1`
 

@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING, Interface};
 
-use super::{HNS_PER_US, Planes, Shape, hr, i420_frame, ready, sample_bytes, shape_of, video_type};
+use super::{HNS_PER_US, Planes, Shape, hr, i420_frame, ready, sample_bytes, shape_of, with_sample_bytes, video_type};
 use crate::video::{Frame, FrameData};
 use crate::video::codec::CodecError;
 use crate::video::play::{Chunk, Info, Source};
@@ -215,10 +215,14 @@ impl Source for FileReader {
         if self.shape.is_none() {
             return Ok(None);
         }
-        let Some((s, pts_us)) = self.read(VIDEO)? else { return Ok(None) };
-        sample_bytes(&s, &mut self.bytes).map_err(|e| format!("{:#010x}", e.code().0))?;
         let Some(shape) = self.shape else { return Ok(None) };
-        i420_frame(&self.bytes, shape, pts_us, std::mem::take(&mut self.spare)).map(Some).ok_or_else(|| "image".to_string())
+        let Some((s, pts_us)) = self.read(VIDEO)? else { return Ok(None) };
+        // Les plans sont lus dans le tampon verrouillé, sans recopie intermédiaire.
+        let spare = std::mem::take(&mut self.spare);
+        with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare))
+            .map_err(|e| format!("{:#010x}", e.code().0))?
+            .map(Some)
+            .ok_or_else(|| "image".to_string())
     }
 
     fn audio(&mut self) -> Result<Option<Chunk>, String> {
