@@ -1,7 +1,10 @@
 //! Réception d'un flux vidéo : remise en ordre, NACK des trous, images
 //! rendues complètes (du paquet suivant le dernier marqueur au marqueur
 //! suivant), abandon d'une image trop en retard puis demande d'image clé
-//! (PLI). Tout se fait à l'arrivée d'un paquet : aucune minuterie.
+//! (PLI). Les réparations sont évaluées à l'arrivée d'un paquet et aussi par
+//! [`Receiver::tick`], appelé par la connexion à intervalle court : sans lui,
+//! un flux qui s'arrête sur une image incomplète (dernier paquet perdu, écran
+//! immobile) ne relançait plus rien.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -23,6 +26,9 @@ const RESTART_AFTER: u8 = 8;
 const MAX_MISSING: usize = 512;
 /// Une image incomplète plus vieille que la plus récente de 500 ms est abandonnée.
 const GIVE_UP_90K: u32 = 45_000;
+/// Une image incomplète bloquée depuis 500 ms d'horloge est abandonnée, même
+/// si aucun paquet plus récent n'arrive (jugé par `tick`).
+const GIVE_UP_AGE: Duration = Duration::from_millis(500);
 const NACK_TRIES: u8 = 3;
 const NACK_RETRY: Duration = Duration::from_millis(100);
 const PLI_EVERY: Duration = Duration::from_millis(500);
@@ -67,6 +73,8 @@ pub struct Receiver {
     missing: BTreeMap<u64, Missing>,
     need_key: bool,
     last_pli: Option<Instant>,
+    /// Image en tête (premier paquet `next`) incomplète depuis cet instant.
+    block: Option<(u64, Instant)>,
     /// Paquets de bourrage (charge vide, sans marqueur) reçus : comptés comme
     /// reçus, mais sans rien porter ; l'assemblage les saute.
     skip: BTreeSet<u64>,
@@ -82,7 +90,7 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(codec: Codec) -> Self {
-        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, skip: BTreeSet::new(), scan: 0, behind: 0, #[cfg(test)] lookups: 0 }
+        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, block: None, skip: BTreeSet::new(), scan: 0, behind: 0, #[cfg(test)] lookups: 0 }
     }
 
     pub fn codec(&self) -> Codec {
@@ -92,6 +100,13 @@ impl Receiver {
     /// Le décodeur a perdu le fil : on jette jusqu'à la prochaine image clé.
     pub fn want_keyframe(&mut self) {
         self.need_key = true;
+    }
+
+    /// L'appelant vient d'envoyer lui-même une demande d'image clé : on la
+    /// garde attendue sans en redemander une avant `PLI_EVERY`.
+    pub fn keyframe_sent(&mut self, now: Instant) {
+        self.need_key = true;
+        self.last_pli = Some(now);
     }
 
     fn extend(&self, seq: u16) -> u64 {
@@ -110,6 +125,7 @@ impl Receiver {
         self.missing.clear();
         self.skip.clear();
         self.next = None;
+        self.block = None;
         self.need_key = true;
     }
 
@@ -216,6 +232,47 @@ impl Receiver {
             }
             self.abandon_oldest(out);
         }
+        self.watch_block(now);
+        self.repair(now, out);
+    }
+
+    /// Minuterie : à appeler à intervalle court (de l'ordre de 40 ms) sans
+    /// attendre de paquet. Abandonne l'image bloquée depuis 500 ms d'horloge,
+    /// relance les NACK dus et redemande une image clé au rythme borné.
+    /// L'idée d'une minuterie de réception vient de Serein (© 2026 Serein
+    /// contributors) ; la structure ici est propre à Ferrocord.
+    pub fn tick(&mut self, now: Instant, out: &mut Output) {
+        self.watch_block(now);
+        while self.block.is_some_and(|(_, t)| now.saturating_duration_since(t) >= GIVE_UP_AGE) {
+            let before = self.next;
+            self.abandon_oldest(out);
+            self.watch_block(now);
+            if self.next == before {
+                break;
+            }
+        }
+        self.repair(now, out);
+    }
+
+    /// Le flux a du travail pour la minuterie : un trou suivi, une image
+    /// bloquée ou une image clé attendue.
+    pub fn needs_tick(&self) -> bool {
+        self.need_key || self.block.is_some() || !self.missing.is_empty()
+    }
+
+    /// Suit l'âge réel de l'image en tête : elle est bloquée tant que des
+    /// paquets de `next` attendent un trou ou un marqueur.
+    fn watch_block(&mut self, now: Instant) {
+        let blocked = self.next.filter(|&n| self.buf.range(n..).next().is_some());
+        self.block = match (blocked, self.block) {
+            (Some(n), Some((b, t))) if b == n => Some((n, t)),
+            (Some(n), _) => Some((n, now)),
+            (None, _) => None,
+        };
+    }
+
+    /// NACK dus (trois essais, 100 ms entre deux) et PLI (au plus toutes les 500 ms).
+    fn repair(&mut self, now: Instant, out: &mut Output) {
         let missing_ok = |m: &Missing| m.tries < NACK_TRIES && m.last.is_none_or(|t| now.saturating_duration_since(t) >= NACK_RETRY);
         for (s, m) in self.missing.iter_mut() {
             if missing_ok(m) {
@@ -653,5 +710,76 @@ mod tests {
         assert!(!r.need_key);
         assert!(out.nack.is_empty());
         assert!(r.skip.is_empty());
+    }
+
+    /// Flux qui s'arrête sur une image incomplète : NACK relancés au rythme
+    /// prévu puis abandon et PLI, sans qu'aucun paquet n'arrive (horloge simulée).
+    #[test]
+    fn minuterie_relance_puis_abandonne_sans_paquet() {
+        let t0 = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, t0);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t0).frames.len(), 1);
+        // Image P de 5 paquets (2 à 6) : le paquet 4 est perdu, le marqueur aussi.
+        let out = feed(&mut r, big_frame(2, 5, 3000, false).into_iter().filter(|p| p.seq != 4 && p.seq != 6), t0);
+        assert_eq!(out.nack, vec![4]);
+        assert!(!out.pli);
+        fn tick_at(r: &mut Receiver, t0: Instant, ms: u64) -> Output {
+            let mut o = Output::default();
+            r.tick(t0 + Duration::from_millis(ms), &mut o);
+            o
+        }
+        assert!(tick_at(&mut r, t0, 40).nack.is_empty(), "pas avant 100 ms");
+        assert_eq!(tick_at(&mut r, t0, 100).nack, vec![4], "deuxième essai");
+        assert!(tick_at(&mut r, t0, 150).nack.is_empty());
+        assert_eq!(tick_at(&mut r, t0, 200).nack, vec![4], "troisième essai");
+        assert!(tick_at(&mut r, t0, 300).nack.is_empty(), "trois essais seulement");
+        let o = tick_at(&mut r, t0, 499);
+        assert!(!o.pli, "l'image n'a pas encore 500 ms");
+        // 500 ms d'âge réel, sans nouveau paquet : abandon et PLI.
+        let o = tick_at(&mut r, t0, 500);
+        assert!(o.pli, "PLI à l'abandon");
+        assert!(o.frames.is_empty());
+        assert!(r.missing.is_empty() && r.next.is_none(), "image abandonnée");
+        // Le PLI se répète au plus toutes les 500 ms tant qu'aucune image clé.
+        assert!(!tick_at(&mut r, t0, 700).pli);
+        assert!(tick_at(&mut r, t0, 1000).pli);
+    }
+
+    /// Image sans trou mais sans marqueur (dernier paquet perdu sur un écran
+    /// immobile) : abandonnée sur son âge, pas sur un horodatage plus récent.
+    #[test]
+    fn minuterie_abandonne_l_image_dont_le_marqueur_manque() {
+        let t0 = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, t0);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t0).frames.len(), 1);
+        let out = feed(&mut r, big_frame(2, 4, 3000, false).into_iter().take(3), t0);
+        assert!(out.nack.is_empty() && out.frames.is_empty());
+        let mut o = Output::default();
+        r.tick(t0 + Duration::from_millis(400), &mut o);
+        assert!(!o.pli && r.next.is_some());
+        r.tick(t0 + Duration::from_millis(500), &mut o);
+        assert!(o.pli, "image abandonnée");
+        assert!(r.buf.is_empty());
+        // Sans marqueur en attente, le flux se recale sur la fin d'une image :
+        // l'image clé suivante reprend le flux.
+        for p in big_frame(6, 3, 9000, true).into_iter().chain(big_frame(9, 3, 12_000, true)) {
+            r.push(p, t0 + Duration::from_millis(600), &mut o);
+        }
+        assert!(o.frames.last().is_some_and(|f| f.keyframe));
+    }
+
+    /// Un flux complet et au repos n'a rien à faire pour la minuterie.
+    #[test]
+    fn minuterie_ne_touche_pas_un_flux_complet() {
+        let t0 = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, t0);
+        feed(&mut r, big_frame(0, 2, 0, true), t0);
+        assert!(!r.needs_tick());
+        let mut o = Output::default();
+        r.tick(t0 + Duration::from_secs(10), &mut o);
+        assert!(!o.pli && o.nack.is_empty() && o.frames.is_empty());
     }
 }

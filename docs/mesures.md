@@ -1994,3 +1994,15 @@ avances d'une phrase de référence sont identiques avec et sans le hinting liss
   son (suppression de bruit, Opus) ne se compare qu'avec les mêmes réglages.
 - **Charge de la machine.** Toute autre tâche lourde (compilation,
   navigateur) fausse les deux séries ; fermez-les.
+
+## Réception vidéo : minuterie et chien de garde
+
+La connexion vocale arme, tant qu'un flux vidéo d'un autre participant est
+reçu, une minuterie de 40 ms : elle relance les NACK dus, abandonne une
+image incomplète bloquée depuis 500 ms et redemande une image clé sans
+attendre de paquet. Un flux regardé qui ne rend plus d'image pendant une
+seconde reçoit en plus un PLI et un FIR, et l'op 15 est renvoyée (au plus une
+fois par seconde pendant le blocage, toutes les 5 s sinon). À relever sur un
+direct regardé dix minutes : PLI et op 15 par minute (quelques paquets par
+seconde au plus) et processeur du fil de connexion, en cycles
+(`QueryThreadCycleTime`), moins de 1 % d'un cœur de plus.

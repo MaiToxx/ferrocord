@@ -59,6 +59,8 @@ const AUDIO_GAP_FRAMES: u64 = 4;
 /// parte avec lui : en dessous, la trame sort en rafale de la file et son heure
 /// d'envoi ne dit pas l'heure de son contenu.
 const AUDIO_SR_MIN_GAP: Duration = Duration::from_millis(10);
+/// Pas de la minuterie de réception vidéo (relance des NACK, abandon, chien de garde).
+const VIDEO_TICK: Duration = Duration::from_millis(40);
 /// Sans émission, une trame de silence part à ce rythme : sans trafic
 /// sortant, les routeurs (NAT) oublient la correspondance UDP et plus rien
 /// n'arrive pendant les silences.
@@ -199,6 +201,8 @@ struct State {
     /// Image clé déjà demandée pour ce trou : une seule demande par trou, les
     /// images clés suivantes seraient jetées de la même façon.
     key_asked: bool,
+    /// Dernier tic de la minuterie de réception vidéo (`None` : désarmée).
+    video_tick: Option<Instant>,
     /// Mise en forme des images H.264 envoyées (SPS conforme, SPS et PPS aux images clés).
     h264: video::h264::Normalizer,
     /// Dernier état du chiffrement de bout en bout annoncé à l'appelant
@@ -882,6 +886,8 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         let keep_at = if cx.st.cipher.is_some() && keeps { cx.st.last_rtp.map(|t| t + KEEPALIVE) } else { None };
         // Début du traitement du tour (après l'attente) : son retard est compté.
         let mut debut: Option<Instant> = None;
+        // Minuterie de réception vidéo : armée seulement tant qu'un flux est reçu.
+        let tick_at = if cx.st.video.receiving() { Some(*cx.st.video_tick.get_or_insert_with(Instant::now) + VIDEO_TICK) } else { cx.st.video_tick = None; None };
         let step = tokio::select! {
             m = ws.next() => match m {
                 Some(Ok(WsMsg::Text(t))) => {
@@ -911,6 +917,11 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
             _ = sleep_opt(disc_at) => {
                 debut = Some(Instant::now());
                 cx.retry_discovery(&mut disc).await
+            }
+            _ = sleep_opt(tick_at) => {
+                debut = Some(Instant::now());
+                cx.st.video_tick = Some(Instant::now());
+                cx.video_tick(&mut ws).await
             }
             // La trame de silence n'est jamais chiffrée de bout en bout.
             _ = sleep_opt(keep_at) => {
@@ -1632,6 +1643,25 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Tic de la minuterie vidéo : relances, images rendues par un abandon,
+    /// chien de garde et op 15 périodique.
+    async fn video_tick(&mut self, ws: &mut Ws) -> Step {
+        if self.st.cipher.is_none() {
+            return Ok(());
+        }
+        let t = self.st.video.tick(std::time::Instant::now());
+        for c in &t.rtcp {
+            self.send_rtcp(c);
+        }
+        for r in t.received {
+            self.deliver_video(r)?;
+        }
+        match t.wants {
+            Some(op) => Self::send(ws, op).await,
+            None => Ok(()),
+        }
+    }
+
     async fn on_video_rtp(&mut self, p: &rtp::Packet<'_>) -> Step {
         if !self.st.video.owns(p.ssrc) {
             return Ok(());
@@ -1639,6 +1669,11 @@ impl Ctx<'_> {
         let Some(payload) = self.st.cipher.as_ref().and_then(|c| p.open(c)) else { return Ok(()) };
         let now = std::time::Instant::now();
         let Some(r) = self.st.video.on_rtp(video::RtpMeta { ssrc: p.ssrc, payload_type: p.payload_type, seq: p.seq, ts: p.timestamp, marker: p.marker }, &payload, now) else { return Ok(()) };
+        self.deliver_video(r)
+    }
+
+    /// Envoie les RTCP d'un flux et remet ses images au décodeur.
+    fn deliver_video(&mut self, r: video::Received) -> Step {
         for c in &r.rtcp {
             self.send_rtcp(c);
         }

@@ -354,3 +354,74 @@ fn coupure_longue_horodatage_selon_le_temps_ecoule() {
     let after = stamp(&mut a, 0, t + Duration::from_secs(2));
     assert!(after.wrapping_sub(before) as i32 >= 180_000, "{before} puis {after}");
 }
+
+#[test]
+fn minuterie_chien_de_garde_et_op_15() {
+    let (_, mut b) = pair();
+    let t0 = Instant::now();
+    // Rien de regardé : la minuterie ne dit rien, même longtemps après.
+    let t = b.tick(t0 + Duration::from_secs(30));
+    assert!(t.rtcp.is_empty() && t.wants.is_none() && t.received.is_empty());
+    // Regardé : le premier tic arme l'horloge sans rien envoyer.
+    b.set_wants(&[(A, 100)]);
+    assert!(b.receiving());
+    let t = b.tick(t0);
+    assert!(t.rtcp.is_empty() && t.wants.is_none());
+    let t = b.tick(t0 + Duration::from_millis(900));
+    assert!(t.rtcp.is_empty() && t.wants.is_none());
+    // Une seconde sans image : image clé redemandée (PLI et FIR) et op 15.
+    let t = b.tick(t0 + Duration::from_millis(1000));
+    assert_eq!(t.rtcp.len(), 1);
+    assert_eq!(rtcp::parse(&t.rtcp[0]).len(), 2);
+    assert_eq!(t.wants, Some(json!({"op": 15, "d": {"100": 100}})));
+    // Pendant le blocage : au plus un PLI et une op 15 par seconde.
+    for ms in [1040, 1500, 1990] {
+        let t = b.tick(t0 + Duration::from_millis(ms));
+        assert!(t.rtcp.is_empty() && t.wants.is_none(), "{ms} ms");
+    }
+    let t = b.tick(t0 + Duration::from_millis(2000));
+    assert_eq!((t.rtcp.len(), t.wants.is_some()), (1, true));
+    // Hors blocage, l'op 15 repart toutes les 5 s : ici le flux est regardé
+    // avec une image rendue à chaque seconde (simulée par `since`).
+    let (_, mut c) = pair();
+    c.set_wants(&[(A, 100)]);
+    c.tick(t0);
+    let mut sent = 0;
+    for s in 1..=11u64 {
+        for r in c.remotes.values_mut() {
+            r.since = Some(t0 + Duration::from_secs(s));
+        }
+        let t = c.tick(t0 + Duration::from_secs(s));
+        assert!(t.rtcp.is_empty(), "image rendue : pas de PLI");
+        sent += usize::from(t.wants.is_some());
+    }
+    assert_eq!(sent, 2, "op 15 à 5 s et à 10 s");
+    // Qualité 0 : plus regardé, plus rien.
+    c.set_wants(&[(A, 0)]);
+    let t = c.tick(t0 + Duration::from_secs(60));
+    assert!(t.rtcp.is_empty() && t.wants.is_none());
+}
+
+#[test]
+fn minuterie_relance_les_nack_sans_nouveau_paquet() {
+    let (mut a, mut b) = pair();
+    let t = Instant::now();
+    let (pkts, _) = a.send_frame(Codec::H264, 0, &h264_image(1, 9_000, true), t);
+    let first = u16::from_be_bytes([pkts[0].header[2], pkts[0].header[3]]);
+    b.on_rtp(RtpMeta { ssrc: 100, payload_type: 103, seq: first.wrapping_sub(1), ts: 0, marker: true }, &[0x41, 1], t);
+    // Un paquet du milieu perdu : un NACK à l'arrivée, puis aucun paquet.
+    let mut nacks = 0;
+    for (k, p) in pkts.iter().enumerate() {
+        if k == 3 {
+            continue;
+        }
+        nacks += deliver(&mut b, p, t).map_or(0, |r| r.rtcp.len());
+    }
+    assert_eq!(nacks, 1);
+    let early = b.tick(t + Duration::from_millis(40));
+    assert!(early.received.is_empty(), "pas avant 100 ms");
+    let again = b.tick(t + Duration::from_millis(120));
+    assert_eq!(again.received.len(), 1);
+    assert_eq!(again.received[0].user_id, A);
+    assert!(rtcp::parse(&again.received[0].rtcp[0]).iter().any(|f| matches!(f, rtcp::Feedback::Nack { media: 100, .. })));
+}

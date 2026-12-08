@@ -28,7 +28,7 @@ pub mod vp8;
 pub mod vp9;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -160,6 +160,31 @@ struct TxContinuity {
 struct Remote {
     user: u64,
     rx: Option<Receiver>,
+    /// Dernière image rendue par le récepteur (ou, à défaut, premier tic où
+    /// la personne a été regardée) : sert au chien de garde.
+    since: Option<Instant>,
+    /// Dernière relance du chien de garde (au plus une par seconde).
+    kicked: Option<Instant>,
+}
+
+/// Sans image depuis une seconde alors que le flux est annoncé et regardé :
+/// image clé redemandée et op 15 renvoyée, une fois par seconde au plus.
+const STALL: Duration = Duration::from_secs(1);
+/// Op 15 renvoyée à cette cadence tant qu'un flux est regardé : un abonnement
+/// peut expirer côté serveur sans rien dire.
+const WANTS_EVERY: Duration = Duration::from_secs(5);
+/// Au plus une op 15 par seconde, même pendant un blocage.
+const WANTS_MIN_GAP: Duration = Duration::from_secs(1);
+
+/// Ce que la minuterie a produit.
+#[derive(Default, Debug)]
+pub struct Tick {
+    /// Relances de NACK et de PLI par flux, et images rendues par l'abandon d'une image.
+    pub received: Vec<Received>,
+    /// RTCP du chien de garde (PLI et FIR), en clair.
+    pub rtcp: Vec<Vec<u8>>,
+    /// Op 15 à renvoyer.
+    pub wants: Option<Value>,
 }
 
 /// Ce qu'a donné un paquet vidéo reçu.
@@ -202,6 +227,8 @@ pub struct Link {
     fir_seq: u8,
     /// Qualité voulue par personne (op 15), renvoyée quand ses SSRC changent.
     wants: HashMap<u64, u8>,
+    /// Dernier envoi d'une op 15 par la minuterie.
+    wants_at: Option<Instant>,
 }
 
 impl Link {
@@ -334,7 +361,7 @@ impl Link {
         // (un neuf jetterait l'image clé qui suit) et on ne refait que la table RTX.
         let kept = self.remotes.remove(&video).filter(|r| r.user == user);
         self.user_left(user);
-        self.remotes.insert(video, kept.unwrap_or(Remote { user, rx: None }));
+        self.remotes.insert(video, kept.unwrap_or(Remote { user, rx: None, since: None, kicked: None }));
         let rtx = streams.iter().find(|s| ssrc32(&s["ssrc"]) == Some(video)).and_then(|s| ssrc32(&s["rtx_ssrc"]));
         self.rtx.insert(rtx.unwrap_or(video.wrapping_add(1)), video);
         Some((user, true))
@@ -398,6 +425,13 @@ impl Link {
         } else {
             rx.push(p, now, &mut out);
         }
+        if !out.frames.is_empty() {
+            remote.since = Some(now);
+        }
+        Some(Self::received(sender, media, remote.user, codec, out))
+    }
+
+    fn received(sender: u32, media: u32, user_id: u64, codec: Codec, out: recv::Output) -> Received {
         let mut rtcp_out = Vec::new();
         if !out.nack.is_empty() {
             rtcp_out.push(rtcp::nack(sender, media, &out.nack));
@@ -405,7 +439,77 @@ impl Link {
         if out.pli {
             rtcp_out.push(rtcp::pli(sender, media));
         }
-        Some(Received { user_id: remote.user, codec: Some(codec), frames: out.frames, rtcp: rtcp_out })
+        Received { user_id, codec: Some(codec), frames: out.frames, rtcp: rtcp_out }
+    }
+
+    /// Au moins un flux vidéo à surveiller : la connexion arme alors sa minuterie.
+    pub fn receiving(&self) -> bool {
+        !self.remotes.is_empty()
+    }
+
+    /// Minuterie (appelée toutes les quelques dizaines de millisecondes quand
+    /// [`Link::receiving`]) : relance des NACK et abandon des images bloquées
+    /// sans attendre de paquet, chien de garde d'une seconde sur les flux
+    /// regardés, op 15 renvoyée toutes les 5 s (idée de Serein, © 2026 Serein
+    /// contributors, sans reprise de code).
+    pub fn tick(&mut self, now: Instant) -> Tick {
+        let mut tick = Tick::default();
+        let sender = self.feedback_ssrc();
+        let mut watched = false;
+        let mut stalled = false;
+        let mut dogs = Vec::new();
+        for (&media, r) in self.remotes.iter_mut() {
+            let keep = self.wants.get(&r.user).is_some_and(|q| *q > 0);
+            if !keep {
+                r.since = None;
+                r.kicked = None;
+            } else {
+                watched = true;
+                let since = *r.since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= STALL && r.kicked.is_none_or(|k| now.saturating_duration_since(k) >= STALL) {
+                    r.kicked = Some(now);
+                    stalled = true;
+                    // Le PLI du chien de garde vaut celui du récepteur.
+                    if let Some(rx) = r.rx.as_mut() {
+                        rx.keyframe_sent(now);
+                    }
+                    dogs.push(media);
+                }
+            }
+            if let Some(rx) = r.rx.as_mut() {
+                let mut out = recv::Output::default();
+                rx.tick(now, &mut out);
+                if !out.frames.is_empty() {
+                    r.since = Some(now);
+                }
+                if !out.frames.is_empty() || !out.nack.is_empty() || out.pli {
+                    tick.received.push(Self::received(sender, media, r.user, rx.codec(), out));
+                }
+            }
+        }
+        for media in dogs {
+            self.fir_seq = self.fir_seq.wrapping_add(1);
+            let mut p = rtcp::pli(sender, media);
+            p.extend(rtcp::fir(sender, media, self.fir_seq));
+            tick.rtcp.push(p);
+        }
+        // Le premier tic d'un flux regardé arme seulement l'horloge : l'op 15
+        // de la demande de qualité vient de partir, ou part à l'op 12.
+        if !watched {
+            self.wants_at = None;
+        } else if self.wants_at.is_none() {
+            self.wants_at = Some(now);
+        }
+        let due = watched
+            && self.wants_at.is_some_and(|t| {
+                let age = now.saturating_duration_since(t);
+                age >= WANTS_EVERY || (stalled && age >= WANTS_MIN_GAP)
+            });
+        if due && let Some(op) = self.wants_op() {
+            self.wants_at = Some(now);
+            tick.wants = Some(op);
+        }
+        tick
     }
 
     /// Image perdue après réassemblage (DAVE, file pleine) : le récepteur
