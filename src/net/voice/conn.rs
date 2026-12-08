@@ -83,7 +83,11 @@ const UDP_SEND_BUFFER: usize = 1 << 20;
 
 pub(super) async fn run(p: VoiceParams, mut e2ee: Box<dyn FrameCrypto>, cfg: VoiceConfig, mut ctl: mpsc::Receiver<VoiceCtl>, ev: mpsc::Sender<VoiceEvent>) {
     let reason = drive(&p, e2ee.as_mut(), &cfg, &mut ctl, &ev).await;
-    sante::fin_d_appel(label(&p.kind));
+    // Les compteurs sont communs à l'appel et aux directs : seule la connexion
+    // d'appel les vide, sous une étiquette qui ne les attribue à aucune.
+    if matches!(p.kind, ConnKind::Voice) {
+        sante::fin_d_appel(ETIQUETTE_SANTE);
+    }
     let _ = ev.send(VoiceEvent::Closed(reason)).await;
 }
 
@@ -388,6 +392,10 @@ fn stop(kind: &ConnKind, reason: CloseReason, why: &str) -> End {
 
 /// Début des lignes du journal d'une connexion : l'appel et le direct passent
 /// par la même tâche, rien d'autre ne les distinguerait.
+/// Étiquette de la ligne de santé : les compteurs couvrent toutes les
+/// connexions vocales ouvertes en même temps (appel et directs regardés).
+const ETIQUETTE_SANTE: &str = "vocal (appel et directs)";
+
 fn label(kind: &ConnKind) -> &'static str {
     match kind {
         ConnKind::Voice => "connexion (appel)",
@@ -777,13 +785,15 @@ async fn ws_send(ws: &mut Ws, m: WsMsg) -> Step {
 
 /// Envoi UDP sans attente : si le système refuse (tampon d'envoi plein), le
 /// paquet est jeté et compté. Rend vrai si le paquet est parti.
+/// Tous les refus sont comptés (tampon plein, hôte injoignable, pas de
+/// tampon système). Après un vrai `WouldBlock`, tokio efface la disponibilité
+/// en écriture : le reste d'une rafale synchrone est alors jeté et compté sans
+/// être essayé, jusqu'à ce que le pilote la redonne.
 fn udp_try_send(sock: &UdpSocket, pkt: &[u8], c: &Compteurs) -> bool {
     match sock.try_send(pkt) {
         Ok(_) => true,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                Compteurs::incr(&c.envois_refuses);
-            }
+        Err(_) => {
+            Compteurs::incr(&c.envois_refuses);
             false
         }
     }
@@ -910,7 +920,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
             }
             c = ctl.recv() => match c {
                 None | Some(VoiceCtl::Disconnect) => {
-                    let _ = ws.close(None).await;
+                    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
                     Err(End::Stop(CloseReason::Requested))
                 }
                 Some(VoiceCtl::Opus(f)) => {
@@ -950,7 +960,9 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         if let Some(d) = debut {
             SANTE.retard_tour(d.elapsed().saturating_sub(std::mem::take(&mut cx.st.pace_slept)));
         }
-        cx.rapport.tick(std::time::Instant::now(), label(&cx.p.kind));
+        if matches!(cx.p.kind, ConnKind::Voice) {
+            cx.rapport.tick(std::time::Instant::now(), ETIQUETTE_SANTE);
+        }
         if let Err(end) = step {
             return end;
         }
@@ -1984,7 +1996,8 @@ mod route_tests {
         }
         assert!(t0.elapsed() < Duration::from_secs(5), "aucune attente : {:?}", t0.elapsed());
         assert_eq!(sent + dropped, 20_000);
-        // Chaque refus du système est compté, jamais plus que les paquets jetés.
-        assert!(c.envois_refuses.load(std::sync::atomic::Ordering::Relaxed) <= dropped);
+        // Chaque paquet jeté est compté, ni plus ni moins. Limite : sous Windows,
+        // aucun refus n'est garanti sur la boucle locale (alors 0 == 0).
+        assert_eq!(c.envois_refuses.load(std::sync::atomic::Ordering::Relaxed), dropped);
     }
 }

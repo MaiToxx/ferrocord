@@ -6,7 +6,9 @@
 //! les fils audio l'incrémentent sans jamais attendre. Un rapporteur, appelé
 //! depuis la boucle de connexion existante (aucun fil de plus), écrit dans le
 //! journal technique une ligne toutes les 30 s si un compteur a bougé, et une
-//! dernière en fin d'appel. Rien ne part sur le réseau.
+//! dernière en fin d'appel. Les compteurs sont globaux et couvrent toutes les
+//! connexions vocales (appel et directs regardés) : seule la connexion d'appel
+//! les vide. Rien ne part sur le réseau.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -56,8 +58,8 @@ compteurs! {
     envois_ws_hors_delai: "envois WebSocket hors délai",
     /// Paquets UDP reçus.
     paquets_recus: "paquets reçus",
-    /// Pire retard (en millisecondes) d'un tour de la boucle de connexion.
-    retard_tour_ms: "pire retard d'un tour (ms)",
+    /// Pire durée de traitement (en millisecondes) d'un tour de la boucle de connexion.
+    retard_tour_ms: "pire durée de traitement d'un tour (ms)",
 }
 
 /// Le jeu de compteurs de l'appel en cours.
@@ -115,6 +117,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deux_vidages_ne_rendent_pas_le_meme_jeu() {
+        let c = Compteurs::new();
+        Compteurs::incr(&c.paquets_recus);
+        let mut a = Rapporteur::new(Instant::now());
+        let mut b = Rapporteur::new(Instant::now());
+        let t = Instant::now() + INTERVALLE * 2;
+        assert!(a.echeance(t, &c).is_some());
+        assert_eq!(b.echeance(t, &c), None);
+    }
+
+    #[test]
     fn rien_d_ecrit_quand_tout_est_nul() {
         let c = Compteurs::new();
         assert_eq!(c.vider(), None);
@@ -131,7 +144,7 @@ mod tests {
         c.retard_tour(Duration::from_millis(15));
         let l = c.vider().expect("un compteur a bougé");
         assert!(l.contains("envois UDP refusés 2"), "{l}");
-        assert!(l.contains("pire retard d'un tour (ms) 40"), "{l}");
+        assert!(l.contains("pire durée de traitement d'un tour (ms) 40"), "{l}");
         assert!(!l.contains("WebSocket"), "un compteur nul n'est pas dit : {l}");
         assert_eq!(c.vider(), None, "tout est remis à zéro");
     }
