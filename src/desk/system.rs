@@ -321,7 +321,7 @@ impl Worker {
             self.disk = Disk::open(DiskConfig::new(crate::images::disk::account_dir(&dir, account))).ok();
         }
         let disk = self.disk.as_ref()?;
-        let bytes = AVATAR_SIZES.iter().find_map(|s| disk.get(&self.source.url(image, *s)))?;
+        let bytes = AVATAR_SIZES.iter().find_map(|s| disk.get(&crate::net::cdn::cache_key(&self.source.url(image, *s))))?;
         let img = decode::decode(&bytes, decode::MIN_ACCEPTED_SIDE).ok()?.thumbnail(64, 64).to_rgba8();
         let (w, h) = img.dimensions();
         self.slot = (self.slot + 1) % AVATAR_SLOTS;

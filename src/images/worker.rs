@@ -382,8 +382,16 @@ pub(super) async fn run(
         Some(c) => tokio::task::spawn_blocking(move || Layout::open(c)).await.ok(),
         None => None,
     };
-    if let Some(d) = layout.as_ref().and_then(|l| l.common().cloned()) {
-        tokio::task::spawn_blocking(move || d.scan());
+    if let Some(l) = &layout {
+        // Parcours de la partie commune et suppression de l'ancien dossier à
+        // plat (des milliers de fichiers) : en tâche de fond, après coup.
+        let (d, root) = (l.common().cloned(), l.root().to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            disk::remove_flat_files(&root);
+            if let Some(d) = d {
+                d.scan();
+            }
+        });
     }
     let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<Done>();
     let mut queue: Vec<Job> = Vec::new();
@@ -427,8 +435,11 @@ pub(super) async fn run(
                     ToWorker::Erase(user) => {
                         if let Some(l) = &mut layout {
                             l.close_account(user);
-                            let root = l.root().to_path_buf();
-                            tokio::task::spawn_blocking(move || disk::erase(&root, user));
+                            // Renommé tout de suite (instantané, ici), supprimé à côté :
+                            // une réouverture du compte ne croise pas la suppression.
+                            if let Some(aside) = disk::detach(l.root(), user) {
+                                tokio::task::spawn_blocking(move || disk::remove_detached(&aside));
+                            }
                         }
                     }
                     ToWorker::Visible(visible) => {

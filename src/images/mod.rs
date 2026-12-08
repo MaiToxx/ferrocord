@@ -1089,6 +1089,49 @@ mod tests {
         got.iter().all(|i| matches!(i, Image::Ready(_)))
     }
 
+    /// La clé du disque ignore la signature d'une pièce jointe : la même image
+    /// resservie avec une autre signature (`ex`, `is`, `hm`) est lue sur le
+    /// disque, sans nouveau téléchargement (le worker passe par `cache_key`).
+    #[test]
+    fn renewed_signature_is_served_by_disk() {
+        struct Signed {
+            sig: &'static str,
+            fetches: AtomicUsize,
+        }
+        impl Source for Signed {
+            fn url(&self, _: &ImageRef, _: u32) -> String {
+                String::new()
+            }
+            fn still_url(&self, _: &str, width: u32, height: u32) -> String {
+                let s = self.sig;
+                format!("https://cdn.discordapp.com/attachments/1/2/photo.png?ex={s}&is={s}&hm={s}&width={width}&height={height}")
+            }
+            fn fetch(&self, _: String) -> FetchFuture {
+                self.fetches.fetch_add(1, SeqCst);
+                Box::pin(async { Ok(png(64, 1)) })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ferrocord-signature-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photo = ImageRef::Media { owner: 9, slot: 0, rev: 0 };
+        let mut fetched = Vec::new();
+        for sig in ["aaa", "bbb"] {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap_or_else(|e| panic!("{e}"));
+            let source = Arc::new(Signed { sig, fetches: AtomicUsize::new(0) });
+            let images = Images::start(egui::Context::default(), rt.handle(), source.clone(), Some(DiskConfig::new(dir.clone())), Config::default(), Arc::new(|| {}));
+            images.set_account(Some(5));
+            until("image prête", || {
+                images.begin_frame();
+                let got = images.get_media(photo, "https://cdn.discordapp.com/attachments/1/2/photo.png", egui::vec2(64.0, 64.0));
+                images.end_frame();
+                matches!(got, Image::Ready(_))
+            });
+            fetched.push(source.fetches.load(SeqCst));
+        }
+        assert_eq!(fetched, [1, 0], "la seconde signature est servie par le disque");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Partie D : une vignette est demandée sans perte de qualité et par
     /// paliers ; la texture garde la taille exacte de l'écran.
     #[test]

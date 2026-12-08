@@ -94,12 +94,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Ouvre la partie commune (E/S bloquantes) et supprime l'ancien dossier
-    /// sans parties : ses fichiers, à plat sous la racine, ne sont plus lus ;
-    /// il se reconstruit. Rien n'est supprimé de ce qui n'est pas un fichier
-    /// du cache, et l'absence du dossier n'est pas une erreur.
+    /// Ouvre la partie commune (E/S bloquantes). L'ancien dossier à plat ne
+    /// se supprime pas ici (il peut compter des milliers de fichiers) :
+    /// l'appelant lance [`remove_flat_files`] en tâche de fond.
     pub fn open(cfg: DiskConfig) -> Layout {
-        remove_flat_files(&cfg.dir);
         let common = Disk::open(DiskConfig { dir: cfg.dir.join(COMMON_DIR), max_bytes: COMMON_BYTES.min(cfg.max_bytes), max_age: cfg.max_age }).ok().map(Arc::new);
         Layout { cfg, common, account: None }
     }
@@ -150,8 +148,10 @@ impl Layout {
 }
 
 /// Supprime les fichiers du cache posés à plat sous `root` (ancienne
-/// disposition) ; les dossiers (parties) ne sont pas touchés.
-fn remove_flat_files(root: &Path) {
+/// disposition, plus lue : il se reconstruit) ; les dossiers (parties) ne
+/// sont pas touchés, ni rien qui ne soit un fichier du cache. L'absence du
+/// dossier n'est pas une erreur. E/S bloquantes, potentiellement longues.
+pub(super) fn remove_flat_files(root: &Path) {
     let Ok(dir) = fs::read_dir(root) else { return };
     for entry in dir.flatten() {
         let path = entry.path();
@@ -163,20 +163,49 @@ fn remove_flat_files(root: &Path) {
 }
 
 /// Supprime les dossiers des comptes absents de `users` (E/S bloquantes).
-/// La partie commune et tout dossier qui n'est pas un identifiant restent.
+/// La partie commune et tout dossier qui n'est pas un identifiant restent ;
+/// les restes d'un effacement interrompu (`<id>.efface-<n>`) sont supprimés.
 pub fn keep_only(root: &Path, users: &[u64]) {
     let Ok(dir) = fs::read_dir(root) else { return };
     for entry in dir.flatten() {
-        let Some(user) = entry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
-        if !users.contains(&user) && entry.metadata().is_ok_and(|m| m.is_dir()) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let (id, leftover) = match name.split_once(LEFTOVER) {
+            Some((id, _)) => (id, true),
+            None => (name, false),
+        };
+        let Ok(user) = id.parse::<u64>() else { continue };
+        if (leftover || !users.contains(&user)) && entry.metadata().is_ok_and(|m| m.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// Supprime le dossier de `user` (E/S bloquantes) ; absent : rien à faire.
-pub fn erase(root: &Path, user: u64) {
-    let _ = fs::remove_dir_all(account_dir(root, user));
+/// Séparateur du nom d'un dossier en cours d'effacement.
+const LEFTOVER: &str = ".efface-";
+
+/// Écarte le dossier de `user` en le renommant (instantané, sans parcours) :
+/// une réouverture du même compte recrée un dossier neuf, sans attendre la
+/// suppression. Rend le dossier écarté, à supprimer en tâche de fond
+/// ([`remove_detached`]) ; `None` : absent, ou renommage refusé (le dossier
+/// est alors supprimé sur place).
+pub fn detach(root: &Path, user: u64) -> Option<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let from = account_dir(root, user);
+    if !from.exists() {
+        return None;
+    }
+    let to = root.join(format!("{user}{LEFTOVER}{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if fs::rename(&from, &to).is_ok() {
+        return Some(to);
+    }
+    let _ = fs::remove_dir_all(&from);
+    None
+}
+
+/// Supprime un dossier écarté par [`detach`] (E/S bloquantes).
+pub fn remove_detached(path: &Path) {
+    let _ = fs::remove_dir_all(path);
 }
 
 struct Entry {
@@ -607,11 +636,19 @@ mod tests {
         assert_eq!(files(&root.join(COMMON_DIR)), 1);
         // Déconnexion du compte 3 : fermé puis supprimé ; les autres restent.
         layout.close_account(3);
-        erase(&root, 3);
+        remove_detached(&detach(&root, 3).unwrap_or_else(|| panic!("dossier présent")));
         assert!(!root.join("3").exists() && root.join("1").exists());
         assert!(layout.disk_for(&ImageRef::Media { owner: 1, slot: 0, rev: 1 }).is_none());
         assert_eq!(files(&root.join(COMMON_DIR)), 1, "la partie commune reste");
-        erase(&root, 99);
+        assert!(detach(&root, 99).is_none());
+        // Écarté puis rouvert : le compte repart d'un dossier neuf, l'écarté
+        // (encore là) ne gêne pas et `keep_only` en nettoie les restes.
+        let aside = detach(&root, 1).unwrap_or_else(|| panic!("dossier présent"));
+        assert!(!root.join("1").exists() && aside.exists());
+        assert!(layout.set_account(Some(1)).is_some());
+        assert!(root.join("1").exists());
+        keep_only(&root, &layout.keep(&[1]));
+        assert!(!aside.exists() && root.join("1").exists(), "restes supprimés, compte ouvert gardé");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -627,6 +664,8 @@ mod tests {
         fs::create_dir_all(root.join("7")).unwrap_or_else(|e| panic!("{e}"));
         fs::write(root.join("7").join(file_name("a")), b"x").unwrap_or_else(|e| panic!("{e}"));
         let layout = Layout::open(DiskConfig::new(root.clone()));
+        assert!(files(&root) == 1 && root.join("b.img.1.2.tmp").exists(), "l'ouverture ne supprime rien");
+        remove_flat_files(&root);
         assert_eq!(files(&root), 0);
         assert!(!root.join("b.img.1.2.tmp").exists());
         assert_eq!(files(&root.join("7")), 1, "les dossiers de comptes restent");
