@@ -1550,8 +1550,11 @@ passe est refaite pour ne pas montrer une fenêtre vide.
 
 Mesure hors ligne (aperçu `--view guild --scene appel-direct --compte-passes`,
 version de débogage, machine chargée, cinq mires poussées à 30 images par
-seconde) : 8 à 13 passes d'interface par seconde, bien sous les 60 permises ; la
-mesure d'avant le lot n'a pas été refaite.
+seconde) : 8 à 13 passes d'interface par seconde. En débogage sur une machine
+chargée, ce chiffre est borné par la durée d'une passe, pas par le regroupement
+(on attendrait 30 à 35 passes par seconde) : il ne prouve que la borne haute, sous
+les 60 permises. La mesure d'avant le lot, et celle en version optimisée, sont à
+refaire quand elles seront permises.
 
 À mesurer sur la machine : cycles des fils de décodage fenêtre réduite 60 s
 pendant un direct et page Paramètres ouverte sur un appel, sur un vrai appel,

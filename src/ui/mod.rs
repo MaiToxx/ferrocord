@@ -482,7 +482,7 @@ pub struct App {
     /// Les panneaux de l'interface ne sont pas dessinés (page opaque posée, tuile en plein écran).
     panels_skipped: bool,
     /// Dernier état donné au lecteur du fil : (fil non vu, fenêtre principale vue).
-    player_state: (bool, bool),
+    player_state: (bool, bool, bool),
     /// Fils et forums (lot T10).
     threads: threads::ThreadsUi,
 
@@ -672,7 +672,7 @@ impl App {
             main_hidden: false,
             covered_since: None,
             panels_skipped: false,
-            player_state: (false, true),
+            player_state: (false, true, false),
             threads: Default::default(),
 
             local: Default::default(),
@@ -1262,7 +1262,7 @@ impl App {
     /// ses panneaux ne sont plus dessinés : une seule cause, qui n'agit qu'à
     /// ses changements. Une vidéo agrandie reste vue tant que la fenêtre l'est.
     fn player_sync(&mut self) {
-        let state = (self.main_hidden || self.panels_skipped, !self.main_hidden);
+        let state = (self.main_hidden || self.panels_skipped, !self.main_hidden, player::is_full(&self.ctx));
         if state != self.player_state {
             self.player_state = state;
             player::window_hidden(&self.ctx, state.0, state.1);
@@ -1335,6 +1335,8 @@ impl App {
             self.main_ui(under);
         } else {
             self.login_ui(under);
+            self.panels_skipped = false;
+            self.player_sync();
         }
 
         // Les réglages du panneau s'appliquent dès cette image (langue comprise).
@@ -2617,6 +2619,36 @@ mod tests {
         assert_eq!(gif.sent(), vec!["pause"]);
         h.app.params.open = false;
         h.frame_at(1.4);
+        assert_eq!(gif.sent(), vec!["lecture"]);
+    }
+
+    /// Le réglage de disposition change sous une page : les panneaux sautés ne
+    /// restent pas comptés, le GIF repart.
+    #[test]
+    fn a_layout_change_under_a_page_releases_the_player() {
+        use crate::video::play::{Handle, Info, Phase};
+        let mut h = call_with_camera();
+        let ctx = h.app.ctx.clone();
+        let info = Info { duration_us: 1_000_000, video: Some((4, 2)), rotation: 0, audio: false };
+        let gif = Handle::fixed(Phase::Playing, info, 0, None);
+        super::player::preview(&ctx, 8, gif.clone(), true, false);
+        super::player::mark_gif(&ctx);
+        h.frame_at(1.0);
+        h.app.params.open = true;
+        h.app.covered_since = Some((0.0, false));
+        h.frame_at(1.1);
+        assert!(h.app.panels_skipped);
+        assert_eq!(gif.sent(), vec!["pause"]);
+        // La page se ferme et la disposition mobile s'impose dans la même passe.
+        h.app.params.open = false;
+        let mut prefs = h.app.local_prefs();
+        prefs.mobile.layout = crate::state::mobile::Layout::Mobile;
+        h.app.set_local_prefs(prefs);
+        h.app.images.begin_frame();
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(1.2), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() }, |ui| h.app.mobile_ui(ui));
+        out.textures_delta.clear();
+        h.app.images.end_frame();
+        assert!(!h.app.panels_skipped);
         assert_eq!(gif.sent(), vec!["lecture"]);
     }
 

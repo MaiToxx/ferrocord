@@ -252,3 +252,26 @@ fn a_page_does_not_touch_an_enlarged_video() {
     window_hidden(&ctx, true, false);
     assert_eq!(h.sent(), vec!["pause"]);
 }
+
+#[test]
+fn a_playback_drawn_in_a_detached_window_stays_seen_when_only_the_panels_are_skipped() {
+    let ctx = egui::Context::default();
+    let h = playing(true, true);
+    preview(&ctx, 7, h.clone(), true, false);
+    update(&ctx, |a| a.in_root = false);
+    window_hidden(&ctx, true, true);
+    assert!(h.sent().is_empty(), "aucune pause : {:?}", h.sent());
+    assert!(!is_quiet(&ctx), "la fenêtre détachée se voit");
+    // GIF : même chose.
+    let gif = playing(true, false);
+    preview(&ctx, 8, gif.clone(), true, false);
+    update(&ctx, |a| {
+        a.gif = true;
+        a.in_root = false;
+    });
+    window_hidden(&ctx, true, true);
+    assert!(gif.sent().is_empty());
+    // Fenêtre principale réellement cachée : elle s'arrête comme le reste.
+    window_hidden(&ctx, true, false);
+    assert_eq!(gif.sent(), vec!["pause"]);
+}
