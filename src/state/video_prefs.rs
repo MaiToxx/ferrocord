@@ -19,11 +19,14 @@ pub struct VideoPrefs {
     pub share_quality: Quality,
     /// « Partager le son » coché d'avance dans le sélecteur de partage.
     pub share_sound: bool,
+    /// Sortie dont le son part avec un écran partagé (identifiant comme
+    /// `[voix] sortie`) ; `None` : tout l'ordinateur sauf Ferrocord.
+    pub share_output: Option<String>,
 }
 
 impl Default for VideoPrefs {
     fn default() -> Self {
-        VideoPrefs { camera: None, camera_preview: true, share_quality: Quality::default(), share_sound: false }
+        VideoPrefs { camera: None, camera_preview: true, share_quality: Quality::default(), share_sound: false, share_output: None }
     }
 }
 
@@ -32,6 +35,7 @@ const K_CAMERA: &str = "camera";
 const K_PREVIEW: &str = "apercu_avant_camera";
 const K_QUALITY: &str = "qualite_partage";
 const K_SOUND: &str = "son_partage";
+const K_SOUND_OUTPUT: &str = "sortie_son_partage";
 
 /// Nom d'une qualité dans le fichier, dans l'ordre de [`Quality::PRESETS`].
 const QUALITY_NAMES: [&str; 5] = ["720p30", "1080p30", "1080p60", "source", "source60"];
@@ -48,6 +52,9 @@ impl VideoPrefs {
             s += &format!("{K_CAMERA} = {}\n", quoted(c));
         }
         s += &format!("{K_PREVIEW} = {}\n{K_QUALITY} = \"{}\"\n{K_SOUND} = {}\n", self.camera_preview, quality_name(self.share_quality), self.share_sound);
+        if let Some(o) = &self.share_output {
+            s += &format!("{K_SOUND_OUTPUT} = {}\n", quoted(o));
+        }
         s
     }
 
@@ -61,6 +68,7 @@ impl VideoPrefs {
                 K_PREVIEW => p.camera_preview = v.as_bool().unwrap_or(p.camera_preview),
                 K_QUALITY => p.share_quality = v.as_str().and_then(|s| QUALITY_NAMES.iter().position(|n| *n == s)).map_or(p.share_quality, |i| Quality::PRESETS[i]),
                 K_SOUND => p.share_sound = v.as_bool().unwrap_or(p.share_sound),
+                K_SOUND_OUTPUT => p.share_output = v.as_str().filter(|s| !s.is_empty()).map(str::to_string),
                 _ => {}
             }
         }
@@ -121,7 +129,13 @@ mod tests {
     #[test]
     fn section_round_trip() {
         for q in Quality::PRESETS {
-            let p = VideoPrefs { camera: Some(r#"camera:\\?\usb#vid_046d&pid{a"b}"#.into()), camera_preview: false, share_quality: q, share_sound: true };
+            let p = VideoPrefs {
+                camera: Some(r#"camera:\\?\usb#vid_046d&pid{a"b}"#.into()),
+                camera_preview: false,
+                share_quality: q,
+                share_sound: true,
+                share_output: Some(r#"wasapi:{0.0.0.00000000}.{e6e62f90-"\}"#.into()),
+            };
             assert_eq!(parse(&p.to_toml()), p);
         }
         assert_eq!(parse(&VideoPrefs::default().to_toml()), VideoPrefs::default());
@@ -134,7 +148,7 @@ mod tests {
 
     #[test]
     fn damaged_values_fall_back() {
-        let got = parse("[video]\ncamera = \"\"\napercu_avant_camera = 3\nqualite_partage = \"8k\"\nson_partage = \"oui\"\ninconnu = 1\n");
+        let got = parse("[video]\ncamera = \"\"\napercu_avant_camera = 3\nqualite_partage = \"8k\"\nson_partage = \"oui\"\nsortie_son_partage = 4\ninconnu = 1\n");
         assert_eq!(got, VideoPrefs::default());
         assert_eq!(parse("").share_quality, Quality::HD_30);
     }
