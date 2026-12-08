@@ -10,6 +10,8 @@ aussi montré dans Paramètres > À propos.
 |---|---|---|
 | `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | Demande d'autorisation de capture de Windows 11 : attente bornée par un délai, refus net classé en `CaptureError::ScreenDenied`, interface absente ou réponse indécise laissées à l'ouverture de la capture. |
 | `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | Pointeur système composé dans les images après la réduction, sur le tampon de sortie ; poignées gardées en entiers (sans `unsafe impl Send`) ; forme rastérisée une fois par poignée puis remise à l'échelle de la réduction ; position rapportée à l'écran ou à la fenêtre partagés. |
+| `src/voice/sante.rs` | RustCord, `crates/voice/src/health.rs` | Compteurs atomiques à libellés français, rapporteur appelé depuis la boucle de connexion existante (une ligne au journal toutes les 30 s si un compteur a bougé, une en fin d'appel) ; compteurs propres à Ferrocord. |
+| `src/net/voice/conn.rs` (`bind_udp`, `ws_send`) | RustCord, `crates/voice/src/stream.rs` et `transport.rs` | Tailles des tampons de la socket UDP (réécrites avec `socket2`) et délai de 5 s sur l'envoi WebSocket, dépassement traité comme une perte de connexion. |
 
 Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
 elles le sont ici sous la licence MIT, dont le texte suit.

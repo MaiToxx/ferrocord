@@ -34,6 +34,7 @@ pub(crate) fn vk_char(vk: u32) -> Option<char> {
     ptt_hook::vk_char(vk)
 }
 mod recorder;
+pub mod sante;
 mod stream;
 pub mod video;
 

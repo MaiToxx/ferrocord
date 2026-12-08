@@ -54,6 +54,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 # Langue du système au démarrage (Windows : GetUserPreferredUILanguages), sans dépendance.
 sys-locale = "0.3.2"
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+# Tampons de la socket UDP vocale (déjà dans Cargo.lock par tokio).
+socket2 = "0.6.5"
 # io-util : lecture des trames du tube Rich Presence (lot R) ; déjà activée par
 # d'autres dépendances (cargo tree), nommée ici : rien ne s'ajoute.
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
