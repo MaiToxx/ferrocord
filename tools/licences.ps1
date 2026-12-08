@@ -124,7 +124,9 @@ $fonts = @(
     @{ nom = 'Sinistre (police, Collletttivo)'; version = '69.420'; licence = 'OFL-1.1'; fichier = 'assets\fonts\noms\sinistre\LICENSE.txt' }
     @{ nom = 'Zilla Slab (police, The Mozilla Foundation)'; version = '1.1'; licence = 'OFL-1.1'; fichier = 'assets\fonts\noms\zillaslab\OFL.txt' }
     # Bibliothèques ANGLE embarquées (assets\angle, lot « gl ») : rendu par Direct3D 11.
-    @{ nom = 'ANGLE (libEGL.dll et libGLESv2.dll, The ANGLE Project Authors)'; version = '2.1.28055'; licence = 'BSD-3-Clause'; fichier = 'assets\angle\LICENSE.txt' }
+    # Vue de vérification (lot L106) : chargeur du composant WebView2 de Microsoft, lié à l'exécutable.
+    @{ nom = 'WebView2 (chargeur, Microsoft)'; version = '-'; licence = 'BSD-3-Clause'; fichier = 'assets\webview2\LICENSE.txt' }
+    @{ nom = 'angle (libegl.dll et libglesv2.dll, The ANGLE Project Authors)'; version = '2.1.28055'; licence = 'BSD-3-Clause'; fichier = 'assets\angle\LICENSE.txt' }
     # Bibliothèques tierces liées dans ces deux fichiers : mentions extraites de LICENSES.chromium.html,
     # dans l'archive Electron dont ils viennent (assets\angle\LISEZMOI.md).
     @{ nom = 'ANGLE, bibliothèque liée : Abseil'; version = '2.1.28055'; licence = 'Apache-2.0'; fichier = 'assets\angle\tiers\abseil.txt' }

@@ -22,7 +22,9 @@ du client).
 
 Interdits, sans exception : aucune automatisation (jamais de progression
 de quête simulée), aucun achat (le navigateur s'ouvre), aucun
-contournement de captcha (l'action s'arrête et le dit), pas d'imitation
+contournement de captcha (la personne résout elle-même ceux de la connexion,
+du QR code, d'une invitation, d'une demande d'ami et d'un message privé, lot
+L106 ; ailleurs l'action s'arrête et le dit), pas d'imitation
 d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 écartée ci-dessous avec sa raison.
 
@@ -128,7 +130,8 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 | Appareils et sessions | resources/auth, sessions | `GET /auth/sessions`, `POST /auth/sessions/logout` | moyen | déjà fait |
 | Connexions de compte (liste, visibilité) | resources/connected-accounts | `GET /users/@me/connections` | faible | déjà fait ; ajouter une connexion : navigateur (OAuth tiers) |
 | Connexion par QR code | lot C2 | passerelle `remote-auth` | moyen | déjà fait |
-| Mot de passe, e-mail, A2F, suppression du compte | resources/user, auth | écritures sensibles, captcha | fort | **écarté** : navigateur |
+| Connexion par mot de passe et A2F | resources/auth | `POST /auth/login`, `/auth/mfa/{totp,sms,backup}`, `/auth/mfa/sms/send`, `GET /experiments` | fort | fait (lot L106) : voir `docs/passerelle-utilisateur.md`, « Connexion par mot de passe » ; captcha résolu par la personne |
+| Changer le mot de passe, l'e-mail, l'A2F, supprimer le compte | resources/user, auth | écritures sensibles, captcha | fort | **écarté** : navigateur |
 | Demande de ses données, consentements | resources/user, harvest ; consent | `GET`/`POST /users/@me/harvest`, `GET /users/@me/consent` | moyen (déclenche un e-mail) | à trancher ; par défaut lien vers les réglages de Discord |
 | Centre familial | resources/family-center | `GET /family-center/@me`, … | moyen | écarté : renvoyé vers Discord (demande explicite du document d'écarts) |
 | Centre de sécurité (état du compte, sanctions) | resources/safety-hub | `GET /safety-hub/@me` | faible | fait (lot ND) : section « État du compte », lue au clic ; recours dans Discord |

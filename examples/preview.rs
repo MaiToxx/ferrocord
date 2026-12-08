@@ -130,6 +130,9 @@
 //!   (« Modifier le salon » d'un salon vocal) : phase 10, lot S ;
 //!   avec `--view login`, `qr` (connexion par QR code : QR et compte à
 //!   rebours) et `qr-lu` (QR lu, confirmation attendue) : lot C2 ;
+//!   avec `--view login`, `connexion-mdp` (formulaire rempli), `connexion-refus`,
+//!   `connexion-a2f`, `fenetre-verification` et `fenetre-verification-sans-vue` (fenêtre de
+//!   vérification, sans jamais ouvrir de vue) : lot L106 ;
 //!   avec `--view connexion`, `hors-ligne` (historique hors ligne d'une
 //!   session précédente affiché avant READY, temps affiché) : lot H ;
 //!   `mon-compte` (carte de mon compte ouverte au-dessus du panneau
@@ -2120,6 +2123,16 @@ enum Scene {
     Qr,
     /// `Qr` après lecture sur le téléphone : « Connexion de Alice : confirmez ».
     QrLu,
+    /// Connexion par mot de passe (lot L106, avec `--view login`) : formulaire rempli.
+    ConnexionMdp,
+    /// `ConnexionMdp` après un refus (cas fixe, jamais le texte de Discord).
+    ConnexionRefus,
+    /// Seconde étape de la connexion : code de l'application d'authentification.
+    ConnexionA2f,
+    /// Fenêtre de vérification avant le clic sur « Vérifier » (aucune vue ne s'ouvre dans l'aperçu).
+    FenetreVerification,
+    /// La même fenêtre sans WebView2 : le repli est dit.
+    VerificationSansVue,
     /// Avec `--view connexion` : l'historique hors ligne d'une session
     /// précédente s'affiche avant READY, qui n'arrive jamais (lot H).
     HorsLigne,
@@ -3495,6 +3508,8 @@ impl Backend for Offline {
                     self.push(Event::Invites(ferrocord::state::invites::InviteEvent::Loaded { code, invite }));
                 }
                 Cmd::Polls(_) | Cmd::Announce(_) | Cmd::Roles(_) => {}
+                // Un défi résolu à rejouer : rien ne part dans l'aperçu.
+                Cmd::Replay { .. } => {}
                 // Appels, conférences, sons (lot V6).
                 c @ (Cmd::Calls(_) | Cmd::Stage(_)) => {
                     for e in calls_reply(c) {
@@ -4135,7 +4150,7 @@ fn args() -> Result<Args, String> {
                     Some("enregistres") => Scene::Enregistres,
                     Some("etat-compte") => Scene::EtatCompte,
                     Some("repertoire") => Scene::Applis,
-                    Some("verification") => Scene::Verification,
+                    Some("fenetre-verification") => Scene::FenetreVerification,
                     Some("resumes") => Scene::Resumes,
                     Some("decouverte") => Scene::Decouverte,
                     Some("effet") => Scene::Effet,
@@ -4281,6 +4296,11 @@ fn args() -> Result<Args, String> {
                     Some("rich-presence") => Scene::RichPresence,
                     Some("qr") => Scene::Qr,
                     Some("qr-lu") => Scene::QrLu,
+                    Some("connexion-mdp") => Scene::ConnexionMdp,
+                    Some("connexion-refus") => Scene::ConnexionRefus,
+                    Some("connexion-a2f") => Scene::ConnexionA2f,
+                    Some("verification") => Scene::Verification,
+                    Some("fenetre-verification-sans-vue") => Scene::VerificationSansVue,
                     Some("mon-compte") => Scene::MonCompte,
                     Some("mon-compte-jeu") => Scene::MonCompteJeu,
                     Some("mp-activite") => Scene::MpActivite,
@@ -4727,6 +4747,20 @@ impl eframe::App for Preview {
         if matches!(self.scene, Some(Scene::Qr | Scene::QrLu)) && !self.injected {
             self.injected = true;
             self.app.preview_qr_login(self.scene == Some(Scene::QrLu));
+        }
+        // Connexion par mot de passe et fenêtre de vérification : états hors ligne, aucune vue ne s'ouvre.
+        if !self.injected {
+            match self.scene {
+                Some(Scene::ConnexionMdp) => self.app.preview_password_login(true, None),
+                Some(Scene::ConnexionRefus) => self.app.preview_password_login(true, Some(ferrocord::state::login::LoginError::InvalidLogin)),
+                Some(Scene::ConnexionA2f) => self.app.preview_mfa_login(),
+                Some(Scene::FenetreVerification) => self.app.preview_captcha_window(None, true),
+                Some(Scene::VerificationSansVue) => self.app.preview_captcha_window(None, false),
+                _ => {}
+            }
+            if matches!(self.scene, Some(Scene::ConnexionMdp | Scene::ConnexionRefus | Scene::ConnexionA2f | Scene::FenetreVerification | Scene::VerificationSansVue)) {
+                self.injected = true;
+            }
         }
         eframe::App::ui(&mut self.app, ui, frame);
         if self.scene == Some(Scene::HorsLigne)

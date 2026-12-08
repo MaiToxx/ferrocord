@@ -105,6 +105,9 @@ mod streamgw;
 mod calls;
 // Connexion par QR code depuis l'application mobile (phase 6, lot C2).
 pub mod remote_auth;
+// Connexion par identifiant et mot de passe, A2F, défi de vérification (lot L106).
+pub mod captcha;
+pub mod login;
 pub use calls::decode_default_sounds;
 
 /// Décode une liste d'événements programmés (aperçu hors ligne).

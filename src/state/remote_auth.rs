@@ -8,6 +8,7 @@
 use super::image::ImageHash;
 use super::Problem;
 use crate::account::Token;
+use crate::net::captcha::{Challenge, Solved};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -50,9 +51,16 @@ impl RemoteUser {
 /// Pourquoi la connexion par QR code s'est arrêtée.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteProblem {
-    /// Discord exige un captcha : jamais contourné, la connexion est à faire
-    /// dans l'application officielle.
+    /// Discord exige un captcha que cette machine ne peut pas faire afficher
+    /// (repli : pas de vue de vérification) ; jamais contourné.
     Captcha,
+    /// Un second défi a suivi un défi résolu : il n'est pas résolu à nouveau.
+    CaptchaRejected,
+    /// Défi annulé, ou sans réponse dans les 300 s.
+    CaptchaAbandoned,
+    /// L'échange est refusé pour limite de débit : secondes à attendre, aucun
+    /// nouvel essai d'office.
+    RateLimited(u32),
     /// Connexion impossible ou coupée ; détail technique (anglais, tel quel,
     /// jamais de secret).
     Network(String),
@@ -80,12 +88,15 @@ pub enum RemoteEvent {
     Expired,
     /// Dernier événement.
     Failed(RemoteProblem),
+    /// Discord demande un défi à l'échange du ticket : à faire résoudre par
+    /// la personne, la réponse part par [`RemoteLogin::answer`]. Non final.
+    Captcha(Challenge),
 }
 
 impl RemoteEvent {
     /// Après lui, plus rien n'arrive.
     pub fn is_final(&self) -> bool {
-        !matches!(self, RemoteEvent::Qr { .. } | RemoteEvent::User(_))
+        !matches!(self, RemoteEvent::Qr { .. } | RemoteEvent::User(_) | RemoteEvent::Captcha(_))
     }
 }
 
@@ -93,18 +104,26 @@ impl RemoteEvent {
 /// privée effacée de la mémoire avec la tâche).
 pub struct RemoteLogin {
     events: Receiver<RemoteEvent>,
+    answers: tokio::sync::mpsc::Sender<Option<Solved>>,
     _guard: Box<dyn Send>,
 }
 
 impl RemoteLogin {
-    /// `guard` arrête la tâche réseau quand il est lâché.
-    pub fn new(events: Receiver<RemoteEvent>, guard: Box<dyn Send>) -> Self {
-        Self { events, _guard: guard }
+    /// `guard` arrête la tâche réseau quand il est lâché ; `answers` rend la
+    /// réponse au défi de l'échange à la tâche.
+    pub fn new(events: Receiver<RemoteEvent>, answers: tokio::sync::mpsc::Sender<Option<Solved>>, guard: Box<dyn Send>) -> Self {
+        Self { events, answers, _guard: guard }
     }
 
     /// Événements arrivés depuis le dernier appel.
     pub fn poll(&self) -> Vec<RemoteEvent> {
         self.events.try_iter().collect()
+    }
+
+    /// La réponse de la personne au défi de l'échange (`None` : annulé). La
+    /// tâche rejoue l'échange une seule fois avec elle.
+    pub fn answer(&self, solved: Option<Solved>) {
+        let _ = self.answers.try_send(solved);
     }
 }
 

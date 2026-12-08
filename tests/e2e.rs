@@ -35,6 +35,8 @@ mod members;
 mod settings;
 #[path = "e2e/relations.rs"]
 mod relations;
+#[path = "e2e/verification.rs"]
+mod verification;
 #[path = "e2e/upload.rs"]
 mod upload;
 #[path = "e2e/notify.rs"]

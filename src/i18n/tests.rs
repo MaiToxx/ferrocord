@@ -263,6 +263,13 @@ pub(crate) fn every_string() -> Vec<(String, Lang, &'static str)> {
         for (k, _, v) in table::qr::f::ALL {
             out.push((format!("qr::f::{k}"), lang, v[l]));
         }
+        // Lot L106.
+        for (k, v) in table::login::t::ALL {
+            out.push((format!("login::t::{k}"), lang, v.get(lang)));
+        }
+        for (k, _, v) in table::login::f::ALL {
+            out.push((format!("login::f::{k}"), lang, v[l]));
+        }
         // Phase 10, lot M.
         for (k, v) in table::messages::t::ALL {
             out.push((format!("messages::t::{k}"), lang, v.get(lang)));
@@ -488,6 +495,24 @@ fn template_parameters_match() {
     for (k, v) in table::a11y::t::ALL {
         if Lang::ALL.iter().any(|l| !placeholders(v.get(*l)).is_empty()) {
             bad.push(format!("a11y::t::{k} : paramètre dans un texte constant"));
+        }
+    }
+    // Lot L106.
+    for (k, params, texts) in table::login::f::ALL {
+        for lang in Lang::ALL {
+            let mut used = placeholders(texts[lang.index()]);
+            used.sort_unstable();
+            used.dedup();
+            let mut want = params.to_vec();
+            want.sort_unstable();
+            if used != want {
+                bad.push(format!("login::f::{k} ({lang:?}) : {used:?} au lieu de {want:?}"));
+            }
+        }
+    }
+    for (k, v) in table::login::t::ALL {
+        if Lang::ALL.iter().any(|l| !placeholders(v.get(*l)).is_empty()) {
+            bad.push(format!("login::t::{k} : paramètre dans un texte constant"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");

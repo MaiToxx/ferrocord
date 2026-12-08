@@ -58,6 +58,8 @@ pub mod speech;
 pub mod idle;
 // Retour du réseau et sortie de veille (audit 2, lot L06).
 pub mod netwatch;
+// Vue de vérification (captcha) temporaire, WebView2 sous Windows (lot L106).
+pub mod captcha;
 
 // Raccourcis globaux (micro, casque) hors de la fenêtre.
 pub mod hotkeys;

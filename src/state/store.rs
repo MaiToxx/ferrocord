@@ -522,6 +522,8 @@ pub struct Store {
     pub discovery: super::discovery::Discovery,
     /// Quêtes et solde d'Orbes (lot ND, `state::quests`).
     pub quests: super::quests::Quests,
+    /// Défi de vérification en attente de la personne, un seul (lot L106).
+    pub challenge: super::challenge::ChallengeSlot,
     /// Historique hors ligne affiché avant READY (lot H, `state::offline`).
     offline: super::offline::Shown,
 }
@@ -582,6 +584,8 @@ impl Store {
 
     /// Oublie tout ce qui vient du compte (déconnexion). Le statut est gardé.
     pub fn clear(&mut self) {
+        // Le défi en attente appartient à la session qui l'a vu naître.
+        self.challenge.clear();
         self.me = None;
         self.account_restricted = false;
         self.guilds.clear();
@@ -1175,6 +1179,7 @@ impl Store {
             Event::Summaries(e) => self.apply_summaries(e),
             Event::Discovery(e) => self.apply_discovery(e),
             Event::Quests(e) => self.apply_quests(e),
+            Event::Challenge(e) => self.apply_challenge(e),
         }
         None
     }

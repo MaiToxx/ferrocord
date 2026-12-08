@@ -8,11 +8,14 @@
 
 use super::raw::{de_lenient, de_loose_id, Item, RawChannel, RawGuild, RawGuildMember, RawMember, RawMessage, RawReady, RawUser};
 use super::ratelimit::Route;
-use super::rest::{api, ApiError, Ctx};
+use super::captcha::Solved;
+use super::rest::{api, api_with, ApiError, Ctx};
 use super::Out;
 use crate::state::model::ImageHash;
 use crate::state::people::{clip, Activity, ActivityEmoji, ActivityImage, ActivityKind, ClientStatus, Rich, MemberInfo, People, PeopleHub, Presence, Status, UserInfo, MAX_ACTIVITIES};
-use crate::state::{DmKnown, Event};
+use crate::state::challenge::Target;
+use crate::state::relations::{RelationsAction, RelationsEvent};
+use crate::state::{Cmd, DmKnown, Event};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -464,9 +467,18 @@ pub(super) async fn fetch_member(ctx: Arc<Ctx>, guild_id: u64, user_id: u64) {
 /// Create DM (`POST /users/@me/channels`, documenté : rend le MP existant
 /// s'il y en a un). Le MP est ajouté à la liste puis ouvert.
 pub(super) async fn open_dm(ctx: Arc<Ctx>, user_id: u64) {
+    open_dm_with(ctx, user_id, None).await;
+}
+
+/// Rejeu après la vérification de la personne : une seule fois.
+pub(super) async fn open_dm_replayed(ctx: Arc<Ctx>, user_id: u64, solved: Solved, request: u64) {
+    open_dm_with(ctx, user_id, Some((solved, request))).await;
+}
+
+async fn open_dm_with(ctx: Arc<Ctx>, user_id: u64, replay: Option<(Solved, u64)>) {
     let url = format!("{}/users/@me/channels", ctx.api_root);
     let body = json!({ "recipient_id": user_id.to_string() });
-    match api(&ctx, Route::dm_create(), reqwest::Method::POST, &url, Some(body), OPEN_DM_MAX_WAIT, std::future::pending()).await {
+    match api_with(&ctx, Route::dm_create(), reqwest::Method::POST, &url, Some(body), OPEN_DM_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await {
         Ok(body) => {
             let c = match serde_json::from_str::<RawChannel>(&body) {
                 Ok(c) => c,
@@ -478,6 +490,9 @@ pub(super) async fn open_dm(ctx: Arc<Ctx>, user_id: u64) {
             ctx.out.send(Event::DmUpsert { dm, known: DmKnown::ALL });
             ctx.out.send(Event::DmOpened { channel_id });
         }
+        Err(ApiError::Challenge(challenge)) => ctx.challenged(Target::Dm { user_id }, Cmd::OpenDm { user_id }, challenge, replay.map(|(_, request)| request)),
+        // Le repli d'avant : dit par le message de vérification, pas par une erreur générale.
+        Err(ApiError::Captcha) => ctx.out.send(Event::Relations(RelationsEvent::Captcha { action: RelationsAction::OpenDm })),
         Err(e) => ctx.out.send(e.into_event(Event::Error)),
     }
 }

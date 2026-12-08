@@ -536,6 +536,9 @@ pub mod voice_msg;
 /// Connexion par QR code (phase 6, lot C2).
 #[path = "qr.rs"]
 pub mod qr;
+/// Connexion par identifiant et mot de passe, A2F, vérification (lot L106).
+#[path = "login.rs"]
+pub mod login;
 /// Disposition mobile (phase 7, lot P2).
 #[path = "mobile.rs"]
 pub mod mobile;

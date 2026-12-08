@@ -104,11 +104,9 @@ impl Drop for Token {
 }
 
 /// Remet à zéro le texte puis le vide (même précaution, même limite que
-/// pour [`Token`]).
+/// pour [`Token`]). L'écriture passe par `zeroize` : l'optimiseur ne la retire pas.
 pub fn wipe(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    zeroize::Zeroize::zeroize(s);
 }
 
 /// Un morceau du jeton (4 caractères suffisent) apparaît-il dans `text` ?

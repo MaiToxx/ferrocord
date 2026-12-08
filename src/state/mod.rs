@@ -72,6 +72,10 @@ pub mod activity;
 pub mod rpc;
 // Connexion par QR code depuis l'application mobile (phase 6, lot C2).
 pub mod remote_auth;
+// Connexion par identifiant et mot de passe, A2F (lot L106).
+pub mod login;
+// Défi de vérification en attente, un seul pour l'application (lot L106).
+pub mod challenge;
 // Disposition mobile (phase 7, lot P2).
 pub mod mobile;
 // Identité annoncée à Discord (décision du 14 novembre 2026).

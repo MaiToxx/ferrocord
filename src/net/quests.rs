@@ -435,7 +435,7 @@ const fn route(template: &'static str) -> Route {
 
 pub(super) fn refused(e: ApiError) -> Result<Refused, Box<Event>> {
     match e {
-        ApiError::Captcha => Ok(Refused::Captcha),
+        ApiError::Captcha | ApiError::Challenge(_) => Ok(Refused::Captcha),
         ApiError::Unauthorized => Err(Box::new(Event::Fatal { problem: Problem::BadToken, bad_token: true })),
         ApiError::Forbidden => Ok(Refused::Other(Problem::Forbidden)),
         ApiError::Unknown(p) | ApiError::Other(p) | ApiError::NotFound(p) => Ok(Refused::Other(p)),

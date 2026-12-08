@@ -13,7 +13,8 @@ comportement de Ferrocord, le rendait plus fragile ou plus remarquable qu'il
 n'a besoin de l'être.
 
 Limites tenues : aucune imitation d'empreinte TLS ou HTTP/2, aucun
-contournement de captcha, aucun achat, aucune automatisation, aucune fausse
+contournement de captcha (seule la personne en résout un, dans la fenêtre de
+Ferrocord, lot L106), aucun achat, aucune automatisation, aucune fausse
 télémétrie, aucune requête nouvelle vers Discord. Aucun test ne contacte autre
 chose que `127.0.0.1`. Rien de ce qui suit n'a été essayé sur un vrai compte.
 
@@ -151,6 +152,7 @@ Mode « bureau » (défaut sous Windows), compte utilisateur.
 | CDN (images, émojis, autocollants, enregistrer une image, export) | le même | aucun | jamais |
 | CDN (sons, messages vocaux, audio et vidéo joints) | le même | aucun | jamais |
 | Connexion par QR code | le même | WebSocket : `Origin`, `Accept-Language` ; échange du ticket : comme l'API | aucun |
+| Connexion par mot de passe (lot L106) | le même | comme l'API, plus `X-Fingerprint` (lu une fois dans `/experiments`) ; rejeu d'un défi : `X-Captcha-Key`, `X-Captcha-Rqtoken`, `X-Captcha-Session-Id` | aucun |
 | Relevé des versions (une fois par jour) | le même | aucun | jamais |
 | Mises à jour (GitHub) | `Ferrocord/<version>` (voulu) | aucun | jamais |
 | Traduction (service choisi par l'utilisateur, plugin coupé par défaut) | `Ferrocord/<version>` | aucun | jamais |

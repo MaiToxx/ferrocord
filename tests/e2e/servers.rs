@@ -48,7 +48,12 @@ async fn captcha_is_never_bypassed_and_unknown_invite_is_reported() {
     assert!(s.client.store.join_invite("abc"));
     s.client.flush();
     s.http.next_request().await;
-    s.client.until("captcha", |e| matches!(servers(e), Some(ServerEvent::Failed { failure: Failure::Captcha, .. }))).await;
+    // Le défi est posé à la personne ; annulé, l'action reprend son repli d'avant (voir `verification.rs`).
+    s.client.until("défi", |e| matches!(e, Event::Challenge(_))).await;
+    let (target, request) = s.client.store.challenge.pending().map(|p| (p.target.clone(), p.request)).unwrap_or_else(|| panic!("défi attendu"));
+    s.client.store.challenge.clear();
+    s.client.store.challenge_abandoned(&target, request, false);
+    assert!(matches!(s.client.store.servers.take_notice(), Some(ServerNotice::Failed { failure: Failure::Captcha, .. })));
     assert_eq!(s.http.requests().len(), 1, "jamais retenté");
     assert!(s.client.store.join_invite("abc"));
     s.client.flush();

@@ -6,7 +6,9 @@ use super::ratelimit::{self, Outcome, RateLimits, Refused, Route};
 use super::raw::RawMessage;
 use super::restrictions::{self, Restrictions};
 use super::{wall_clock_ms, Out};
+use super::captcha::{Challenge, Solved};
 use crate::state::activity::ActivityCmd;
+use crate::state::challenge::{ChallengeEvent, Pending, Target};
 use crate::state::social::{SendKind, SocialCmd};
 use crate::state::upload::UploadCmd;
 use crate::state::{Cmd, Event, Problem, HISTORY_PAGE};
@@ -62,6 +64,8 @@ pub(super) enum ApiError {
     /// Discord exige un captcha (réponse portant `captcha_key`) : jamais
     /// contourné, l'action est à faire dans l'application officielle.
     Captcha,
+    /// Discord pose un défi hCaptcha que la personne peut résoudre : le geste peut être rejoué une fois.
+    Challenge(Challenge),
 }
 
 impl ApiError {
@@ -75,7 +79,7 @@ impl ApiError {
             ApiError::Cancelled => other(Problem::Api(String::new())),
             ApiError::Blocked(until) => other(Problem::Blocked { retry_ms: wall_clock_ms(until) }),
             ApiError::Unknown(e) | ApiError::Other(e) | ApiError::NotFound(e) => other(e),
-            ApiError::Captcha => other(Problem::Http(400)),
+            ApiError::Captcha | ApiError::Challenge(_) => other(Problem::Http(400)),
         }
     }
 }
@@ -150,9 +154,31 @@ pub(super) struct Ctx {
     refusals: std::sync::Mutex<Refusals>,
     /// Freins posés par les codes de restriction du compte (`net::restrictions`).
     restrictions: std::sync::Mutex<Restrictions>,
+    /// Le geste qui a reçu un défi de vérification, gardé pour être rejoué UNE fois (lot L106).
+    held: std::sync::Mutex<Option<(u64, Cmd)>>,
+    /// Numéros des défis posés à une écriture.
+    challenges: std::sync::atomic::AtomicU64,
 }
 
 impl Ctx {
+    /// Défi posé à une écriture. Premier refus : le geste est gardé et la personne est invitée à
+    /// vérifier. Refus du rejeu (`replayed`) : rien n'est redemandé, l'action échoue.
+    pub(super) fn challenged(&self, target: Target, cmd: Cmd, challenge: Challenge, replayed: Option<u64>) {
+        if let Some(request) = replayed {
+            self.out.send(Event::Challenge(ChallengeEvent::Again { target, request }));
+            return;
+        }
+        let request = self.challenges.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((request, cmd));
+        self.out.send(Event::Challenge(ChallengeEvent::Offer(Pending { target, request, challenge })));
+    }
+
+    /// Reprend le geste gardé pour ce numéro (une seule fois).
+    fn take_held(&self, request: u64) -> Option<Cmd> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|(r, _)| *r == request) { held.take().map(|(_, c)| c) } else { None }
+    }
+
     fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
         // Verrou empoisonné : la table reste cohérente (chaque opération est d'un bloc).
         self.refusals.lock().unwrap_or_else(|e| e.into_inner())
@@ -272,16 +298,58 @@ pub(super) async fn api(
     max_wait: Duration,
     cancel: impl Future<Output = ()>,
 ) -> Result<String, ApiError> {
-    let build = |req: reqwest::RequestBuilder| match &body {
-        Some(b) => req.json(b),
-        None => req,
+    api_with(ctx, route, method, url, body, max_wait, cancel, None).await.map_err(|e| match e {
+        ApiError::Challenge(_) => ApiError::Captcha,
+        e => e,
+    })
+}
+
+/// Comme [`api`], avec la réponse de la personne à un défi de vérification : les
+/// en-têtes du rejeu partent avec la requête (une seule fois, par l'appelant). Le défi
+/// posé est rendu tel quel (`ApiError::Challenge`) : seuls les gestes rejouables le demandent.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn api_with(
+    ctx: &Ctx,
+    route: Route,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<serde_json::Value>,
+    max_wait: Duration,
+    cancel: impl Future<Output = ()>,
+    solved: Option<&Solved>,
+) -> Result<String, ApiError> {
+    let build = |req: reqwest::RequestBuilder| {
+        let req = match &body {
+            Some(b) => req.json(b),
+            None => req,
+        };
+        match solved {
+            Some(s) => s.apply(req),
+            None => req,
+        }
     };
-    api_req(ctx, route, method, url, build, max_wait, cancel).await
+    api_challenged(ctx, route, method, url, build, max_wait, cancel).await
 }
 
 /// Comme [`api`], le corps étant posé par `build` à chaque essai (un corps
 /// en flux ne se rejoue pas : il est refait après un 429).
 pub(super) async fn api_req(
+    ctx: &Ctx,
+    route: Route,
+    method: reqwest::Method,
+    url: &str,
+    build: impl FnMut(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    max_wait: Duration,
+    cancel: impl Future<Output = ()>,
+) -> Result<String, ApiError> {
+    // Seuls les gestes rejouables (`api_with`) reçoivent le défi lui-même ; les autres gardent le repli d'avant.
+    api_challenged(ctx, route, method, url, build, max_wait, cancel).await.map_err(|e| match e {
+        ApiError::Challenge(_) => ApiError::Captcha,
+        e => e,
+    })
+}
+
+async fn api_challenged(
     ctx: &Ctx,
     route: Route,
     method: reqwest::Method,
@@ -444,7 +512,10 @@ pub(super) async fn api_req(
             _ => {
                 let v = serde_json::from_str::<serde_json::Value>(&text).ok();
                 if relations::is_captcha(v.as_ref()) {
-                    return Err(ApiError::Captcha);
+                    return Err(match Challenge::from_refusal(text.as_bytes()) {
+                        Some(Ok(challenge)) => ApiError::Challenge(challenge),
+                        _ => ApiError::Captcha,
+                    });
                 }
                 // Refus d'une écriture du profil (limite de changements, image trop lourde, Nitro) : dit en clair.
                 let msg = super::account::refusal(route.template, status, v.as_ref())
@@ -563,7 +634,7 @@ async fn send(ctx: &Ctx, channel_id: u64, content: String, nonce: u64, kind: Opt
         Err(ApiError::Unauthorized) => ctx.out.send(ApiError::Unauthorized.into_event(Event::Error)),
         Err(ApiError::Forbidden) => ctx.out.send(failed(Problem::Forbidden, true, content)),
         Err(ApiError::Unknown(_)) => ctx.out.send(Event::SendUnconfirmed { channel_id, nonce, content }),
-        Err(e @ (ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Captcha)) => {
+        Err(e @ (ApiError::Cancelled | ApiError::Blocked(_) | ApiError::Other(_) | ApiError::NotFound(_) | ApiError::Captcha | ApiError::Challenge(_))) => {
             let ev = e.into_event(|error| failed(error, false, content));
             ctx.out.send(ev);
         }
@@ -643,7 +714,7 @@ pub(super) async fn command_task(
     identity: Arc<super::identity::Identity>,
     health: Arc<Health>,
 ) {
-    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default(), restrictions: Default::default() });
+    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default(), restrictions: Default::default(), held: Default::default(), challenges: Default::default() });
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
     let cancels = upload::Cancels::default();
@@ -721,6 +792,21 @@ pub(super) async fn command_task(
             }
             Cmd::Servers(c) => {
                 tasks.spawn(super::guilds::run(ctx.clone(), c));
+            }
+            // La personne a résolu le défi : le geste gardé part à nouveau, une seule fois.
+            Cmd::Replay { request, solved } => {
+                match ctx.take_held(request) {
+                    Some(Cmd::Servers(c)) => {
+                        tasks.spawn(super::guilds::run_replayed(ctx.clone(), c, solved, request));
+                    }
+                    Some(Cmd::Relations(c)) => {
+                        tasks.spawn(relations::run_replayed(ctx.clone(), c, solved, request));
+                    }
+                    Some(Cmd::OpenDm { user_id }) => {
+                        tasks.spawn(super::people::open_dm_replayed(ctx.clone(), user_id, solved, request));
+                    }
+                    _ => {}
+                }
             }
             // Recherche (après un geste) et page autour d'un message (saut).
             Cmd::Search(c) => {

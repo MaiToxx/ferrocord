@@ -168,6 +168,8 @@ pub enum Event {
     Summaries(super::summaries::SummaryEvent),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryEvent),
+    /// Discord demande une vérification à une écriture que la personne peut résoudre (lot L106).
+    Challenge(super::challenge::ChallengeEvent),
 }
 
 /// Interface -> réseau
@@ -266,6 +268,8 @@ pub enum Cmd {
     Summaries(super::summaries::SummaryCmd),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryCmd),
+    /// La personne a résolu le défi du geste de ce numéro : il repart, une seule fois (lot L106).
+    Replay { request: u64, solved: crate::net::captcha::Solved },
 }
 
 /// Champs d'un MP réellement fournis par le paquet reçu : les autres gardent

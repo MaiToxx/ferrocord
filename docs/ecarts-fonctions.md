@@ -284,7 +284,8 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 | Menu du panneau utilisateur (clic sur l'avatar : statut, statut personnalisé, changer de compte, copier l'identifiant) | **fait** — clic : carte de mon compte ; clic droit : statut, statut personnalisé, compte, identifiant (`ui/quick_profile.rs`) |
 | Changement de compte, plusieurs comptes | fait (`ui/accounts.rs`) |
 | Connexion par jeton, par QR code | fait |
-| Connexion e-mail et mot de passe, création de compte, A2F, clés d'accès | écarté (captcha) |
+| Connexion e-mail (ou téléphone) et mot de passe, A2F (application, SMS, code de secours) | **fait** (lot L106, `ui/login_form.rs`, `net/login.rs`) : le captcha est résolu par la personne dans la fenêtre de vérification (WebView2, `ui/captcha.rs`) puis rejoué une fois |
+| Création de compte, clés d'accès et de sécurité | écarté (captcha de création, WebAuthn) |
 
 ### 1.15 Paramètres utilisateur, page par page
 
@@ -474,8 +475,10 @@ d'agent), M, L, XL.
 ### 2.4 Écarté
 
 - Achats : Nitro, boosts, boutique, cadeaux à offrir, abonnements de serveur.
-- Tout ce qui passe par un captcha : connexion par mot de passe, ajout d'une
-  application à un serveur, changement de mot de passe ou d'e-mail.
+- Les captchas que la personne ne résout pas elle-même : création de compte,
+  ajout d'une application à un serveur, changement de mot de passe ou d'e-mail.
+  Ceux de la connexion, du QR code, d'une invitation, d'une demande d'ami et d'un
+  message privé sont résolus par la personne (lot L106) et rejoués une fois.
 - Progression simulée des quêtes (faux jeu, vidéo non lue) : jamais. Seule
   la progression réelle est déclarée, et seulement si l'utilisateur l'a
   demandé (0.1.13, `docs/passerelle-utilisateur.md`).

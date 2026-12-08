@@ -79,9 +79,10 @@ Importance, pour un utilisateur ordinaire : **A** se remarque tous les jours,
 ### 1.4 Écarté par règle (inchangé)
 
 Achats (Nitro, boosts, boutique, cadeaux à offrir, abonnements de serveur) ;
-tout ce qui passe par un captcha (connexion par mot de passe, création de
-compte, changement de mot de passe ou d'e-mail, ajout d'une application à un
-serveur) ; progression simulée des quêtes ; activités intégrées ; lecteurs web des liens (YouTube,
+les captchas que la personne ne résout pas elle-même (création de compte,
+changement de mot de passe ou d'e-mail, ajout d'une application à un serveur ;
+ceux de la connexion, du QR code, d'une invitation, d'une demande d'ami et d'un
+message privé sont résolus par la personne et rejoués une fois, lot L106) ; progression simulée des quêtes ; activités intégrées ; lecteurs web des liens (YouTube,
 Twitch, Spotify) ; overlay en jeu ; formulaire de signalement (renvoyé au
 navigateur).
 
