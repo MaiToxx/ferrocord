@@ -1,9 +1,60 @@
 # Éléments repris de projets tiers
 
 Ferrocord est publié sous sa propre licence ; les passages ci-dessous sont
-adaptés de projets sous licence libre, avec leur attribution.
+adaptés de projets sous licence libre, avec leur attribution. Ce fichier est
+aussi montré dans Paramètres > À propos.
 
-| Fichier de Ferrocord | Origine | Licence | Notice |
-|---|---|---|---|
-| `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | MIT OR Apache-2.0, repris sous MIT | © 2026 Serein contributors |
-| `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | MIT OR Apache-2.0, repris sous MIT | Copyright (c) 2026 Serein contributors, Copyright (c) 2026 VRonGitHub (RustCord) |
+## Tableau des passages repris
+
+| Fichier de Ferrocord | Fichier source | Modifications |
+|---|---|---|
+| `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | Demande d'autorisation de capture de Windows 11 : attente bornée par un délai, refus net classé en `CaptureError::ScreenDenied`, interface absente ou réponse indécise laissées à l'ouverture de la capture. |
+| `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | Pointeur système composé dans les images après la réduction, sur le tampon de sortie ; poignées gardées en entiers (sans `unsafe impl Send`) ; forme rastérisée une fois par poignée puis remise à l'échelle de la réduction ; position rapportée à l'écran ou à la fenêtre partagés. |
+
+Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
+elles le sont ici sous la licence MIT, dont le texte suit.
+
+## Serein
+
+Copyright (c) 2026 Serein contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## RustCord, crates/voice
+
+Copyright (c) 2026 Serein contributors
+Copyright (c) 2026 VRonGitHub (RustCord)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

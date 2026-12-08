@@ -45,10 +45,15 @@ const CONSENT_LIMIT: Duration = Duration::from_secs(120);
 const CONSENT_POLL: Duration = Duration::from_millis(50);
 
 /// Demande à Windows l'autorisation de capture programmatique dont cette
-/// application a besoin (Windows 11 récent). L'autorisation est propre à
-/// l'application : sans demande, Windows refuse d'emblée et la page de
-/// réglages n'en liste aucune. L'appel montre l'invite du système une fois ;
-/// la réponse est attendue au plus [`CONSENT_LIMIT`].
+/// application a besoin (Windows 11 récent), avec la réponse attendue au plus
+/// [`CONSENT_LIMIT`].
+///
+/// Sûr : un refus net (réglage « Captures d'écran et enregistrement » coupé)
+/// est rendu tel quel, et la réponse est attendue sans bloquer l'interface.
+/// À vérifier sur Windows 11 : si l'invite du système apparaît pour cet
+/// exécutable, et à quelle première ouverture ; un exécutable non empaqueté
+/// peut répondre « non déclaré » sans invite, auquel cas l'appel est sans effet
+/// et la décision revient à l'ouverture de la capture.
 ///
 /// Interface absente (Windows plus ancien) ou réponse indécise : `Ok`, la
 /// capture part comme avant et c'est Windows qui tranche à son ouverture.
@@ -411,7 +416,8 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
     // La bibliothèque perd le code de Windows quand la conversion de la source échoue (elle ne
     // dit plus que « conversion impossible ») : un essai à part le garde, pour reconnaître le refus.
     if let Err(e) = GraphicsCaptureItemType::try_from(target(kind, raw)?) {
-        return Err(classify(e.code().0, e.message()));
+        let message = e.message();
+        return Err(classify(e.code().0, if message.is_empty() { e.to_string() } else { message }));
     }
     let Shared { ended, failed, target, source, .. } = shared;
     let settings = Settings::new(

@@ -1605,9 +1605,12 @@ le gain en cycles reste à mesurer sur la machine) :
   239 Hz, 31,4 ms pour 30, 12,5 ms à 120 Hz. Sinon (143 ou 144 Hz pour 60),
   l'intervalle de Windows reste le sien et `keep` trie, ce qui garde une
   cadence régulière.
-  Rien à changer de plus (audit 2, src-video-12) : le journal de partage
-  ne montre aucune cadence plafonnée par Windows sous celle demandée, et un
-  intervalle plus court (1 ms) ne ferait que livrer des images en trop.
+  Rien changé de plus (audit 2, src-video-12). Limite du journal : `partage.log`
+  compte les images envoyées (29 à 55 images par seconde pour 60 demandées en
+  1080p), pas celles que livre Windows ; il ne sépare donc pas un écran
+  immobile d'une cadence plafonnée par Windows. Le plafond n'est ni prouvé ni
+  écarté ; l'intervalle ne change que si un relevé des images livrées le
+  montre, un intervalle de 1 ms ne faisant sinon que livrer des images en trop.
 - **Pointeur dans les jeux (audit 2, src-video-11).** Windows Graphics
   Capture ne dessine pas le pointeur des jeux en présentation indépendante.
   Quand « montrer le pointeur » est actif, le pointeur de Windows est coupé et

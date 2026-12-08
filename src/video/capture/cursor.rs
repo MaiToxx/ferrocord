@@ -108,13 +108,12 @@ impl Pointer {
     fn draw_physical(&mut self, frame: &mut [u8], (width, height): (u32, u32), src_w: u32) {
         let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         // SAFETY: `info` est un CURSORINFO de la bonne taille.
-        if unsafe { GetCursorInfo(&mut info) }.is_err() || info.flags.0 & CURSOR_SHOWING.0 == 0 || info.hCursor.is_invalid() {
+        if unsafe { GetCursorInfo(&mut info) }.is_err() {
             return;
         }
-        let point = info.ptScreenPos;
+        let Some((point, handle)) = shown(&info) else { return };
         let Some(bounds) = self.bounds(point) else { return };
         let Some(origin) = place((point.x, point.y), bounds, (width, height)) else { return };
-        let handle = info.hCursor.0.expose_provenance();
         let Some(native) = self.cache.get(handle, |c| Shape::read(HCURSOR(std::ptr::with_exposed_provenance_mut(c)))) else {
             self.fitted = None;
             return;
@@ -160,6 +159,13 @@ impl Pointer {
             }
         }
     }
+}
+
+/// Position et poignée du pointeur quand Windows le montre : `None` si le jeu
+/// ou le système le cache (`CURSOR_SHOWING` absent, `CURSOR_SUPPRESSED` compris)
+/// ou si la poignée est nulle.
+fn shown(info: &CURSORINFO) -> Option<(POINT, usize)> {
+    (info.flags.0 & CURSOR_SHOWING.0 != 0 && !info.hCursor.is_invalid()).then(|| (info.ptScreenPos, info.hCursor.0.expose_provenance()))
 }
 
 fn rect(r: RECT) -> Bounds {
@@ -397,13 +403,17 @@ mod tests {
         assert_eq!(place((1100, 350), bounds, (500, 300)), None);
         assert_eq!(place((600, 650), bounds, (500, 300)), None);
         assert_eq!(place((0, 0), (0, 0, 0, 0), (500, 300)), None);
-        // Pointeur caché par un jeu (CURSOR_SHOWING faux) : `draw_physical` rend avant tout
-        // mélange ; ici, sans position, l'image reste telle quelle.
-        let mut frame = vec![5u8; 64 * 64 * 4];
-        if let Some(origin) = place((0, 0), bounds, (64, 64)) {
-            arrow().blend(&mut frame, (64, 64), origin);
-        }
-        assert!(frame.iter().all(|&b| b == 5));
+        use windows::Win32::UI::WindowsAndMessaging::{CURSORINFO_FLAGS, CURSOR_SUPPRESSED};
+        let at = POINT { x: 600, y: 350 };
+        let info = |flags, handle: usize| CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, flags: CURSORINFO_FLAGS(flags), hCursor: HCURSOR(std::ptr::with_exposed_provenance_mut(handle)), ptScreenPos: at };
+        // Caché par un jeu (aucun drapeau), supprimé par le système (tactile, saisie au stylet) : rien à dessiner.
+        // (`draw_physical` rend avant toute position, donc l'image reste inchangée.)
+        assert_eq!(shown(&info(0, 7)), None);
+        assert_eq!(shown(&info(CURSOR_SUPPRESSED.0, 7)), None);
+        // Montré mais sans poignée : rien non plus.
+        assert_eq!(shown(&info(CURSOR_SHOWING.0, 0)), None);
+        // Montré avec une poignée : position et poignée rendues.
+        assert_eq!(shown(&info(CURSOR_SHOWING.0, 7)), Some((at, 7)));
     }
 
     #[test]

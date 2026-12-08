@@ -237,3 +237,4 @@ L'interface n'est redessinée que lorsqu'un événement arrive (réseau, saisie,
 
 - Images des emojis : [Twemoji](https://github.com/jdecked/twemoji) (version 16.0.1), © Twitter, Inc. et autres contributeurs, sous licence [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elles ne sont pas incluses dans l'exécutable : téléchargées à la demande depuis `cdn.jsdelivr.net` (aucune donnée du compte n'y est envoyée) et gardées dans le cache disque d'images.
 - Noms courts et catégories des emojis : paquet [discord-emoji](https://github.com/xCykrix/discord_emoji) 2.5.3 (licence MIT), table générée dans `src/state/emoji/table.rs`.
+- Passages adaptés de Serein et de RustCord (crates/voice), sous licence MIT : voir [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (tableau des fichiers concernés et texte des licences).

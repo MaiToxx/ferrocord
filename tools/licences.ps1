@@ -148,6 +148,8 @@ $fonts = @(
     @{ nom = 'ANGLE, bibliothèque liée : zlib (portions de Chromium)'; version = '2.1.28055'; licence = 'Zlib'; fichier = 'assets\angle\tiers\zlib-2.txt' }
     @{ nom = 'ANGLE, bibliothèque liée : zlib'; version = '2.1.28055'; licence = 'Zlib'; fichier = 'assets\angle\tiers\zlib.txt' }
 )
+# Éléments repris de projets tiers (THIRD_PARTY_NOTICES.md) : montrés dans À propos.
+$fonts += @{ nom = 'Éléments repris de Serein et de RustCord (crates/voice)'; version = '-'; licence = 'MIT'; fichier = 'THIRD_PARTY_NOTICES.md' }
 foreach ($f in $fonts) {
     $id = Add-Text (Read-Text (Join-Path $root $f.fichier))
     $packages.Add([ordered]@{ nom = $f.nom; version = $f.version; licence = $f.licence; textes = [int[]]@($id) })

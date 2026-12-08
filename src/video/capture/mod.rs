@@ -1,8 +1,9 @@
 //! Capture vidéo (lot M3) : caméras (`Windows.Media.Capture`), écrans et
 //! fenêtres (Windows Graphics Capture, par la crate `windows-capture`), et le
-//! son d'un partage (`sound`). `process_sound` (boucle WASAPI par processus)
-//! et `cursor` (pointeur système dessiné dans les images, formes GDI) sont
-//! les seuls à contenir de l'`unsafe`, que Windows n'offre pas autrement.
+//! son d'un partage (`sound`). `process_sound` (boucle WASAPI par processus),
+//! `cursor` (pointeur système dessiné dans les images, formes GDI) et, pour
+//! l'initialisation WinRT de la demande d'autorisation, `screen` contiennent
+//! de l'`unsafe`, que Windows n'offre pas autrement.
 //!
 //! Rien ne tourne hors d'une capture : chaque [`open`] crée son fil, arrêté
 //! quand on lâche le [`CaptureHandle`]. Les vignettes ([`thumbnail`]) ouvrent
