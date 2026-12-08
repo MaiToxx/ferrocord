@@ -274,6 +274,22 @@ fn micro_coupe_n_appelle_pas_la_chaine() {
     assert_eq!(*counts.lock().unwrap(), (11, 10));
 }
 
+/// Trames brutes entièrement nulles (coupure au matériel, volume d'entrée à 0) :
+/// traitées comme un micro coupé, sans chaîne ni porte, et rien ne part.
+#[test]
+fn trames_nulles_sont_un_micro_coupe() {
+    let counts = Arc::new(Mutex::new((0, 0)));
+    let mut e = Engine::new();
+    e.set_processor(Some(Box::new(Counter { processed: counts.clone() })));
+    assert!(e.push_capture(&vec![0.0; FRAME * 10]).is_empty());
+    assert_eq!(*counts.lock().unwrap(), (0, 10), "un idle par trame, aucun traitement");
+    assert_eq!(e.input_level_db(), FLOOR_DB);
+    // Le micro revient : la chaîne reprend.
+    let loud = sine(200.0, 0.5, 0, FRAME * 5);
+    assert_eq!(e.push_capture(&loud).len(), 5);
+    assert_eq!(*counts.lock().unwrap(), (5, 10));
+}
+
 /// Sourdine : le tampon de gigue avance sans que rien ne soit décodé ; à la
 /// reprise, le son revient au paquet suivant, sans valeur non finie.
 #[test]
@@ -306,7 +322,7 @@ fn sourdine_n_decode_pas_et_la_reprise_est_propre() {
         back.push(rms(&out));
     }
     assert!(!e.play.peers[&1].stale);
-    assert!(back.iter().any(|r| *r > 0.05), "le son revient : {back:?}");
+    assert!(back[..2].iter().any(|r| *r > 0.05), "le son revient dès les deux premières trames : {back:?}");
 }
 
 #[test]

@@ -389,7 +389,7 @@ mod tests {
     /// l'écho est retranché dès la reprise, sans réapprendre le retard.
     #[test]
     fn feeding_far_while_muted_keeps_the_echo_cancelled_on_resume() {
-        let n = 48_000 * 14;
+        let n = 48_000 * 17;
         let far = noise(12, 0.3, n);
         let echo = echo_of(&far);
         let mut aec = EchoCanceller::new();
@@ -398,11 +398,11 @@ mod tests {
         run(&mut aec, &mut near, &far[..learn]);
         let delay = aec.delay_samples();
         // 10 s de micro coupé : seule la référence avance.
-        for f in far[learn..learn + 48_000 * 6].chunks(960) {
+        for f in far[learn..learn + 48_000 * 10].chunks(960) {
             aec.feed_far(f);
         }
         assert_eq!(aec.delay_samples(), delay);
-        let from = learn + 48_000 * 6;
+        let from = learn + 48_000 * 10;
         let mut back = echo[from..from + 4_800].to_vec();
         let before = rms_db(&back);
         run(&mut aec, &mut back, &far[from..from + 4_800]);
@@ -426,6 +426,42 @@ mod tests {
         assert!(aec.w.iter().all(|w| *w == 0.0));
     }
 
+    /// Le trajet de l'écho s'allonge de 96 échantillons (2 ms) toutes les 6 s :
+    /// à chaque adoption du nouveau retard, le filtre appris est décalé (ni
+    /// effacé, ni décalé à l'envers), et l'écho reste atténué de 20 à 40 ms après.
+    /// (Un glissement d'un échantillon toutes les 20 ms irait plus vite que
+    /// l'apprentissage du filtre : ce n'est pas l'écart d'horloge d'une carte.)
+    #[test]
+    fn echo_stays_cancelled_after_each_delay_adoption() {
+        let n = 48_000 * 26;
+        let far = noise(31, 0.3, n);
+        let echo: Vec<f32> = (0..n)
+            .map(|i| {
+                let d = 3870 + 96 * ((i + 48_000 * 2) / (48_000 * 6));
+                if i >= d { 0.6 * far[i - d] } else { 0.0 }
+            })
+            .collect();
+        let mut near = echo.clone();
+        let mut aec = EchoCanceller::new();
+        let mut adoptions = Vec::new();
+        let mut last = 0;
+        for b in 0..n / BLOCK {
+            let r = b * BLOCK..(b + 1) * BLOCK;
+            aec.process(&mut near[r.clone()], &far[r]);
+            if b * BLOCK > 48_000 * 5 && aec.delay_samples() != last {
+                adoptions.push(b);
+            }
+            last = aec.delay_samples();
+        }
+        assert!(adoptions.len() >= 3, "adoptions constatées : {}", adoptions.len());
+        for b in adoptions {
+            // De 20 à 40 ms après l'adoption.
+            let r = (b + 20) * BLOCK..(b + 40) * BLOCK;
+            let gain = rms_db(&echo[r.clone()]) - rms_db(&near[r]);
+            assert!(gain > 15.0, "adoption au bloc {b} : {gain:.1} dB");
+        }
+    }
+
     /// Référence d'écho prise dans l'anneau comme en appel : rappels de lecture
     /// de 480 échantillons gigués de ±5 ms, écart d'horloge de 100 ppm, écho
     /// à 50 ms. L'âge de la référence est tenu et le filtre n'est jamais
@@ -447,6 +483,7 @@ mod tests {
         };
         let (mut chunk, mut due) = (0usize, 0i64);
         let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut adoptions = 0;
         let mut frame = [0.0f32; 960];
         let mut far = [0.0f32; 960];
         for k in 0..n / 960 - 2 {
@@ -463,7 +500,12 @@ mod tests {
             }
             ring.pop_frame(KEEP, &mut far);
             let e = rms_db(&frame);
+            let delay_before = aec.delay_samples();
             aec.process(&mut frame, &far);
+            // Adoption d'un retard après la convergence : le filtre est décalé, pas effacé.
+            if k >= 8 * 50 && aec.delay_samples() != delay_before {
+                adoptions += 1;
+            }
             if k >= (secs - 5) * 50 {
                 before.push(e);
                 after.push(rms_db(&frame));
@@ -472,6 +514,7 @@ mod tests {
         let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
         let gain = mean(&before) - mean(&after);
         assert!(gain > 15.0, "atténuation moyenne {gain:.1} dB, retard {}", aec.delay_samples());
+        assert!(adoptions >= 1, "aucune adoption de retard après la convergence");
     }
 
     #[test]

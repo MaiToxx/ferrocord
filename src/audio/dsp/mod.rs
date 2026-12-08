@@ -237,6 +237,54 @@ mod tests {
         assert!(chain.agc.gain_db() > 10.0, "le gain a bien monté");
     }
 
+    /// Chaîne par défaut : coupure du micro au matériel, sur une frontière de
+    /// bloc au milieu d'une trame, pendant que le son joué continue. La sortie
+    /// est nulle (la traîne du passe-haut ne passe pas) et le filtre d'écho
+    /// appris sert à la reprise : l'écho est atténué de plus de 12 dB sur les
+    /// 100 ms qui suivent.
+    #[test]
+    fn hardware_cut_through_the_default_chain_keeps_the_echo_filter() {
+        let frames = 50 * 12;
+        let n = frames * 960;
+        let mut s = 77u32;
+        let far: Vec<f32> = (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0.3 * ((s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0)
+            })
+            .collect();
+        let echo: Vec<f32> = (0..n).map(|i| if i >= 3870 { 0.6 * far[i - 3870] } else { 0.0 }).collect();
+        let mut chain = VoiceChain::new(DspSettings::default());
+        // 8 s d'apprentissage.
+        for f in 0..50 * 8 {
+            let mut x = echo[f * 960..(f + 1) * 960].to_vec();
+            chain.process(&mut x, &far[f * 960..(f + 1) * 960]);
+        }
+        // Coupure à l'échantillon 480 d'une trame, pendant 2 s.
+        let cut = 50 * 8;
+        for f in cut..cut + 100 {
+            let mut x = echo[f * 960..(f + 1) * 960].to_vec();
+            if f == cut {
+                x[480..].fill(0.0);
+            } else {
+                x.fill(0.0);
+            }
+            chain.process(&mut x, &far[f * 960..(f + 1) * 960]);
+            let from = if f == cut { 480 } else { 0 };
+            assert!(x[from..].iter().all(|v| *v == 0.0), "trame {f} : sortie non nulle après la coupure");
+        }
+        // Reprise : l'écho est atténué tout de suite.
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for f in cut + 100..cut + 105 {
+            let mut x = echo[f * 960..(f + 1) * 960].to_vec();
+            before.extend_from_slice(&x);
+            chain.process(&mut x, &far[f * 960..(f + 1) * 960]);
+            after.extend_from_slice(&x);
+        }
+        let gain = level::rms_db(&before) - level::rms_db(&after);
+        assert!(gain > 12.0, "atténuation à la reprise : {gain:.1} dB");
+    }
+
     #[test]
     fn full_chain_keeps_samples_in_range() {
         let mut chain = VoiceChain::new(DspSettings::default());

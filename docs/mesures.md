@@ -1390,15 +1390,20 @@ quelques pour cent.
 - Vocal, chaîne du micro (lot L08). La porte de voix et le vumètre décident
   sur le niveau d'avant le gain automatique (`Processor::process` le rend) ;
   le gain ne monte que sur une trame qui dépasse de 12 dB le bruit de fond
-  appris, et revient vers 0 dB dans le silence et le bruit constant. La
-  référence d'écho garde un âge fixe (une trame plus 480 échantillons ;
+  appris, et ne revient vers 0 dB que très lentement (0,5 dB/s) dans le
+  silence et le bruit constant : une voix faible qui alterne parole et
+  écoute garde son gain. La référence d'écho garde un âge borné (une trame
+  plus 0 à 480 échantillons après la prise ;
   `Ring::pop_frame`, une trame jamais prise à moitié) et un changement de
   retard décale les coefficients du filtre au lieu de les effacer. Un bloc de
   micro à zéro exact ne fait qu'avancer l'historique du son joué (ni suivi du
-  retard, ni filtrage), le passe-haut et les moyennes de l'écho ramènent à
-  zéro les valeurs sous 1e-30 (plus de nombres sous-normaux). Micro coupé :
-  la chaîne ne tourne plus, seul l'historique du son joué avance
-  (`Processor::idle`). Sourdine ou personne rendue muette : le tampon de
+  retard, ni filtrage) ; le passe-haut rend nul un bloc de 1 ms nul et remet
+  son état à zéro (sa traîne de 180 ms ne fait pas effacer le filtre d'écho),
+  et lui comme les moyennes de l'écho ramènent à zéro les valeurs sous 1e-30
+  (plus de nombres sous-normaux). Micro coupé, ou trames brutes entièrement
+  nulles avec la porte de voix : la chaîne ne tourne plus, seul l'historique
+  du son joué avance (`Processor::idle`), la porte n'apprend aucun bruit de
+  fond. Sourdine ou personne rendue muette : le tampon de
   gigue avance sans décoder (`Peer::skip`), le décodeur repart à neuf à la
   reprise. Tampon de gigue : une pause ne remet plus à zéro le compteur de
   stabilité, le délai redescend entre deux phrases.

@@ -18,6 +18,9 @@ const FLOOR_RISE_DB: f32 = 0.03;
 const ATTACK: f32 = 0.3;
 /// …remontée lente : 0,1 dB par trame de 20 ms, soit 5 dB/s.
 const RELEASE_DB: f32 = 0.1;
+/// Retour vers 0 dB hors voix : dix fois plus lent que la montée (0,5 dB/s).
+/// Une voix faible, qui parle puis écoute à tour de rôle, garde son gain.
+const RETURN_DB: f32 = 0.01;
 /// Au-delà, le limiteur arrondit le signal au lieu de l'écrêter.
 const KNEE: f32 = 0.9;
 /// En f32, tanh atteint 1 : plafond explicite, sous la pleine échelle.
@@ -73,10 +76,10 @@ impl Agc {
             let wanted = (TARGET_DB - level).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
             self.gain_db = if wanted < before { before + (wanted - before) * ATTACK } else { (before + RELEASE_DB).min(wanted) };
         } else if before > 0.0 {
-            // Silence ou bruit constant : retour lent vers 0 dB, jamais d'élan.
-            self.gain_db = (before - RELEASE_DB).max(0.0);
+            // Silence ou bruit constant : retour très lent vers 0 dB, jamais d'élan.
+            self.gain_db = (before - RETURN_DB).max(0.0);
         } else if before < 0.0 {
-            self.gain_db = (before + RELEASE_DB).min(0.0);
+            self.gain_db = (before + RETURN_DB).min(0.0);
         }
         // Gain interpolé sur la trame : pas de marche audible.
         let (g0, g1) = (db_to_lin(before), db_to_lin(self.gain_db));
@@ -170,10 +173,30 @@ mod tests {
         // Gain monté par une voix, puis silence : retour vers 0 dB.
         let (mut agc, _) = run(0.01, 6);
         assert!(agc.gain_db() > 15.0);
-        for _ in 0..500 {
+        for _ in 0..2500 {
             agc.process(&mut vec![1e-5f32; 960]);
         }
         assert!(agc.gain_db() < 0.5, "gain {}", agc.gain_db());
+    }
+
+    /// Une voix faible qui parle une seconde puis écoute une seconde, en
+    /// boucle : le gain gagné en parlant n'est pas reperdu en écoutant.
+    #[test]
+    fn quiet_voice_keeps_its_gain_through_pauses() {
+        let mut agc = Agc::new();
+        for _ in 0..15 {
+            agc.process(&mut vec![1e-5f32; 960]);
+        }
+        let voice = sine_frames(0.01, 50);
+        for _ in 0..20 {
+            for f in &voice {
+                agc.process(&mut f.clone());
+            }
+            for _ in 0..50 {
+                agc.process(&mut vec![1e-5f32; 960]);
+            }
+        }
+        assert!(agc.gain_db() > 15.0, "{}", agc.gain_db());
     }
 
     #[test]

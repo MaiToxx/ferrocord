@@ -231,7 +231,13 @@ impl Capture {
     }
 
     fn frame(&mut self, out: &mut Vec<Vec<u8>>) {
-        if self.muted {
+        // Trame brute entièrement nulle (coupure au matériel, volume d'entrée à
+        // 0) avec la porte de voix : traitée comme un micro coupé, sinon la
+        // porte apprendrait un bruit de fond à -100 dB et resterait ouverte
+        // sur le bruit de la pièce au retour du micro. En appui-pour-parler,
+        // la décision ne dépend pas du niveau : la trame suit le chemin normal.
+        let dead = matches!(self.gate, Gate::Voice { .. }) && self.cap.iter().all(|s| *s == 0.0);
+        if self.muted || dead {
             // Micro coupé : la chaîne ne tourne pas (seul l'historique du son
             // joué avance, pour reprendre sans réapprendre l'écho), la porte
             // ne s'apprend rien. Le niveau reste mesuré pour le vumètre.

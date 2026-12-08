@@ -36,7 +36,23 @@ impl HighPass {
         self.z = [0.0; 2];
     }
 
+    /// Un bloc d'entrée de cette taille (1 ms, celle de l'annuleur d'écho)
+    /// entièrement nul ressort nul et remet l'état à zéro : micro coupé au
+    /// matériel, la traîne du filtre (environ 180 ms) ne doit pas passer pour
+    /// du signal dans l'étage suivant.
+    pub const ZERO_BLOCK: usize = 48;
+
     pub fn process(&mut self, x: &mut [f32]) {
+        for chunk in x.chunks_mut(Self::ZERO_BLOCK) {
+            if chunk.len() == Self::ZERO_BLOCK && chunk.iter().all(|s| *s == 0.0) {
+                self.z = [0.0; 2];
+            } else {
+                self.filter(chunk);
+            }
+        }
+    }
+
+    fn filter(&mut self, x: &mut [f32]) {
         let [b0, b1, b2] = self.b;
         let [a1, a2] = self.a;
         let [mut z0, mut z1] = self.z;
