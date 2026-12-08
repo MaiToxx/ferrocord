@@ -357,6 +357,12 @@ impl App {
             let del = if category { tx::DELETE_CATEGORY } else { tx::DELETE_CHANNEL };
             ask_delete = entry_row(ui, t, Icon::Trash, del.get(lang), None, Some(t.colors.danger), false).clicked();
         }
+        // « Intégrations » ferme la fenêtre : refusé comme Échap tant qu'un brouillon est sale.
+        if go == Some(Page::Integrations) && self.channel_draft_page().is_some() {
+            let ctx = ui.ctx().clone();
+            self.request_close_channel_settings(&ctx);
+            go = None;
+        }
         if let Some(p) = go
             && let Some(e) = self.chan_ui.edit.as_mut()
         {
@@ -518,6 +524,25 @@ mod tests {
         let cmds = sent(&net);
         let [ChanCmd::Modify { channel_id: TEXT, patch }] = cmds.as_slice() else { panic!("{cmds:?}") };
         assert_eq!((patch.slowmode, patch.name.clone(), patch.topic.clone()), (Some(30), None, None));
+    }
+
+    /// « Intégrations » ferme la fenêtre : avec un brouillon sale, le choix de la page est refusé.
+    #[test]
+    fn integrations_page_does_not_drop_a_dirty_draft() {
+        let net = Online::default();
+        let mut a = app(net);
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
+            d.set_slowmode(30);
+        }
+        click_exact(&mut a, tx::PAGE_INTEGRATIONS.get(Lang::Fr));
+        let e = a.chan_ui.edit.as_ref().expect("la fenêtre reste ouverte");
+        assert!(e.guard.warned, "la barre est avertie");
+        assert_eq!(e.page, Page::Overview);
+        assert!(e.overview.as_ref().is_some_and(|d| !d.patch().is_empty()), "brouillon intact");
+        assert!(a.guild_settings.win.is_none(), "les webhooks ne se sont pas ouverts");
     }
 
     /// Un brouillon non enregistré retient la fenêtre (Échap, croix) : elle revient à la page qui le

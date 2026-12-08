@@ -222,7 +222,7 @@ impl App {
         row(ui, t::LANGUAGE.get(lang), t::LANGUAGE_DETAIL.get(lang), |ui| {
             crate::ui::widgets::combo(ui, "langue", current.label(lang)).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for c in Choice::ALL {
-                    if ui.selectable_label(current == c, c.label(lang)).clicked() {
+                    if crate::ui::widgets::option(ui, current == c, c.label(lang)).clicked() {
                         language = Some(c);
                     }
                 }
@@ -234,7 +234,7 @@ impl App {
         row(ui, t::PRESET.get(lang), t::PRESET_TIP.get(lang), |ui| {
             crate::ui::widgets::combo(ui, "preset", look.edited.base.label(lang)).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for p in Preset::ALL {
-                    if ui.selectable_label(look.edited.base == p, p.label(lang)).clicked() {
+                    if crate::ui::widgets::option(ui, look.edited.base == p, p.label(lang)).clicked() {
                         preset = Some(p);
                     }
                 }
@@ -360,7 +360,7 @@ fn field_ui(ui: &mut egui::Ui, lang: Lang, key: &str, name: &str, value: &mut Fi
             let current = opts.get(c.index()).map(|(_, l)| l.get(lang)).unwrap_or_default();
             crate::ui::widgets::combo(ui, key, current).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for (i, (_, label)) in opts.iter().enumerate() {
-                    if ui.selectable_label(c.index() == i, label.get(lang)).clicked() {
+                    if crate::ui::widgets::option(ui, c.index() == i, label.get(lang)).clicked() {
                         c.set_index(i);
                     }
                 }

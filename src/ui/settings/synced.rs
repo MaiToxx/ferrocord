@@ -352,7 +352,7 @@ impl App {
             ui.add_enabled_ui(enabled && current.is_some(), |ui| {
                 crate::ui::widgets::combo(ui, "langue_compte", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                     for (code, name) in LOCALES {
-                        if ui.selectable_label(current.as_deref() == Some(code), name).clicked() {
+                        if crate::ui::widgets::option(ui, current.as_deref() == Some(code), name).clicked() {
                             pick = Some(code);
                         }
                     }

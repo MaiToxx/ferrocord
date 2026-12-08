@@ -66,7 +66,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
         let label = |m: u8| if m == 1 { tx::MODE_ADVANCED.get(lang) } else { tx::MODE_DEFAULT.get(lang) };
         crate::ui::widgets::combo(ui, "integration-mode", label(o.mode)).show_ui(ui, |ui| {
             for m in [0u8, 1] {
-                ui.selectable_value(&mut o.mode, m, label(m));
+                crate::ui::widgets::option_value(ui, &mut o.mode, m, label(m));
             }
         });
     });

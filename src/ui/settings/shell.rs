@@ -40,6 +40,8 @@ pub(in crate::ui) fn shake_offset(shake: Option<f64>, now: f64) -> Option<f32> {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::ui) struct Guard {
     pub warned: bool,
+    /// La barre est à amener en vue (elle peut être au bas d'une longue page) : levé par celui qui la dessine.
+    pub reveal: bool,
     shake: Option<f64>,
 }
 
@@ -47,6 +49,7 @@ impl Guard {
     /// Un brouillon a retenu la fenêtre : la barre tremble.
     pub fn refuse(&mut self, ctx: &egui::Context) {
         self.warned = true;
+        self.reveal = true;
         self.shake = Some(ctx.input(|i| i.time));
         ctx.request_repaint();
     }
@@ -317,6 +320,8 @@ struct SwitchColors {
     detail_ink: Option<Color32>,
     /// Chevron des listes déroulantes.
     chevron: Color32,
+    /// Coche de l'option choisie d'une liste (`None` : hors des préréglages calqués, pas de coche).
+    check: Option<Color32>,
 }
 
 /// Teinte d'accent des interrupteurs survolés : un cran plus sombre (valeur relevée sur le client).
@@ -329,6 +334,7 @@ fn switch_colors(t: &Tokens) -> SwitchColors {
     let detail = t.calque().then(|| (t.typography.body - 2.0).max(1.0));
     let detail_ink = t.calque().then_some(t.colors.muted);
     let chevron = t.colors.muted;
+    let check = t.calque().then_some(t.colors.text_strong);
     if t.exact() {
         let grey = |a: u8| Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, a);
         let on = t.colors.accent;
@@ -336,22 +342,28 @@ fn switch_colors(t: &Tokens) -> SwitchColors {
         let pressed = Color32::from_rgb(0x3a, 0x48, 0xa3);
         let focus = Some(t.colors.focus);
         if t.base == crate::theme::Preset::Clair {
-            // Éteint presque transparent sur une page claire : le bouton gris foncé et le contour noir le montrent.
+            // Valeurs relevées sur le client : éteint presque transparent sur une page claire, le bouton gris foncé
+            // (#62636d) et le contour noir (16 %, 44 % au survol) le montrent ; contour allumé gris à 28 %.
             let black = Color32::from_black_alpha;
-            SwitchColors { on, on_hover: accent_hover(on), off: black(5), knob: Color32::WHITE, edge: black(41), edge_hover: black(112), edge_on: grey(71), knob_off: Color32::from_rgb(0x62, 0x63, 0x6d), pressed, focus, off_ink: Color32::WHITE, detail, detail_ink, chevron }
+            SwitchColors { on, on_hover: accent_hover(on), off: black(5), knob: Color32::WHITE, edge: black(41), edge_hover: black(112), edge_on: grey(71), knob_off: Color32::from_rgb(0x62, 0x63, 0x6d), pressed, focus, off_ink: Color32::WHITE, detail, detail_ink, chevron, check }
         } else {
             let edge_on = if t.base == crate::theme::Preset::Onyx { 51 } else { 31 };
-            SwitchColors { on, on_hover: accent_hover(on), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: grey(51), edge_hover: grey(102), edge_on: grey(edge_on), knob_off: Color32::WHITE, pressed, focus, off_ink: Color32::from_rgb(0x2f, 0x30, 0x35), detail, detail_ink, chevron }
+            SwitchColors { on, on_hover: accent_hover(on), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: grey(51), edge_hover: grey(102), edge_on: grey(edge_on), knob_off: Color32::WHITE, pressed, focus, off_ink: Color32::from_rgb(0x2f, 0x30, 0x35), detail, detail_ink, chevron, check }
         }
     } else {
         // Cendre et préréglages non calqués : leurs couleurs d'avant le relevé.
-        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, edge_on: Color32::TRANSPARENT, knob_off: Color32::WHITE, pressed: t.colors.online, focus: None, off_ink: t.colors.offline, detail, detail_ink, chevron }
+        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, edge_on: Color32::TRANSPARENT, knob_off: Color32::WHITE, pressed: t.colors.online, focus: None, off_ink: t.colors.offline, detail, detail_ink, chevron, check }
     }
 }
 
 /// Chevron des listes déroulantes de l'interface (le texte discret du thème).
 pub(in crate::ui) fn chevron_ink(ctx: &egui::Context) -> Option<Color32> {
     ctx.data(|d| d.get_temp::<SwitchColors>(switch_id())).map(|c| c.chevron)
+}
+
+/// Encre de la coche de l'option choisie d'une liste (`None` : pas de coche hors des préréglages calqués).
+pub(in crate::ui) fn check_ink(ctx: &egui::Context) -> Option<Color32> {
+    ctx.data(|d| d.get_temp::<SwitchColors>(switch_id())).and_then(|c| c.check)
 }
 
 /// Encre des descriptions et des notes des pages de réglages (`None` : le texte discret d'egui).
@@ -396,6 +408,7 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
             detail: None,
             detail_ink: None,
             chevron: v.weak_text_color(),
+            check: None,
         });
         let how = crate::ui::motion::toward(ui.ctx(), resp.id, checked, crate::ui::motion::dur::MORPH);
         let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
@@ -590,7 +603,7 @@ mod tests {
         for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
             let t = p.tokens();
             let c = switch_colors(&t);
-            let track = over(c.off, t.colors.bg2);
+            let track = over(c.off, page_fill(&t));
             assert!(contrast_ratio(c.knob_off, track) >= 3.0, "{p:?} : bouton sur piste");
             assert!(contrast_ratio(c.off_ink, c.knob_off) >= 3.0, "{p:?} : croix sur bouton");
             assert!(c.edge_on.a() > 0, "{p:?} : contour allumé");

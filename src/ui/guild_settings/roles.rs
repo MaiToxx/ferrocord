@@ -465,7 +465,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
     if app.roles_admin.draft.as_ref().is_some_and(Draft::dirty) {
         let guard = app.guild_settings.guard;
         let shift = guard.offset(ui.ctx());
-        egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_row()).inner_margin(t.card_margin()).outer_margin(super::super::settings::shell::Guard::margin(shift)).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_row()).inner_margin(t.card_margin()).outer_margin(super::super::settings::shell::Guard::margin(shift)).show(ui, |ui| {
             ui.set_width(ui.available_width() - shift.abs());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(rt::UNSAVED.get(lang)).color(guard.ink(t)));
@@ -476,6 +476,10 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
                 }
             });
         });
+        // Fermeture refusée : la barre est amenée en vue.
+        if std::mem::take(&mut app.guild_settings.guard.reveal) {
+            ui.scroll_to_rect(bar.response.rect, None);
+        }
     }
     if reset {
         app.roles_admin.draft = None;
@@ -484,10 +488,12 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
         return;
     }
     if save && let Some(d) = app.roles_admin.draft.as_ref() {
-        app.guild_settings.guard.clear();
         let fields = d.fields();
+        // La barre ne perd son rouge que si l'enregistrement part : refusé (nom invalide), le brouillon reste.
         if !fields.is_empty() && !app.store.edit_role(guild_id, role_id, fields) {
             app.notify(rt::NAME_INVALID);
+        } else {
+            app.guild_settings.guard.clear();
         }
     }
     // Onglets.
@@ -764,6 +770,12 @@ fn remove_dialog(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) {
 }
 
 /// Essais : le rôle `role_id` est ouvert dans l'éditeur, son nom modifié (`dirty`) ou non.
+/// Essais : le rôle ouvert dans l'éditeur.
+#[cfg(test)]
+pub(super) fn open_role_of_test(app: &App) -> Option<u64> {
+    app.roles_admin.open
+}
+
 #[cfg(test)]
 pub(super) fn open_role_for_test(app: &mut App, role_id: u64, dirty: bool) {
     let base = Values { name: "Rôle".into(), color: 0, hoist: false, mentionable: false, permissions: Permissions::NONE, emoji: String::new(), icon: None };

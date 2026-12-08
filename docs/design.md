@@ -604,7 +604,10 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   brouillon (liste des pages cachée), et la barre « modifications non
   enregistrées » rougit et tremble. Changer de page ou « Retour » depuis un rôle
   modifié est refusé de même (le brouillon du serveur et celui du salon, eux,
-  survivent au changement de page). « Réinitialiser » et « Enregistrer » lèvent
+  survivent au changement de page, sauf vers « Intégrations » et vers le salon
+  ouvert depuis la page Communauté, qui ferment la fenêtre : refusés aussi).
+  À chaque refus, la barre du serveur, au bas d'une longue page, est amenée en
+  vue ; une image seule en recadrage ou en encodage a aussi sa barre. « Réinitialiser » et « Enregistrer » lèvent
   l'avertissement, un enregistrement en vol ne retient rien, et les fermetures
   forcées (serveur quitté, droit perdu, salon supprimé) ferment toujours. Les
   autres formulaires de la fenêtre du serveur (accueil, intégration, règle
@@ -636,10 +639,15 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   la description et les notes sont en `muted` (calqués).
 - **Listes déroulantes** (`widgets::combo`) : dans les préréglages calqués, le
   champ de sélection de 40 de haut à chevron fin (retourné quand la liste est
-  ouverte), fond et filet du client (Cendre : géométrie seulement), anneau à
-  l'ouverture, options de 40 sur une marge de 4. L'option ou l'onglet choisi
-  porte `text_strong` sur le fond `selected` (fournisseur de style de bouton
-  de `theme/field.rs`, posé à chaque application du thème). Ailleurs : egui.
+  ouverte), fond et filet du client (Cendre : géométrie seulement, sans anneau
+  à l'ouverture), options de 40 sur une marge de 4. Les options passent par
+  `widgets::option` et `widgets::option_value` : l'option choisie a une coche
+  en `text_strong` à droite (sa place est toujours réservée). L'option ou
+  l'onglet choisi porte `text_strong` sur un gris translucide, #97979f à 20 %
+  (Sombre, Cendre) ou 24 % (Onyx, Clair) (valeur relevée sur le client), qui se
+  compose sur le menu comme sur la page (fournisseur de style de bouton de
+  `theme/field.rs`, posé à chaque application du thème). Ailleurs : egui, sans
+  chevron ni coche ni marge, comme avant.
 - **Bas de page** : 64 sous le dernier réglage dans une fenêtre d'au moins 1080
   de large, 80 en dessous (calqués).
 - **Dans une page**, une ligne a d'emblée la hauteur d'un bouton

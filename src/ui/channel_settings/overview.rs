@@ -172,7 +172,7 @@ impl App {
             super::super::settings::section(ui, t, tx::SLOWMODE.get(lang));
             crate::ui::widgets::combo(ui, "salon-mode-lent", duration(lang, u64::from(d.slowmode))).show_ui(ui, |ui| {
                 for s in SLOWMODES {
-                    ui.selectable_value(&mut d.slowmode, s, duration(lang, u64::from(s)));
+                    crate::ui::widgets::option_value(ui, &mut d.slowmode, s, duration(lang, u64::from(s)));
                 }
             });
             super::super::settings::note(ui, t, tx::SLOWMODE_TIP.get(lang));
@@ -193,7 +193,7 @@ impl App {
             let mut pick = shown;
             crate::ui::widgets::combo(ui, "salon-archivage", duration(lang, u64::from(shown) * 60)).show_ui(ui, |ui| {
                 for m in ARCHIVE_DURATIONS {
-                    ui.selectable_value(&mut pick, m, duration(lang, u64::from(m) * 60));
+                    crate::ui::widgets::option_value(ui, &mut pick, m, duration(lang, u64::from(m) * 60));
                 }
             });
             if pick != shown {
@@ -258,9 +258,9 @@ fn voice_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft, bitr
     let name = |id: &str| regions.and_then(|l| l.iter().find(|r| r.id == id)).map_or(id, |r| r.name.as_str()).to_string();
     let shown = d.region.as_deref().map_or_else(|| auto.to_string(), name);
     crate::ui::widgets::combo(ui, "salon-region", shown).show_ui(ui, |ui| {
-        ui.selectable_value(&mut d.region, None, auto);
+        crate::ui::widgets::option_value(ui, &mut d.region, None, auto);
         for r in regions.unwrap_or_default() {
-            ui.selectable_value(&mut d.region, Some(r.id.clone()), r.name.as_str());
+            crate::ui::widgets::option_value(ui, &mut d.region, Some(r.id.clone()), r.name.as_str());
         }
         if regions.is_none() {
             ui.label(RichText::new(tx::LOADING.get(lang)).small().color(t.colors.faint));

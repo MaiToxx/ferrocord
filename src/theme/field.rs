@@ -34,7 +34,7 @@ impl StyleProvider<TextEditStyle> for ActiveField {
 /// Ce que le fournisseur des boutons impose dans les préréglages calqués.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ChoiceSpec {
-    /// Fond et texte d'un bouton choisi (option d'une liste, onglet).
+    /// Fond (translucide) et texte d'un bouton choisi (option d'une liste, onglet).
     pub selected_fill: Color32,
     pub selected_ink: Color32,
     /// Hauteur d'une liste déroulante fermée.
@@ -60,7 +60,10 @@ impl ChoiceSpec {
             Preset::Onyx => (Color32::from_black_alpha(31), Stroke::new(1.0, grey(61))),
             _ => (Color32::from_black_alpha(31), Stroke::new(1.0, grey(51))),
         });
-        Some(ChoiceSpec { selected_fill: t.colors.selected, selected_ink: t.colors.text_strong, combo_height: t.field_height(), combo_pad: 12, combo_look, combo_open: t.field_active_stroke() })
+        // Option ou onglet choisi : gris translucide (valeur relevée sur le client, 20 % en
+        // Sombre et Cendre, 24 % en Onyx et Clair), qui se compose sur tout fond, menu ou page.
+        let selected_fill = grey(if matches!(t.base, Preset::Onyx | Preset::Clair) { 61 } else { 51 });
+        Some(ChoiceSpec { selected_fill, selected_ink: t.colors.text_strong, combo_height: t.field_height(), combo_pad: 12, combo_look, combo_open: t.field_active_stroke() })
     }
 }
 
@@ -87,9 +90,8 @@ impl StyleProvider<ButtonStyle> for ChoiceStyle {
             if let Some((fill, stroke)) = s.combo_look {
                 a.frame.fill = fill;
                 a.frame = a.frame.apply_stroke_and_expansion_without_layout_shift(if open { s.combo_open } else { stroke }, 0.0);
-            } else if open {
-                a.frame = a.frame.apply_stroke_and_expansion_without_layout_shift(s.combo_open, 0.0);
             }
+            // Cendre (sans `combo_look`) : géométrie seulement, pas d'anneau à l'ouverture.
             // Marge de gauche fixe, filet compris.
             a.frame.inner_margin.left = s.combo_pad.saturating_sub(a.frame.stroke.width.round() as i8);
         }
@@ -110,16 +112,30 @@ mod tests {
     use super::*;
     use crate::theme::{contrast_ratio, MIN_TEXT};
 
-    /// Dans les calqués, le texte d'une option choisie se lit sur son fond (4,5:1) ;
+    /// Composition d'un fond translucide sur un fond opaque.
+    fn over(fg: Color32, bg: Color32) -> Color32 {
+        let k = f32::from(255 - fg.a()) / 255.0;
+        let m = |f: u8, b: u8| (f32::from(f) + f32::from(b) * k).round().min(255.0) as u8;
+        Color32::from_rgb(m(fg.r(), bg.r()), m(fg.g(), bg.g()), m(fg.b(), bg.b()))
+    }
+
+    /// Dans les calqués, l'option choisie se voit sur le menu comme sur la page (fond
+    /// composé à 1,3:1 au moins du fond qu'il couvre, 1,2:1 en Clair) et son texte s'y lit (4,5:1) ;
     /// ailleurs, le fournisseur ne retouche rien.
     #[test]
     fn chosen_option_is_readable() {
         for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
             let t = p.tokens();
             let s = ChoiceSpec::of(&t).expect("préréglage calqué");
-            assert!(contrast_ratio(s.selected_ink, s.selected_fill) >= MIN_TEXT, "{p:?}");
-            for page in [t.colors.menu_bg, t.colors.bg2] {
-                assert!(contrast_ratio(s.selected_ink, s.selected_fill) >= MIN_TEXT && contrast_ratio(t.colors.text_strong, page) >= MIN_TEXT, "{p:?}");
+            let page_fill = if t.calque() && t.colors.panel_bg.a() > 0 { t.colors.panel_bg } else { t.colors.bg2 };
+            for (name, under) in [("menu", t.colors.menu_bg), ("page", page_fill)] {
+                let shown = over(s.selected_fill, under);
+                let seen = contrast_ratio(shown, under);
+                // Clair : la valeur relevée sur le client (gris à 24 %) ne donne que 1,25:1 sur un menu blanc.
+                let least = if p == Preset::Clair { 1.2 } else { 1.3 };
+                assert!(seen >= least, "{p:?} sur {name} : fond choisi à {seen:.2}:1 du fond");
+                let read = contrast_ratio(s.selected_ink, shown);
+                assert!(read >= MIN_TEXT, "{p:?} sur {name} : texte à {read:.2}:1");
             }
         }
         for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {

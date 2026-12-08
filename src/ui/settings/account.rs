@@ -274,7 +274,7 @@ impl App {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for g in &guilds {
-                    if ui.selectable_label(d.nick_guild == Some(g.0), &g.1).clicked() {
+                    if crate::ui::widgets::option(ui, d.nick_guild == Some(g.0), &g.1).clicked() {
                         pick = Some(g);
                     }
                 }

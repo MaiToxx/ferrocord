@@ -45,7 +45,7 @@ fn choice(ui: &mut egui::Ui, id: &str, lang: crate::i18n::Lang, options: &[Text]
         crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
                 let v = u8::try_from(i).unwrap_or(0);
-                if ui.selectable_label(current == Some(v), o.get(lang)).clicked() && current != Some(v) {
+                if crate::ui::widgets::option(ui, current == Some(v), o.get(lang)).clicked() && current != Some(v) {
                     picked = Some(v);
                 }
             }
@@ -116,7 +116,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
         ui.label(RichText::new(tx::FOR.get(lang)).small().color(t.colors.muted));
         crate::ui::widgets::combo(ui, "securite-pause", span(lang, PAUSES[st.pause.min(PAUSES.len() - 1)])).show_ui(ui, |ui| {
             for (i, s) in PAUSES.iter().enumerate() {
-                ui.selectable_value(&mut st.pause, i, span(lang, *s));
+                crate::ui::widgets::option_value(ui, &mut st.pause, i, span(lang, *s));
             }
         });
     });

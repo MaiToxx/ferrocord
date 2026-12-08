@@ -110,9 +110,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
         let by_role = |ui: &mut egui::Ui, page: &mut MembersPage| {
             let current = page.role.and_then(|r| roles.iter().find(|(id, _, _)| *id == r)).map_or(rt::ALL_ROLES.get(lang).to_string(), |(_, n, _)| n.clone());
             crate::ui::widgets::combo(ui, ("membres-role", guild_id), current).show_ui(ui, |ui| {
-                ui.selectable_value(&mut page.role, None, rt::ALL_ROLES.get(lang));
+                crate::ui::widgets::option_value(ui, &mut page.role, None, rt::ALL_ROLES.get(lang));
                 for (id, name, _) in &roles {
-                    ui.selectable_value(&mut page.role, Some(*id), name);
+                    crate::ui::widgets::option_value(ui, &mut page.role, Some(*id), name);
                 }
             }).response.on_hover_text(rt::FILTER_ROLE.get(lang));
         };
@@ -124,7 +124,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
             };
             crate::ui::widgets::combo(ui, ("membres-tri", guild_id), sort_text(page.sort)).show_ui(ui, |ui| {
                 for s in [Sort::Name, Sort::Newest, Sort::Oldest] {
-                    ui.selectable_value(&mut page.sort, s, sort_text(s));
+                    crate::ui::widgets::option_value(ui, &mut page.sort, s, sort_text(s));
                 }
             });
         };

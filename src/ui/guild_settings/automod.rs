@@ -151,7 +151,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     ui.horizontal(|ui| {
         crate::ui::widgets::combo(ui, "automod-nouvelle", tx::NEW_RULE.get(lang)).show_ui(ui, |ui| {
             for c in NEW_TYPES {
-                if ui.selectable_label(false, trigger_label(c).get(lang)).clicked() {
+                if crate::ui::widgets::option(ui, false, trigger_label(c).get(lang)).clicked() {
                     create = Some(c);
                 }
             }
@@ -357,7 +357,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                     let shown = channels.iter().find(|(id, _)| id == c).map_or_else(|| tx::PICK_CHANNEL.get(lang).to_string(), |(_, n)| n.clone());
                     crate::ui::widgets::combo(ui, "automod-alerte", shown).show_ui(ui, |ui| {
                         for (id, name) in &channels {
-                            ui.selectable_value(c, *id, name);
+                            crate::ui::widgets::option_value(ui, c, *id, name);
                         }
                     });
                 }
@@ -372,7 +372,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                 if let Some(i) = d.timeout.as_mut() {
                     crate::ui::widgets::combo(ui, "automod-exclusion", span(lang, TIMEOUTS[(*i).min(TIMEOUTS.len() - 1)])).show_ui(ui, |ui| {
                         for (n, s) in TIMEOUTS.iter().enumerate() {
-                            ui.selectable_value(i, n, span(lang, *s));
+                            crate::ui::widgets::option_value(ui, i, n, span(lang, *s));
                         }
                     });
                 }

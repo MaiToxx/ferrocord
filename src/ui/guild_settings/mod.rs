@@ -339,8 +339,15 @@ impl App {
             self.close_guild_settings();
             return true;
         };
-        if let Some(win) = self.guild_settings.win.as_mut() {
-            win.page = page;
+        if let Some(win) = self.guild_settings.win
+            && win.page != page
+        {
+            // Même remise à zéro qu'un changement de page par la colonne, sans jeter un rôle modifié.
+            if !self.role_draft_dirty(win.guild_id) {
+                self.roles_admin.reset();
+            }
+            self.guild_settings.form = Default::default();
+            self.guild_settings.win = Some(GuildSettings { page, ..win });
         }
         self.guild_settings.nav_shown = false;
         self.guild_settings.guard.refuse(ctx);
@@ -574,10 +581,16 @@ impl App {
         let Some(win) = self.guild_settings.win else { return };
         let lang = self.lang;
         let close = shell::header(ui, t, lang, win.page.title().get(lang));
-        if close {
-            self.request_close_guild_settings(ui.ctx());
-            return;
-        }
+        // « X » refusé : la fenêtre reste, sur la page du brouillon, qui est dessinée dans cette image.
+        let win = if close {
+            if self.request_close_guild_settings(ui.ctx()) {
+                return;
+            }
+            let Some(win) = self.guild_settings.win else { return };
+            win
+        } else {
+            win
+        };
         // Emojis, autocollants et sons (lot A6) : liste REST demandée à la première ouverture.
         if let Some(kind) = win.page.kind() {
             if !self.online() {

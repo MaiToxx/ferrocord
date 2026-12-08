@@ -18,7 +18,35 @@ fn app() -> App {
     g.roles = vec![Role { id: G, name: "@everyone".into(), color: 0, position: 0, permissions: Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES, mentionable: false }];
     g.me = Some(Member { roles: Vec::new(), ..Default::default() });
     app.store.apply(Event::GuildCreate(g));
+    app.ctx.enable_accesskit();
     app
+}
+
+/// Une image, avec l'arbre d'accessibilité pour retrouver les éléments par leur nom.
+fn shown(app: &mut App) -> egui::FullOutput {
+    let ctx = app.ctx.clone();
+    app.logic_pass();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
+    out.textures_delta.clear();
+    out
+}
+
+/// Clic de la souris en `at`, puis deux images pour laisser l'effet se produire.
+fn click_at(app: &mut App, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+    frame(app, vec![button(false)]);
+    frame(app, Vec::new());
+}
+
+/// Clic sur l'élément dont le nom contient `label`.
+fn click_label(app: &mut App, label: &str) {
+    shown(app);
+    shown(app);
+    let out = shown(app);
+    let at = super::super::tests::find(&out, label).unwrap_or_else(|| panic!("« {label} » introuvable")).center();
+    click_at(app, at);
 }
 
 fn esc() -> Vec<egui::Event> {
@@ -96,6 +124,66 @@ fn role_draft_holds_the_window_back() {
     roles::open_role_for_test(&mut app, G, false);
     frame(&mut app, esc());
     assert_eq!(app.guild_settings.win, None);
+}
+
+/// Rôle modifié : un clic sur une autre page de la colonne est refusé, le brouillon reste.
+#[test]
+fn role_draft_holds_the_page_change_back() {
+    let mut app = app();
+    app.open_guild_settings(G, Some(Page::Roles));
+    frame(&mut app, Vec::new());
+    roles::open_role_for_test(&mut app, G, true);
+    click_label(&mut app, Page::Overview.title().get(Lang::Fr));
+    assert_eq!(app.guild_settings.win.map(|w| w.page), Some(Page::Roles), "la page ne change pas");
+    assert!(app.role_draft_dirty(G), "brouillon intact");
+    assert!(app.guild_settings.guard.warned);
+}
+
+/// « Retour » de l'éditeur de rôle : refusé avec un brouillon sale, le rôle reste ouvert.
+#[test]
+fn role_back_is_refused_with_a_dirty_draft() {
+    let mut app = app();
+    app.open_guild_settings(G, Some(Page::Roles));
+    frame(&mut app, Vec::new());
+    roles::open_role_for_test(&mut app, G, true);
+    click_label(&mut app, crate::i18n::table::roles::t::BACK.get(Lang::Fr));
+    assert_eq!(roles::open_role_of_test(&app), Some(G), "l'éditeur reste ouvert");
+    assert!(app.role_draft_dirty(G) && app.guild_settings.guard.warned);
+    // Brouillon intact : « Retour » ramène à la liste.
+    app.guild_settings.guard.clear();
+    roles::open_role_for_test(&mut app, G, false);
+    click_label(&mut app, crate::i18n::table::roles::t::BACK.get(Lang::Fr));
+    assert_eq!(roles::open_role_of_test(&app), None);
+}
+
+/// La croix de la fenêtre est refusée avec un brouillon sale, puis ferme sans brouillon.
+#[test]
+fn close_button_is_refused_with_a_dirty_draft() {
+    let (mut app, _) = with_overview_draft();
+    click_label(&mut app, crate::i18n::table::t::CLOSE_TIP.get(Lang::Fr));
+    assert!(app.guild_settings.win.is_some(), "la fenêtre reste ouverte");
+    assert!(app.guild_settings.guard.warned);
+    app.guild_settings.overview.type_name(&profile(), "Club");
+    click_label(&mut app, crate::i18n::table::t::CLOSE_TIP.get(Lang::Fr));
+    assert_eq!(app.guild_settings.win, None);
+}
+
+/// Après un Échap refusé depuis les rôles, la barre de la vue d'ensemble est dessinée et amenée en vue
+/// (le drapeau est consommé) ; une image seule en encodage retient aussi la fenêtre et a sa barre.
+#[test]
+fn refused_close_brings_the_bar_into_view() {
+    let (mut app, _) = with_overview_draft();
+    frame(&mut app, esc());
+    assert_eq!(app.guild_settings.win.map(|w| w.page), Some(Page::Overview));
+    assert!(!app.guild_settings.guard.reveal, "la barre dessinée a consommé la demande");
+    // Brouillon fait seulement d'une image en encodage : pas de modification de champ, mais une barre.
+    let (mut app, p) = with_overview_draft();
+    app.guild_settings.overview.type_name(&p, "Club");
+    app.guild_settings.overview.encode_for_test();
+    assert_eq!(app.guild_draft_page(), Some(Page::Overview));
+    frame(&mut app, esc());
+    assert!(app.guild_settings.win.is_some() && app.guild_settings.guard.warned);
+    assert!(!app.guild_settings.guard.reveal, "la barre est dessinée même sans champ modifié");
 }
 
 /// Une liste déroulante ouverte prend Échap : le premier la ferme, le second ferme la fenêtre

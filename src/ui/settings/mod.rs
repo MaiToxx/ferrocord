@@ -559,7 +559,7 @@ pub(super) fn section(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 /// Petit texte d'explication sous une section.
 pub(super) fn note(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     // Préréglages calqués : encre discrète du client, en 14 comme les descriptions des réglages.
-    let text = if shell::detail_ink(ui.ctx()).is_some() { RichText::new(text).size((t.typography.body - 2.0).max(1.0)).color(t.colors.muted) } else { RichText::new(text).small().color(t.colors.faint) };
+    let text = if t.calque() { RichText::new(text).size((t.typography.body - 2.0).max(1.0)).color(t.colors.muted) } else { RichText::new(text).small().color(t.colors.faint) };
     ui.add(egui::Label::new(text).wrap());
 }
 
@@ -604,7 +604,7 @@ pub(super) fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, lang: Lang, id: &st
         ui.add_enabled_ui(enabled && current.is_some(), |ui| {
             crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 for (v, l) in options {
-                    if ui.selectable_label(Some(*v) == current, l.get(lang)).clicked() {
+                    if crate::ui::widgets::option(ui, Some(*v) == current, l.get(lang)).clicked() {
                         out = Some(*v);
                     }
                 }
