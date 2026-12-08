@@ -779,7 +779,8 @@ impl App {
             return;
         }
         let key = existing.unwrap_or_else(|| identity.key.clone());
-        // L'origine du jeton à écrire ; elle n'entre dans la liste qu'avec l'écriture réussie.
+        // L'origine du jeton à écrire. Compte déjà listé : retenue seulement à l'écriture réussie
+        // (`stored`) ; compte nouveau : poussée tout de suite par `upsert`, retirée si l'écriture échoue.
         let own_session = self.is_own(&token);
         let account = Account { key: key.clone(), own_session, ..identity };
         // Liste pleine vérifiée plus haut : l'ajout passe toujours ici.

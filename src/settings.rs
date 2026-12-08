@@ -404,8 +404,7 @@ pub fn export(s: &Settings) -> String {
             out.push_str(&format!("avatar = \"{h}\"\n"));
         }
         if a.own_session {
-            out.push_str("session_ferrocord = true
-");
+            out.push_str("session_ferrocord = true\n");
         }
         if let Some(p) = a.place {
             match p.guild {

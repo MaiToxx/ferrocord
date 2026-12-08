@@ -2217,3 +2217,73 @@ fn failed_revocation_still_forgets_the_account_locally() {
     assert_eq!(logout_requests(&b, &mut app, 1).len(), 1, "la fermeture a été tentée");
     assert_eq!(vault.peek(&AccountKey::of_user(ME)), None, "jeton effacé malgré l'échec");
 }
+
+/// Attend que `settings.toml` reflète l'origine du jeton de l'entrée (clé `session_ferrocord`).
+fn disk_own_session(app: &mut App, dir: &TempDir, want: bool) {
+    let end = Instant::now() + WAIT;
+    while read(&dir.settings()).contains("session_ferrocord = true") != want {
+        app.step();
+        assert!(Instant::now() < end, "origine écrite dans settings.toml : {want}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Compte enregistré par code QR, puis jeton collé pour le même compte et remplacement accepté : le
+/// jeton écrit n'est plus celui d'une session de Ferrocord, l'origine passe à faux (dans les réglages
+/// et dans `settings.toml`) et la déconnexion ne ferme rien chez Discord (c'est peut-être la session
+/// du client officiel).
+#[test]
+fn replacing_a_qr_token_by_a_pasted_one_stops_the_revocation() {
+    let mut b = Bench::new();
+    let dir = TempDir::new("revocation-qr-vers-colle");
+    b.http.on("POST", "/api/v10/auth/logout", [Response::ok(json!({}))]);
+    let vault = Arc::new(MemoryVault::new());
+    let key = AccountKey::of_user(ME);
+    // Compte enregistré par code QR lors d'un lancement précédent : l'origine est dans settings.toml.
+    let mut st = stored(&vault, &[(ME, "Moi Fictif", TOKEN_A)]);
+    if let Some(x) = st.accounts.first_mut() {
+        x.own_session = true;
+    }
+    std::fs::write(dir.settings(), settings::export(&st)).unwrap_or_else(|e| panic!("{e}"));
+    let mut app = b.app(vault.clone(), Some(&dir.settings()), None, None);
+    until(&mut app, "origine QR relue", |a| a.settings().account(&key).is_some_and(|x| x.own_session));
+    disk_own_session(&mut app, &dir, true);
+    // Même compte, autre jeton collé.
+    let _c = type_token(&mut b, &mut app, TOKEN_B);
+    until(&mut app, "question posée", |a| a.replace_token_question().is_some());
+    app.answer_replace_token(true);
+    until(&mut app, "jeton remplacé", |_| vault.peek(&key) == Some(Token::from(TOKEN_B)));
+    until(&mut app, "origine abandonnée", |a| a.settings().account(&key).is_some_and(|x| !x.own_session));
+    disk_own_session(&mut app, &dir, false);
+    confirm_logout(&mut app);
+    until(&mut app, "compte retiré", |a| a.settings().accounts.is_empty());
+    assert!(logout_requests(&b, &mut app, 0).is_empty(), "jeton collé : aucune fermeture de session");
+}
+
+/// Sens inverse : compte enregistré par jeton collé, puis connexion par code QR et remplacement accepté.
+/// L'origine passe à vrai ; la déconnexion ferme la session chez Discord, une seule fois, avec le jeton du QR.
+#[test]
+fn replacing_a_pasted_token_by_a_qr_one_enables_the_revocation() {
+    let mut b = Bench::new();
+    let dir = TempDir::new("revocation-colle-vers-qr");
+    b.http.on("POST", "/api/v10/auth/logout", [Response::ok(json!({}))]);
+    let vault = Arc::new(MemoryVault::new());
+    let key = AccountKey::of_user(ME);
+    let mut app = b.app(vault.clone(), Some(&dir.settings()), None, None);
+    let _c = type_token(&mut b, &mut app, TOKEN_A);
+    until(&mut app, "compte enregistré", |a| a.settings().account(&key).is_some());
+    until(&mut app, "jeton écrit", |_| vault.peek(&key) == Some(Token::from(TOKEN_A)));
+    assert!(!app.settings().account(&key).is_some_and(|x| x.own_session));
+    app.add_own_account(Token::from(TOKEN_B), true);
+    let (_c2, _) = b.session(&mut app, Some((ME, "Moi Fictif")));
+    until(&mut app, "question posée", |a| a.replace_token_question().is_some());
+    app.answer_replace_token(true);
+    until(&mut app, "jeton remplacé", |_| vault.peek(&key) == Some(Token::from(TOKEN_B)));
+    until(&mut app, "origine QR retenue", |a| a.settings().account(&key).is_some_and(|x| x.own_session));
+    disk_own_session(&mut app, &dir, true);
+    confirm_logout(&mut app);
+    until(&mut app, "compte retiré", |a| a.settings().accounts.is_empty());
+    let calls = logout_requests(&b, &mut app, 1);
+    assert_eq!(calls.len(), 1, "une seule fermeture de session : {calls:?}");
+    assert_eq!(calls[0].1.as_deref(), Some(TOKEN_B));
+}
