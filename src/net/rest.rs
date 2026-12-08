@@ -1028,6 +1028,10 @@ pub(super) async fn command_task(
             Cmd::Activity(ActivityCmd::Assets { app_id }) => {
                 tasks.spawn(super::games::assets(ctx.clone(), app_id));
             }
+            // Images Rich Presence données par adresse : Discord les met en proxy.
+            Cmd::Activity(ActivityCmd::External { app_id, urls }) => {
+                tasks.spawn(super::external_assets::resolve(ctx.clone(), app_id, urls));
+            }
             // Passerelle et sondage : aiguillés avant d'arriver ici (`net::connect`).
             Cmd::Activity(ActivityCmd::Presence(_) | ActivityCmd::Scan(_) | ActivityCmd::Rpc(_) | ActivityCmd::Idle(_)) => {}
             // GIF, favoris du compte, super réaction (lot G), après un geste.

@@ -4,7 +4,7 @@
 //! borné et vérifié ; un champ inconnu est ignoré.
 
 use super::MAX_FRAME;
-use crate::state::rpc::{valid_asset_id, valid_asset_name, valid_mp, RpcActivity, RpcButton, MAX_LABEL, MAX_TEXT, MAX_URL};
+use crate::state::rpc::{valid_asset_id, valid_asset_name, valid_external_url, valid_mp, RpcActivity, RpcButton, MAX_LABEL, MAX_TEXT, MAX_URL};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -147,13 +147,24 @@ impl Proto {
     }
 }
 
-/// Une commande après la poignée de main : seule `SET_ACTIVITY` est acceptée.
+/// Événements d'activité qu'un SDK peut demander à suivre : l'abonnement est
+/// accusé sans effet, aucun de ces événements n'est jamais envoyé.
+const ACTIVITY_EVENTS: [&str; 3] = ["ACTIVITY_JOIN", "ACTIVITY_SPECTATE", "ACTIVITY_JOIN_REQUEST"];
+
+/// Une commande après la poignée de main : `SET_ACTIVITY` est appliquée,
+/// l'abonnement aux événements d'activité accusé ; le reste est refusé.
 fn command(app_id: u64, body: &[u8]) -> Outcome {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return Outcome { replies: vec![error_frame(&Value::Null, &Value::Null, ERR_PAYLOAD, "Invalid payload")], ..Default::default() };
     };
     let cmd = v.get("cmd").cloned().unwrap_or(Value::Null);
     let nonce = v.get("nonce").cloned().unwrap_or(Value::Null);
+    if matches!(cmd.as_str(), Some("SUBSCRIBE" | "UNSUBSCRIBE"))
+        && let Some(evt) = v.get("evt").and_then(Value::as_str).filter(|e| ACTIVITY_EVENTS.contains(e))
+    {
+        let reply = encode(OP_FRAME, &json!({ "cmd": cmd, "data": { "evt": evt }, "evt": null, "nonce": nonce }).to_string());
+        return Outcome { replies: vec![reply], ..Default::default() };
+    }
     if cmd.as_str() != Some("SET_ACTIVITY") {
         let msg = "Not supported by Ferrocord: only SET_ACTIVITY is accepted";
         return Outcome { replies: vec![error_frame(&cmd, &nonce, ERR_COMMAND, msg)], ..Default::default() };
@@ -190,11 +201,18 @@ fn stamp(v: Option<&Value>) -> Option<i64> {
 
 /// Clé d'image gardée : identifiant numérique, image du proxy (`mp:`), ou
 /// nom d'une image de l'application (traduit plus tard par la liste de ses
-/// images, `state::rpc`). Les adresses demanderaient `external-assets` : ignorées.
+/// images, `state::rpc`). Une adresse n'est pas une clé : voir [`image_url`].
 fn image_key(v: Option<&Value>) -> Option<String> {
     let k = v?.as_str()?.trim();
     let ok = valid_asset_id(k) || valid_asset_name(k) || k.strip_prefix("mp:").is_some_and(valid_mp);
     ok.then(|| k.to_string())
+}
+
+/// Adresse `https://` d'une image, gardée à part des clés : Discord la met en
+/// proxy (`state::rpc`, `net::external_assets`), Ferrocord ne la télécharge jamais.
+fn image_url(v: Option<&Value>) -> Option<String> {
+    let u = v?.as_str()?.trim();
+    valid_external_url(u).then(|| u.to_string())
 }
 
 fn button(v: &Value) -> Option<RpcButton> {
@@ -230,6 +248,8 @@ pub(super) fn sanitize(a: &Map<String, Value>) -> RpcActivity {
         large_text: text(assets.and_then(|x| x.get("large_text")), MAX_TEXT),
         small_image: image_key(assets.and_then(|x| x.get("small_image"))),
         small_text: text(assets.and_then(|x| x.get("small_text")), MAX_TEXT),
+        large_url: image_url(assets.and_then(|x| x.get("large_image"))),
+        small_url: image_url(assets.and_then(|x| x.get("small_image"))),
         party_id,
         party_size,
         buttons,
@@ -408,6 +428,33 @@ mod tests {
     }
 
     #[test]
+    fn image_urls_are_checked() {
+        let kept = |u: &str| sanitize(json!({ "assets": { "small_image": u } }).as_object().unwrap_or(&Map::new())).small_url.is_some();
+        assert!(kept("https://exemple.invalid/a.png") && kept("  https://exemple.invalid/a/b.png?x=1  "));
+        let long = format!("https://exemple.invalid/{}", "a".repeat(1100));
+        for bad in ["http://exemple.invalid/a.png", "file:///c/a.png", "javascript:alert(1)", "https://u:p@exemple.invalid/a.png", "https://exemple.invalid/a b.png", "https://exemple.invalid/\u{7}a", "https://exemple.invalid", "https:///a.png", &long] {
+            assert!(!kept(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn activity_subscriptions_are_acknowledged_neutrally() {
+        let mut p = ready();
+        for (cmd, evt) in [("SUBSCRIBE", "ACTIVITY_JOIN"), ("UNSUBSCRIBE", "ACTIVITY_SPECTATE"), ("SUBSCRIBE", "ACTIVITY_JOIN_REQUEST")] {
+            let o = p.handle(&frame(OP_FRAME, &json!({ "cmd": cmd, "evt": evt, "args": {}, "nonce": "s1" })));
+            assert!(o.activity.is_none() && !o.close, "{cmd} {evt}");
+            let (op, v) = decoded(&o.replies[0]);
+            assert_eq!(op, OP_FRAME);
+            assert_eq!((v["cmd"].as_str(), v["data"].clone(), v["evt"].clone(), v["nonce"].as_str()), (Some(cmd), json!({ "evt": evt }), Value::Null, Some("s1")));
+        }
+        // Un événement d'une autre nature, ou aucun : l'erreur reste.
+        for evt in [json!("VOICE_STATE_CREATE"), json!("GUILD_STATUS"), Value::Null] {
+            let o = p.handle(&frame(OP_FRAME, &json!({ "cmd": "SUBSCRIBE", "evt": evt, "args": {}, "nonce": "s2" })));
+            assert_eq!(decoded(&o.replies[0]).1["evt"], "ERROR", "{evt}");
+        }
+    }
+
+    #[test]
     fn sanitize_bounds_everything() {
         let long = "x".repeat(500);
         let a = json!({
@@ -423,7 +470,8 @@ mod tests {
         assert_eq!(s.details.map(|d| d.chars().count()), Some(MAX_TEXT));
         assert_eq!(s.state, None, "un caractère : trop court");
         assert_eq!((s.start_ms, s.end_ms), (None, None));
-        assert_eq!((s.large_image, s.small_image), (None, None));
+        assert_eq!((s.large_image, s.small_image), (None, None), "une adresse n'est pas une clé");
+        assert_eq!((s.large_url.as_deref(), s.small_url), (Some("https://exemple.invalid/a.png"), None), "adresse gardée à part ; mp:../x refusée");
         assert_eq!(s.party_size, None);
         assert_eq!(s.buttons.len(), 2);
         let ms = sanitize(json!({ "timestamps": { "start": 1_700_000_000_000_i64, "end": 1_699_000_000_000_i64 } }).as_object().unwrap_or(&Map::new()));

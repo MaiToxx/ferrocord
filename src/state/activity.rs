@@ -546,6 +546,9 @@ pub enum ActivityCmd {
     /// Images d'une application Rich Presence, par nom (après « Charger
     /// les images ») : `GET /oauth2/applications/{app}/assets`.
     Assets { app_id: u64 },
+    /// Images données par adresse (une ou deux) : `POST
+    /// /applications/{app}/external-assets`, Discord rend des chemins `mp:`.
+    External { app_id: u64, urls: Vec<String> },
 }
 
 /// Réseau → magasin.
@@ -567,6 +570,8 @@ pub enum ActivityEvent {
     Away(bool),
     /// Images d'une application : (nom, identifiant) ; `None` : échec.
     Assets { app_id: u64, list: Option<Vec<(String, String)>> },
+    /// Chemins rendus pour des adresses d'images : (adresse, chemin) ; `None` : refusée.
+    External { app_id: u64, results: Vec<(String, Option<String>)> },
 }
 
 /// État de l'activité dans le magasin.
@@ -653,6 +658,7 @@ impl Activities {
             }
             ActivityEvent::Rpc(e) => self.rpc.apply(e, Self::listed_name(&self.index)),
             ActivityEvent::Assets { app_id, list } => self.rpc.set_assets(app_id, list),
+            ActivityEvent::External { app_id, results } => self.rpc.set_externals(app_id, results),
             ActivityEvent::DetectableFailed => {
                 self.failed = true;
                 self.failed_at = Some(std::time::Instant::now());
@@ -748,6 +754,13 @@ impl Activities {
             }
             self.sent_rpc = Some(rpc.clone());
             out.push(ActivityCmd::Rpc(rpc));
+        }
+        // Images données par adresse : confiées à Discord seulement quand
+        // l'activité est celle qui part dans l'op 3 (réglage actif, pas invisible).
+        if presence.as_ref().is_some_and(|p| p.rich.is_some())
+            && let Some((app_id, urls)) = self.rpc.ask_externals()
+        {
+            out.push(ActivityCmd::External { app_id, urls });
         }
         // Même règle que la passerelle : sans jeu, rien d'abord.
         if let Some(p) = presence

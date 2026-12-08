@@ -25,6 +25,8 @@ pub mod translate;
 mod gateway;
 // Activité de jeu détectée, op 3, boutons d'activité (lot C3).
 mod games;
+// Images Rich Presence données par adresse (audit 2, lot L94).
+mod external_assets;
 /// Statut « inactif » automatique (lot FF).
 pub mod idle;
 pub use games::{decode_detectable_list, decode_detectable_to_index};

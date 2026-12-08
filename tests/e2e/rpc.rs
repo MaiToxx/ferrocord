@@ -65,3 +65,65 @@ async fn fake_game_on_a_local_pipe_reaches_op3() {
     let left = p["d"]["activities"].as_array().is_some_and(|a| a.iter().all(|a| a.get("application_id").is_none()));
     assert!(left, "activité retirée : {p}");
 }
+
+/// Une image donnée par adresse : Discord la met en proxy, l'op 3 porte le
+/// chemin `mp:` rendu ; la même adresse ne redemande rien ; SUBSCRIBE aux
+/// événements d'activité est accusé sans effet.
+#[tokio::test]
+async fn image_given_by_address_goes_through_external_assets() {
+    let mut s = connected_with(USER_TOKEN, "ready_user_classic", |p| {
+        p["d"]["user_settings_proto"] = fixture("rest_settings_proto")["settings"].clone();
+    })
+    .await;
+    let prefix = format!("ferrocord-test-e2e-img-{}-", std::process::id());
+    s.client.store.activity.rpc.pipe_prefix = Some(prefix.clone());
+    s.client.store.activity.rpc.enabled = true;
+    s.client.flush();
+    s.client.until("tube ouvert", |e| rpc(e, |r| *r == RpcEvent::Listening(Some(0)))).await;
+    let path = "/api/v10/applications/6000000000000000040/external-assets";
+    s.http.on("POST", path, [Response::ok(json!([{ "url": "https://exemple.invalid/pochette.png", "external_asset_path": "external/zz/https/exemple.invalid/pochette.png" }]))]);
+
+    let mut game = ClientOptions::new().open(format!(r"\\.\pipe\{prefix}0")).unwrap_or_else(|e| panic!("{e}"));
+    game.write_all(&encode(OP_HANDSHAKE, &json!({ "v": 1, "client_id": "6000000000000000040" }).to_string())).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read(&mut game).await["evt"], "READY");
+    let sub = json!({ "cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN", "args": {}, "nonce": "s" });
+    game.write_all(&encode(OP_FRAME, &sub.to_string())).await.unwrap_or_else(|e| panic!("{e}"));
+    let ack = read(&mut game).await;
+    assert_eq!((ack["cmd"].as_str(), ack["data"].clone(), ack["evt"].clone()), (Some("SUBSCRIBE"), json!({ "evt": "ACTIVITY_JOIN" }), Value::Null));
+    let set = json!({ "cmd": "SET_ACTIVITY", "nonce": "1", "args": { "pid": 4242, "activity": { "details": "Piste 1", "assets": { "large_image": "https://exemple.invalid/pochette.png" } } } });
+    game.write_all(&encode(OP_FRAME, &set.to_string())).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read(&mut game).await["cmd"], "SET_ACTIVITY");
+
+    s.client.until("activité", |e| rpc(e, |r| matches!(r, RpcEvent::Activity { activity: Some(_), .. }))).await;
+    let r = loop {
+        s.client.flush();
+        let r = s.http.next_request().await;
+        if r.method == "POST" {
+            break r;
+        }
+    };
+    assert_eq!(r.path, path);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap_or(Value::Null), json!({ "urls": ["https://exemple.invalid/pochette.png"] }));
+    s.client.until("image résolue", |e| matches!(e, Event::Activity(ActivityEvent::External { .. }))).await;
+
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // Une première op 3 a pu partir sans l'image (avant la réponse) : la suivante la porte.
+    let mut last = Value::Null;
+    for _ in 0..3 {
+        let p = s.conn.recv_op(3).await;
+        let rich = p["d"]["activities"].as_array().and_then(|a| a.iter().find(|a| a["application_id"] == "6000000000000000040").cloned());
+        last = rich.unwrap_or_else(|| panic!("activité Rich Presence dans l'op 3 : {p}"));
+        if last["assets"]["large_image"].is_string() {
+            break;
+        }
+    }
+    assert_eq!(last["assets"]["large_image"], "mp:external/zz/https/exemple.invalid/pochette.png");
+
+    // Même adresse dans une nouvelle activité : aucune requête de plus.
+    let again = json!({ "cmd": "SET_ACTIVITY", "nonce": "2", "args": { "pid": 4242, "activity": { "details": "Piste 2", "assets": { "large_image": "https://exemple.invalid/pochette.png" } } } });
+    game.write_all(&encode(OP_FRAME, &again.to_string())).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read(&mut game).await["cmd"], "SET_ACTIVITY");
+    s.client.until("activité", |e| rpc(e, |r| matches!(r, RpcEvent::Activity { activity: Some(a), .. } if a.details.as_deref() == Some("Piste 2")))).await;
+    s.client.flush();
+    assert!(s.http.requests().iter().filter(|r| r.method == "POST" && r.path == path).count() == 1, "adresse déjà résolue");
+}
