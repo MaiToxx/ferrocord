@@ -101,6 +101,36 @@ impl Default for Rev {
     }
 }
 
+/// Événements qui ne touchent ni les serveurs, ni leurs emojis, rôles ou salons, ni le profil : les plus
+/// fréquents (messages, frappe, réactions, voix, historique) ne font pas refaire l'empreinte du sélecteur.
+fn leaves_picker_alone(ev: &Event) -> bool {
+    match ev {
+        Event::Social(s) => !matches!(s, super::social::SocialEvent::GuildEmojis { .. }),
+        Event::MessageCreate(_)
+        | Event::MessageUpdate { .. }
+        | Event::MessageDelete { .. }
+        | Event::MessageMedia { .. }
+        | Event::History { .. }
+        | Event::HistoryAfter { .. }
+        | Event::HistoryError { .. }
+        | Event::HistoryCancelled { .. }
+        | Event::SendError { .. }
+        | Event::SendUnconfirmed { .. }
+        | Event::SendConfirmed { .. }
+        | Event::TypingStart { .. }
+        | Event::MemberList(_)
+        | Event::Voice(_)
+        | Event::Calls(_)
+        | Event::Upload(_)
+        | Event::Search(_)
+        | Event::Inbox(_)
+        | Event::Polls(_)
+        | Event::Interactions(_)
+        | Event::Stage(_) => true,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct ChanState {
     pub msgs: VecDeque<Message>,
@@ -345,6 +375,11 @@ pub struct Store {
     /// Version des non-lus, de leurs comptes et de la liste des MP : le rail en
     /// tire ses MP non lus sans reparcourir les MP à chaque image (`rail_dms`).
     unread_rev: Rev,
+    /// Version de ce dont dépend [`Store::picker_stamp`] : bougée par tout événement qui peut toucher
+    /// serveurs, emojis, rôles, salons ou profil, jamais par les messages, la frappe ou la voix.
+    pub(crate) picker_rev: Rev,
+    /// Dernière empreinte du sélecteur : (version, salon, empreinte), pour ne la refaire qu'après un tel événement.
+    pub(crate) picker_memo: std::cell::Cell<Option<(Rev, u64, u64)>>,
     pub status: Status,
     /// Heures des balises `<t:…>` en 12 h plutôt qu'en 24 h.
     clock12: bool,
@@ -603,6 +638,9 @@ impl Store {
     }
 
     pub fn apply(&mut self, ev: Event) -> Option<Effect> {
+        if !leaves_picker_alone(&ev) {
+            self.picker_rev.bump();
+        }
         match ev {
             Event::Status(s) => {
                 // Retour de la connexion (reprise ou session neuve) : ce que la

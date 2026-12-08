@@ -157,6 +157,13 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Ouvre le sélecteur de la saisie sur les sons (aperçu ; en vocal seulement).
+    pub fn open_sound_picker(&mut self) {
+        self.emojis.composer_open = true;
+        self.emojis.show_tab(Tab::Sounds);
+        self.ctx.request_repaint();
+    }
+
     /// Ouvre le sélecteur de la saisie sur les autocollants (Ctrl+S).
     pub fn open_sticker_picker(&mut self) {
         self.emojis.composer_open = true;

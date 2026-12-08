@@ -120,6 +120,11 @@ fn burst_sparks(rect: egui::Rect, k: f32) -> Vec<(egui::Pos2, f32, f32, usize)> 
         .collect()
 }
 
+/// L'éclat part quand une super réaction vient de monter, dans les calqués et au niveau de mouvement « complet » seulement.
+fn burst_flash_due(burst: bool, k: f32, count: u32, before: u32, calque: bool, level: super::motion::Level) -> bool {
+    burst && k < 1.0 && count > before && calque && level == super::motion::Level::Full
+}
+
 /// Dessine l'éclat d'une super-réaction autour de sa pastille. Couleurs reçues avec la réaction, à défaut
 /// la couleur des liens du thème.
 fn paint_burst(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, k: f32, colors: &[[u8; 3]]) {
@@ -166,7 +171,7 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
                 paint_pill(ui, t, rect, &pill, mine, burst, &r.burst_colors);
                 span.end(ui, 1.0, super::motion::pop_scale(ui.ctx(), rect.center(), k));
                 // Une super-réaction qui vient de monter : un court éclat, au cran « complet » seulement.
-                if burst && k < 1.0 && count > before && t.calque() && super::motion::level(ui.ctx()) == super::motion::Level::Full {
+                if burst_flash_due(burst, k, count, before, t.calque(), super::motion::level(ui.ctx())) {
                     paint_burst(ui, t, rect, k, &r.burst_colors);
                 }
                 acts.hits.push((rect, Hit::Pill { emoji: r.emoji.clone(), burst }));
@@ -308,6 +313,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flash_needs_a_rising_burst_in_a_calque_preset_at_full_motion() {
+        use super::super::motion::Level;
+        assert!(burst_flash_due(true, 0.3, 4, 3, true, Level::Full));
+        assert!(!burst_flash_due(false, 0.3, 4, 3, true, Level::Full), "pas une super réaction");
+        assert!(!burst_flash_due(true, 1.0, 4, 3, true, Level::Full), "animation finie");
+        assert!(!burst_flash_due(true, 0.3, 3, 4, true, Level::Full), "le compte baisse");
+        assert!(!burst_flash_due(true, 0.3, 4, 3, false, Level::Full), "préréglage non calqué");
+        assert!(!burst_flash_due(true, 0.3, 4, 3, true, Level::Subtle), "mouvement réduit");
+    }
 
     #[test]
     fn burst_sparks_leave_the_pill_and_fade() {

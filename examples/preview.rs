@@ -93,6 +93,7 @@
 //!   `gifs` (sélecteur de GIF : favoris, tendances, catégories), `gifs-recherche`
 //!   (résultats de « chat »), `gifs-favoris` (favoris du compte ; lot G),
 //!   `super-reaction` (sélecteur de réaction d'un compte Nitro, super réaction active),
+//!   `sons-selecteur` (salon vocal, sélecteur de la saisie sur l'onglet « Sons »),
 //!   `selecteur` (sélecteur rapide ouvert sur « gen »), `boite` (boîte de réception : salons non lus en cartes),
 //!   `boite-cartes` (premières cartes repliées), `boite-programmes` (onglet « Programmés »),
 //!   `boite-mentions` (onglet « Mentions » de la boîte de
@@ -1221,7 +1222,7 @@ fn calls_store(s: &mut Store, scene: Option<Scene>) {
             }
             s.apply(me(CLUB_SCENE, true));
         }
-        Some(Scene::Sons) => {
+        Some(Scene::Sons | Scene::SonsSelecteur) => {
             for e in packet(&fixture("guild_create_stage")) {
                 s.apply(e);
             }
@@ -2084,6 +2085,8 @@ enum Scene {
     Conference,
     /// Salon vocal où je suis (lot V6) : statut, son joué par Alice, tableau de sons ouvert.
     Sons,
+    /// Même salon vocal, sélecteur de la saisie ouvert sur l'onglet « Sons ».
+    SonsSelecteur,
     /// Sélecteur de partage (lots M3 et « partage ») : barre d'onglets, grille de
     /// vignettes, préréglage de qualité. 0 : `partage` (Applications) ;
     /// 1 : `partage-ecrans` ; 2 : `partage-appareils` ; 3 : `partage-camera`
@@ -2573,7 +2576,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if let Some(sc @ (Scene::AppelMp | Scene::AppelSortant | Scene::AppelGroupe | Scene::AppelMpPartage)) = scene {
         dm_call_store(&mut s, sc);
     }
-    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons)) {
+    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons | Scene::SonsSelecteur)) {
         calls_store(&mut s, scene);
     }
     // Fenêtre « Paramètres du serveur » (phase 3) : droits inconnus, rien n'est
@@ -3239,7 +3242,7 @@ fn gifs_reply(cmd: ferrocord::state::gifs::GifCmd) -> Vec<Event> {
         }
         GifCmd::PatchFrecency { id, .. } => GifEvent::FrecencyWritten { id, result: Ok(ProtoReply { bytes: None, out_of_date: false }) },
         GifCmd::SuperReact { channel_id, message_id, emoji, add } => {
-            let echo = SocialEvent::Reaction { channel_id, message_id, user_id: ME, emoji: emoji.clone(), burst: true, add };
+            let echo = SocialEvent::Reaction { channel_id, message_id, user_id: ME, emoji: emoji.clone(), burst: true, add, colors: Vec::new() };
             return vec![Event::Social(echo), Event::Gifs(GifEvent::SuperReactDone { message_id, emoji, error: None })];
         }
     };
@@ -4254,6 +4257,7 @@ fn args() -> Result<Args, String> {
                     Some("appel-mp-partage") => Scene::AppelMpPartage,
                     Some("conference") => Scene::Conference,
                     Some("sons") => Scene::Sons,
+                    Some("sons-selecteur") => Scene::SonsSelecteur,
                     Some("partage") => Scene::Partage(0),
                     Some("partage-ecrans") => Scene::Partage(1),
                     Some("partage-appareils") => Scene::Partage(2),
@@ -5462,6 +5466,10 @@ fn main() -> eframe::Result {
                 Some(Scene::Sons) => {
                     app.open_voice_room(CLUB, CLUB_VOCAL);
                     app.show_soundboard(CLUB_VOCAL);
+                }
+                Some(Scene::SonsSelecteur) => {
+                    app.open_voice_room(CLUB, CLUB_VOCAL);
+                    app.open_sound_picker();
                 }
                 _ => {}
             }

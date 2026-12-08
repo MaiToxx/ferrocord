@@ -133,7 +133,7 @@ pub fn excerpt(text: &str) -> String {
 
 /// Applique une réaction à un message. `mine` : la mienne (idempotente :
 /// l'écho de la passerelle d'une réaction déjà comptée ne compte pas deux fois).
-fn react_on(m: &mut Message, emoji: &Emoji, burst: bool, mine: bool, add: bool) -> bool {
+fn react_on(m: &mut Message, emoji: &Emoji, burst: bool, mine: bool, add: bool, colors: &[[u8; 3]]) -> bool {
     let list = &mut m.meta.reactions;
     let pos = list.iter().position(|r| r.emoji.same(emoji));
     if !add && pos.is_none() {
@@ -147,6 +147,9 @@ fn react_on(m: &mut Message, emoji: &Emoji, burst: bool, mine: bool, add: bool) 
         }
     };
     let Some(r) = list.get_mut(i) else { return false };
+    if burst && add && r.burst_colors.is_empty() {
+        r.burst_colors = colors.to_vec();
+    }
     let (count, me) = if burst { (&mut r.burst, &mut r.me_burst) } else { (&mut r.normal, &mut r.me) };
     let changed = match (mine, add) {
         (true, true) if *me => false,
@@ -301,7 +304,7 @@ impl Store {
         if !allowed || !self.social.inflight.insert((message_id, emoji.clone())) {
             return false;
         }
-        self.change_message(channel_id, message_id, |m| react_on(m, &emoji, false, true, add));
+        self.change_message(channel_id, message_id, |m| react_on(m, &emoji, false, true, add, &[]));
         self.outbox.push(Cmd::Social(SocialCmd::React { channel_id, message_id, emoji, add }));
         true
     }
@@ -535,8 +538,8 @@ impl Store {
     pub(super) fn apply_social(&mut self, ev: SocialEvent) -> Option<Effect> {
         let me = self.me.as_ref().map_or(0, |u| u.id);
         match ev {
-            SocialEvent::Reaction { channel_id, message_id, user_id, emoji, burst, add } => {
-                self.change_message(channel_id, message_id, |m| react_on(m, &emoji, burst, user_id == me, add));
+            SocialEvent::Reaction { channel_id, message_id, user_id, emoji, burst, add, colors } => {
+                self.change_message(channel_id, message_id, |m| react_on(m, &emoji, burst, user_id == me, add, &colors));
                 self.forget_reactors(message_id);
             }
             SocialEvent::ReactedTo { guild_id, channel_id, message_id, user_id, author_id, emoji, name } => {
@@ -561,7 +564,7 @@ impl Store {
                 self.social.inflight.retain(|(m, e)| !(*m == message_id && e.same(&emoji)));
                 if let Some(error) = error {
                     // Refusé : la mise à jour immédiate est défaite.
-                    self.change_message(channel_id, message_id, |m| react_on(m, &emoji, false, true, !add));
+                    self.change_message(channel_id, message_id, |m| react_on(m, &emoji, false, true, !add, &[]));
                     return Some(Effect::Toast(Notice::Error(error)));
                 }
                 self.forget_reactors(message_id);
@@ -717,26 +720,31 @@ mod tests {
         assert!(!s.toggle_reaction(C, 10, thumbs()));
         assert!(s.reaction_pending(10, &thumbs()));
         // Écho de la passerelle : pas compté deux fois.
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: ME, emoji: thumbs(), burst: false, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: ME, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
         s.apply(Event::Social(SocialEvent::ReactDone { channel_id: C, message_id: 10, emoji: thumbs(), add: true, error: None }));
         assert_eq!(reactions(&s, 10), vec![("👍".into(), 1, 0, true)]);
         // Quelqu'un d'autre réagit, puis je retire la mienne, refusée : elle revient.
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
         assert!(s.toggle_reaction(C, 10, thumbs()));
         assert_eq!(reactions(&s, 10), vec![("👍".into(), 1, 0, false)]);
         let eff = s.apply(Event::Social(SocialEvent::ReactDone { channel_id: C, message_id: 10, emoji: thumbs(), add: false, error: Some(Problem::Forbidden) }));
         assert_eq!(eff, Some(Effect::Toast(Notice::Error(Problem::Forbidden))));
         assert_eq!(reactions(&s, 10), vec![("👍".into(), 2, 0, true)]);
+        // Une super réaction reçue en direct garde ses couleurs.
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: Emoji::Unicode("🔥".into()), burst: true, add: true, colors: vec![[255, 0, 0]] }));
+        let m = s.find_message(C, 10).expect("message");
+        assert_eq!(m.meta.reactions.iter().find(|r| r.emoji.same(&Emoji::Unicode("🔥".into()))).map(|r| r.burst_colors.clone()), Some(vec![[255, 0, 0]]));
+        s.apply(Event::Social(SocialEvent::ReactionRemoveEmoji { channel_id: C, message_id: 10, emoji: Emoji::Unicode("🔥".into()) }));
         // Super-réaction d'un autre, puis tout retiré.
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: true, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: true, add: true, colors: Vec::new() }));
         assert_eq!(reactions(&s, 10), vec![("👍".into(), 2, 1, true)]);
         s.apply(Event::Social(SocialEvent::ReactionRemoveEmoji { channel_id: C, message_id: 10, emoji: thumbs() }));
         assert!(reactions(&s, 10).is_empty());
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
         s.apply(Event::Social(SocialEvent::ReactionRemoveAll { channel_id: C, message_id: 10 }));
         assert!(reactions(&s, 10).is_empty());
         // Retrait d'une réaction inconnue : rien.
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: false }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: false, colors: Vec::new() }));
         assert!(reactions(&s, 10).is_empty());
     }
 
@@ -758,7 +766,7 @@ mod tests {
     fn new_reaction_needs_add_reactions_existing_one_does_not() {
         let mut s = store(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY | Permissions::SEND_MESSAGES);
         assert!(!s.toggle_reaction(C, 10, thumbs()));
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
         assert!(s.toggle_reaction(C, 10, thumbs()));
         let r = s.rights(C);
         assert!(!r.react && r.react_existing && !r.manage && !r.pin && r.send);
@@ -775,7 +783,7 @@ mod tests {
         s.apply(Event::Social(SocialEvent::Reactors { message_id: 10, emoji: thumbs(), burst: false, users: Ok(users.clone()) }));
         assert_eq!(s.reactors(10, &thumbs(), false), Some(&Reactors::Loaded(users)));
         // Une réaction de plus : la liste est redemandée au prochain survol.
-        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 6, emoji: thumbs(), burst: false, add: true }));
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 6, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
         assert!(s.reactors(10, &thumbs(), false).is_none());
         for i in 0..(MAX_REACTOR_LISTS as u64 + 10) {
             s.request_reactors(C, 1000 + i, &thumbs(), false);

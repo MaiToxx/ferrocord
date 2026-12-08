@@ -253,6 +253,8 @@ struct RawReactionEvent {
     emoji: Option<RawEmoji>,
     #[serde(default, deserialize_with = "lenient")]
     burst: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    burst_colors: Option<Vec<String>>,
     #[serde(default, deserialize_with = "loose_id")]
     guild_id: Option<u64>,
     #[serde(default, deserialize_with = "loose_id")]
@@ -363,7 +365,7 @@ fn reactions_many(d: &str) -> Vec<SocialEvent> {
             if out.len() == MAX_MANY {
                 return out;
             }
-            out.push(SocialEvent::Reaction { channel_id, message_id, user_id, emoji: emoji.clone(), burst: false, add: true });
+            out.push(SocialEvent::Reaction { channel_id, message_id, user_id, emoji: emoji.clone(), burst: false, add: true, colors: Vec::new() });
         }
     }
     out
@@ -381,6 +383,7 @@ pub(super) fn dispatch(kind: &str, d: &str, out: &Out) {
                 emoji: r.emoji?.emoji()?,
                 burst: r.burst.unwrap_or(false),
                 add: kind == "MESSAGE_REACTION_ADD",
+                colors: if kind == "MESSAGE_REACTION_ADD" { burst_colors(r.burst_colors) } else { Vec::new() },
             })
         }),
         "MESSAGE_REACTION_REMOVE_ALL" => serde_json::from_str::<RawReactionEvent>(d)
@@ -746,7 +749,13 @@ mod tests {
     fn gateway_reaction_events() {
         let add = r#"{ "user_id": "5", "channel_id": "2", "message_id": "1", "guild_id": "7", "emoji": { "id": null, "name": "👍" }, "burst": false, "type": 0 }"#;
         let ev = events("MESSAGE_REACTION_ADD", add);
-        assert!(matches!(&ev[..], [Event::Social(SocialEvent::Reaction { channel_id: 2, message_id: 1, user_id: 5, add: true, burst: false, emoji })] if *emoji == Emoji::Unicode("👍".into())));
+        assert!(matches!(&ev[..], [Event::Social(SocialEvent::Reaction { channel_id: 2, message_id: 1, user_id: 5, add: true, burst: false, emoji, .. })] if *emoji == Emoji::Unicode("👍".into())));
+        // Super réaction : les couleurs reçues suivent l'événement (vides au retrait).
+        let sup = r##"{ "user_id": "5", "channel_id": "2", "message_id": "1", "emoji": { "id": null, "name": "👍" }, "burst": true, "burst_colors": ["#ff0000"], "type": 1 }"##;
+        let ev = events("MESSAGE_REACTION_ADD", sup);
+        assert!(matches!(&ev[..], [Event::Social(SocialEvent::Reaction { burst: true, add: true, colors, .. })] if *colors == [[255, 0, 0]]), "{ev:?}");
+        let ev = events("MESSAGE_REACTION_REMOVE", sup);
+        assert!(matches!(&ev[..], [Event::Social(SocialEvent::Reaction { add: false, colors, .. })] if colors.is_empty()));
         // Avec l'auteur du message : un second événement, pour la notification (F11).
         let add = r#"{ "user_id": "5", "channel_id": "2", "message_id": "1", "guild_id": "7", "message_author_id": "9", "member": { "nick": null, "user": { "id": "5", "username": "eve", "global_name": "Ève" } }, "emoji": { "id": "77", "name": "chat" }, "burst": false, "type": 0 }"#;
         let ev = events("MESSAGE_REACTION_ADD", add);
@@ -768,7 +777,7 @@ mod tests {
         let many = r#"{ "channel_id": "2", "message_id": "1", "guild_id": "7", "reactions": [{ "users": ["5", "6"], "emoji": { "id": null, "name": "👍" } }, { "users": ["5"], "emoji": { "id": "77", "name": "chat" } }, { "users": ["8"] }] }"#;
         let ev = events("MESSAGE_REACTION_ADD_MANY", many);
         assert_eq!(ev.len(), 3, "{ev:?}");
-        assert!(matches!(&ev[1], Event::Social(SocialEvent::Reaction { channel_id: 2, message_id: 1, user_id: 6, add: true, burst: false, emoji }) if *emoji == Emoji::Unicode("👍".into())));
+        assert!(matches!(&ev[1], Event::Social(SocialEvent::Reaction { channel_id: 2, message_id: 1, user_id: 6, add: true, burst: false, emoji, .. }) if *emoji == Emoji::Unicode("👍".into())));
         assert!(events("MESSAGE_REACTION_ADD_MANY", r#"{ "channel_id": "2", "reactions": [] }"#).is_empty());
         // Illisibles : rien.
         for (k, d) in [("MESSAGE_REACTION_ADD", r#"{ "channel_id": "2", "message_id": "1" }"#), ("MESSAGE_REACTION_ADD", "pas du json"), ("GUILD_EMOJIS_UPDATE", "{}")] {

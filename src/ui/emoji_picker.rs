@@ -66,6 +66,14 @@ const CALQUE_FIELD: f32 = 40.0;
 const CALQUE_TONE: f32 = 38.0;
 /// Corps du libellé d'un onglet et d'un en-tête de section.
 const CALQUE_FONT: f32 = 14.0;
+/// Rail : case de la catégorie ou du serveur (carrée), décalée du bord de la colonne.
+const CALQUE_RAIL_CELL: f32 = 32.0;
+const CALQUE_RAIL_INSET: f32 = 8.0;
+/// Rail : pas des catégories et pas des serveurs.
+const CALQUE_RAIL_PITCH: f32 = 34.0;
+const CALQUE_RAIL_PITCH_GUILD: f32 = 40.0;
+/// Rail : pastille de la section choisie (largeur, hauteur).
+const CALQUE_RAIL_BAR: (f32, f32) = (4.0, 24.0);
 
 /// Côté d'une cellule de la grille : 48 pour un emoji de 40 (`markdown.picker_emoji` de 32).
 pub(super) fn cell(t: &Tokens) -> f32 {
@@ -591,12 +599,15 @@ fn search_row(ui: &mut egui::Ui, t: &Tokens, hint: &str, query: &mut String, tra
         let width = (ui.available_width() - trailing_width - gap).max(0.0);
         let margin = if calque {
             let line = ui.text_style_height(&egui::TextStyle::Body);
-            let y = ((CALQUE_FIELD - line) / 2.0).max(0.0) as i8;
-            Margin { left: (12.0 + icon + t.spacing.item_x) as i8, right: 12, top: y, bottom: y }
+            // Marge du haut arrondie, celle du bas prend le reste (par défaut) : le champ fait 40 de haut.
+            let room = (CALQUE_FIELD - line).max(0.0);
+            let top = (room / 2.0).round();
+            Margin { left: (12.0 + icon + t.spacing.item_x) as i8, right: 12, top: top as i8, bottom: (room - top).floor() as i8 }
         } else {
             Margin { left: t.spacing.control_x as i8, right: (t.spacing.control_x + icon + t.spacing.item_x / 2.0) as i8, top: t.spacing.control_y as i8, bottom: t.spacing.control_y as i8 }
         };
-        let edit = ui.add(egui::TextEdit::singleline(query).hint_text(hint).margin(margin).desired_width(width));
+        let min_height = if calque { CALQUE_FIELD } else { 0.0 };
+        let edit = ui.add(egui::TextEdit::singleline(query).hint_text(hint).margin(margin).min_size(egui::vec2(0.0, min_height)).desired_width(width));
         if query.is_empty() && !edit.has_focus() && !edit.lost_focus() {
             edit.request_focus();
         }
@@ -837,10 +848,17 @@ fn section_icon(ui: &egui::Ui, t: &Tokens, images: &Images, rect: Rect, s: &Sect
     }
 }
 
+/// Fond de rail du préréglage Sombre.
+fn sombre_rail() -> &'static Color32 {
+    static RAIL: std::sync::OnceLock<Color32> = std::sync::OnceLock::new();
+    RAIL.get_or_init(|| Preset::Sombre.tokens().colors.bg2)
+}
+
 /// Fond de la catégorie choisie dans le rail : valeur relevée sur le client en Sombre ; dans les
 /// autres calqués il se confond avec le fond du rail.
 fn rail_selected_fill(t: &Tokens) -> Option<Color32> {
-    (t.base == Preset::Sombre).then_some(Color32::from_rgb(0x20, 0x20, 0x24))
+    // Seulement sur le fond de rail du client : un thème bâti sur Sombre qui change `bg2` n'en hérite pas.
+    (t.base == Preset::Sombre && t.colors.bg2 == *sombre_rail()).then_some(Color32::from_rgb(0x20, 0x20, 0x24))
 }
 
 /// Rail des sections, à gauche de la grille. Calqué : fond de la base basse, arrondi en bas à gauche,
@@ -864,17 +882,17 @@ fn rail(ui: &mut egui::Ui, t: &Tokens, st: &mut EmojiUi, sections: &[Section], i
                 let (line, _) = ui.allocate_exact_size(egui::vec2(c, t.spacing.item_x), Sense::hover());
                 ui.painter().hline(line.shrink2(egui::vec2(c * 0.2, 0.0)).x_range(), line.center().y, egui::Stroke::new(t.shapes.border.max(1.0), t.colors.separator));
             }
-            let pitch = if !calque { row } else if s.guild.is_some() { 40.0 } else { 34.0 };
+            let pitch = if !calque { row } else if s.guild.is_some() { CALQUE_RAIL_PITCH_GUILD } else { CALQUE_RAIL_PITCH };
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(c, pitch), Sense::click());
             let active = st.current == i;
             let hot = resp.hovered() || resp.has_focus();
             if calque {
-                let pad = Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.center().y - 16.0), egui::Vec2::splat(32.0));
+                let pad = Rect::from_min_size(egui::pos2(rect.left() + CALQUE_RAIL_INSET, rect.center().y - CALQUE_RAIL_CELL / 2.0), egui::Vec2::splat(CALQUE_RAIL_CELL));
                 if active {
                     if let Some(fill) = rail_selected_fill(t) {
                         ui.painter().rect_filled(pad, 4, fill);
                     }
-                    let bar = Rect::from_center_size(egui::pos2(rect.left() + 2.0, rect.center().y), egui::vec2(4.0, 24.0));
+                    let bar = Rect::from_center_size(egui::pos2(rect.left() + CALQUE_RAIL_BAR.0 / 2.0, rect.center().y), egui::vec2(CALQUE_RAIL_BAR.0, CALQUE_RAIL_BAR.1));
                     ui.painter().rect_filled(bar, CornerRadius { nw: 0, ne: 4, sw: 0, se: 4 }, t.colors.text);
                 } else if hot {
                     ui.painter().rect_filled(pad, 4, t.colors.row_hover);
@@ -889,7 +907,7 @@ fn rail(ui: &mut egui::Ui, t: &Tokens, st: &mut EmojiUi, sections: &[Section], i
             }
             let side = if s.guild.is_some() { c * 2.0 / 3.0 } else { c / 2.0 };
             let color = if active || hot { t.colors.text_strong } else { t.colors.muted };
-            let centre = if calque { egui::pos2(rect.left() + 8.0 + 16.0, rect.center().y) } else { rect.center() };
+            let centre = if calque { egui::pos2(rect.left() + CALQUE_RAIL_INSET + CALQUE_RAIL_CELL / 2.0, rect.center().y) } else { rect.center() };
             section_icon(ui, t, images, super::util::pixel_square(ui, centre - egui::Vec2::splat(side / 2.0), side), s, color);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &s.title));
             if resp.on_hover_text(&s.title).clicked() {
@@ -1100,7 +1118,8 @@ fn emoji_sections(ui: &mut egui::Ui, t: &Tokens, lang: Lang, st: &mut EmojiUi, q
                         (false, true) => t.colors.text,
                         (false, false) => t.colors.muted,
                     };
-                    let has_icon = matches!(sec.key, SecKey::Favorites | SecKey::Frequent) || sec.guild.is_some();
+                    // Calqué : les catégories d'emojis ont aussi leur icône (leur premier emoji), comme dans le rail.
+                    let has_icon = matches!(sec.key, SecKey::Favorites | SecKey::Frequent) || sec.guild.is_some() || (calque && matches!(sec.key, SecKey::Cat(_)));
                     let (icon, mut x, text_x) = if calque {
                         (16.0, rect.left() + CALQUE_GRID_INSET, rect.left() + if has_icon { 28.0 } else { CALQUE_GRID_INSET })
                     } else {
@@ -1444,5 +1463,59 @@ mod tests {
         assert_eq!((fill, stroke, radius), (crate::theme::client_grey_pct(24), egui::Stroke::NONE, CornerRadius::same(4)));
         let sombre = Preset::Sombre.tokens().scaled();
         assert_eq!(sombre.picker_cell_hover().0, crate::theme::client_grey_pct(20));
+    }
+
+    /// Fait tourner `f` dans une image et rend les formes peintes et la hauteur occupée.
+    fn paint_with(t: &Tokens, f: impl FnOnce(&mut egui::Ui)) -> (Vec<egui::epaint::ClippedShape>, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        t.apply(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0))), ..Default::default() };
+        let mut height = 0.0;
+        let mut f = Some(f);
+        let mut out = ctx.run_ui(input, |ui| {
+            if let Some(f) = f.take() {
+                f(ui);
+            }
+            height = ui.min_rect().height();
+        });
+        out.textures_delta.clear();
+        (out.shapes, height)
+    }
+
+    /// Une case survolée est peinte au rayon 4, de la couleur du jeton (et du contour en Clair).
+    #[test]
+    fn a_hovered_cell_is_painted_with_the_client_shape() {
+        for preset in [Preset::Onyx, Preset::Clair] {
+            let t = preset.tokens().scaled();
+            let (fill, stroke, radius) = t.picker_cell_hover();
+            let (shapes, _) = paint_with(&t, |ui| paint_cell_hover(ui.painter(), &t, Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(48.0, 48.0))));
+            let rects: Vec<_> = shapes.iter().filter_map(|s| if let egui::epaint::Shape::Rect(r) = &s.shape { Some(r) } else { None }).collect();
+            assert!(rects.iter().any(|r| r.fill == fill && r.corner_radius == radius && radius == CornerRadius::same(4)), "{preset:?} : fond au rayon 4");
+            assert_eq!(rects.iter().any(|r| r.stroke.width > 0.0 && r.stroke.color == stroke.color), stroke.width > 0.0, "{preset:?} : contour");
+        }
+    }
+
+    /// Le champ de recherche calqué fait 40 de haut, quelle que soit la hauteur de la ligne.
+    #[test]
+    fn the_calque_search_field_is_forty_high() {
+        for preset in [Preset::Sombre, Preset::Clair, Preset::Onyx, Preset::Cendre] {
+            let t = preset.tokens().scaled();
+            let mut q = String::new();
+            let (_, h) = paint_with(&t, |ui| {
+                search_row(ui, &t, "Rechercher", &mut q, 0.0, |_| {});
+            });
+            assert!((h - CALQUE_FIELD).abs() < 0.01, "{preset:?} : {h}");
+        }
+    }
+
+    /// Le fond de la catégorie choisie ne vaut que pour le fond de rail du client.
+    #[test]
+    fn the_selected_rail_fill_follows_the_client_rail_colour() {
+        let mut t = Preset::Sombre.tokens().scaled();
+        assert!(rail_selected_fill(&t).is_some());
+        t.colors.bg2 = Color32::from_rgb(1, 2, 3);
+        assert!(rail_selected_fill(&t).is_none(), "un thème bâti sur Sombre avec un autre fond");
+        assert!(rail_selected_fill(&Preset::Onyx.tokens().scaled()).is_none());
     }
 }
