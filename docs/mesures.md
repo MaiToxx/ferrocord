@@ -1805,6 +1805,29 @@ pendant un partage de 2 min sans spectateur, avant et après.
   dans ce lot : pas de compilation `--release` ; aucun chiffre n'est donc
   donné ici, à relever à la main avant et après.
 
+### Lot L98 : icônes reposées et brouillon de la saisie gardé
+
+- Icônes (`theme/icons.rs`) : la clé du maillage gardé ne porte plus la
+  position exacte mais la fraction de pixel physique de l'angle haut-gauche
+  (au 64e). Le maillage est tracé près de l'origine, puis translaté d'un
+  nombre entier de pixels physiques : une liste qui défile d'un pixel entier
+  reprend ses icônes au lieu de les re-trianguler. Une translation entière
+  commute avec l'accroche aux pixels d'epaint ; seuls quelques tracés qui
+  tombent pile entre deux pixels (engrenage, écrans) changent d'un pixel de
+  frange au gré de l'arrondi, comme le tracé direct lui-même d'une position à
+  l'autre. Essais : `cached_mesh_matches_direct_drawing`,
+  `scrolling_by_whole_pixels_reuses_the_mesh`.
+- Saisie (`ui/composer_emoji.rs`, `ui/composer.rs`) : la mise en page du
+  brouillon (balayage de mise en forme, repérage des emojis, `LayoutJob`,
+  galerie) est gardée d'une image à l'autre et rendue tant que le texte, les
+  liens, la largeur, la police, l'échelle, le thème et les polices installées
+  sont les mêmes ; jetée quand l'atlas des glyphes repart de zéro. Essai :
+  `input_layout_is_kept_until_something_changes`.
+- Mesure : non faite dans ce lot (pas de compilation `--release`). À relever
+  à la main, en cycles du fil d'interface : 8 s de défilement de la liste des
+  salons, puis un brouillon de 4 000 caractères et un curseur qui clignote
+  pendant 30 s, avant et après.
+
 ## 2. Le script `tools/mesures.ps1`
 
 ### Commande

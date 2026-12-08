@@ -11,8 +11,12 @@ use super::App;
 use crate::i18n::{t as tx, table::emoji::t as et, table::gifs::t as gt, Lang};
 use crate::state::usersettings::Refusal;
 use crate::theme::Tokens;
-use eframe::egui::{self, text::LayoutJob, Color32, FontId, Id, Sense};
-use std::time::Instant;
+use eframe::egui::{self, text::LayoutJob, Color32, FontId, Galley, Id, Sense};
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+    time::Instant,
+};
 
 /// Identifiant de l'emoji personnalisé d'une syntaxe `<:nom:id>` ou `<a:nom:id>`.
 fn custom_id(syntax: &str) -> Option<u64> {
@@ -90,6 +94,87 @@ pub(super) fn input_job(ui: &egui::Ui, text: &str, links: &[(String, String)], f
     }
     plain(&mut job, from, text.len());
     (job, spots)
+}
+
+/// Dernière mise en page du champ de saisie (lot L98) : le curseur qui
+/// clignote relance le layouter à chaque image sans que rien ne change ; le
+/// balayage de mise en forme, le repérage des emojis et le `LayoutJob` du
+/// brouillon entier étaient refaits pour rien. Elle est rendue tant que la
+/// clé (texte, liens, largeur, police, échelle, thème, polices installées) est
+/// la même, et jetée quand l'atlas des glyphes repart de zéro (comme
+/// `text_cache`).
+#[derive(Default)]
+pub(super) struct Kept {
+    key: u64,
+    galley: Option<Arc<Galley>>,
+    spots: Vec<Spot>,
+    /// Remplissage de l'atlas et génération des polices au dernier passage.
+    fill: f32,
+    fonts: u64,
+    /// Polices changées au passage précédent : egui ne les installe qu'au début du suivant.
+    again: bool,
+    pass: Option<u64>,
+    /// Mises en page refaites depuis le début (essais).
+    #[cfg(test)]
+    built: usize,
+}
+
+/// Empreinte de tout ce dont dépend `input_job`.
+fn input_key(ui: &egui::Ui, text: &str, links: &[(String, String)], font: &FontId, wrap: f32, fmt: Option<&Tokens>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    links.hash(&mut h);
+    wrap.to_bits().hash(&mut h);
+    font.size.to_bits().hash(&mut h);
+    font.family.hash(&mut h);
+    ui.ctx().pixels_per_point().to_bits().hash(&mut h);
+    super::fonts::generation().hash(&mut h);
+    let real = super::fonts::real(ui.ctx());
+    (real.bold, real.italic).hash(&mut h);
+    if let Some(t) = fmt {
+        // Ce que la mise en forme lit du thème.
+        (t.colors.text, t.colors.text_strong, t.colors.faint, t.shapes.border.to_bits()).hash(&mut h);
+        let m = &t.markdown;
+        (m.code_bg, m.spoiler, m.mention_text, m.mention_bg, m.quote_bar).hash(&mut h);
+    }
+    fmt.is_some().hash(&mut h);
+    h.finish()
+}
+
+/// Mise en page du champ de saisie : celle de l'image précédente si rien n'a
+/// changé, sinon refaite (`input_job`) et gardée dans `kept`.
+pub(super) fn input_layout(ui: &egui::Ui, kept: &mut Kept, text: &str, links: &[(String, String)], font: &FontId, wrap: f32, fmt: Option<&Tokens>) -> (Arc<Galley>, Vec<Spot>) {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    if kept.pass != Some(pass) {
+        kept.pass = Some(pass);
+        // L'atlas ne fait que se remplir entre deux remises à zéro : s'il s'est
+        // vidé, ou si les polices ont changé, la mise en page gardée ne vaut plus.
+        let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
+        let fonts = super::fonts::generation();
+        if fill < kept.fill || fonts != kept.fonts || kept.again {
+            kept.galley = None;
+        }
+        kept.again = fonts != kept.fonts;
+        kept.fill = fill;
+        kept.fonts = fonts;
+    }
+    let key = input_key(ui, text, links, font, wrap, fmt);
+    if let Some(g) = &kept.galley
+        && kept.key == key
+    {
+        return (g.clone(), kept.spots.clone());
+    }
+    let (job, spots) = input_job(ui, text, links, font, wrap, fmt);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    kept.key = key;
+    kept.galley = Some(galley.clone());
+    kept.spots = spots.clone();
+    #[cfg(test)]
+    {
+        kept.built += 1;
+    }
+    (galley, spots)
 }
 
 /// Paramètre `locale` des demandes de GIF pour la langue de l'interface.
@@ -462,5 +547,33 @@ mod tests {
         assert_eq!((got[2].0.clone(), Some(got[2].1)), (38..39, up));
         assert_eq!(custom_id("<:a:7>"), Some(7));
         assert_eq!(custom_id("pas une syntaxe"), None);
+    }
+
+    /// Lot L98 : même brouillon, même largeur, même thème : une seule mise en
+    /// page ; texte, largeur ou thème changés : une nouvelle.
+    #[test]
+    fn input_layout_is_kept_until_something_changes() {
+        let ctx = egui::Context::default();
+        let t = crate::theme::Tokens::default();
+        let mut other = t.clone();
+        other.markdown.mention_bg = Color32::from_rgb(1, 2, 3);
+        let links: Vec<(String, String)> = Vec::new();
+        let mut kept = Kept::default();
+        let font = FontId::proportional(14.0);
+        let run = |kept: &mut Kept, text: &str, wrap: f32, tk: &crate::theme::Tokens| -> usize {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                input_layout(ui, kept, text, &links, &font, wrap, Some(tk));
+            });
+            out.textures_delta.clear();
+            kept.built
+        };
+        let a = [run(&mut kept, "bonjour :fire:", 300.0, &t), run(&mut kept, "bonjour :fire:", 300.0, &t), run(&mut kept, "bonjour :fire:", 300.0, &t)];
+        assert_eq!(a, [1, 1, 1], "rien ne change : une seule mise en page");
+        let b = [run(&mut kept, "bonjour :fire: !", 300.0, &t), run(&mut kept, "bonjour :fire: !", 200.0, &t), run(&mut kept, "bonjour :fire: !", 200.0, &other)];
+        assert_eq!(b, [2, 3, 4]);
+        // Atlas remis à zéro : refait.
+        kept.fill = 2.0;
+        assert_eq!(run(&mut kept, "bonjour :fire: !", 200.0, &other), 5);
     }
 }
