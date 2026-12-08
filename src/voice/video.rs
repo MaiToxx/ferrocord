@@ -399,6 +399,8 @@ struct Slot {
     urgent: bool,
     /// Trou d'envoi (pas de clé de bout en bout) : l'encodeur n'est plus nourri.
     held: bool,
+    /// Images livrées par la capture depuis le début de cette vidéo.
+    delivered: u32,
 }
 
 #[derive(Default)]
@@ -600,6 +602,86 @@ const REFINE_SECS: u32 = 2;
 /// dixième de seconde avant d'être affinée.
 const STILL_AFTER: Duration = Duration::from_millis(100);
 
+/// Écart minimal entre deux relevés du garde-fou d'une caméra muette (et attente
+/// d'une première image). 100 ms pendant les essais.
+#[cfg(not(test))]
+const STALL_TICK: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const STALL_TICK: Duration = Duration::from_millis(100);
+
+/// Un relevé qui arrive plus de 3 s après le précédent ne compte pas, il
+/// réarme : fil d'envoi privé de processeur ou bloqué, veille.
+const STALL_GAP: Duration = Duration::from_secs(3);
+
+/// Relevés de suite sans aucune image avant d'agir (environ 5 s).
+const STALL_TICKS: u32 = 5;
+
+/// Au plus une réouverture par minute : un second blocage dans la minute
+/// éteint la caméra.
+const REOPEN_SPACING: Duration = Duration::from_secs(60);
+
+/// Ce que décide le garde-fou d'une caméra.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum StallVerdict {
+    Fine,
+    Reopen,
+    GiveUp,
+}
+
+/// Garde-fou d'une caméra qui cesse de livrer des images sans signaler
+/// d'erreur : pure, sans fil ni horloge interne.
+struct Stall {
+    /// Images livrées au dernier relevé.
+    seen: u32,
+    /// Relevés de suite sans image nouvelle.
+    quiet: u32,
+    /// Moment du dernier relevé.
+    tick: Instant,
+    /// Moment de la dernière réouverture décidée.
+    reopened_at: Option<Instant>,
+}
+
+impl Stall {
+    fn new(now: Instant, delivered: u32) -> Self {
+        Stall { seen: delivered, quiet: 0, tick: now, reopened_at: None }
+    }
+
+    fn rearm(&mut self, now: Instant, delivered: u32) {
+        self.seen = delivered;
+        self.quiet = 0;
+        self.tick = now;
+    }
+
+    fn check(&mut self, now: Instant, delivered: u32) -> StallVerdict {
+        let since = now.saturating_duration_since(self.tick);
+        if since < STALL_TICK {
+            return StallVerdict::Fine;
+        }
+        if delivered != self.seen || since > STALL_GAP {
+            self.rearm(now, delivered);
+            return StallVerdict::Fine;
+        }
+        self.tick = now;
+        self.quiet += 1;
+        if self.quiet < STALL_TICKS {
+            return StallVerdict::Fine;
+        }
+        self.quiet = 0;
+        if self.reopened_at.is_some_and(|t| now.saturating_duration_since(t) < REOPEN_SPACING) {
+            return StallVerdict::GiveUp;
+        }
+        self.reopened_at = Some(now);
+        StallVerdict::Reopen
+    }
+}
+
+/// Ferme la capture puis en ouvre une neuve. Jamais appelée verrou du slot
+/// tenu : le rappel de la capture le prend.
+fn reopen(capture: Box<dyn Capturing>, cfg: &SendCfg, source: &Source, make: &dyn Fn() -> Box<dyn FnMut(Frame) + Send>) -> Result<Box<dyn Capturing>, CaptureError> {
+    drop(capture);
+    cfg.backend.open(source, cfg.quality, make())
+}
+
 /// Attente, depuis la dernière image donnée à l'encodeur, avant de lui
 /// redonner la même : `repeats` déjà redonnées, `key` si une image clé est
 /// demandée (servie sans attendre, même si rien ne bouge).
@@ -784,6 +866,9 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
         Box::new(move |f: Frame| {
             let mut s = lock(&m.slot);
             if !s.stop {
+                // On compte ce que livre la capture, jamais ce que prend l'encodeur :
+                // une pause de l'encodeur ne doit pas passer pour un blocage.
+                s.delivered = s.delivered.wrapping_add(1);
                 // Image pas encore prise par l'encodeur : remplacée, son tampon resservira.
                 if let Some(old) = s.frame.replace(f) {
                     capture::recycle(old);
@@ -832,6 +917,13 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
     let mut reopened = false;
     // Décalage des horodatages de la capture rouverte : son horloge repart de zéro.
     let mut pts_shift = 0u64;
+    // Recaler `pts_shift` sur la première vraie image après une réouverture.
+    let mut rebase = false;
+    // Garde-fou d'une caméra qui ne livre plus d'images.
+    let camera = source.kind == SourceKind::Camera;
+    let mut stall = Stall::new(Instant::now(), lock(&mail.slot).delivered);
+    // Dire dans le journal que les images sont revenues après la réouverture.
+    let mut resumed_note = false;
     // Dernière image donnée à l'encodeur, redonnée tant que la source ne bouge pas.
     let mut still: Option<Frame> = None;
     // Images redonnées depuis la dernière image de la capture.
@@ -860,7 +952,7 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                     break (f, std::mem::take(&mut s.keyframe), std::mem::take(&mut s.urgent), false, s.held);
                 }
                 // Trou d'envoi : rien ne sert de redonner la dernière image à l'encodeur.
-                let due = if still.is_some() && !s.held { repeat_due(last.1, last_key, period, fps, repeats, s.keyframe, s.urgent) } else { last.1 + Duration::from_secs(1) };
+                let due = if still.is_some() && !s.held { repeat_due(last.1, last_key, period, fps, repeats, s.keyframe, s.urgent) } else { last.1 + STALL_TICK };
                 let now = Instant::now();
                 if now >= due {
                     // Sans image depuis une seconde : la source a peut-être disparu.
@@ -869,19 +961,16 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                         // Erreur graphique : une seule réouverture, sur un périphérique neuf.
                         if capture.failed() && !reopened {
                             reopened = true;
-                            pts_shift = last.0.saturating_add(last.1.elapsed().as_micros() as u64);
+                            rebase = true;
                             crate::sharelog::line(format_args!("capture : réouverture après une erreur graphique"));
-                            drop(capture);
-                            match cfg.backend.open(&source, cfg.quality, make_on_frame()) {
-                                Ok(c) => {
-                                    capture = c;
-                                    told_box = None;
-                                }
+                            capture = match reopen(capture, &cfg, &source, &make_on_frame) {
+                                Ok(c) => c,
                                 Err(e) => {
                                     fail(capture_text(&e));
                                     return;
                                 }
-                            }
+                            };
+                            told_box = None;
                             s = lock(&mail.slot);
                             last.1 = Instant::now();
                             continue;
@@ -889,6 +978,35 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                         let why = if capture.failed() { vt::CAPTURE_BROKEN } else { vt::SOURCE_ENDED };
                         fail(why.get(lang).to_string());
                         return;
+                    }
+                    if camera {
+                        match stall.check(now, s.delivered) {
+                            StallVerdict::Fine => {}
+                            StallVerdict::Reopen => {
+                                drop(s);
+                                crate::sharelog::line(format_args!("caméra : aucune image depuis {} s, réouverture", (STALL_TICK * STALL_TICKS).as_secs()));
+                                capture = match reopen(capture, &cfg, &source, &make_on_frame) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        fail(capture_text(&e));
+                                        return;
+                                    }
+                                };
+                                told_box = None;
+                                rebase = true;
+                                resumed_note = true;
+                                s = lock(&mail.slot);
+                                stall.rearm(Instant::now(), s.delivered);
+                                last.1 = Instant::now();
+                                continue;
+                            }
+                            StallVerdict::GiveUp => {
+                                drop(s);
+                                crate::sharelog::line(format_args!("caméra : toujours aucune image après la réouverture, caméra éteinte"));
+                                fail(vt::CAMERA_STALLED.get(lang).to_string());
+                                return;
+                            }
+                        }
                     }
                     if !s.held
                         && let Some(f) = still.take()
@@ -901,6 +1019,19 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
                 s = mail.ready.wait_timeout(s, due - now).unwrap_or_else(PoisonError::into_inner).0;
             }
         };
+        // Après toute réouverture, l'horloge de la capture repart : celle d'une
+        // caméra de sa première image, celle d'un écran de son ouverture. L'image
+        // figée continue d'être redonnée entre la réouverture et la première
+        // image : un décalage fixé à la réouverture collerait les premières
+        // images à 1 µs, avec le même horodatage RTP. On le fixe donc ici.
+        if !repeat && rebase {
+            pts_shift = (last.0 + (last.1.elapsed().as_micros() as u64).max(1_000)).saturating_sub(frame.pts_us);
+            rebase = false;
+        }
+        if !repeat && resumed_note {
+            crate::sharelog::line(format_args!("caméra : images revenues après la réouverture"));
+            resumed_note = false;
+        }
         // Horodatages toujours croissants, images redonnées comprises.
         frame.pts_us = if repeat { last.0 + (last.1.elapsed().as_micros() as u64).max(1) } else { frame.pts_us.saturating_add(pts_shift).max(last.0 + 1) };
         last = (frame.pts_us, Instant::now());
@@ -1701,6 +1832,199 @@ mod tests {
         for pair in pts[before - 1..].windows(2) {
             assert!(pair[1] >= pair[0] + 1_000, "images collées à quelques microsecondes : {:?}", &pts[before - 1..]);
         }
+    }
+
+    /// Instant `k` relevés après `t0`.
+    fn at(t0: Instant, k: u32) -> Instant {
+        t0 + STALL_TICK * k
+    }
+
+    #[test]
+    fn stall_is_fine_while_images_keep_coming() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for k in 1..=3 * STALL_TICKS {
+            assert_eq!(st.check(at(t0, k), k), StallVerdict::Fine);
+        }
+    }
+
+    #[test]
+    fn stall_reopens_after_the_silent_ticks_then_gives_up() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 7);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(t0, k), 7), StallVerdict::Fine, "relevé {k}");
+        }
+        assert_eq!(st.check(at(t0, STALL_TICKS), 7), StallVerdict::Reopen);
+        let now = at(t0, STALL_TICKS);
+        st.rearm(now, 7);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(now, k), 7), StallVerdict::Fine);
+        }
+        assert_eq!(st.check(at(now, STALL_TICKS), 7), StallVerdict::GiveUp);
+    }
+
+    #[test]
+    fn stall_reopens_again_when_the_next_block_is_a_minute_later() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for k in 1..=STALL_TICKS {
+            st.check(at(t0, k), 0);
+        }
+        let now = at(t0, STALL_TICKS);
+        st.rearm(now, 0);
+        // Des images reviennent, puis plus rien, bien plus d'une minute après.
+        let later = now + REOPEN_SPACING + Duration::from_secs(1);
+        assert_eq!(st.check(later, 5), StallVerdict::Fine);
+        let mut verdict = StallVerdict::Fine;
+        for k in 1..=STALL_TICKS {
+            verdict = st.check(at(later, k), 5);
+        }
+        assert_eq!(verdict, StallVerdict::Reopen);
+    }
+
+    #[test]
+    fn stall_ignores_readings_that_come_too_soon() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        for q in 1..=4 * (STALL_TICKS - 1) {
+            assert_eq!(st.check(t0 + STALL_TICK * q / 4, 0), StallVerdict::Fine);
+        }
+    }
+
+    #[test]
+    fn stall_rearms_after_a_long_gap_between_readings() {
+        let t0 = Instant::now();
+        let mut st = Stall::new(t0, 0);
+        let gap = t0 + STALL_GAP + Duration::from_millis(1);
+        assert_eq!(st.check(gap, 0), StallVerdict::Fine);
+        for k in 1..STALL_TICKS {
+            assert_eq!(st.check(at(gap, k), 0), StallVerdict::Fine);
+        }
+        assert_eq!(st.check(at(gap, STALL_TICKS), 0), StallVerdict::Reopen);
+    }
+
+    /// Échecs rapportés : (caméra, texte).
+    type Said = Arc<Mutex<Vec<(bool, String)>>>;
+
+    /// Envoi d'une source sur le faux fond `Reopening` : rapport des échecs.
+    fn start_on(backend: &Arc<Reopening>, source: &str, screen: bool) -> (Sending, Said, tmpsc::Receiver<VoiceCtl>) {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let s = said.clone();
+        let report: Report = Arc::new(move |u| match u {
+            VideoUp::CameraFailed(t) => lock(&s).push((true, t)),
+            VideoUp::ShareFailed(t) => lock(&s).push((false, t)),
+            _ => {}
+        });
+        let (net, rx) = tmpsc::channel(256);
+        let sending = Sending::start(SendCfg {
+            backend: backend.clone(),
+            source: Some(source.into()),
+            quality: if screen { Quality { width: 0, height: 0, fps: 60 } } else { Quality::HD_30 },
+            screen,
+            codec: Codec::H264,
+            tile: Tile::Stream("guild:1:2:3".into()),
+            sink: VideoSink::default(),
+            net,
+            announce: None,
+            report,
+            fail: if screen { VideoUp::ShareFailed } else { VideoUp::CameraFailed },
+        });
+        (sending, said, rx)
+    }
+
+    fn reopening() -> Arc<Reopening> {
+        Arc::new(Reopening { feeds: Mutex::new(Vec::new()), flags: Mutex::new(Vec::new()), pts: Arc::new(Mutex::new(Vec::new())) })
+    }
+
+    fn wait_until(what: &str, ok: &dyn Fn() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn tiny(pts_us: u64) -> Frame {
+        Frame { width: 8, height: 4, pts_us, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } }
+    }
+
+    fn feed_to(backend: &Reopening, index: usize, pts_us: u64) {
+        if let Some(f) = lock(&backend.feeds).get_mut(index) {
+            f(tiny(pts_us));
+        }
+    }
+
+    #[test]
+    fn a_camera_that_stops_sending_is_reopened_then_turned_off() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "camera:x", false);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        for n in 1..=10 {
+            feed_to(&backend, 0, n * 33_000);
+            wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
+        }
+        wait_until("caméra jamais éteinte", &|| !lock(&said).is_empty());
+        assert_eq!(lock(&said)[0], (true, vt::CAMERA_STALLED.get(crate::i18n::language()).to_string()));
+        assert_eq!(lock(&backend.feeds).len(), 2, "une réouverture, pas plus");
+        std::thread::sleep(STALL_TICK * STALL_TICKS * 2);
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        drop(sending);
+    }
+
+    #[test]
+    fn a_camera_that_never_sends_is_turned_off_with_a_message() {
+        let backend = reopening();
+        let (sending, said, mut rx) = start_on(&backend, "camera:x", false);
+        wait_until("caméra jamais éteinte", &|| !lock(&said).is_empty());
+        assert_eq!(lock(&said)[0], (true, vt::CAMERA_STALLED.get(crate::i18n::language()).to_string()));
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        drop(sending);
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, VoiceCtl::VideoState { active: true, .. }), "caméra annoncée sans image");
+        }
+    }
+
+    #[test]
+    fn a_camera_that_comes_back_after_the_reopen_keeps_running() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "camera:x", false);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        for n in 1..=10 {
+            feed_to(&backend, 0, n * 33_000);
+            wait_until("image encodée", &|| lock(&backend.pts).len() >= n as usize);
+        }
+        wait_until("réouverture", &|| lock(&backend.feeds).len() == 2);
+        // L'image figée est redonnée à l'encodeur pendant l'attente de la nouvelle caméra.
+        let before = lock(&backend.pts).len();
+        wait_until("images redonnées", &|| lock(&backend.pts).len() >= before + 2);
+        let from = lock(&backend.pts).len() - 1;
+        // Horloge de la nouvelle caméra : 0 à sa première image.
+        let start = Instant::now();
+        feed_to(&backend, 1, 0);
+        while start.elapsed() < STALL_TICK * 20 {
+            std::thread::sleep(STALL_TICK / 2);
+            feed_to(&backend, 1, start.elapsed().as_micros() as u64);
+        }
+        drop(sending);
+        assert!(lock(&said).is_empty(), "caméra éteinte : {:?}", lock(&said));
+        assert_eq!(lock(&backend.feeds).len(), 2);
+        let pts = lock(&backend.pts).clone();
+        for pair in pts[from..].windows(2) {
+            assert!(pair[1] >= pair[0] + 1_000, "images collées : {:?}", &pts[from..]);
+        }
+    }
+
+    #[test]
+    fn a_still_screen_is_never_reopened() {
+        let backend = reopening();
+        let (sending, said, _rx) = start_on(&backend, "screen:1", true);
+        wait_until("première ouverture", &|| lock(&backend.feeds).len() == 1);
+        feed_to(&backend, 0, 0);
+        std::thread::sleep(STALL_TICK * 20);
+        drop(sending);
+        assert_eq!(lock(&backend.feeds).len(), 1);
+        assert!(lock(&said).is_empty());
     }
 
     #[test]

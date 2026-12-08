@@ -14,12 +14,12 @@ use crate::video::{Frame, FrameData};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, Ref, HSTRING};
+use windows::core::{IInspectable, Interface, Ref, HSTRING};
 use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Capture::Frames::{MediaFrameArrivedEventArgs, MediaFrameReader, MediaFrameReaderAcquisitionMode, MediaFrameReaderStartStatus, MediaFrameSource, MediaFrameSourceKind};
-use windows::Media::Capture::{MediaCapture, MediaCaptureFailedEventHandler, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, MediaCaptureSharingMode, MediaStreamType, StreamingCaptureMode};
+use windows::Media::Capture::{MediaCapture, MediaCaptureDeviceExclusiveControlStatusChangedEventArgs, MediaCaptureFailedEventHandler, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, MediaCaptureSharingMode, MediaStreamType, StreamingCaptureMode};
 use windows::Media::MediaProperties::MediaEncodingSubtypes;
 use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 
@@ -149,6 +149,18 @@ fn init(device: &str, exclusive: bool) -> Result<MediaCapture, CaptureError> {
     Ok(capture)
 }
 
+/// Format courant de la source, pour le journal : `{l}x{h} à {i} images/s ({sous-type})`.
+fn current_format(source: &MediaFrameSource) -> String {
+    let read = || -> windows::core::Result<String> {
+        let format = source.CurrentFormat()?;
+        let video = format.VideoFormat()?;
+        let rate = format.FrameRate()?;
+        let fps = rate.Numerator()?.checked_div(rate.Denominator()?).unwrap_or(0);
+        Ok(format!("{}x{} à {fps} images/s ({})", video.Width()?, video.Height()?, format.Subtype()?))
+    };
+    read().unwrap_or_else(|_| "format inconnu".into())
+}
+
 /// Source couleur de la caméra, celle d'enregistrement de préférence.
 fn color_source(capture: &MediaCapture) -> Result<MediaFrameSource, CaptureError> {
     let mut best: Option<(bool, MediaFrameSource)> = None;
@@ -205,6 +217,10 @@ fn start(device: &str, want: Option<Quality>, frames: Frames, ended: Arc<AtomicB
     if let (Some(want), true) = (want, exclusive) {
         set_format(&source, want);
     }
+    if want.is_some() {
+        let mode = if exclusive { "ouverte en contrôle exclusif" } else { "ouverte en lecture partagée (ouverture exclusive refusée)" };
+        crate::sharelog::line(format_args!("caméra : {mode}, {}", current_format(&source)));
+    }
     let subtype = match frames.out {
         Out::Nv12 => MediaEncodingSubtypes::Nv12(),
         Out::Bgra { .. } => MediaEncodingSubtypes::Bgra8(),
@@ -232,6 +248,24 @@ fn start(device: &str, want: Option<Quality>, frames: Frames, ended: Arc<AtomicB
         ended.store(true, Ordering::Relaxed);
         Ok(())
     }));
+    // Journal seul, sans effet : ce que dit Windows du flux et du contrôle exclusif.
+    if want.is_some() {
+        let _ = capture.CameraStreamStateChanged(&TypedEventHandler::<MediaCapture, IInspectable>::new(|c: Ref<MediaCapture>, _: Ref<IInspectable>| {
+            let state = c.ok().ok().and_then(|c| c.CameraStreamState().ok()).map_or(-1, |s| s.0);
+            crate::sharelog::line(format_args!("caméra : état du flux {state} (0 arrêté, 1 en cours, 2 images retenues pour la confidentialité, 3 flux perdu)"));
+            Ok(())
+        }));
+        if !exclusive {
+            let _ = capture.CaptureDeviceExclusiveControlStatusChanged(&TypedEventHandler::<MediaCapture, MediaCaptureDeviceExclusiveControlStatusChangedEventArgs>::new(|_, args: Ref<MediaCaptureDeviceExclusiveControlStatusChangedEventArgs>| {
+                match args.ok().ok().and_then(|a| a.Status().ok()).map(|s| s.0) {
+                    Some(0) => crate::sharelog::line(format_args!("caméra : contrôle exclusif disponible")),
+                    Some(1) => crate::sharelog::line(format_args!("caméra : contrôle exclusif pris par une autre application")),
+                    _ => {}
+                }
+                Ok(())
+            }));
+        }
+    }
     let session = Session { capture, reader, token };
     match session.reader.StartAsync().and_then(|op| op.join()) {
         Ok(MediaFrameReaderStartStatus::Success) => Ok(session),
