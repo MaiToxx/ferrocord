@@ -190,16 +190,34 @@ essais s'il manque. Aucune option ne permet de s'en passer.
   lien `discord://`) transmet sa demande et s'arrête, sans toucher à
   l'exécutable. La première image confirme la version aussitôt, sans
   attendre la vérification des mises à jour.
+- **Ferrocord déjà ouvert** : l'installation et la désinstallation ne peuvent
+  pas remplacer ni supprimer l'exécutable d'un Ferrocord qui tourne. Elles lui
+  envoient une demande de fermeture par le canal d'instance unique (il sauve
+  ses réglages, puis se ferme) et attendent 3 s au plus. Passé ce délai, en
+  mode silencieux (`--silencieux`), l'arrêt est forcé ; en mode interactif,
+  une question propose de le forcer en disant qu'un appel ou un partage en
+  cours serait coupé, et rien n'est forcé sans réponse affirmative.
+- **Recherche des DLL** : l'exécutable n'en charge que depuis System32
+  (`/DEPENDENTLOADFLAG:0x800` à l'édition de liens, et
+  `SetDefaultDllDirectories` au tout début de `main`) : un fichier du même nom
+  posé à côté de lui, dans Téléchargements par exemple, n'est jamais chargé.
+  Les bibliothèques ANGLE, vérifiées puis chargées par leur chemin complet,
+  n'en dépendent pas.
 - **Désinstallation** : Paramètres de Windows > Applications installées >
   Ferrocord. Réglages et cache sont gardés, sauf si la case est cochée. Les
-  jetons enregistrés restent dans le Gestionnaire d'identifiants : se
-  déconnecter dans Ferrocord avant de désinstaller pour les retirer.
+  jetons enregistrés restent dans le Gestionnaire d'identifiants, sauf avec la
+  case cochée (ou `--supprimer-donnees`) : les sessions que Ferrocord a
+  ouvertes lui-même (connexion par code QR) sont alors fermées chez Discord
+  (20 s au plus, hors ligne comprise : le jeton est effacé quand même), puis
+  tous les jetons des comptes connus sont effacés du Gestionnaire. Un jeton
+  collé n'est jamais révoqué ni retiré de chez Discord : il partage la session
+  de l'application qui l'a donné.
 
 Ligne de commande, pour les scripts :
 
 | Commande | Effet |
 |---|---|
-| `ferrocord.exe --installer [--silencieux] [--bureau] [--demarrage]` | installe sans poser de question ; sans `--silencieux`, lance ensuite l'application. Code de sortie 0, ou 1 en cas d'échec (Ferrocord ouvert, par exemple) |
+| `ferrocord.exe --installer [--silencieux] [--bureau] [--demarrage]` | installe ; sans `--silencieux`, lance ensuite l'application. Un Ferrocord ouvert est d'abord prié de se fermer (voir plus haut). Code de sortie 0, ou 1 en cas d'échec (Ferrocord resté ouvert, par exemple) |
 | `ferrocord.exe --desinstaller [--silencieux] [--supprimer-donnees]` | désinstalle ; sans `--silencieux`, une fenêtre demande confirmation |
 | `ferrocord.exe --portable` | lance sans proposer l'installation |
 

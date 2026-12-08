@@ -8,6 +8,16 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+// Recherche des DLL réduite à System32 (audit 2, lot L91).
+#[cfg(windows)]
+pub mod dll;
+/// Hors Windows : rien à régler.
+#[cfg(not(windows))]
+pub mod dll {
+    pub fn harden() -> bool {
+        true
+    }
+}
 // Fichiers projetés en mémoire (polices du système, lot C9).
 #[cfg(windows)]
 pub mod mapped;
@@ -78,8 +88,18 @@ pub fn use_private_dirs(root: PathBuf) {
     let _ = PRIVATE_ROOT.set(root);
 }
 
+/// Dossier du système, ou `None` dans les essais de la bibliothèque : ils
+/// ne doivent jamais lire ni écrire dans les dossiers réels de la personne qui
+/// les lance (réglages, jetons, cache). Une racine privée ([`use_private_dirs`])
+/// reste servie.
+#[cfg(not(target_os = "android"))]
+fn system(dir: fn() -> Option<PathBuf>) -> Option<PathBuf> {
+    if cfg!(test) { None } else { dir() }
+}
+
 /// Dossier des réglages (`<dossier>/ferrocord/…`) : celui du système sur
-/// ordinateur, le stockage privé de l'application sur Android.
+/// ordinateur, le stockage privé de l'application sur Android. Aucun dossier
+/// dans les essais de la bibliothèque (voir [`system`]).
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(root) = PRIVATE_ROOT.get() {
         return Some(root.join("reglages"));
@@ -87,7 +107,7 @@ pub fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     return android::files_dir();
     #[cfg(not(target_os = "android"))]
-    dirs::config_dir()
+    system(dirs::config_dir)
 }
 
 /// Dossier du cache (images, mesures) : celui du système, ou le cache privé
@@ -99,7 +119,41 @@ pub fn cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     return android::cache_dir();
     #[cfg(not(target_os = "android"))]
-    dirs::cache_dir()
+    system(dirs::cache_dir)
+}
+
+/// Données locales à la machine (`%LOCALAPPDATA%` : rapports de plantage,
+/// journal du partage, installation). Rien sur Android.
+pub fn data_local_dir() -> Option<PathBuf> {
+    if let Some(root) = PRIVATE_ROOT.get() {
+        return Some(root.join("local"));
+    }
+    #[cfg(target_os = "android")]
+    return None;
+    #[cfg(not(target_os = "android"))]
+    system(dirs::data_local_dir)
+}
+
+/// Données itinérantes (`%APPDATA%` : menu Démarrer, réglages de l'installation).
+pub fn data_roaming_dir() -> Option<PathBuf> {
+    if let Some(root) = PRIVATE_ROOT.get() {
+        return Some(root.join("itinerant"));
+    }
+    #[cfg(target_os = "android")]
+    return None;
+    #[cfg(not(target_os = "android"))]
+    system(dirs::data_dir)
+}
+
+/// Bureau de l'utilisateur (raccourci facultatif de l'installation).
+pub fn desktop_dir() -> Option<PathBuf> {
+    if PRIVATE_ROOT.get().is_some() {
+        return None;
+    }
+    #[cfg(target_os = "android")]
+    return None;
+    #[cfg(not(target_os = "android"))]
+    system(dirs::desktop_dir)
 }
 
 /// Client HTTP à compléter (agent, délais…). Sur Android, les certificats
@@ -133,5 +187,60 @@ pub fn desk(wake: Wake, source: Arc<dyn Source>, images: Option<PathBuf>) -> Box
         #[cfg(not(target_os = "android"))]
         let notify: Option<prefs_desk::Notify> = None;
         Box::new(prefs_desk::PrefsDesk::start(wake, notify))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// Les dossiers réels ne sont calculés qu'ici : un essai qui passerait
+    /// par la crate des dossiers du système lirait ou écrirait chez la
+    /// personne qui le lance.
+    #[test]
+    fn real_folders_are_only_computed_in_this_module() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let this = root.join("src").join("platform").join("mod.rs");
+        let mut files = vec![root.join("build.rs")];
+        for d in ["src", "tests", "examples"] {
+            walk(&root.join(d), &mut files);
+        }
+        let needle = ["dirs", "::"].concat();
+        let mut found = Vec::new();
+        for f in files.iter().filter(|f| **f != this) {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            for (n, line) in text.lines().enumerate() {
+                let mut from = 0;
+                while let Some(i) = line[from..].find(&needle) {
+                    let at = from + i;
+                    let before = line[..at].chars().next_back();
+                    // Le nom seul : pas `font_dirs::`, ni `read_dirs::`.
+                    if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        found.push(format!("{}:{}", f.strip_prefix(root).unwrap_or(f).display(), n + 1));
+                    }
+                    from = at + needle.len();
+                }
+            }
+        }
+        assert!(found.is_empty(), "dossiers réels hors de `platform` : {found:?}");
+    }
+
+    /// Dans les essais, aucun dossier du système n'est rendu.
+    #[test]
+    fn no_real_folder_in_tests() {
+        for dir in [super::config_dir(), super::cache_dir(), super::data_local_dir(), super::data_roaming_dir(), super::desktop_dir()] {
+            assert_eq!(dir, None);
+        }
+        assert_eq!(super::system(|| Some(PathBuf::from("x"))), None);
     }
 }

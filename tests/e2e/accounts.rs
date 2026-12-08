@@ -2129,3 +2129,91 @@ fn twin_removal_says_the_account_stays() {
     let q = ask_remove(&mut app, &AccountKey::imported());
     assert!(q.contains("récupérer le jeton depuis Discord"), "{q}");
 }
+
+/// Attend (en faisant tourner l'application) les requêtes `POST /auth/logout` reçues par le faux serveur.
+fn logout_requests(b: &Bench, app: &mut App, at_least: usize) -> Vec<(String, Option<String>)> {
+    let end = Instant::now() + Duration::from_secs(if at_least == 0 { 1 } else { 10 });
+    loop {
+        let found: Vec<_> = b.http.requests().into_iter().filter(|r| r.method == "POST" && r.path == "/api/v10/auth/logout").map(|r| (r.body, r.authorization)).collect();
+        if found.len() >= at_least.max(1) || Instant::now() >= end {
+            // Un dernier tour : une requête en trop aurait eu le temps d'arriver.
+            idle(app, 150);
+            return b.http.requests().into_iter().filter(|r| r.method == "POST" && r.path == "/api/v10/auth/logout").map(|r| (r.body, r.authorization)).collect();
+        }
+        app.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Session ouverte par Ferrocord (code QR) : la déconnexion la ferme aussi chez Discord, avec son
+/// jeton et un corps vide, puis oublie le compte ; l'origine est retenue dans `settings.toml`.
+#[test]
+fn logout_of_a_session_opened_by_ferrocord_closes_it_at_discord() {
+    let mut b = Bench::new();
+    let dir = TempDir::new("revocation-ferrocord");
+    b.http.on("POST", "/api/v10/auth/logout", [Response::ok(json!({}))]);
+    let vault = Arc::new(MemoryVault::new());
+    let mut app = b.app(vault.clone(), Some(&dir.settings()), None, None);
+    app.add_own_account(Token::from(TOKEN_A), true);
+    let (_conn, _) = b.session(&mut app, Some((ME, "Moi Fictif")));
+    until(&mut app, "compte enregistré", |a| a.current_account() == Some(&AccountKey::of_user(ME)));
+    until(&mut app, "origine retenue", |a| a.settings().account(&AccountKey::of_user(ME)).is_some_and(|x| x.own_session));
+    let end = Instant::now() + WAIT;
+    while !read(&dir.settings()).contains("session_ferrocord = true") {
+        app.step();
+        assert!(Instant::now() < end, "origine écrite dans settings.toml");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(logout_requests(&b, &mut app, 0).is_empty(), "rien n'est envoyé avant la déconnexion");
+    confirm_logout(&mut app);
+    until(&mut app, "compte retiré", |a| a.settings().accounts.is_empty());
+    let calls = logout_requests(&b, &mut app, 1);
+    assert_eq!(calls.len(), 1, "une seule fermeture de session : {calls:?}");
+    assert_eq!(calls[0].1.as_deref(), Some(TOKEN_A));
+    assert_eq!(calls[0].0.trim(), "{}", "corps minimal");
+    assert_eq!(vault.peek(&AccountKey::of_user(ME)), None);
+}
+
+/// Jeton collé (souvent celui du client officiel) : sa session est aussi celle de ce client, elle n'est
+/// jamais fermée. Compte enregistré ou non, rien n'est envoyé à `/auth/logout`.
+#[test]
+fn logout_of_a_pasted_token_never_closes_the_session() {
+    let mut b = Bench::new();
+    let dir = TempDir::new("revocation-collee");
+    b.http.on("POST", "/api/v10/auth/logout", [Response::ok(json!({}))]);
+    let vault = Arc::new(MemoryVault::new());
+    let mut app = b.app(vault.clone(), Some(&dir.settings()), None, None);
+    app.add_account(Token::from(TOKEN_A), true);
+    let (conn, _) = b.session(&mut app, Some((ME, "Moi Fictif")));
+    until(&mut app, "compte enregistré", |a| a.current_account() == Some(&AccountKey::of_user(ME)));
+    assert!(!app.settings().account(&AccountKey::of_user(ME)).is_some_and(|x| x.own_session));
+    confirm_logout(&mut app);
+    until(&mut app, "compte retiré", |a| a.settings().accounts.is_empty());
+    assert!(logout_requests(&b, &mut app, 0).is_empty(), "jeton collé enregistré");
+    // Jeton collé et non retenu : la fermeture de session ne part pas non plus.
+    drop(conn);
+    app.add_account(Token::from(TOKEN_B), false);
+    let (_conn, _) = b.session(&mut app, Some((ME, "Moi Fictif")));
+    until(&mut app, "session prête", |a| me(a) == Some(ME));
+    app.ask_logout();
+    until(&mut app, "session fermée", |a| !a.is_busy() && me(a).is_none());
+    assert!(logout_requests(&b, &mut app, 0).is_empty(), "jeton collé non retenu");
+}
+
+/// Session de Ferrocord dont la fermeture échoue chez Discord (erreur du serveur) : le compte est oublié
+/// localement quand même, sans attendre ni bloquer.
+#[test]
+fn failed_revocation_still_forgets_the_account_locally() {
+    let mut b = Bench::new();
+    let dir = TempDir::new("revocation-echec");
+    b.http.on("POST", "/api/v10/auth/logout", [Response::error(500, "Erreur interne fictive")]);
+    let vault = Arc::new(MemoryVault::new());
+    let mut app = b.app(vault.clone(), Some(&dir.settings()), None, None);
+    app.add_own_account(Token::from(TOKEN_A), true);
+    let (_conn, _) = b.session(&mut app, Some((ME, "Moi Fictif")));
+    until(&mut app, "compte enregistré", |a| a.current_account() == Some(&AccountKey::of_user(ME)));
+    confirm_logout(&mut app);
+    until(&mut app, "compte retiré", |a| a.settings().accounts.is_empty());
+    assert_eq!(logout_requests(&b, &mut app, 1).len(), 1, "la fermeture a été tentée");
+    assert_eq!(vault.peek(&AccountKey::of_user(ME)), None, "jeton effacé malgré l'échec");
+}

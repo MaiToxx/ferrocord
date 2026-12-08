@@ -2202,6 +2202,7 @@ fn sample_settings(view: View) -> Settings {
         name: Some("Moi Fictif".into()),
         avatar: Some(ImageHash::synthetic(ME)),
         place: Some(Place { guild: Some(ALPHA), channel: Some(GENERAL) }),
+        own_session: false,
     };
     let second = Account {
         key: AccountKey::of_user(SECOND),
@@ -2209,6 +2210,7 @@ fn sample_settings(view: View) -> Settings {
         name: Some("Compte secondaire".into()),
         avatar: Some(ImageHash::synthetic(SECOND)),
         place: None,
+        own_session: false,
     };
     let last = matches!(view, View::Selector | View::Connecting | View::Twin | View::TwinRemove).then(|| me.key.clone());
     // Vues `doublon` : le compte importé est le même compte que le premier.

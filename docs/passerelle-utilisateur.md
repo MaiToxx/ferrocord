@@ -401,6 +401,7 @@ d'essai : `tests/fixtures/rest_*.json`, `user_guild_settings.json`,
 | `PATCH /guilds/{id}/profile/@me` | « Enregistrer » de l'édition rapide, onglet « Profil de ce serveur », si bio, pronoms ou couleurs du thème de ce serveur ont changé (lot « profil rapide ») | `bio`, `pronouns`, `theme_colors` (seulement ceux qui ont changé ; `bio` et `theme_colors` : Nitro exigé par Discord) | non (docs.discord.food, Modify Guild Member Profile) ; jeu `rest_profile_errors.json`, tests `net::account::tests::rest_bodies` et `e2e quick_profile` |
 | `GET /auth/sessions` | ouverture de « Appareils », « Actualiser » | — | non (docs.discord.food, Get Auth Sessions) |
 | `POST /auth/sessions/logout` | « Déconnecter » confirmé (deuxième clic) | `session_id_hashes` : [un seul] | non (docs.discord.food, Logout Auth Sessions) |
+| `POST /auth/logout` | déconnexion d'une session que Ferrocord a lui-même ouverte (code QR), ou désinstallation avec effacement : jamais pour un jeton collé ni `DISCORD_TOKEN` | `{}` ; une requête, 10 s au plus, sans nouvel essai, hors du limiteur ; échec ou hors ligne : le jeton est oublié quand même | non (docs.discord.food, Logout) |
 | `GET /users/@me/connections` | ouverture de « Comptes liés » | — | oui (Get Current User Connections) |
 | `GET /oauth2/tokens` | ouverture de « Applications autorisées » | — | non (docs.discord.food, Get OAuth2 Tokens) |
 | `DELETE /oauth2/tokens/{id}` | « Révoquer » confirmé (deuxième clic) | — | non (docs.discord.food, Delete OAuth2 Token) |

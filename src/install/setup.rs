@@ -20,6 +20,7 @@ use super::system::{self, Autostart};
 use super::update::swap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Ferrocord";
 /// Ce que Ferrocord garde dans le registre (ancien gestionnaire de `discord://`).
@@ -95,12 +96,12 @@ impl Places {
     /// Les dossiers de l'utilisateur courant.
     #[cfg(windows)]
     pub fn system() -> Option<Places> {
-        let local = dirs::data_local_dir()?;
-        let roaming = dirs::data_dir()?;
+        let local = crate::platform::data_local_dir()?;
+        let roaming = crate::platform::data_roaming_dir()?;
         Some(Places {
             programs: local.join("Programs").join("Ferrocord"),
             start_menu: roaming.join("Microsoft").join("Windows").join("Start Menu").join("Programs"),
-            desktop: dirs::desktop_dir(),
+            desktop: crate::platform::desktop_dir(),
             data: vec![roaming.join("ferrocord"), local.join("ferrocord")],
         })
     }
@@ -221,7 +222,8 @@ pub struct Leftover {
 }
 
 /// Désinstalle. `wipe` : effacer aussi les réglages et le cache. Les jetons
-/// enregistrés restent dans le Gestionnaire d'identifiants de Windows.
+/// enregistrés restent dans le Gestionnaire d'identifiants de Windows, sauf
+/// si l'appelant a d'abord fermé les sessions et effacé les jetons ([`sign_out_all`]).
 pub fn uninstall(h: &mut dyn Hive, places: &Places, wipe: bool) -> io::Result<Option<Leftover>> {
     let target = places.target();
     // Démarrage avec Windows, s'il pointe vers cette installation.
@@ -294,6 +296,151 @@ pub fn running(target: &Path) -> bool {
     crate::procs::list().into_iter().filter(|p| p.pid != me && p.file.eq_ignore_ascii_case(EXE)).any(|p| crate::procs::details(p.pid).is_some_and(|d| same_path(Path::new(&d.path), target)))
 }
 
+/// Attente de la fermeture propre d'un Ferrocord ouvert, avant d'oser forcer ou d'abandonner.
+pub const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// Attente après un arrêt forcé : Windows libère l'exécutable un instant plus tard.
+const FORCE_WAIT: Duration = Duration::from_secs(2);
+const QUIT_STEP: Duration = Duration::from_millis(100);
+/// Durée totale accordée à la fermeture des sessions de Ferrocord à la désinstallation avec effacement.
+#[cfg(windows)]
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(20);
+
+/// Les autres exemplaires de Ferrocord vus par l'installateur (simulés dans les essais).
+pub trait Peers {
+    /// Un Ferrocord tourne-t-il depuis l'installation ?
+    fn running(&self) -> bool;
+    /// Demande polie : l'instance ouverte sauve ses réglages puis se ferme.
+    fn ask_quit(&self);
+    /// Arrêt forcé : seulement après le délai, et l'accord de la personne en mode interactif.
+    fn force_quit(&self);
+    fn pause(&self, d: Duration);
+}
+
+/// Que faire d'un Ferrocord qui ne s'est pas fermé à la demande polie.
+pub enum Force<'a> {
+    /// Mode silencieux : personne à qui demander, l'arrêt est forcé.
+    Always,
+    /// Mode interactif : la question est posée (elle dit qu'un appel peut être en cours) ;
+    /// sans « oui », rien n'est forcé.
+    Ask(&'a dyn Fn() -> bool),
+}
+
+fn wait_gone(p: &dyn Peers, wait: Duration) -> bool {
+    let mut left = wait;
+    while !left.is_zero() {
+        p.pause(QUIT_STEP);
+        left = left.saturating_sub(QUIT_STEP);
+        if !p.running() {
+            return true;
+        }
+    }
+    !p.running()
+}
+
+/// Libère l'exécutable de l'installation avant de le remplacer ou de le supprimer : demande de
+/// fermeture polie à l'instance ouverte, attente bornée de `wait`, puis arrêt forcé selon `force`.
+/// Vrai si plus aucun Ferrocord ne tourne depuis l'installation.
+pub fn make_room(p: &dyn Peers, wait: Duration, force: Force<'_>) -> bool {
+    if !p.running() {
+        return true;
+    }
+    p.ask_quit();
+    if wait_gone(p, wait) {
+        return true;
+    }
+    let go = match force {
+        Force::Always => true,
+        Force::Ask(ask) => ask(),
+    };
+    if !go {
+        return false;
+    }
+    p.force_quit();
+    wait_gone(p, FORCE_WAIT)
+}
+
+/// Les exemplaires de Ferrocord lancés depuis `target`, tels que Windows les montre.
+#[cfg(windows)]
+struct Installed<'a>(&'a Path);
+
+#[cfg(windows)]
+impl Peers for Installed<'_> {
+    fn running(&self) -> bool {
+        running(self.0)
+    }
+
+    fn ask_quit(&self) {
+        // Pas de canal (instance sans canal, déjà fermée) : le délai et l'arrêt forcé suivent.
+        let _ = super::single::send(&super::single::pipe_name(), &super::single::Request::Quit);
+    }
+
+    fn force_quit(&self) {
+        use std::os::windows::process::CommandExt;
+        let me = std::process::id();
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+        for p in crate::procs::list().into_iter().filter(|p| p.pid != me && p.file.eq_ignore_ascii_case(EXE)) {
+            if crate::procs::details(p.pid).is_some_and(|d| same_path(Path::new(&d.path), self.0)) {
+                let _ = std::process::Command::new(system32.join("taskkill.exe"))
+                    .args(["/F", "/PID", &p.pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    // Pas de fenêtre de console.
+                    .creation_flags(0x0800_0000)
+                    .status();
+            }
+        }
+    }
+
+    fn pause(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Ferme le Ferrocord ouvert depuis `target` (voir [`make_room`]). `ask` : mode interactif, la
+/// question d'un arrêt forcé ; `None` : mode silencieux, l'arrêt est forcé sans question.
+#[cfg(windows)]
+pub fn close_running(target: &Path, ask: Option<&dyn Fn() -> bool>) -> bool {
+    make_room(&Installed(target), QUIT_WAIT, ask.map_or(Force::Always, Force::Ask))
+}
+
+/// Question d'un arrêt forcé, en mode interactif : elle dit qu'un appel ou un partage en cours serait coupé.
+#[cfg(windows)]
+pub fn ask_force() -> bool {
+    use crate::i18n::table::install::t as it;
+    crate::i18n::set_language(crate::i18n::Choice::System);
+    let lang = crate::i18n::language();
+    rfd::MessageDialog::new()
+        .set_title(it::SETUP_FORCE_TITLE.get(lang))
+        .set_description(it::SETUP_FORCE_BODY.get(lang))
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
+/// Désinstallation avec effacement : ferme chez Discord les sessions que Ferrocord a ouvertes lui-même
+/// (code QR), puis efface du Gestionnaire d'identifiants tous les jetons des comptes connus. Au plus
+/// [`SIGN_OUT_WAIT`] au total ; hors ligne ou en échec, les jetons sont effacés quand même. À appeler
+/// avant la suppression des réglages, qui disent quels comptes existent.
+#[cfg(windows)]
+pub fn sign_out_all() {
+    let Some(path) = crate::settings::default_path() else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(settings) = crate::settings::parse(&text) else { return };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let endpoints = crate::net::Endpoints { identity: crate::net::identity::Config::for_app(), ..crate::net::Endpoints::default() };
+    let deadline = Instant::now() + SIGN_OUT_WAIT;
+    let vault = crate::account::SystemVault::new();
+    crate::account::forget_all(&settings, &vault, &mut |token| {
+        let left = deadline.saturating_duration_since(Instant::now()).min(crate::net::REVOKE_WAIT);
+        if !left.is_zero() {
+            // Échec ou délai : le jeton est effacé ensuite, la session expirera d'elle-même.
+            let _ = rt.block_on(tokio::time::timeout(left, crate::net::revoke_own_session(&endpoints, token.expose())));
+        }
+    });
+}
+
 /// Suite du lancement après [`at_startup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -328,7 +475,9 @@ pub fn at_startup(raw: &[String], plain_launch: bool) -> Next {
     match command {
         Command::Portable => Next::Continue,
         Command::Install { silent, options } => {
-            if running(&places.target()) {
+            // Ferrocord ouvert : demande de fermeture, puis arrêt forcé (en mode interactif, avec l'accord de la personne).
+            let ask: &dyn Fn() -> bool = &ask_force;
+            if !close_running(&places.target(), (!silent).then_some(ask)) {
                 return Next::Exit(1);
             }
             match install(&mut UserHive, &mut WindowsShell, &places, &exe, version, options) {
@@ -342,8 +491,11 @@ pub fn at_startup(raw: &[String], plain_launch: bool) -> Next {
             }
         }
         Command::Uninstall { silent: true, wipe } => {
-            if running(&places.target()) {
+            if !close_running(&places.target(), None) {
                 return Next::Exit(1);
+            }
+            if wipe {
+                sign_out_all();
             }
             match uninstall(&mut UserHive, &places, wipe) {
                 Ok(left) => {
@@ -450,6 +602,90 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// Ferrocord simulé : ouvert tant qu'il n'a pas été fermé ; coopératif, il se ferme quelques instants après la demande.
+    struct Peer {
+        alive: std::cell::Cell<bool>,
+        /// Pauses après la demande polie avant qu'il se ferme (`None` : il ne se ferme pas tout seul).
+        closes_after: Option<u32>,
+        asked: std::cell::Cell<u32>,
+        forced: std::cell::Cell<u32>,
+        pauses: std::cell::Cell<u32>,
+        /// Pauses depuis la demande.
+        since_ask: std::cell::Cell<Option<u32>>,
+        /// L'arrêt forcé réussit.
+        force_works: bool,
+    }
+
+    impl Peer {
+        fn new(alive: bool, closes_after: Option<u32>, force_works: bool) -> Peer {
+            Peer { alive: alive.into(), closes_after, asked: 0.into(), forced: 0.into(), pauses: 0.into(), since_ask: None.into(), force_works }
+        }
+    }
+
+    impl Peers for Peer {
+        fn running(&self) -> bool {
+            self.alive.get()
+        }
+        fn ask_quit(&self) {
+            self.asked.set(self.asked.get() + 1);
+            self.since_ask.set(Some(0));
+        }
+        fn force_quit(&self) {
+            self.forced.set(self.forced.get() + 1);
+            if self.force_works {
+                self.alive.set(false);
+            }
+        }
+        fn pause(&self, _: Duration) {
+            self.pauses.set(self.pauses.get() + 1);
+            if let Some(n) = self.since_ask.get() {
+                self.since_ask.set(Some(n + 1));
+                if self.closes_after.is_some_and(|c| n + 1 >= c) {
+                    self.alive.set(false);
+                }
+            }
+        }
+    }
+
+    /// Ferrocord ouvert pendant l'installation : demande de fermeture, attente bornée, puis arrêt selon le mode.
+    #[test]
+    fn an_open_instance_is_asked_to_quit_then_forced_by_mode() {
+        let wait = QUIT_WAIT;
+        let never = || -> bool { panic!("aucune question : l'instance s'est fermée") };
+        // Rien d'ouvert : aucune demande.
+        let p = Peer::new(false, None, true);
+        assert!(make_room(&p, wait, Force::Always));
+        assert_eq!((p.asked.get(), p.forced.get(), p.pauses.get()), (0, 0, 0));
+        // Elle se ferme à la demande : ni arrêt forcé, ni question, même en mode interactif.
+        let p = Peer::new(true, Some(5), true);
+        assert!(make_room(&p, wait, Force::Ask(&never)));
+        assert_eq!((p.asked.get(), p.forced.get(), p.pauses.get()), (1, 0, 5));
+        // Elle ne répond pas, mode silencieux : attente bornée à 3 s, puis arrêt forcé.
+        let p = Peer::new(true, None, true);
+        assert!(make_room(&p, wait, Force::Always));
+        assert_eq!((p.asked.get(), p.forced.get()), (1, 1));
+        assert_eq!(p.pauses.get(), 30 + 1, "3 s par pas de 100 ms, puis un pas après l'arrêt forcé");
+        // Mode interactif refusé : jamais forcée, l'installation s'arrête.
+        let asked = std::cell::Cell::new(0);
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let p = Peer::new(true, None, true);
+        assert!(!make_room(&p, wait, Force::Ask(&no)));
+        assert_eq!((p.asked.get(), p.forced.get(), asked.get()), (1, 0, 1));
+        assert!(p.alive.get(), "rien n'a été touché");
+        // Mode interactif accepté : forcée.
+        let p = Peer::new(true, None, true);
+        assert!(make_room(&p, wait, Force::Ask(&|| true)));
+        assert_eq!(p.forced.get(), 1);
+        // L'arrêt forcé échoue (autre session, droits) : l'installation ne continue pas.
+        let p = Peer::new(true, None, false);
+        assert!(!make_room(&p, wait, Force::Always));
+        assert_eq!(p.forced.get(), 1);
+        assert_eq!(p.pauses.get(), 30 + 20, "attente après l'arrêt forcé bornée à 2 s");
     }
 
     /// La proposition est retenue par exécutable : un autre téléchargement la fait revenir.

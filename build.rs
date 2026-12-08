@@ -11,6 +11,9 @@
 //! différé est sûr. Une DLL absente donnerait une erreur à l'appel, pas au
 //! lancement.
 //!
+//! Recherche des DLL (audit 2, lot L91) : `/DEPENDENTLOADFLAG:0x800` limite celles de
+//! l'exécutable (chargées en différé comprises) à `System32`.
+//!
 //! Icône et version de l'exécutable (lot « icône ») : un fichier `.res`
 //! écrit ici même à partir de `assets/icone/ferrocord.ico` (sans `rc.exe`
 //! ni dépendance, voir `src/platform/winres.rs`) et lié au seul binaire
@@ -43,6 +46,10 @@ fn main() {
     // Exécutables qui n'appellent pas toutes ces DLL (tests) : l'avertissement
     // « /DELAYLOAD ignoré » n'apprend rien.
     println!("cargo:rustc-link-arg=/IGNORE:4199");
+    // Les DLL de l'exécutable ne se cherchent que dans System32 (audit 2, lot L91) : jamais à
+    // côté de lui, par exemple dans Téléchargements. Binaire seulement ; `main` réduit aussi la
+    // recherche des chargements faits par nom (`platform::dll`).
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     resources();
 }
 
