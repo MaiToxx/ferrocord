@@ -54,6 +54,10 @@ const MAX_RTX: usize = 256;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
 /// Trames d'écart à partir desquelles l'horodatage audio saute le silence.
 const AUDIO_GAP_FRAMES: u64 = 4;
+/// Écart minimal avec le paquet audio précédent pour qu'un rapport d'émetteur
+/// parte avec lui : en dessous, la trame sort en rafale de la file et son heure
+/// d'envoi ne dit pas l'heure de son contenu.
+const AUDIO_SR_MIN_GAP: Duration = Duration::from_millis(10);
 /// Sans émission, une trame de silence part à ce rythme : sans trafic
 /// sortant, les routeurs (NAT) oublient la correspondance UDP et plus rien
 /// n'arrive pendant les silences.
@@ -151,6 +155,15 @@ struct State {
     last_rtp: Option<Instant>,
     /// Dernier paquet audio parti : mesure les silences pour l'horodatage.
     last_audio: Option<Instant>,
+    /// Paquets et octets de son partis depuis cette identification (rapport
+    /// d'émetteur du son d'un direct) ; propres à la SSRC, donc remis à zéro
+    /// avec elle, gardés par une reprise.
+    audio_packets: u32,
+    audio_octets: u32,
+    /// Dernier rapport d'émetteur du son parti.
+    audio_sr: Option<Instant>,
+    /// La ligne du journal sur le rapport du son est écrite (une par identification).
+    audio_sr_logged: bool,
     video: video::Link,
     /// Vidéo annoncée par `VoiceCtl::VideoState` : (largeur, hauteur, images/s).
     want_video: Option<(u32, u32, u32)>,
@@ -174,6 +187,36 @@ struct State {
 }
 
 impl State {
+    /// Rapport d'émetteur du son, s'il est dû : un par `rtcp::SR_EVERY` au
+    /// plus, parti avec une trame à l'heure (`gap` : écart avec le paquet
+    /// audio précédent). Juste après un envoi, `rtp_ts` est l'horodatage du
+    /// paquet suivant, donc l'instant présent sur l'horloge du son (RFC 3550,
+    /// 6.4.1) ; après un silence, il est déjà recalé par la règle d'écart.
+    fn audio_report(&mut self, now: Instant, ntp: u64, gap: Duration) -> Option<Vec<u8>> {
+        if self.audio_packets == 0 || gap < AUDIO_SR_MIN_GAP {
+            return None;
+        }
+        if self.audio_sr.is_some_and(|t| now.saturating_duration_since(t) < video::rtcp::SR_EVERY) {
+            return None;
+        }
+        self.audio_sr = Some(now);
+        Some(video::rtcp::sender_report(self.ssrc, ntp, self.rtp_ts, self.audio_packets, self.audio_octets))
+    }
+
+    /// L'envoi étalé d'une image a bloqué la file du son pendant `busy` : les
+    /// trames y ont attendu puis sortent en rafale. L'horloge du son avance de
+    /// ce temps, que la règle d'écart ne le prenne pas pour un silence.
+    fn audio_held(&mut self, start: Instant, busy: Duration) {
+        if busy < AUDIO_FRAME {
+            return;
+        }
+        if let Some(t) = self.last_audio.as_mut()
+            && start.saturating_duration_since(*t) <= AUDIO_FRAME * 3
+        {
+            *t += busy;
+        }
+    }
+
     /// Message de contrôle reçu hors session (ouverture du WebSocket, attente
     /// avant une reprise) : le son et les images à envoyer sont jetés, le
     /// reste est retenu pour la session qui suit. Rend la raison de l'arrêt
@@ -1018,22 +1061,33 @@ impl Ctx<'_> {
             self.st.speaking = true;
             self.send_speaking(ws, true).await?;
         }
-        if let Some(frame) = self.e2ee.encrypt(opus) {
-            self.send_rtp(&frame).await;
+        if let Some(frame) = self.e2ee.encrypt(opus)
+            && let Some(gap) = self.send_rtp(&frame).await
+            && self.st.video.screen()
+            && let Some(sr) = self.st.audio_report(Instant::now(), video::rtcp::ntp_now(), gap)
+        {
+            self.send_rtcp(&sr).await;
+            if !std::mem::replace(&mut self.st.audio_sr_logged, true) {
+                crate::sharelog::line(format_args!("{} : rapport d'émetteur du son envoyé (toutes les 5 s)", label(&self.p.kind)));
+            }
         }
         Ok(())
     }
 
-    async fn send_rtp(&mut self, payload: &[u8]) {
-        let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return };
+    /// Envoie un paquet audio. Rend l'écart avec le paquet audio précédent
+    /// (`Duration::MAX` pour le premier), ou `None` si rien n'est parti.
+    async fn send_rtp(&mut self, payload: &[u8]) -> Option<Duration> {
+        let (Some(cipher), Some(sock)) = (self.st.cipher.as_ref(), self.st.udp.as_ref()) else { return None };
         // L'horodatage suit l'horloge du micro, silences compris : après un
         // silence (porte de voix fermée, DTX d'Opus), il saute la durée
         // écoulée. Sans ce saut, chaque reprise de parole paraît très en
         // retard à ceux qui écoutent, et leur tampon de lecture s'allonge :
         // ma voix leur arrivait avec un délai (constaté par l'utilisateur, 0.1.23).
         let now = Instant::now();
+        let mut gap = Duration::MAX;
         if let Some(prev) = self.st.last_audio {
-            let frames = (now.saturating_duration_since(prev).as_millis() as u64 + 10) / AUDIO_FRAME.as_millis() as u64;
+            gap = now.saturating_duration_since(prev);
+            let frames = (gap.as_millis() as u64 + 10) / AUDIO_FRAME.as_millis() as u64;
             if frames >= AUDIO_GAP_FRAMES {
                 let skipped = u32::try_from(frames - 1).unwrap_or(u32::MAX);
                 self.st.rtp_ts = self.st.rtp_ts.wrapping_add(skipped.wrapping_mul(rtp::FRAME_SAMPLES));
@@ -1041,13 +1095,20 @@ impl Ctx<'_> {
         }
         self.st.last_audio = Some(now);
         let header = rtp::header(self.st.rtp_seq, self.st.rtp_ts, self.st.ssrc);
-        if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce) {
-            let _ = sock.send(&pkt).await;
+        let mut sent = None;
+        if let Some(pkt) = cipher.seal(&header, payload, self.st.nonce)
+            && sock.send(&pkt).await.is_ok()
+        {
+            // Comptés pour le rapport d'émetteur : charge reçue, avant le chiffrement de transport.
+            self.st.audio_packets = self.st.audio_packets.wrapping_add(1);
+            self.st.audio_octets = self.st.audio_octets.wrapping_add(payload.len() as u32);
+            sent = Some(gap);
         }
         self.st.last_rtp = Some(Instant::now());
         self.st.rtp_seq = self.st.rtp_seq.wrapping_add(1);
         self.st.rtp_ts = self.st.rtp_ts.wrapping_add(rtp::FRAME_SAMPLES);
         self.st.nonce = self.st.nonce.wrapping_add(1);
+        sent
     }
 
     /// Paquet RTP vidéo ou RTX déjà construit : chiffrement de transport et envoi.
@@ -1148,6 +1209,8 @@ impl Ctx<'_> {
                 }
             }
         }
+        // La file du son n'a pas été lue pendant cet envoi : l'attente n'est pas un silence.
+        self.st.audio_held(start, start.elapsed());
         if let Some(sr) = sr {
             self.send_rtcp(&sr).await;
         }
@@ -1317,5 +1380,35 @@ mod route_tests {
         // Cinq secondes écoulées : la ligne est due, les compteurs repartent de zéro.
         h.tick(t0 + Duration::from_millis(5300));
         assert_eq!((h.gaps, h.longest), (0, Duration::ZERO));
+    }
+
+    #[test]
+    fn rapport_du_son_toutes_les_5_s() {
+        let (t, n) = (Instant::now(), 123u64);
+        let mut st = State { ssrc: 7, rtp_ts: 4800, ..State::default() };
+        assert_eq!(st.audio_report(t, n, Duration::MAX), None, "rien n'est parti");
+        st.audio_packets = 5;
+        st.audio_octets = 100;
+        let sr = video::rtcp::sender_report(7, n, 4800, 5, 100);
+        assert_eq!(st.audio_report(t, n, Duration::from_millis(20)), Some(sr));
+        assert_eq!(st.audio_report(t + Duration::from_secs(1), n, Duration::from_millis(20)), None);
+        assert_eq!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(2)), None, "trame en rafale");
+        assert!(st.audio_report(t + Duration::from_secs(5), n, Duration::from_millis(20)).is_some());
+    }
+
+    #[test]
+    fn son_retenu_pendant_une_image_etalee() {
+        let t0 = Instant::now();
+        let mut st = State { last_audio: Some(t0), ..State::default() };
+        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(150));
+        assert_eq!(st.last_audio, Some(t0 + Duration::from_millis(150)));
+        let mut st = State { last_audio: Some(t0), ..State::default() };
+        st.audio_held(t0 + Duration::from_millis(100), Duration::from_millis(150));
+        assert_eq!(st.last_audio, Some(t0), "le son était déjà arrêté");
+        st.audio_held(t0 + Duration::from_millis(10), Duration::from_millis(10));
+        assert_eq!(st.last_audio, Some(t0));
+        let mut st = State::default();
+        st.audio_held(t0, Duration::from_millis(150));
+        assert_eq!(st.last_audio, None);
     }
 }

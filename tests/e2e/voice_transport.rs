@@ -562,3 +562,22 @@ async fn voice_tells_the_end_to_end_state() {
     drop(tx);
     assert_eq!(next(&mut rx).await, VoiceEvent::Closed(CloseReason::Requested));
 }
+
+/// Sur un appel, aucun rapport d'émetteur du son ne part (réservé aux directs).
+#[tokio::test]
+async fn appel_sans_rapport_d_emetteur_du_son() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    let h = joined(&server, &mut c, &mut rx, &[AES]).await;
+    for t in [&b"un"[..], b"deux", b"trois"] {
+        ctl(&tx, VoiceCtl::Opus(t.to_vec())).await;
+    }
+    for _ in 0..3 {
+        match server.recv_media(&h.cipher).await {
+            Media::Rtp { ssrc, .. } => assert_eq!(ssrc, MY_SSRC),
+            Media::Rtcp(r) => panic!("rapport d'émetteur sur un appel : {r:?}"),
+        }
+    }
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}

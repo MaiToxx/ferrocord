@@ -7,13 +7,25 @@
 //! encrypt the feedback body ») : l'en-tête en clair fait 8 octets (en-tête
 //! commun et SSRC de l'expéditeur), le reste est chiffré, le compteur suit.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use super::super::crypt::{Cipher, NONCE_LEN, TAG_LEN};
 
 /// En-tête RTCP laissé en clair (données authentifiées).
 pub const AAD_LEN: usize = 8;
+/// Cadence des rapports d'émetteur, pour chaque SSRC émise.
+pub const SR_EVERY: Duration = Duration::from_secs(5);
 const SR: u8 = 200;
 const RTPFB: u8 = 205;
 const PSFB: u8 = 206;
+
+/// Heure NTP (secondes depuis 1900 en virgule fixe 32.32).
+pub fn ntp_now() -> u64 {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() + 2_208_988_800;
+    let frac = (u64::from(d.subsec_nanos()) << 32) / 1_000_000_000;
+    secs << 32 | frac
+}
 
 /// Demande reçue d'un abonné.
 #[derive(Clone, Debug, PartialEq, Eq)]

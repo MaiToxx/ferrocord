@@ -357,3 +357,71 @@ async fn annonce_apres_des_images_jetees_demande_une_image_cle_tout_de_suite() {
     assert_eq!(next(&mut rx).await, VoiceEvent::KeyframeNow);
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
+
+/// Direct de son partagé : un rapport d'émetteur du son part avec la première
+/// trame, puis plus avant 5 s.
+#[tokio::test]
+async fn direct_rapport_d_emetteur_du_son() {
+    let mut server = FakeVoice::start().await;
+    let mut p = server.params();
+    p.kind = ConnKind::Stream { stream_key: format!("guild:{GUILD}:{CHANNEL}:{ME}") };
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::Opus(b"son".to_vec())).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 2);
+    let ts = match server.recv_media(&h.cipher).await {
+        Media::Rtp { ssrc, ts, .. } => {
+            assert_eq!(ssrc, MY_SSRC);
+            ts
+        }
+        m => panic!("le paquet audio d'abord : {m:?}"),
+    };
+    let Media::Rtcp(sr) = server.recv_media(&h.cipher).await else { panic!("rapport d'émetteur attendu") };
+    assert_eq!(sr[1], 200);
+    assert_eq!(u32::from_be_bytes(sr[4..8].try_into().unwrap()), MY_SSRC);
+    let secs = i64::from(u32::from_be_bytes(sr[8..12].try_into().unwrap()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 2_208_988_800;
+    assert!((secs - now).abs() <= 2, "heure NTP : {secs} contre {now}");
+    assert_eq!(u32::from_be_bytes(sr[16..20].try_into().unwrap()), ts + 960);
+    assert_eq!(u32::from_be_bytes(sr[20..24].try_into().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(sr[24..28].try_into().unwrap()), 3);
+    ctl(&tx, VoiceCtl::Opus(b"deux".to_vec())).await;
+    match server.recv_media(&h.cipher).await {
+        Media::Rtp { ts: t2, .. } => assert_eq!(t2, ts + 960),
+        m => panic!("pas de second rapport : {m:?}"),
+    }
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// L'envoi étalé d'une image ne fait pas avancer l'horloge du son : la file du
+/// son n'est pas lue pendant ce temps, les trames sortent ensuite en rafale.
+#[tokio::test]
+async fn direct_horloge_du_son_pendant_une_image_etalee() {
+    let mut server = FakeVoice::start().await;
+    let mut p = server.params();
+    p.kind = ConnKind::Stream { stream_key: format!("guild:{GUILD}:{CHANNEL}:{ME}") };
+    let (tx, mut rx) = voice::spawn_with(&tokio::runtime::Handle::current(), p, Box::new(Passthrough), config());
+    let mut c = server.accept().await;
+    let h = server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    ctl(&tx, VoiceCtl::VideoState { active: true, width: 640, height: 360, fps: 30 }).await;
+    c.recv_op(5).await;
+    c.recv_op(12).await;
+    ctl(&tx, VoiceCtl::Opus(b"a".to_vec())).await;
+    ctl(&tx, VoiceCtl::Video(EncodedFrame { codec: Codec::H264, keyframe: true, ts90k: 3000, data: image(1, 100_000, true) })).await;
+    ctl(&tx, VoiceCtl::Opus(b"b".to_vec())).await;
+    let mut audio = Vec::new();
+    while audio.len() < 2 {
+        if let Media::Rtp { pt, ts, ssrc, .. } = server.recv_media(&h.cipher).await
+            && pt == rtp::PAYLOAD_TYPE
+            && ssrc == MY_SSRC
+        {
+            audio.push(ts);
+        }
+    }
+    assert_eq!(audio[0], 0);
+    assert!(audio[1] < 5 * 960, "horloge du son avancée par l'envoi étalé : {}", audio[1]);
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}

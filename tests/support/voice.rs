@@ -129,9 +129,13 @@ impl FakeVoice {
         (buf, from)
     }
 
-    /// Prochain paquet audio du client : (séquence, horodatage, SSRC, trame claire).
+    /// Prochain paquet audio du client : (séquence, horodatage, SSRC, trame
+    /// claire). Les RTCP (rapports d'émetteur du son d'un direct) sont sautés.
     pub async fn recv_audio(&self, cipher: &Cipher) -> (u16, u32, u32, Vec<u8>) {
-        let (pkt, _) = self.recv_udp().await;
+        let mut pkt = self.recv_udp().await.0;
+        while rtp::is_rtcp(&pkt) {
+            pkt = self.recv_udp().await.0;
+        }
         let p = rtp::parse(&pkt).unwrap_or_else(|| panic!("paquet RTP illisible : {pkt:?}"));
         let opus = p.open(cipher).unwrap_or_else(|| panic!("déchiffrement impossible"));
         (p.seq, p.timestamp, p.ssrc, opus)
