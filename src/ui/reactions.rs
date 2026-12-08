@@ -125,6 +125,16 @@ fn burst_flash_due(burst: bool, k: f32, count: u32, before: u32, calque: bool, l
     burst && k < 1.0 && count > before && calque && level == super::motion::Level::Full
 }
 
+/// Avancement de l'éclat : celui de la pastille qui monte, sinon celui d'une super réaction reçue en direct
+/// (`fresh_age`, en secondes) pour sa toute première apparition, où la clé d'animation n'a rien à comparer.
+fn burst_flash_k(rising: Option<f32>, burst: bool, fresh_age: Option<f32>, calque: bool, level: super::motion::Level) -> Option<f32> {
+    if rising.is_some() {
+        return rising;
+    }
+    let age = fresh_age?;
+    (burst && calque && level == super::motion::Level::Full && age < super::motion::dur::MORPH).then(|| super::motion::ease_out(age / super::motion::dur::MORPH))
+}
+
 /// Dessine l'éclat d'une super-réaction autour de sa pastille. Couleurs reçues avec la réaction, à défaut
 /// la couleur des liens du thème.
 fn paint_burst(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, k: f32, colors: &[[u8; 3]]) {
@@ -171,8 +181,14 @@ pub(super) fn pills(ui: &mut egui::Ui, t: &Tokens, m: &Message, acts: &mut Acts)
                 paint_pill(ui, t, rect, &pill, mine, burst, &r.burst_colors);
                 span.end(ui, 1.0, super::motion::pop_scale(ui.ctx(), rect.center(), k));
                 // Une super-réaction qui vient de monter : un court éclat, au cran « complet » seulement.
-                if burst_flash_due(burst, k, count, before, t.calque(), super::motion::level(ui.ctx())) {
-                    paint_burst(ui, t, rect, k, &r.burst_colors);
+                let (calque, level) = (t.calque(), super::motion::level(ui.ctx()));
+                let rising = burst_flash_due(burst, k, count, before, calque, level).then_some(k);
+                let fresh = if burst && rising.is_none() { acts.store.fresh_burst_age(m.id, &r.emoji) } else { None };
+                if let Some(fk) = burst_flash_k(rising, burst, fresh, calque, level) {
+                    paint_burst(ui, t, rect, fk, &r.burst_colors);
+                    if fresh.is_some() {
+                        ui.ctx().request_repaint();
+                    }
                 }
                 acts.hits.push((rect, Hit::Pill { emoji: r.emoji.clone(), burst }));
             }
@@ -323,6 +339,18 @@ mod tests {
         assert!(!burst_flash_due(true, 0.3, 3, 4, true, Level::Full), "le compte baisse");
         assert!(!burst_flash_due(true, 0.3, 4, 3, false, Level::Full), "préréglage non calqué");
         assert!(!burst_flash_due(true, 0.3, 4, 3, true, Level::Subtle), "mouvement réduit");
+    }
+
+    #[test]
+    fn a_fresh_burst_flashes_even_on_its_first_appearance() {
+        use super::super::motion::Level;
+        assert!(burst_flash_k(None, true, Some(0.05), true, Level::Full).is_some_and(|k| k > 0.0 && k < 1.0));
+        assert_eq!(burst_flash_k(None, true, None, true, Level::Full), None, "pas fraîche");
+        assert_eq!(burst_flash_k(None, true, Some(0.05), true, Level::Subtle), None, "mouvement réduit");
+        assert_eq!(burst_flash_k(None, true, Some(0.05), false, Level::Full), None, "préréglage non calqué");
+        assert_eq!(burst_flash_k(None, false, Some(0.05), true, Level::Full), None, "pas une super réaction");
+        assert_eq!(burst_flash_k(None, true, Some(0.5), true, Level::Full), None, "trop ancienne");
+        assert_eq!(burst_flash_k(Some(0.3), true, Some(0.05), true, Level::Full), Some(0.3), "la montée prime");
     }
 
     #[test]

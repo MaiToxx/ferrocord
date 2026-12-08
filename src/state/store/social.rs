@@ -79,6 +79,9 @@ pub struct Social {
     edit_failed: Option<(u64, u64, String)>,
     /// Réactions reçues sur mes messages, pas encore notifiées (F11).
     fresh_reactions: Vec<ReactionNotice>,
+    /// Super réactions reçues en direct, de moins de `BURST_FRESH_SECS` : (message, emoji, instant d'arrivée).
+    /// Sert à l'éclat de la pastille, même à sa toute première apparition.
+    fresh_bursts: VecDeque<(u64, Emoji, std::time::Instant)>,
     /// Messages `/tts` reçus dans le salon affiché, pas encore lus à voix haute (F27).
     pub(in crate::state) fresh_tts: Vec<String>,
 }
@@ -99,6 +102,11 @@ pub struct ReactionNotice {
     pub name: Option<String>,
 }
 
+/// Durée pendant laquelle une super réaction reçue en direct reste « fraîche » (secondes ; celle de l'animation de pastille).
+const BURST_FRESH_SECS: f32 = 0.18;
+/// Super réactions fraîches gardées, au plus.
+const MAX_FRESH_BURSTS: usize = 6;
+
 /// Réactions gardées en attente de notification, au plus.
 const MAX_REACTION_NOTICES: usize = 8;
 
@@ -106,6 +114,12 @@ impl Store {
     /// Réactions à mes messages arrivées depuis le dernier appel (F11).
     pub fn take_reactions(&mut self) -> Vec<ReactionNotice> {
         std::mem::take(&mut self.social.fresh_reactions)
+    }
+
+    /// Âge en secondes d'une super réaction reçue en direct sur ce message, si elle est encore fraîche.
+    /// La liste est minuscule et le plus souvent vide : rien à payer au repos.
+    pub fn fresh_burst_age(&self, message_id: u64, emoji: &Emoji) -> Option<f32> {
+        self.social.fresh_bursts.iter().rev().find(|(id, e, _)| *id == message_id && e.same(emoji)).map(|(.., at)| at.elapsed().as_secs_f32()).filter(|a| *a < BURST_FRESH_SECS)
     }
 
     /// Messages `/tts` à lire à voix haute depuis le dernier appel (F27).
@@ -539,7 +553,19 @@ impl Store {
         let me = self.me.as_ref().map_or(0, |u| u.id);
         match ev {
             SocialEvent::Reaction { channel_id, message_id, user_id, emoji, burst, add, colors } => {
-                self.change_message(channel_id, message_id, |m| react_on(m, &emoji, burst, user_id == me, add, &colors));
+                let mut changed = false;
+                self.change_message(channel_id, message_id, |m| {
+                    changed = react_on(m, &emoji, burst, user_id == me, add, &colors);
+                    changed
+                });
+                if changed && burst && add {
+                    let fresh = &mut self.social.fresh_bursts;
+                    fresh.retain(|(.., at)| at.elapsed().as_secs_f32() < BURST_FRESH_SECS);
+                    if fresh.len() >= MAX_FRESH_BURSTS {
+                        fresh.pop_front();
+                    }
+                    fresh.push_back((message_id, emoji.clone(), std::time::Instant::now()));
+                }
                 self.forget_reactors(message_id);
             }
             SocialEvent::ReactedTo { guild_id, channel_id, message_id, user_id, author_id, emoji, name } => {
@@ -706,6 +732,21 @@ mod tests {
 
     fn thumbs() -> Emoji {
         Emoji::Unicode("👍".into())
+    }
+
+    /// Une super réaction reçue en direct est fraîche (même sur un message sans réaction), une ordinaire non.
+    #[test]
+    fn a_live_burst_reaction_is_marked_fresh() {
+        let mut s = store(all());
+        let fire = Emoji::Unicode("🔥".into());
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: thumbs(), burst: false, add: true, colors: Vec::new() }));
+        assert_eq!(s.fresh_burst_age(10, &thumbs()), None, "réaction ordinaire");
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: fire.clone(), burst: true, add: true, colors: Vec::new() }));
+        assert!(s.fresh_burst_age(10, &fire).is_some_and(|a| a < BURST_FRESH_SECS), "super réaction neuve");
+        assert_eq!(s.fresh_burst_age(11, &fire), None, "autre message");
+        s.social.fresh_bursts.clear();
+        s.apply(Event::Social(SocialEvent::Reaction { channel_id: C, message_id: 10, user_id: 5, emoji: fire.clone(), burst: true, add: false, colors: Vec::new() }));
+        assert_eq!(s.fresh_burst_age(10, &fire), None, "retrait");
     }
 
     #[test]

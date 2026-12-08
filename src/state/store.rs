@@ -559,6 +559,7 @@ impl Store {
         self.me = None;
         self.guilds.clear();
         self.unread_rev.bump();
+        self.picker_rev.bump();
         self.dms.clear();
         self.chans.clear();
         self.unread.clear();

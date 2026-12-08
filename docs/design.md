@@ -635,10 +635,11 @@ et un contour fort de 1, l'anneau de 2 réservé au clavier. Les sections sont
 gardées d'une image à l'autre et ne sont refaites que si le salon, la requête,
 la langue, les emojis du compte (`Store::picker_stamp`), les favoris ou les
 récents changent ; l'empreinte du magasin n'est refaite qu'après un événement qui
-touche serveurs, emojis, rôles, salons ou profil. Super-réactions : le contour
+n'est pas de ceux écartés d'avance (messages, frappe, réactions, voix, appels…). Super-réactions : le contour
 d'une pastille prend la première couleur reçue (`burst_colors`, y compris sur une
 super réaction arrivée en direct) et, au niveau de mouvement « complet », un court
-éclat part de la pastille quand le compte monte. Rouille, Minuit, Contraste
+éclat part de la pastille quand le compte monte, y compris à la toute première
+super réaction reçue en direct sur un emoji (le magasin la garde fraîche un instant). Rouille, Minuit, Contraste
 élevé, Compact et Aéré gardent leur sélecteur d'avant.
 
 ### Boutons, champs, menus
