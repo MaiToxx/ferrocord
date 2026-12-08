@@ -147,7 +147,10 @@ impl Voice {
             match fetch_file(client, &url, mime.as_deref(), rt).await {
                 Ok(_) if task.is_closed() => {}
                 Ok(Fetched::Whole(bytes)) => task.start(move || play::open(bytes, mime.as_deref()).map_err(open_message)),
-                Ok(Fetched::Ranged(file)) => task.start(move || play::open_ranged(file, mime.as_deref()).map_err(open_message)),
+                Ok(Fetched::Ranged(file)) => {
+                    task.watch_network(&file);
+                    task.start(move || play::open_ranged(file, mime.as_deref()).map_err(open_message));
+                }
                 Err(e) => task.fail(e),
             }
         });
@@ -193,7 +196,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_big_file_is_read_by_ranges_without_being_downloaded() {
-        let data = big();
+        let data = std::sync::Arc::new(big());
         let url = serve_file(data.clone(), true).await;
         let rt = tokio::runtime::Handle::current();
         let got = fetch_file(reqwest::Client::new(), &url, Some("video/mp4"), rt).await;
@@ -215,12 +218,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_server_without_ranges_or_a_type_that_needs_memory_gives_a_clean_refusal() {
-        let url = serve_file(big(), false).await;
+        let file = std::sync::Arc::new(big());
+        let url = serve_file(file.clone(), false).await;
         let rt = tokio::runtime::Handle::current();
         let lang = crate::i18n::language();
         let want = pt::PLAYER_TOO_BIG.get(lang).to_string();
         assert!(matches!(fetch_file(reqwest::Client::new(), &url, Some("video/mp4"), rt.clone()).await, Err(e) if e == want));
-        let url = serve_file(big(), true).await;
+        let url = serve_file(file, true).await;
         assert!(matches!(fetch_file(reqwest::Client::new(), &url, Some("video/webm"), rt).await, Err(e) if e == want));
     }
 

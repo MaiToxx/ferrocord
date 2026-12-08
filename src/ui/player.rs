@@ -569,6 +569,8 @@ pub(super) fn live_tile<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, rect: Rect, c
             return true;
         }
         Phase::Loading => notice(ui, t, rect, mt::PLAYER_LOADING.get(lang)),
+        // Gros fichier : un bloc manque, la lecture attend le réseau.
+        _ if s.buffering => notice(ui, t, rect, mt::PLAYER_LOADING.get(lang)),
         _ => {}
     }
     if act.gif {
@@ -736,6 +738,7 @@ pub(super) fn show_full(ui: &mut egui::Ui, t: &Tokens, lang: Lang) {
         match &s.phase {
             Phase::Failed(why) => notice(ui, t, area, &mf::player_failed(lang, why)),
             Phase::Loading => notice(ui, t, area, mt::PLAYER_LOADING.get(lang)),
+            _ if s.buffering => notice(ui, t, area, mt::PLAYER_LOADING.get(lang)),
             _ => {}
         }
         if back.clicked() {

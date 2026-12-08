@@ -226,6 +226,8 @@ pub struct Snapshot {
     pub pos_us: u64,
     /// Numéro de la dernière image publiée (0 : aucune).
     pub generation: u64,
+    /// La lecture attend le réseau (bloc d'un gros fichier pas encore reçu).
+    pub buffering: bool,
 }
 
 struct State {
@@ -249,6 +251,11 @@ struct Shared {
     gif: AtomicBool,
     /// Fenêtre non vue : le son continue, mais aucune image n'est convertie ni publiée.
     quiet: AtomicBool,
+    /// Le lecteur attend le réseau (lecture par plages) ; voir [`Handle::watch_network`].
+    buffering: AtomicBool,
+    /// Attentes du réseau commencées depuis le départ : le fil du lecteur
+    /// y voit qu'un appel de la source a bloqué.
+    stalls: AtomicU64,
     audio: Arc<AudioOut>,
     wake: Wake,
 }
@@ -291,7 +298,7 @@ impl Handle {
     pub fn loading(wake: Wake) -> Handle {
         let (tx, rx) = mpsc::channel();
         let state = State { phase: Phase::Loading, info: Info::default(), picture: None, spare: Vec::new(), generation: 0, rx: Some(rx) };
-        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
+        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), buffering: AtomicBool::new(false), stalls: AtomicU64::new(0), audio: Arc::new(AudioOut::default()), wake };
         Handle { shared: Arc::new(shared), tx }
     }
 
@@ -344,6 +351,20 @@ impl Handle {
         self.shared.gif.store(true, Ordering::Relaxed);
     }
 
+    /// Relie la lecture à l'attente du réseau d'un fichier lu par plages :
+    /// `Snapshot::buffering` se lève tant qu'un bloc manque, et l'interface en
+    /// est réveillée à chaque changement.
+    pub fn watch_network(&self, file: &ranges::Ranged) {
+        let shared = self.shared.clone();
+        file.on_stall(move |waiting| {
+            if waiting {
+                shared.stalls.fetch_add(1, Ordering::SeqCst);
+            }
+            shared.buffering.store(waiting, Ordering::SeqCst);
+            (shared.wake)();
+        });
+    }
+
     /// La fenêtre n'est pas vue : les images ne sont plus publiées (le son continue).
     pub fn set_quiet(&self, quiet: bool) {
         self.shared.quiet.store(quiet, Ordering::Relaxed);
@@ -364,7 +385,7 @@ impl Handle {
 
     pub fn snapshot(&self) -> Snapshot {
         let g = self.shared.lock();
-        Snapshot { phase: g.phase.clone(), info: g.info, pos_us: self.shared.pos_us.load(Ordering::Relaxed), generation: g.generation }
+        Snapshot { phase: g.phase.clone(), info: g.info, pos_us: self.shared.pos_us.load(Ordering::Relaxed), generation: g.generation, buffering: self.shared.buffering.load(Ordering::Relaxed) }
     }
 
     /// L'image publiée, si elle est plus récente que `seen` (elle est alors retirée).
@@ -537,8 +558,6 @@ struct Player<'a> {
     mixes: (u64, Option<Instant>),
     /// Plans réduits de moitié (moyenne 2 × 2), gardés d'une image à l'autre.
     halved: convert::Halved,
-    /// Matrice et plage des images de la source.
-    color: convert::Color,
 }
 
 impl Player<'_> {
@@ -586,14 +605,14 @@ impl Player<'_> {
             // tient dans la moitié de l'image réduite, puis conversion (les traits
             // fins survivent, et la carte réduit de moins de 2 : 1).
             let (hw, hh) = convert::halved_size(sw, sh, n);
-            if convert::frame_to_rgba_halved_into_color(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh), self.color).is_err() {
+            if convert::frame_to_rgba_halved_into_color(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh), self.src.color()).is_err() {
                 return;
             }
             (hw as u32, hh as u32)
         } else {
             // Sinon, à la taille de la source : la texture est en filtrage
             // linéaire, la carte graphique réduit seule.
-            if convert::frame_to_rgba_into_color(f, convert::pixel_bytes(&mut pixels, sw * sh), self.color).is_err() {
+            if convert::frame_to_rgba_into_color(f, convert::pixel_bytes(&mut pixels, sw * sh), self.src.color()).is_err() {
                 return;
             }
             (f.width, f.height)
@@ -663,13 +682,26 @@ impl Player<'_> {
         self.shared.set_phase(if playing { Phase::Playing } else { Phase::Paused });
     }
 
+    /// Appelle la source (`call`) ; si elle a attendu le réseau (une attente
+    /// annoncée, ou un appel bien plus long qu'un décodage), l'horloge est
+    /// recalée sur `pos`, la position d'avant l'appel : rien n'est sauté.
+    fn timed<T>(&mut self, pos: u64, call: impl FnOnce(&mut dyn Source) -> T) -> T {
+        let stalls = self.shared.stalls.load(Ordering::SeqCst);
+        let t = Instant::now();
+        let out = call(&mut *self.src);
+        if self.playing && (self.shared.stalls.load(Ordering::SeqCst) != stalls || t.elapsed() > STALL) {
+            self.clock.set(pos, true);
+        }
+        out
+    }
+
     /// Pousse le son dû jusqu'à `pos` + avance ; sans sortie, il est lu et jeté.
     fn feed_audio(&mut self, pos: u64) -> Result<(), String> {
         let attached = self.attached();
         while !self.audio_done || self.ready.is_some() {
             let mut r = match self.ready.take() {
                 Some(r) => r,
-                None => match self.src.audio()? {
+                None => match self.timed(pos, |s| s.audio())? {
                     Some(c) => self.to_output.convert(c),
                     None => {
                         self.audio_done = true;
@@ -704,7 +736,7 @@ impl Player<'_> {
         let mut due = None;
         for _ in 0..MAX_SKIP {
             if self.pending.is_none() && !self.video_done {
-                match self.src.video()? {
+                match self.timed(pos, |s| s.video())? {
                     Some(f) => self.pending = Some(f),
                     None => self.video_done = true,
                 }
@@ -744,6 +776,10 @@ impl Player<'_> {
     }
 }
 
+/// Durée d'un appel de la source au-delà de laquelle on y voit une attente
+/// (réseau lent) et non un décodage : l'horloge est recalée.
+const STALL: Duration = Duration::from_millis(200);
+
 /// Pas de l'horloge quand rien d'autre ne presse (son seul, attente de la sortie).
 const TICK: Duration = Duration::from_millis(10);
 
@@ -755,7 +791,6 @@ fn run(src: Box<dyn Source>, shared: &Shared, rx: &mpsc::Receiver<Cmd>) {
         info.audio = false;
     }
     shared.lock().info = info;
-    let color = src.color();
     let mut p = Player {
         src,
         shared,
@@ -769,7 +804,6 @@ fn run(src: Box<dyn Source>, shared: &Shared, rx: &mpsc::Receiver<Cmd>) {
         to_output: ToOutput { rs: None },
         mixes: (0, None),
         halved: convert::Halved::default(),
-        color,
     };
     // Le son part avec la sortie : on l'attend un instant (elle s'ouvre
     // pendant le téléchargement ; sans elle, la lecture se fait en silence).

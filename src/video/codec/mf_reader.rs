@@ -143,6 +143,12 @@ impl FileReader {
         // SAFETY: objets valides ; la chaîne du type vit pendant l'appel.
         let reader = unsafe {
             (|| -> windows::core::Result<IMFSourceReader> {
+                // Le flux d'un fichier en mémoire (`MFCreateMFByteStreamOnStream`)
+                // porte des attributs, donc le type MIME ; le flux maison de la
+                // lecture par plages n'implémente pas `IMFAttributes` : le cast
+                // échoue, sans bruit, et Media Foundation devine le format
+                // (sans souci pour MP4, MOV avec `ftyp` et WAV, à surveiller pour
+                // un vieux MOV sans cette boîte).
                 if let (Some(m), Ok(attrs)) = (mime, bytes.cast::<IMFAttributes>()) {
                     let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(m));
                 }

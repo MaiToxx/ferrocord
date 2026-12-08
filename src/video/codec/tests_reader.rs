@@ -206,6 +206,26 @@ fn colors_follow_the_tags_then_the_height() {
     assert_eq!(color_from_tags(Some(0), Some(0), 1080).matrix, Matrix::Bt709);
 }
 
+/// Les étiquettes lues sur un vrai type Media Foundation (matrice et plage posées par `SetUINT32`).
+#[test]
+fn colors_are_read_from_a_media_type() {
+    use crate::video::convert::{Color, Matrix};
+    if !FileReader::available() || !ready() {
+        return;
+    }
+    // SAFETY: type neuf et possédé ; entiers de 32 bits.
+    let t = unsafe { MFCreateMediaType() }.unwrap_or_else(|e| panic!("type : {e}"));
+    // Sans étiquette : la hauteur décide.
+    assert_eq!(color_of(&t, 1080), Color { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(color_of(&t, 480), Color { matrix: Matrix::Bt601, full_range: false });
+    // SAFETY: idem.
+    unsafe {
+        t.SetUINT32(&MF_MT_YUV_MATRIX, 2).unwrap_or_else(|e| panic!("{e}"));
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 1).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_eq!(color_of(&t, 1080), Color { matrix: Matrix::Bt601, full_range: true });
+}
+
 /// Le même WAV lu en mémoire et par plages (flux d'octets maison, serveur factice) : mêmes échantillons.
 #[test]
 fn ranged_reading_gives_the_same_samples_as_memory() {

@@ -351,3 +351,116 @@ fn the_picture_follows_the_colors_of_the_source() {
     let sd = shown(convert::Color::default());
     assert!(sd[0] < 250, "BT.601 : {sd:?}");
 }
+
+/// Source dont les couleurs changent après la première image (le décodeur
+/// H.264 ne les connaît qu'une fois la VUI lue) : `color()` ne rend le
+/// BT.709 qu'à partir du troisième appel de `video()`.
+struct Late {
+    calls: u64,
+}
+
+impl Source for Late {
+    fn info(&self) -> Info {
+        Info { duration_us: 100_000, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        self.calls += 1;
+        if self.calls > 5 {
+            return Ok(None);
+        }
+        Ok(Some(Frame { width: 4, height: 2, pts_us: (self.calls - 1) * STEP_US, data: FrameData::I420 { y: vec![63; 8], u: vec![102; 2], v: vec![240; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn color(&self) -> convert::Color {
+        if self.calls >= 3 { convert::Color { matrix: convert::Matrix::Bt709, full_range: false } } else { convert::Color::default() }
+    }
+}
+
+#[test]
+fn a_color_label_found_after_the_first_picture_reaches_the_conversion() {
+    let h = Handle::loading(Arc::new(|| {}));
+    h.set_shown(4, 2);
+    h.start(|| Ok(Box::new(Late { calls: 0 })));
+    wait_for(&h, "fin", |s| s.phase == Phase::Ended);
+    // La dernière image publiée suit les couleurs annoncées entre-temps.
+    let (_, p) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+    let px = [p.bytes()[0], p.bytes()[1], p.bytes()[2]];
+    h.close();
+    assert!(px[0] >= 254 && px[1] <= 1 && px[2] <= 1, "BT.709 attendu : {px:?}");
+}
+
+/// 30 images à 50 i/s dont le cinquième appel de `video()` dort 300 ms (un bloc
+/// que le réseau n'a pas encore rendu).
+struct Stalls {
+    calls: u64,
+}
+
+impl Source for Stalls {
+    fn info(&self) -> Info {
+        Info { duration_us: 30 * STEP_US, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        if self.calls >= 30 {
+            return Ok(None);
+        }
+        if self.calls == 4 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.calls += 1;
+        Ok(Some(Frame { width: 4, height: 2, pts_us: (self.calls - 1) * STEP_US, data: FrameData::I420 { y: vec![100; 8], u: vec![128; 2], v: vec![128; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_slow_source_call_does_not_make_the_playback_jump() {
+    let h = Handle::loading(Arc::new(|| {}));
+    h.set_shown(4, 2);
+    h.start(|| Ok(Box::new(Stalls { calls: 0 })));
+    wait_for(&h, "fin", |s| s.phase == Phase::Ended);
+    let s = h.snapshot();
+    h.close();
+    // Sans recalage, l'horloge aurait avancé de 300 ms pendant l'attente et une
+    // quinzaine d'images auraient été jetées ; ici presque toutes sont montrées.
+    assert!(s.generation >= 24, "{} images montrées sur 30", s.generation);
+}
+
+#[test]
+fn the_network_wait_of_a_ranged_file_is_shown_then_cleared() {
+    use crate::video::play::ranges::{Fetch, Ranged, BLOCK};
+    struct Slow;
+    impl Fetch for Slow {
+        fn fetch(&self, _: u64, len: usize) -> Result<Vec<u8>, String> {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(vec![0; len])
+        }
+    }
+    let file = Ranged::new(Slow, 4 * BLOCK as u64, vec![0; BLOCK]);
+    let h = Handle::loading(Arc::new(|| {}));
+    h.watch_network(&file);
+    assert!(!h.snapshot().buffering);
+    // Un bloc absent : la lecture attend, l'interface le sait.
+    let reader = file.clone();
+    let t = std::thread::spawn(move || reader.read_at(2 * BLOCK as u64, &mut [0u8; 10]));
+    wait_for(&h, "attente", |s| s.buffering);
+    assert_eq!(t.join().unwrap_or_else(|_| panic!("fil")).unwrap_or(0), 10);
+    wait_for(&h, "fin de l'attente", |s| !s.buffering);
+    file.close();
+}

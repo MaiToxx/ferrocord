@@ -2144,7 +2144,22 @@ identique à la lecture en mémoire, saut), `video::play::ranges::tests` (blocs,
 saut, fin de fichier, mémoire bornée, lecture en avant), `net::cdn::tests`
 (plages sur un faux serveur local) et `voice::player::tests` (fichier de 65 Mio).
 
+Attente du réseau : un bloc absent du cache bloque la lecture du fichier
+jusqu'à son téléchargement. `Ranged` le dit (`on_stall`, la lecture en avant
+n'y compte pas) ; la poignée lève `Snapshot::buffering`, l'interface réveillée
+affiche l'avis de chargement par-dessus l'image, et le fil du lecteur recale
+l'horloge sur la position d'avant l'appel au lieu de jeter les images en retard
+(une attente annoncée, ou un appel de la source de plus de 200 ms). La couleur
+des images est relue de la source à chaque image publiée : une étiquette
+trouvée à la première image atteint la conversion.
+
+Cycles du fil de conversion (`QueryThreadCycleTime`, image 1080p I420 en RGBA à
+la taille de la source, 50 images par passe, 40 passes, banc hors ligne compilé
+en optimisé, sur un PC chargé) : à la base, 888 000 à 909 000 cycles par image
+(minimum de trois lancers) ; à la tête, 882 000 à 897 000. Les coefficients lus
+dans une structure ne coûtent rien de plus (écart sous le bruit de 2 %) : la
+boucle n'est pas monomorphisée par matrice et plage.
+
 À relever sur un vrai appel (non mesuré ici) : mémoire privée (`perf::memory`)
 et délai jusqu'à la première image pour une vidéo de 200 Mio ; pour une vidéo de
-50 Mio, comparer le chemin en mémoire et le chemin par plages ; cycles du fil de
-conversion avant et après (`QueryThreadCycleTime`), qui ne doivent pas bouger.
+50 Mio, comparer le chemin en mémoire et le chemin par plages.

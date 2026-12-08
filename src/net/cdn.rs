@@ -910,13 +910,15 @@ pub(crate) mod tests {
     }
 
     /// Faux serveur de fichier : sert `data` par plages (ou entier, si `ranges` est faux).
-    pub(crate) async fn serve_file(data: Vec<u8>, ranges: bool) -> String {
+    pub(crate) async fn serve_file(data: impl Into<std::sync::Arc<Vec<u8>>>, ranges: bool) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Partagé entre les connexions : un gros fichier n'est pas recopié à chacune.
+        let data: std::sync::Arc<Vec<u8>> = data.into();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
-                let data = data.clone();
+                let data = std::sync::Arc::clone(&data);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
@@ -930,7 +932,7 @@ pub(crate) mod tests {
                             let b = b.min(data.len() - 1);
                             (format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len(), b - a + 1), data[a..=b].to_vec())
                         }
-                        None => (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()), data.clone()),
+                        None => (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()), data.to_vec()),
                     };
                     let _ = s.write_all(head.as_bytes()).await;
                     let _ = s.write_all(&body).await;

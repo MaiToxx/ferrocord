@@ -9,8 +9,12 @@
 //! limites des autres téléchargements). Le flux d'octets de Media Foundation
 //! qui s'en sert est dans `video::codec::byte_stream`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+/// Rappel d'attente du réseau : `true` quand une lecture du lecteur attend un
+/// téléchargement, `false` quand plus aucune n'attend.
+pub type OnStall = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Taille d'un bloc tiré du serveur.
 pub const BLOCK: usize = 1 << 20;
@@ -41,6 +45,29 @@ struct Inner {
     cache: Mutex<Cache>,
     done: Condvar,
     closed: AtomicBool,
+    /// Lectures du lecteur (pas la lecture en avant) qui attendent le réseau.
+    stalls: AtomicUsize,
+    on_stall: Mutex<Option<OnStall>>,
+}
+
+/// Une attente du réseau en cours : annoncée à la création, levée à la chute.
+struct Stalled<'a>(&'a Inner);
+
+impl<'a> Stalled<'a> {
+    fn begin(inner: &'a Inner) -> Self {
+        if inner.stalls.fetch_add(1, Ordering::SeqCst) == 0 {
+            inner.notify(true);
+        }
+        Stalled(inner)
+    }
+}
+
+impl Drop for Stalled<'_> {
+    fn drop(&mut self) {
+        if self.0.stalls.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.notify(false);
+        }
+    }
 }
 
 /// Fichier de `len` octets lu par blocs.
@@ -55,7 +82,7 @@ impl Ranged {
         if !first.is_empty() && first.len() <= BLOCK {
             cache.blocks.push((0, Arc::new(first)));
         }
-        Ranged(Arc::new(Inner { src: Box::new(src), len, cache: Mutex::new(cache), done: Condvar::new(), closed: AtomicBool::new(false) }))
+        Ranged(Arc::new(Inner { src: Box::new(src), len, cache: Mutex::new(cache), done: Condvar::new(), closed: AtomicBool::new(false), stalls: AtomicUsize::new(0), on_stall: Mutex::new(None) }))
     }
 
     pub fn len(&self) -> u64 {
@@ -64,6 +91,13 @@ impl Ranged {
 
     pub fn is_empty(&self) -> bool {
         self.0.len == 0
+    }
+
+    /// Dit à `f` quand le lecteur se met à attendre le réseau (`true`), et
+    /// quand il n'attend plus (`false`) : un bloc absent du cache bloque la
+    /// lecture jusqu'à son téléchargement. La lecture en avant n'y compte pas.
+    pub fn on_stall(&self, f: impl Fn(bool) + Send + Sync + 'static) {
+        *self.0.on_stall.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
     }
 
     /// Arrête la lecture en avant et les lectures à venir.
@@ -88,7 +122,7 @@ impl Ranged {
                 break;
             }
             let idx = at / BLOCK as u64;
-            let block = self.0.block(idx)?;
+            let block = self.0.block(idx, false)?;
             let off = (at - idx * BLOCK as u64) as usize;
             let part = block.get(off..).unwrap_or_default();
             if part.is_empty() {
@@ -109,8 +143,17 @@ impl Inner {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Le bloc `idx`, en cache ou tiré du serveur (un seul téléchargement par bloc à la fois).
-    fn block(&self, idx: u64) -> Result<Arc<Vec<u8>>, String> {
+    fn notify(&self, waiting: bool) {
+        let f = self.on_stall.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(f) = f {
+            f(waiting);
+        }
+    }
+
+    /// Le bloc `idx`, en cache ou tiré du serveur (un seul téléchargement par
+    /// bloc à la fois). `ahead` : lecture en avant, qui n'est pas une attente du lecteur.
+    fn block(&self, idx: u64, ahead: bool) -> Result<Arc<Vec<u8>>, String> {
+        let mut stall = None;
         let mut g = self.lock();
         loop {
             if self.closed.load(Ordering::Relaxed) {
@@ -121,6 +164,13 @@ impl Inner {
                 let data = hit.1.clone();
                 g.blocks.push(hit);
                 return Ok(data);
+            }
+            if !ahead && stall.is_none() {
+                // Le bloc manque : le lecteur attend (annoncé hors du verrou).
+                drop(g);
+                stall = Some(Stalled::begin(self));
+                g = self.lock();
+                continue;
             }
             if g.inflight.contains(&idx) {
                 g = self.done.wait(g).unwrap_or_else(PoisonError::into_inner);
@@ -160,7 +210,7 @@ impl Inner {
         let this = self.clone();
         // Échec du fil : la lecture ira chercher le bloc elle-même.
         let _ = std::thread::Builder::new().name("ferrocord-plages".into()).spawn(move || {
-            let _ = this.block(next);
+            let _ = this.block(next, true);
         });
     }
 }
