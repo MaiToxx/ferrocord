@@ -170,4 +170,31 @@ mod tests {
         rouille.apply(&ctx);
         assert_eq!(styled(&ctx), rouille.visuals().selection.stroke.color, "Rouille : le texte redevient celui d'egui");
     }
+
+    /// DF2 : un champ actif de classe `QUIET_FIELD` garde le contour gris dans les calqués (pas l'anneau
+    /// d'accent) ; sans la classe, l'anneau reste ; dans un préréglage non calqué, rien ne change.
+    #[test]
+    fn quiet_field_keeps_the_grey_edge_in_the_calques() {
+        let stroke_of = |t: &Tokens, quiet: bool| {
+            let ctx = egui::Context::default();
+            t.apply(&ctx);
+            let mut found = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut classes = egui::class::Classes::default();
+                if quiet {
+                    classes = classes.with_class(QUIET_FIELD);
+                }
+                let args = egui::widget_style::StyleArgs { classes: &classes, state: WidgetState::Active, stack: ui.stack(), style: ui.style(), ctx: ui.ctx() };
+                let style: TextEditStyle = ui.ctx().get_widget_style(&args);
+                found = Some(style.atom_layout.frame.stroke);
+            });
+            out.textures_delta.clear();
+            found.unwrap()
+        };
+        let onyx = Preset::Onyx.tokens();
+        assert_eq!(stroke_of(&onyx, true), Stroke::new(onyx.border().width, onyx.edge_normal()));
+        assert_eq!(stroke_of(&onyx, false), onyx.field_active_stroke());
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!(stroke_of(&rouille, true), rouille.field_active_stroke());
+    }
 }

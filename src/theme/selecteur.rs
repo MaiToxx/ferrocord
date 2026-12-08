@@ -35,6 +35,8 @@ pub struct SwitcherRow {
     pub right_pad: f32,
     /// Le contexte est calé à droite de la ligne (sinon à la suite du nom).
     pub context_right: bool,
+    /// Taille du texte du contexte à droite (14, valeur relevée sur le client).
+    pub context_size: f32,
 }
 
 /// Champ de recherche : police, marges de côté, hauteur minimale.
@@ -50,7 +52,7 @@ impl Tokens {
     /// contexte à droite à 10 du bord (client) ; ailleurs, la ligne d'avant.
     pub fn switcher_row(&self) -> SwitcherRow {
         if self.calque() {
-            return SwitcherRow { step: 34.0, gap: Some(0.0), radius: CornerRadius::same(3), cell_left: 10.0, cell: 20.0, draw: 16.0, name_left: 35.0, right_pad: 10.0, context_right: true };
+            return SwitcherRow { step: 34.0, gap: Some(0.0), radius: CornerRadius::same(3), cell_left: 10.0, cell: 20.0, draw: 16.0, name_left: 35.0, right_pad: 10.0, context_right: true, context_size: 14.0 };
         }
         let side = Self::icon_side(self.typography.body);
         SwitcherRow {
@@ -63,6 +65,7 @@ impl Tokens {
             name_left: self.spacing.item_x + side + self.spacing.item_x,
             right_pad: self.spacing.item_x,
             context_right: false,
+            context_size: (self.typography.body - 2.0).max(1.0),
         }
     }
 
@@ -181,6 +184,7 @@ mod tests {
             assert_eq!((r.step, r.gap, r.radius), (34.0, Some(0.0), CornerRadius::same(3)), "{p:?}");
             assert_eq!((r.cell_left, r.cell, r.draw, r.name_left, r.right_pad), (10.0, 20.0, 16.0, 35.0, 10.0), "{p:?}");
             assert!(r.context_right);
+            assert_eq!(r.context_size, 14.0, "{p:?}");
             // Le nom commence 5 après la case.
             assert_eq!(r.name_left, r.cell_left + r.cell + 5.0);
         }
@@ -195,6 +199,7 @@ mod tests {
             assert_eq!(r.gap, None);
             assert_eq!(r.radius, t.r_row());
             assert_eq!(r.cell_left, t.spacing.item_x);
+            assert_eq!(r.context_size, t.typography.body - 2.0, "{p:?}");
             assert!(!r.context_right);
             assert_eq!(t.switcher_list_height(), None);
             assert_eq!(t.switcher_field(), None);

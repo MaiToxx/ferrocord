@@ -7,7 +7,6 @@
 //! lorsque le texte change ; seules les lignes visibles sont dessinées.
 
 use super::fonts;
-use super::keys::focus_ring;
 use super::util::initials;
 use super::{words, App};
 use crate::i18n::table::nav::t as nt;
@@ -153,7 +152,7 @@ impl App {
                     edit.request_focus();
                 }
                 s.refresh(&recent);
-                ui.add_space((t.switcher_field_gap() - ui.spacing().item_spacing.y).max(0.0));
+                ui.add_space(extra_gap(ui, &t, t.switcher_field_gap()));
                 if s.hits.is_empty() {
                     ui.label(RichText::new(nt::NO_MATCH.get(lang)).color(t.colors.muted));
                 } else {
@@ -186,7 +185,7 @@ impl App {
                         .inner;
                     ui.data_mut(|d| d.insert_temp(Id::unique("selecteur_decalage"), out.state.clamped_offset().y));
                 }
-                ui.add_space((t.switcher_tip_gap() - ui.spacing().item_spacing.y).max(0.0));
+                ui.add_space(extra_gap(ui, &t, t.switcher_tip_gap()));
                 if t.calque() {
                     // Astuce du client : 12, encre discrète.
                     ui.add(egui::Label::new(RichText::new(nt::SWITCHER_TIP.get(lang)).size(t.typography.small).color(t.switcher_tip_ink())).wrap());
@@ -207,6 +206,12 @@ impl App {
     }
 }
 
+/// Espace à ajouter en plus de l'espacement d'egui pour atteindre `gap` : dans les calqués, `gap` moins cet
+/// espacement ; ailleurs, `item_y` (en plus de l'espacement d'egui, comme avant le lot).
+fn extra_gap(ui: &egui::Ui, t: &Tokens, gap: f32) -> f32 {
+    if t.calque() { (gap - ui.spacing().item_spacing.y).max(0.0) } else { t.spacing.item_y }
+}
+
 /// Une ligne : symbole, nom, contexte (serveur, salon parent…).
 fn row(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: &Candidate, selected: bool) -> egui::Response {
     let g = t.switcher_row();
@@ -218,7 +223,9 @@ fn row(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: &Candidate, se
     } else if hovered {
         p.rect_filled(rect, g.radius, t.colors.row_hover);
     }
-    focus_ring(ui, t, &resp);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect, g.radius, egui::Stroke::new(t.shapes.focus, t.colors.focus), egui::StrokeKind::Inside);
+    }
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + g.cell_left + g.cell / 2.0, rect.center().y), egui::Vec2::splat(g.draw));
     let color = t.switcher_icon_ink(selected, hovered);
     let drawn = match c.kind {
@@ -259,7 +266,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: &Candidate, se
     let context_ink = t.switcher_context_ink(selected, hovered);
     if g.context_right && !context.is_empty() {
         // Contexte calé à droite (14), le nom prend la place qui reste.
-        let size = (t.typography.body - 2.0).max(1.0);
+        let size = g.context_size;
         let wanted = ui.painter().layout_no_wrap(context.to_string(), FontId::proportional(size), context_ink).size().x.ceil();
         let width = wanted.min((right - left) * 0.5);
         let ctx_rect = egui::Rect::from_min_max(egui::pos2(right - width, rect.top()), egui::pos2(right, rect.bottom()));
