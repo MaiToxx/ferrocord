@@ -150,8 +150,13 @@ enum Up {
     Event(VoiceEvent),
     /// La tâche de l'appel est finie.
     Ended,
+    /// La tâche de l'appel s'arrête sur une session expirée : envoyé tout de
+    /// suite, avant `Ended`, pour retenir la clé de la connexion pendant le
+    /// délai de grâce (rien ne doit la relancer avec la même session).
+    Expiring,
     /// Session vocale expirée, annoncée après le délai de grâce (numéro de la
-    /// tâche en tête du couple) : vaut tant qu'aucune tâche plus récente n'est lancée.
+    /// tâche en tête du couple) : vaut tant que cette expiration est retenue
+    /// (raccrocher ou lancer une autre connexion l'annule).
     Expired,
     /// Fin de l'attente de la réponse à l'op 4 n° `.0`.
     Timeout(u64),
@@ -239,6 +244,9 @@ pub struct Voice {
     up_rx: mpsc::Receiver<(u64, Up)>,
     generation: u64,
     running: Option<Running>,
+    /// Tâche finie sur une session expirée, en attente de l'annonce : numéro et clé.
+    /// Tant qu'elle est là, la même clé n'est pas relancée.
+    expiring: Option<(u64, Key)>,
     settings: Option<Settings>,
     /// Volume et muet réglés par personne (gardés hors appel, appliqués en entrant).
     users: HashMap<u64, (f32, bool)>,
@@ -280,6 +288,7 @@ impl Voice {
             up_rx,
             generation: 0,
             running: None,
+            expiring: None,
             settings: None,
             users: HashMap::new(),
             ptt: false,
@@ -354,6 +363,8 @@ impl Voice {
     fn stop(&mut self) {
         // L'enregistrement ne survit pas à l'appel.
         self.rec_stop();
+        // Raccrocher ou changer de connexion annule l'expiration en attente.
+        self.expiring = None;
         if let Some(r) = self.running.take() {
             let _ = r.tx.send(Msg::Stop);
         }
@@ -517,9 +528,15 @@ impl Voice {
                 }
                 // Événements d'un appel remplacé ou arrêté : sans objet.
                 Up::Event(e) if current => self.voice_out.push(e),
+                Up::Expiring if current => {
+                    self.expiring = self.running.as_ref().map(|r| (r.generation, r.key.clone()));
+                }
                 // L'expiration annoncée en retard : la tâche est déjà finie (`running`
-                // vide), seule une tâche plus récente la rend sans objet.
-                Up::Expired if generation == self.generation => self.voice_out.push(VoiceEvent::Expired),
+                // vide) ; elle ne vaut que si rien ne l'a annulée entre-temps.
+                Up::Expired if self.expiring.as_ref().is_some_and(|(g, _)| *g == generation) => {
+                    self.expiring = None;
+                    self.voice_out.push(VoiceEvent::Expired);
+                }
                 Up::Ended if current => {
                     self.rec_stop();
                     self.running = None;
@@ -580,7 +597,8 @@ impl VoiceLink for Voice {
                 self.start_wait(WAIT_SERVER_PATIENCE);
             }
             CallWant::Open(t) => {
-                if !self.running.as_ref().is_some_and(|r| r.key.is(&t)) {
+                let held = self.running.as_ref().is_some_and(|r| r.key.is(&t)) || self.expiring.as_ref().is_some_and(|(_, k)| k.is(&t));
+                if !held {
                     let s = self.settings.clone().unwrap_or(Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras });
                     self.start(&t, s);
                 }

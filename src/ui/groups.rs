@@ -637,6 +637,37 @@ mod tests {
         sent.lock().map(|v| v.iter().filter(|c| matches!(c, Cmd::Video(crate::state::video::VideoCmd::SetCamera(true)))).count()).unwrap_or(0)
     }
 
+    fn leaves(sent: &Arc<Mutex<Vec<Cmd>>>) -> usize {
+        sent.lock().map(|v| v.iter().filter(|c| matches!(c, Cmd::Voice(crate::state::voice::VoiceCmd::Leave))).count()).unwrap_or(0)
+    }
+
+    /// Fermeture de l'application : en appel, un seul départ arrive au réseau, et
+    /// la sortie attend la passerelle (500 ms au plus) ; hors appel, rien ne part.
+    #[test]
+    fn exiting_during_a_call_sends_one_leave_and_waits_for_the_network() {
+        use std::time::{Duration, Instant};
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut app = dm_app(&sent);
+        let t = Instant::now();
+        app.voice_exit();
+        assert!(t.elapsed() < Duration::from_millis(200), "hors appel : retour immédiat");
+        assert_eq!(leaves(&sent), 0, "hors appel : aucune commande de départ");
+        app.store.voice_join_call(GROUP);
+        sent.lock().map(|mut v| v.clear()).ok();
+        let before = crate::net::leaves_handled();
+        let t = Instant::now();
+        app.voice_exit();
+        let took = t.elapsed();
+        assert_eq!(leaves(&sent), 1, "un seul départ au réseau");
+        // Un autre essai de la même suite peut faire avancer le compteur : la durée n'a alors pas de sens.
+        if crate::net::leaves_handled() == before {
+            assert!(took >= Duration::from_millis(500) && took < Duration::from_millis(1_500), "attente bornée à 500 ms : {took:?}");
+        }
+        // Deuxième sortie : plus d'appel, rien de plus.
+        app.voice_exit();
+        assert_eq!(leaves(&sent), 1);
+    }
+
     #[test]
     fn the_camera_request_follows_the_call() {
         use super::{camera_wait, CameraWait};

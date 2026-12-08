@@ -40,6 +40,7 @@ impl Out {
     /// l'autre appareil. La tâche, elle, s'arrête sans attendre ; l'envoi
     /// retardé passe par [`Up::Expired`], qui survit à la fin de la tâche.
     fn expired_later(&self) {
+        self.up(Up::Expiring);
         let (generation, tx, wake) = (self.generation, self.tx.clone(), self.wake.clone());
         tokio::spawn(async move {
             tokio::time::sleep(EXPIRED_GRACE).await;

@@ -743,18 +743,6 @@ impl Store {
                     Some(s) => {
                         if is_me {
                             let here = MyVoice { guild_id: s.guild_id, channel_id: s.channel_id };
-                            // Session de l'état vocal et session de la passerelle : un fait à
-                            // vérifier en réel, noté une fois par session (jamais l'identifiant).
-                            if v.me.is_some()
-                                && !v.session_checked
-                                && let Some(sid) = &session_id
-                            {
-                                v.session_checked = true;
-                                if let Some(gateway) = self.interactions.session() {
-                                    let same = if gateway.0 == *sid { "oui" } else { "non" };
-                                    crate::sharelog::line(format_args!("appel : session de l'état vocal = session de la passerelle : {same}"));
-                                }
-                            }
                             // Aucun appel ici : cet état vient d'un autre appareil du compte
                             // (téléphone, autre PC). Le serveur vocal ne viendra jamais à cette
                             // session : il est noté pour la liste, sans rien ouvrir ni envoyer.
@@ -766,7 +754,10 @@ impl Store {
                             let connected = matches!(v.conn, VoiceConnState::Connecting { .. } | VoiceConnState::Connected { .. });
                             // Un autre appareil a pris l'appel : sa session n'est pas celle de la
                             // connexion établie. Rien ne se renvoie (une op 4 le lui reprendrait).
-                            if connected && session_id.as_deref().is_some_and(|sid| v.connected_session.as_deref().is_some_and(|cs| cs != sid)) {
+                            // Pendant `Joining` avec une session encore retenue (après `Closed`), aucune
+                            // op 4 n'est partie depuis : `voice_join_at` et `Expired` la vident.
+                            let held = connected || matches!(v.conn, VoiceConnState::Joining);
+                            if held && session_id.as_deref().is_some_and(|sid| v.connected_session.as_deref().is_some_and(|cs| cs != sid)) {
                                 v.put_user(s);
                                 v.leave_locally();
                                 v.elsewhere = Some(here);
@@ -779,6 +770,24 @@ impl Store {
                             if matches!(v.conn, VoiceConnState::Joining) && v.connected_session.is_none() && v.me != Some(here) {
                                 v.put_user(s);
                                 return;
+                            }
+                            // Appel en échec affiché : aucune op 4 n'est en attente, un état d'un
+                            // autre salon vient d'un autre appareil. Rien ne se rouvre.
+                            if matches!(v.conn, VoiceConnState::Failed(_)) && v.me != Some(here) {
+                                v.put_user(s);
+                                v.elsewhere = Some(here);
+                                return;
+                            }
+                            // Session de l'état vocal et session de la passerelle : un fait à
+                            // vérifier en réel, noté une fois par session (jamais l'identifiant).
+                            // Seul un état retenu comme le mien compte, après les règles ci-dessus.
+                            if !v.session_checked
+                                && let Some(sid) = &session_id
+                                && let Some(gateway) = self.interactions.session()
+                            {
+                                v.session_checked = true;
+                                let same = if gateway.0 == *sid { "oui" } else { "non" };
+                                crate::sharelog::line(format_args!("appel : session de l'état vocal = session de la passerelle : {same}"));
                             }
                             // Déplacé par un modérateur, ou confirmation de mon op 4.
                             if v.me != Some(here) {
@@ -1528,6 +1537,37 @@ mod tests {
             assert!(voice_cmds(&mut s).is_empty(), "{label} : Expired sans effet");
             assert_eq!(s.voice.me, None);
         }
+    }
+
+    /// Discord ferme d'abord la connexion vocale (4014), puis donne l'état de l'autre
+    /// appareil : `Joining` avec la session retenue, c'est aussi une prise de relais.
+    #[test]
+    fn an_other_device_state_after_the_close_is_a_takeover() {
+        for (taken_in, label) in [(VOC, "même salon"), (SMALL, "autre salon")] {
+            let mut s = store(vec![]);
+            connecting(&mut s, "t");
+            s.apply(Event::Voice(VoiceEvent::Connected));
+            s.apply(Event::Voice(VoiceEvent::Closed));
+            assert_eq!(s.voice.conn, VoiceConnState::Joining, "{label}");
+            update(&mut s, Some(state(ME, taken_in)), Some("b"));
+            assert_eq!((s.voice.me, &s.voice.conn), (None, &VoiceConnState::Idle), "{label}");
+            assert!(voice_cmds(&mut s).is_empty(), "{label} : aucune op 4");
+            assert_eq!(s.voice.take_notice(), Some(VoiceNotice::TakenOver), "{label}");
+        }
+    }
+
+    /// Appel en échec affiché : l'état d'un autre salon, venu d'un autre appareil,
+    /// ne ramène ni le panneau ni l'attente d'un serveur.
+    #[test]
+    fn a_failed_call_ignores_a_state_from_another_channel() {
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Failed("x".into())));
+        update(&mut s, Some(state(ME, SMALL)), Some("b"));
+        assert_eq!(s.voice.me, Some(MyVoice { guild_id: Some(G), channel_id: VOC }));
+        assert!(matches!(s.voice.conn, VoiceConnState::Failed(_)));
+        assert_eq!(s.voice.elsewhere, Some(MyVoice { guild_id: Some(G), channel_id: SMALL }));
+        assert!(voice_cmds(&mut s).is_empty());
     }
 
     /// Op 4 partie vers un salon : l'état d'un autre salon n'est pas le mien.

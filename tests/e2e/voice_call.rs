@@ -317,6 +317,39 @@ async fn an_expired_session_is_announced_after_the_grace_delay() {
     assert!(stopped.is_some_and(|s| s < announced), "la tâche s'arrête avant l'annonce : {stopped:?} / {announced:?}");
 }
 
+/// Session refusée à l'identification (4006 avant `Connected`) : la tâche s'arrête
+/// tout de suite, mais tant que l'expiration n'est pas annoncée, redemander la même
+/// connexion ne relance rien (sinon, boucle de reconnexions sans fin).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expiring_session_is_not_relaunched_with_the_same_key() {
+    let dev = FakeAudio::new();
+    let mut server = FakeVoice::start().await;
+    let mut v = Voice::new(tokio::runtime::Handle::current(), opts(&dev), Arc::new(|| {}));
+    let want = Want::new(&server);
+    want.sync(&mut v);
+    let mut c = server.accept().await;
+    let t = std::time::Instant::now();
+    c.close(4006).await;
+    within("fin de la tâche", async {
+        while v.in_call() {
+            v.poll();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Le même état voulu, rappelé à chaque passage : aucune nouvelle connexion.
+    let end = std::time::Instant::now() + Duration::from_millis(1_000);
+    while std::time::Instant::now() < end {
+        assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::Expired)), "pas d'expiration avant le délai de grâce");
+        want.sync(&mut v);
+        assert!(!v.in_call(), "aucune tâche relancée avec la même session");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.expect_no_conn(Duration::from_millis(100)).await;
+    until(&mut v, "Expired", |e| matches!(e, VoiceEvent::Expired)).await;
+    assert!(t.elapsed() >= Duration::from_millis(1_900), "annoncée après environ 2 s : {:?}", t.elapsed());
+}
+
 /// Une erreur du flux affiche le bandeau, son rétablissement l'efface.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_then_a_recovery_show_then_clear_the_banner() {
