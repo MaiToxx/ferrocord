@@ -183,8 +183,10 @@ Règles :
 - les en-têtes de groupe (catégories, groupes de membres, groupes de la
   colonne des paramètres) sont en `small`, capitales, demi-gras, `muted` (dans
   les préréglages calqués, les titres de la colonne des paramètres sont en 14,
-  graisse moyenne, et le libellé d'une entrée en graisse moyenne) ;
-- jamais de texte sous 12 points ; jamais de capitales hors de ces en-têtes
+  graisse moyenne, et le libellé d'une entrée en graisse moyenne ; entrées de 36,
+  sous-entrées de 32 en graisse normale le long d'un trait de 2, recherche de 40,
+  pied sans filet en 10 : valeurs relevées sur le client) ;
+- jamais de texte sous 12 points (hors le pied de la colonne des paramètres) ; jamais de capitales hors de ces en-têtes
   (et de « ÉCHAP »).
 
 ## 4. Espacement
