@@ -3618,10 +3618,13 @@ mod tests {
         let (net, _rx) = tmpsc::channel(256);
         let mut r = Receiving::new(backend, sink.clone(), net, Arc::new(|_| {}));
         let wanted = frames.len() + usize::from(has_software);
-        for &(key, ts) in frames {
+        // Le repli ajoute un appel au journal, une fois, à la première image clé.
+        let retry = usize::from(has_software && frames.first().is_some_and(|f| f.0));
+        for (i, &(key, ts)) in frames.iter().enumerate() {
             r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: ts, data: vec![1; 10] });
-            // Une image à la fois : le fil de décodage les prend dans l'ordre.
-            std::thread::sleep(Duration::from_millis(30));
+            // Une image à la fois : on attend que le journal l'ait vue avant d'envoyer la suivante
+            // (un temps fixe laissait deux images en file sur un PC chargé).
+            until("image décodée", 10, &|| lock(&log).len() > i + retry);
         }
         until("images décodées", 10, &|| lock(&log).len() >= wanted);
         std::thread::sleep(Duration::from_millis(100));

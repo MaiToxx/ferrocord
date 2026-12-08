@@ -2233,8 +2233,12 @@ par une texture de relecture gardée par décodeur (`Readback`) : le `Lock` d'un
 refait une à chaque image. Le lecteur des vidéos jointes reçoit le même gestionnaire et se rouvre sans
 lui si l'ouverture échoue. Un décodeur de la carte qui échoue sur une image clé est remplacé par le
 décodeur logiciel pour ce participant, jusqu'à la fin de sa vidéo (une ligne dans `partage.log`).
-VP8, VP9 et AV1 restent sur le processeur ; la présence de transformées matérielles pour eux sur la
-carte de l'utilisateur n'a pas été relevée.
+VP8, VP9 et AV1 restent sur le processeur. Relevé (essai `#[ignore]` `survey_hardware_decoders_and_memory`,
+`MFTEnumEx` avec `MFT_ENUM_FLAG_HARDWARE`, Radeon RX 5600M) : aucune transformée matérielle de décodage
+pour VP8, VP9 ni AV1, et aucune non plus pour H.264, qui passe pourtant par la carte : le décodeur H.264
+de Windows prend le périphérique Direct3D lui-même, il n'est pas inscrit comme transformée matérielle. Ce
+relevé ne dit donc rien d'un éventuel VP9 ou AV1 par la carte ; ils restent sur le processeur.
+Les images des vidéos jointes passent par la même relecture que celle du décodeur (`hardware_or_lock_frame`).
 
 Mesure faite en version de débogage (aucune compilation de release dans ce lot), essai `#[ignore]`
 `measure_the_h264_decoding_cost` : 55 images 1080p (encodeur logiciel), cycles du **processus** par
@@ -2255,4 +2259,6 @@ reste à relever en version optimisée (`cargo test --release --lib measure_the_
 faudrait remettre le processeur par défaut. Le décodage par la carte graphique garde le temps mural
 par image sous les 16,7 ms d'un direct à 60 images/s ; sur un direct réel, vérifier dans le
 Gestionnaire des tâches que « Video Decode » est actif et que le processeur de Ferrocord baisse.
-Mémoire de travail avec et sans gestionnaire : non relevée.
+Mémoire du processus d'essai (débogage) avant et après la création du gestionnaire : ensemble de travail
+de 18,8 à 45,6 Mio, mémoire privée de 4,2 à 58 Mio. Ce coût comprend le chargement des bibliothèques
+Direct3D et du pilote graphique, payé une fois par processus à la première vidéo décodée.

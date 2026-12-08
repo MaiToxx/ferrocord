@@ -106,6 +106,9 @@ impl Readback {
             let dxgi: IMFDXGIBuffer = buffer.cast().ok()?;
             let mut raw = std::ptr::null_mut();
             dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+            if raw.is_null() {
+                return None;
+            }
             let source = ID3D11Texture2D::from_raw(raw);
             let index = dxgi.GetSubresourceIndex().ok()?;
             let mut want = D3D11_TEXTURE2D_DESC::default();

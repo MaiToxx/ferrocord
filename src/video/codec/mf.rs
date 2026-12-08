@@ -1183,6 +1183,17 @@ fn shape_of(t: &IMFMediaType, nv12: bool) -> Option<Shape> {
     }
 }
 
+/// Image I420 d'un échantillon NV12 de la carte graphique : relue par la texture
+/// de relecture gardée (le `Lock` d'un tampon DXGI en refait une à chaque image),
+/// à défaut ou si la relecture échoue, par le tampon de l'échantillon.
+fn hardware_or_lock_frame(readback: &mut super::dxva::Readback, s: &IMFSample, shape: Shape, pts_us: u64, spare: Planes) -> windows::core::Result<Option<Frame>> {
+    let spare = std::cell::Cell::new(Some(spare));
+    match readback.with_bytes(s, |b, pitch, rows| i420_frame(b, Shape { stride: pitch, rows, ..shape }, pts_us, spare.take().unwrap_or_default())) {
+        Some(f) => Ok(f),
+        None => with_sample_bytes(s, |b| i420_frame(b, shape, pts_us, spare.take().unwrap_or_default())),
+    }
+}
+
 /// Plans I420 contigus aux dimensions affichées, depuis une image décodée `b`.
 /// Écrits dans `spare` (les plans d'une image rendue, ou des plans vides) :
 /// trois allocations de la taille de l'image en moins par image, soit 3 Mo en
@@ -1265,14 +1276,9 @@ impl MfDecoder {
                     }
                     // Les plans sont lus droit dans le tampon verrouillé, sans copie intermédiaire.
                     let spare = std::mem::take(&mut self.spare);
-                    // Image de la carte graphique : relue par notre texture de relecture (NV12) ;
-                    // sinon, ou si la relecture échoue, par le tampon de l'échantillon.
+                    // Image de la carte graphique : relue par notre texture de relecture (NV12).
                     let frame = if self.hardware && shape.nv12 {
-                        let spare = std::cell::Cell::new(Some(spare));
-                        match self.readback.with_bytes(&s, |b, pitch, rows| i420_frame(b, Shape { stride: pitch, rows, ..shape }, pts_us, spare.take().unwrap_or_default())) {
-                            Some(f) => f,
-                            None => with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare.take().unwrap_or_default())).map_err(hr)?,
-                        }
+                        hardware_or_lock_frame(&mut self.readback, &s, shape, pts_us, spare).map_err(hr)?
                     } else {
                         with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare)).map_err(hr)?
                     };
@@ -1653,6 +1659,27 @@ mod tests {
     /// Mesure, non lancée par défaut : cycles du processus par image décodée, logiciel contre carte
     /// graphique, flux 1080p de 60 images (encodeur logiciel), avec et sans la copie en I420.
     /// À lancer seul : `cargo test --lib measure_the_h264_decoding_cost -- --ignored --nocapture --test-threads=1`.
+    /// Relevé, sans risque : transformées matérielles de décodage VP8, VP9, AV1 et H.264
+    /// de cette machine, et mémoire de travail du processus avant et après le gestionnaire
+    /// Direct3D. `cargo test --lib survey_hardware_decoders_and_memory -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "relevé : à lancer seul, résultat consigné dans docs/mesures.md"]
+    fn survey_hardware_decoders_and_memory() {
+        if !ready() {
+            return;
+        }
+        for (name, sub) in [("H.264", MFVideoFormat_H264), ("VP8", MFVideoFormat_VP80), ("VP9", MFVideoFormat_VP90), ("AV1", MFVideoFormat_AV1)] {
+            let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+            let n = transforms(MFT_CATEGORY_VIDEO_DECODER, flags, &sub, None).len();
+            eprintln!("transformées matérielles de décodage {name} : {n}");
+        }
+        let mo = |u: Option<crate::perf::memory::Usage>| u.map(|u| (u.working as f64 / 1_048_576.0, u.private as f64 / 1_048_576.0));
+        let before = mo(crate::perf::memory::usage());
+        let manager = super::super::dxva::manager();
+        let after = mo(crate::perf::memory::usage());
+        eprintln!("gestionnaire : {} ; mémoire de travail et privée (Mio) avant {before:?}, après {after:?}", manager.is_some());
+    }
+
     #[test]
     #[ignore = "mesure : à lancer seule, sur un PC au repos"]
     fn measure_the_h264_decoding_cost() {

@@ -278,13 +278,24 @@ fn the_file_reader_opens_the_same_with_and_without_the_gpu_manager() {
     let (mut soft, mut hard) = (open(None), open(Some(&manager)));
     assert_eq!(soft.info(), hard.info());
     assert_eq!(soft.color(), hard.color());
-    let (mut n, mut m) = (0, 0);
-    while soft.video().unwrap_or_else(|e| panic!("{e}")).is_some() {
+    let luma_mean = |f: &crate::video::Frame| {
+        let y = crate::video::codec::tests::luma(f);
+        y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64
+    };
+    let mut n = 0;
+    loop {
+        let (a, b) = (soft.video().unwrap_or_else(|e| panic!("{e}")), hard.video().unwrap_or_else(|e| panic!("{e}")));
+        let (Some(a), Some(b)) = (a, b) else {
+            break;
+        };
         n += 1;
+        assert!((b.width, b.height) == (320, 240) && b.is_consistent());
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert!((luma_mean(&a) - luma_mean(&b)).abs() <= 2.0, "luminance moyenne : {} contre {}", luma_mean(&a), luma_mean(&b));
+        let q = crate::video::codec::tests::psnr(&a, &b);
+        assert!(q > 35.0, "image {n} différente : {q:.1} dB");
     }
-    while let Some(f) = hard.video().unwrap_or_else(|e| panic!("{e}")) {
-        assert!((f.width, f.height) == (320, 240) && f.is_consistent());
-        m += 1;
-    }
-    assert_eq!((n, m), (20, 20));
+    // Les deux lectures rendent les 20 images, ni plus ni moins.
+    assert_eq!(n, 20);
+    assert!(soft.video().ok().flatten().is_none() && hard.video().ok().flatten().is_none());
 }

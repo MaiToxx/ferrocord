@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING, Interface};
 
-use super::{HNS_PER_US, Planes, Shape, hr, i420_frame, ready, sample_bytes, shape_of, with_sample_bytes, video_type};
+use super::{HNS_PER_US, Planes, Shape, hardware_or_lock_frame, hr, i420_frame, ready, sample_bytes, shape_of, with_sample_bytes, video_type};
 use crate::video::convert::{Color, Matrix};
 use crate::video::play::ranges::Ranged;
 use crate::video::{Frame, FrameData};
@@ -50,6 +50,8 @@ pub struct FileReader {
     spare: Planes,
     /// Matrice et plage des images décodées.
     color: Color,
+    /// Texture de relecture des images de la carte graphique, gardée d'une image à l'autre.
+    readback: super::super::dxva::Readback,
 }
 
 /// Valeurs de `MF_MT_YUV_MATRIX` (`MFVideoTransferMatrix`) et de
@@ -182,7 +184,7 @@ impl FileReader {
             })()
         }
         .map_err(|e| CodecError::Corrupt(format!("ouverture {:#010x}", e.code().0)))?;
-        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new(), spare: Planes::default(), color: Color::default() };
+        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new(), spare: Planes::default(), color: Color::default(), readback: super::super::dxva::Readback::default() };
         r.select_video();
         r.select_audio();
         if r.shape.is_none() && r.audio.is_none() {
@@ -300,7 +302,8 @@ impl Source for FileReader {
         let Some((s, pts_us)) = self.read(VIDEO)? else { return Ok(None) };
         // Les plans sont lus dans le tampon verrouillé, sans recopie intermédiaire.
         let spare = std::mem::take(&mut self.spare);
-        with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare))
+        let frame = if shape.nv12 { hardware_or_lock_frame(&mut self.readback, &s, shape, pts_us, spare) } else { with_sample_bytes(&s, |b| i420_frame(b, shape, pts_us, spare)) };
+        frame
             .map_err(|e| format!("{:#010x}", e.code().0))?
             .map(Some)
             .ok_or_else(|| "image".to_string())
