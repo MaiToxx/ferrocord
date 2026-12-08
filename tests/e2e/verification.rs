@@ -189,6 +189,8 @@ async fn two_challenged_acceptances_keep_their_own_gesture() {
     // Le second défi arrive pendant que le premier attend : repli d'avant pour lui seul.
     s.client.send(Cmd::Relations(RelationsCmd::Accept { user_id: DAVE }));
     s.client.until("second défi refusé par le magasin", offered).await;
+    // Le second changement d'amis passe par la file : son attente est annoncée d'abord.
+    assert_eq!(s.client.store.relations.take_notice(), Some(RelationsNotice::Queued { waiting: 1, every_s: 2 }));
     assert_eq!(s.client.store.relations.take_notice(), Some(RelationsNotice::Captcha { action: RelationsAction::Accept }));
     assert_eq!(pending(&s).0, Target::Accept { user_id: CAROL });
     solve(&mut s);

@@ -23,7 +23,7 @@ const OTHER_RTX: u32 = 901;
 async fn next(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
     loop {
         match within("événement vocal", rx.recv()).await {
-            Some(VoiceEvent::Ping(_)) => {}
+            Some(VoiceEvent::Ping(_) | VoiceEvent::Step(_)) => {}
             Some(e) => return e,
             None => panic!("connexion vocale arrêtée sans Closed"),
         }
@@ -258,7 +258,7 @@ async fn op_15_recue_sans_effet() {
     let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), async {
         loop {
             match rx.recv().await {
-                Some(VoiceEvent::Ping(_)) => {}
+                Some(VoiceEvent::Ping(_) | VoiceEvent::Step(_)) => {}
                 other => return other,
             }
         }

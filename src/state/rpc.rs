@@ -47,6 +47,11 @@ pub struct RpcActivity {
     pub large_text: Option<String>,
     pub small_image: Option<String>,
     pub small_text: Option<String>,
+    /// Images données par adresse `https://` (valide : [`valid_external_url`]),
+    /// à la place d'une clé. Ferrocord ne les télécharge jamais : Discord les
+    /// met en proxy et rend un chemin `mp:` ([`RpcState::externals`]).
+    pub large_url: Option<String>,
+    pub small_url: Option<String>,
     pub party_id: Option<String>,
     /// Taille du groupe : (actuelle, maximale).
     pub party_size: Option<(u32, u32)>,
@@ -96,6 +101,28 @@ pub struct RpcState {
     /// Images des applications, par nom (demandées par « Charger les
     /// images ») : les plus anciennes sortent au-delà de [`MAX_ASSET_APPS`].
     pub assets: Vec<(u64, AssetTable)>,
+    /// Petit cache des images données par adresse : (application, adresse) →
+    /// chemin rendu par Discord ; les plus anciennes sortent au-delà de
+    /// [`MAX_EXTERNALS`].
+    pub externals: Vec<(u64, String, ExternalImage)>,
+}
+
+/// Images données par adresse gardées.
+pub const MAX_EXTERNALS: usize = 8;
+/// Adresses d'images par demande (grande et petite image).
+pub const MAX_EXTERNAL_URLS: usize = 2;
+/// Adresse d'image, en octets.
+pub const MAX_IMAGE_URL: usize = 1024;
+
+/// Sort d'une adresse d'image confiée à Discord.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalImage {
+    /// Demandée, réponse attendue.
+    Loading,
+    /// Clé transmissible (`mp:…`).
+    Ready(String),
+    /// Refusée ou sans réponse : l'image reste retirée.
+    Failed,
 }
 
 /// Applications dont la liste d'images est gardée.
@@ -117,6 +144,8 @@ impl RpcState {
         self.clients.clear();
         self.listening = None;
         self.listening_known = false;
+        // Une demande en route ne recevra plus de réponse.
+        self.externals.clear();
     }
 
     /// Applique un événement ; `name_of` donne le nom d'une application
@@ -207,6 +236,56 @@ impl RpcState {
         list.iter().find(|(n, _)| *n == low).map(|(_, id)| id.clone())
     }
 
+    fn external(&self, app_id: u64, url: &str) -> Option<&ExternalImage> {
+        self.externals.iter().find(|(a, u, _)| *a == app_id && u == url).map(|(_, _, e)| e)
+    }
+
+    /// Chemin rendu par Discord pour une adresse d'image, s'il est connu.
+    fn resolve_url(&self, app_id: u64, url: &Option<String>) -> Option<String> {
+        match self.external(app_id, url.as_deref()?) {
+            Some(ExternalImage::Ready(k)) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
+    /// Adresses d'images de l'activité montrée qu'il faut confier à Discord
+    /// (une seule fois chacune) : `(application, adresses)`, au plus
+    /// [`MAX_EXTERNAL_URLS`]. Elles passent à « en attente » ici.
+    pub fn ask_externals(&mut self) -> Option<(u64, Vec<String>)> {
+        let (app_id, a) = self.current()?;
+        let mut urls: Vec<String> = Vec::new();
+        for u in [&a.large_url, &a.small_url].into_iter().flatten() {
+            if self.external(app_id, u).is_none() && !urls.contains(u) {
+                urls.push(u.clone());
+            }
+        }
+        urls.truncate(MAX_EXTERNAL_URLS);
+        if urls.is_empty() {
+            return None;
+        }
+        for u in &urls {
+            if self.externals.len() >= MAX_EXTERNALS {
+                self.externals.remove(0);
+            }
+            self.externals.push((app_id, u.clone(), ExternalImage::Loading));
+        }
+        Some((app_id, urls))
+    }
+
+    /// Réponse à [`RpcState::ask_externals`] : (adresse, chemin rendu) ; un
+    /// chemin absent ou mal formé retire l'image. Une adresse qu'on n'attend
+    /// plus est ignorée.
+    pub fn set_externals(&mut self, app_id: u64, results: Vec<(String, Option<String>)>) {
+        for (url, path) in results {
+            if let Some((_, _, e)) = self.externals.iter_mut().find(|(a, u, e)| *a == app_id && *u == url && *e == ExternalImage::Loading) {
+                *e = match path {
+                    Some(p) if valid_mp(&p) => ExternalImage::Ready(format!("mp:{p}")),
+                    _ => ExternalImage::Failed,
+                };
+            }
+        }
+    }
+
     /// Une image de cette activité attend-elle la liste des images ?
     pub fn unresolved(&self, app_id: u64, a: &RpcActivity) -> bool {
         [&a.large_image, &a.small_image].into_iter().any(|k| k.is_some() && self.resolve(app_id, k).is_none())
@@ -219,6 +298,10 @@ impl RpcState {
         let mut activity = a.clone();
         activity.large_image = self.resolve(app_id, &a.large_image);
         activity.small_image = self.resolve(app_id, &a.small_image);
+        // Adresses : remplacées par le chemin rendu, ou retirées en attendant.
+        activity.large_image = activity.large_image.or_else(|| self.resolve_url(app_id, &a.large_url));
+        activity.small_image = activity.small_image.or_else(|| self.resolve_url(app_id, &a.small_url));
+        (activity.large_url, activity.small_url) = (None, None);
         Some(RichOut { app_id, activity })
     }
 
@@ -263,6 +346,17 @@ pub fn valid_asset_id(key: &str) -> bool {
 /// développeurs) : lettres, chiffres, `_`, `-` et `.`, pas un identifiant.
 pub fn valid_asset_name(key: &str) -> bool {
     !key.is_empty() && key.len() <= 64 && !valid_asset_id(key) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// Adresse d'image acceptée : `https://` seulement, 1 024 octets au plus,
+/// ni contrôle, ni espace, ni `@` (identifiants), hôte et chemin non vides.
+/// Adaptée de Serein (crates/discord-api/src/external_assets.rs), © 2026 Serein contributors, MIT OR Apache-2.0, reprise sous MIT.
+pub fn valid_external_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if url.len() > MAX_IMAGE_URL || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '@') {
+        return false;
+    }
+    rest.split_once('/').is_some_and(|(host, path)| !host.is_empty() && !path.is_empty())
 }
 
 /// Chemin d'une image du proxy de Discord (après `mp:`).
@@ -369,6 +463,57 @@ mod tests {
         }
         assert_eq!(s.assets.len(), MAX_ASSET_APPS);
         assert!(valid_asset_name("logo_2-b.x") && !valid_asset_name("123") && !valid_asset_name("mp:a") && !valid_asset_name("https://x") && !valid_asset_name(""));
+    }
+
+    #[test]
+    fn image_urls_are_resolved_once_through_discord() {
+        let mut s = RpcState::default();
+        s.apply(RpcEvent::Connected { conn: 1, app_id: 7, since_ms: 0 }, |_| None);
+        let (a, b) = ("https://exemple.invalid/a.png".to_string(), "https://exemple.invalid/b.png".to_string());
+        let act = RpcActivity { name: "Jeu".into(), large_url: Some(a.clone()), small_url: Some(b.clone()), ..Default::default() };
+        s.apply(RpcEvent::Activity { conn: 1, process: None, activity: Some(Box::new(act)) }, |_| None);
+        assert!(!s.unresolved(7, s.current().map(|(_, a)| a).unwrap_or_else(|| panic!("activité"))), "pas de liste d'images à charger");
+        // En attendant : images retirées, une seule demande pour les deux adresses.
+        let out = s.current_out().unwrap_or_else(|| panic!("activité"));
+        assert_eq!((out.activity.large_image, out.activity.small_image), (None, None));
+        assert_eq!(s.ask_externals(), Some((7, vec![a.clone(), b.clone()])));
+        assert_eq!(s.ask_externals(), None, "déjà demandées : aucune requête");
+        // Réponse : la grande image est rendue, la petite refusée.
+        s.set_externals(7, vec![(a.clone(), Some("external/zz/https/exemple.invalid/a.png".into())), (b.clone(), None), ("https://autre.invalid/c.png".into(), Some("external/x".into()))]);
+        let out = s.current_out().unwrap_or_else(|| panic!("activité"));
+        assert_eq!(out.activity.large_image.as_deref(), Some("mp:external/zz/https/exemple.invalid/a.png"));
+        assert_eq!(out.activity.small_image, None, "refusée : retirée");
+        assert_eq!(s.ask_externals(), None, "un refus n'est pas redemandé en boucle");
+        // Même adresse, même application : le cache répond sans requête.
+        let again = RpcActivity { name: "Jeu".into(), large_url: Some(a.clone()), ..Default::default() };
+        s.apply(RpcEvent::Activity { conn: 1, process: None, activity: Some(Box::new(again)) }, |_| None);
+        assert_eq!(s.ask_externals(), None);
+        assert_eq!(s.current_out().and_then(|o| o.activity.large_image).as_deref(), Some("mp:external/zz/https/exemple.invalid/a.png"));
+        // Chemin mal formé : image retirée ; cache borné ; nouvelle session : vidé.
+        let bad = "https://exemple.invalid/bad.png".to_string();
+        let act = RpcActivity { name: "Jeu".into(), large_url: Some(bad.clone()), ..Default::default() };
+        s.apply(RpcEvent::Activity { conn: 1, process: None, activity: Some(Box::new(act)) }, |_| None);
+        assert!(s.ask_externals().is_some());
+        s.set_externals(7, vec![(bad, Some("../x".into()))]);
+        assert_eq!(s.current_out().and_then(|o| o.activity.large_image), None);
+        for i in 0..20 {
+            let act = RpcActivity { name: "Jeu".into(), large_url: Some(format!("https://exemple.invalid/{i}.png")), ..Default::default() };
+            s.apply(RpcEvent::Activity { conn: 1, process: None, activity: Some(Box::new(act)) }, |_| None);
+            s.ask_externals();
+        }
+        assert_eq!(s.externals.len(), MAX_EXTERNALS);
+        s.session_reset();
+        assert!(s.externals.is_empty());
+    }
+
+    #[test]
+    fn external_url_rules() {
+        assert!(valid_external_url("https://exemple.invalid/a.png"));
+        for bad in ["http://exemple.invalid/a.png", "https://", "https://exemple.invalid", "https://exemple.invalid/", "https://a@exemple.invalid/x", "https://exemple.invalid/a b", "ftp://exemple.invalid/a"] {
+            assert!(!valid_external_url(bad), "{bad}");
+        }
+        assert!(valid_external_url(&format!("https://e.invalid/{}", "a".repeat(MAX_IMAGE_URL - 18))));
+        assert!(!valid_external_url(&format!("https://e.invalid/{}", "a".repeat(MAX_IMAGE_URL - 17))));
     }
 
     #[test]

@@ -509,8 +509,13 @@ impl App {
         let expected = expected.filter(|_| !old(Old::Unchecked));
         self.confirm = None;
         self.revoke_own_session();
+        let user = self.store.me.as_ref().map(|u| u.id);
         let origin = self.current.take().map(|c| c.origin);
         self.close_session();
+        // Les images du compte partent avec lui, une fois la session fermée (par le fil du cache).
+        if let Some(user) = user {
+            self.images.erase_account(user);
+        }
         self.set_phase(Phase::Login);
         match origin {
             Some(Origin::Stored(k)) => {
@@ -577,7 +582,8 @@ impl App {
 
     /// Ferme la session : connexion arrêtée (ses événements en attente sont
     /// jetés avec elle), magasin et historique vidés, saisie effacée. Le
-    /// cache d'images, sans rien de propre au compte, est gardé. Un jeton
+    /// cache d'images est gardé (seule la déconnexion efface le dossier du
+    /// compte : [`App::logout_current`]). Un jeton
     /// encore en cours d'enregistrement ne sera pas retenu : l'annulation
     /// part tout de suite (derrière l'écriture, sur le fil des comptes), et
     /// le compte ajouté pour l'occasion quitte la liste.

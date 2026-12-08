@@ -1,6 +1,6 @@
 //! Lecteur de fichiers de Media Foundation (`IMFSourceReader`) : démultiplexe
-//! et décode un fichier tenu en mémoire (MP4, MOV, M4A, WAV, AAC…) avec les
-//! décodeurs de Windows. Sert au lecteur du fil (`video::play`, lot M) ;
+//! et décode un fichier tenu en mémoire, ou lu par plages (MP4, MOV, M4A, WAV,
+//! AAC…) avec les décodeurs de Windows. Sert au lecteur du fil (`video::play`, lot M) ;
 //! aucun octet de bibliothèque ajouté.
 //!
 //! Module enfant de `mf` : il en reprend l'initialisation du fil, la copie
@@ -18,6 +18,8 @@ use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING, Interface};
 
 use super::{HNS_PER_US, Planes, Shape, hr, i420_frame, ready, sample_bytes, shape_of, with_sample_bytes, video_type};
+use crate::video::convert::{Color, Matrix};
+use crate::video::play::ranges::Ranged;
 use crate::video::{Frame, FrameData};
 use crate::video::codec::CodecError;
 use crate::video::play::{Chunk, Info, Source};
@@ -46,6 +48,35 @@ pub struct FileReader {
     bytes: Vec<u8>,
     /// Plans d'une image déjà montrée, repris pour la suivante (trois allocations de moins par image).
     spare: Planes,
+    /// Matrice et plage des images décodées.
+    color: Color,
+}
+
+/// Valeurs de `MF_MT_YUV_MATRIX` (`MFVideoTransferMatrix`) et de
+/// `MF_MT_VIDEO_NOMINAL_RANGE` (`MFNominalRange`) que l'on reconnaît.
+const MATRIX_BT709: u32 = 1;
+const MATRIX_BT601: u32 = 2;
+const RANGE_FULL: u32 = 1;
+
+/// Couleurs d'après les étiquettes du type de sortie, quand il en a ; sans
+/// étiquette : BT.709 à partir de 720 lignes, BT.601 en dessous, plage limitée.
+fn color_from_tags(matrix: Option<u32>, range: Option<u32>, height: u32) -> Color {
+    let base = Color::untagged(height);
+    Color {
+        matrix: match matrix {
+            Some(MATRIX_BT709) => Matrix::Bt709,
+            Some(MATRIX_BT601) => Matrix::Bt601,
+            _ => base.matrix,
+        },
+        full_range: range == Some(RANGE_FULL),
+    }
+}
+
+/// Couleurs de la vidéo décrite par `t`.
+fn color_of(t: &IMFMediaType, height: u32) -> Color {
+    // SAFETY: type valide ; lecture d'entiers de 32 bits.
+    let (matrix, range) = unsafe { (t.GetUINT32(&MF_MT_YUV_MATRIX).ok(), t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()) };
+    color_from_tags(matrix, range, height)
 }
 
 /// Flux mémoire COM contenant une copie de `data`, curseur au début.
@@ -92,20 +123,42 @@ impl FileReader {
             return Err(CodecError::Internal("Media Foundation indisponible sur ce fil".into()));
         }
         let stream = memory_stream(data).map_err(hr)?;
-        // SAFETY: objets neufs et possédés ; la chaîne du type vit pendant l'appel.
+        // SAFETY: objet neuf et possédé.
+        let bytes = unsafe { MFCreateMFByteStreamOnStream(&stream) }.map_err(|e| CodecError::Corrupt(format!("ouverture {:#010x}", e.code().0)))?;
+        Self::from_byte_stream(&bytes, mime)
+    }
+
+    /// Ouvre un gros fichier lu par plages : un flux d'octets maison
+    /// (`byte_stream`) tire les blocs par `net::cdn`, Media Foundation ne
+    /// touche jamais au réseau.
+    pub fn open_ranged(file: Ranged, mime: Option<&str>) -> Result<Self, CodecError> {
+        if !ready() {
+            return Err(CodecError::Internal("Media Foundation indisponible sur ce fil".into()));
+        }
+        let bytes = super::byte_stream::create(file).map_err(|e| CodecError::Corrupt(format!("ouverture {:#010x}", e.code().0)))?;
+        Self::from_byte_stream(&bytes, mime)
+    }
+
+    fn from_byte_stream(bytes: &IMFByteStream, mime: Option<&str>) -> Result<Self, CodecError> {
+        // SAFETY: objets valides ; la chaîne du type vit pendant l'appel.
         let reader = unsafe {
             (|| -> windows::core::Result<IMFSourceReader> {
-                let bytes = MFCreateMFByteStreamOnStream(&stream)?;
+                // Le flux d'un fichier en mémoire (`MFCreateMFByteStreamOnStream`)
+                // porte des attributs, donc le type MIME ; le flux maison de la
+                // lecture par plages n'implémente pas `IMFAttributes` : le cast
+                // échoue, sans bruit, et Media Foundation devine le format
+                // (sans souci pour MP4, MOV avec `ftyp` et WAV, à surveiller pour
+                // un vieux MOV sans cette boîte).
                 if let (Some(m), Ok(attrs)) = (mime, bytes.cast::<IMFAttributes>()) {
                     let _ = attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(m));
                 }
-                let reader = MFCreateSourceReaderFromByteStream(&bytes, None::<&IMFAttributes>)?;
+                let reader = MFCreateSourceReaderFromByteStream(bytes, None::<&IMFAttributes>)?;
                 reader.SetStreamSelection(ALL, false)?;
                 Ok(reader)
             })()
         }
         .map_err(|e| CodecError::Corrupt(format!("ouverture {:#010x}", e.code().0)))?;
-        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new(), spare: Planes::default() };
+        let mut r = FileReader { reader, info: Info::default(), shape: None, audio: None, bytes: Vec::new(), spare: Planes::default(), color: Color::default() };
         r.select_video();
         r.select_audio();
         if r.shape.is_none() && r.audio.is_none() {
@@ -132,6 +185,7 @@ impl FileReader {
                 // SAFETY: type valide.
                 let turned = unsafe { t.GetUINT32(&MF_MT_VIDEO_ROTATION) }.unwrap_or(0) % 360;
                 self.info.video = Some((s.width as u32, s.height as u32));
+                self.color = color_of(&t, s.height as u32);
                 self.info.rotation = turned as u16;
             }
             _ => {
@@ -193,6 +247,9 @@ impl FileReader {
                 // SAFETY: objet valide.
                 if let Ok(t) = unsafe { self.reader.GetCurrentMediaType(VIDEO) } {
                     self.shape = shape_of(&t, true).or(self.shape);
+                    if let Some(s) = self.shape {
+                        self.color = color_of(&t, s.height as u32);
+                    }
                 }
             }
             if let Some(s) = sample {
@@ -235,6 +292,10 @@ impl Source for FileReader {
             self.bytes.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect()
         };
         Ok(Some(Chunk { pts_us, rate: fmt.rate, channels: fmt.channels, samples }))
+    }
+
+    fn color(&self) -> Color {
+        self.color
     }
 
     fn recycle(&mut self, frame: Frame) {

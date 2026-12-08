@@ -306,3 +306,224 @@ fn display_at_half_or_less_publishes_the_averaged_half_size() {
     assert_eq!((p.width, p.height, p.pixels.len()), (2, 1, 2));
     h.close();
 }
+
+/// Une seule image 4 × 2 d'un rouge BT.709 (Y 63, U 102, V 240), et ses couleurs.
+struct Red(convert::Color, bool);
+
+impl Source for Red {
+    fn info(&self) -> Info {
+        Info { duration_us: 1_000_000, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        if std::mem::replace(&mut self.1, true) {
+            return Ok(None);
+        }
+        Ok(Some(Frame { width: 4, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![63; 8], u: vec![102; 2], v: vec![240; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn color(&self) -> convert::Color {
+        self.0
+    }
+}
+
+#[test]
+fn the_picture_follows_the_colors_of_the_source() {
+    let shown = |color: convert::Color| {
+        let h = Handle::loading(Arc::new(|| {}));
+        h.set_shown(4, 2);
+        h.start(move || Ok(Box::new(Red(color, false))));
+        wait_for(&h, "première image", |s| s.generation > 0);
+        let (_, p) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+        h.close();
+        [p.bytes()[0], p.bytes()[1], p.bytes()[2]]
+    };
+    let hd = shown(convert::Color { matrix: convert::Matrix::Bt709, full_range: false });
+    assert!(hd[0] >= 254 && hd[1] <= 1 && hd[2] <= 1, "BT.709 : {hd:?}");
+    let sd = shown(convert::Color::default());
+    assert!(sd[0] < 250, "BT.601 : {sd:?}");
+}
+
+/// Source dont les couleurs changent après la première image (le décodeur
+/// H.264 ne les connaît qu'une fois la VUI lue) : `color()` ne rend le
+/// BT.709 qu'à partir du troisième appel de `video()`.
+struct Late {
+    calls: u64,
+}
+
+impl Source for Late {
+    fn info(&self) -> Info {
+        Info { duration_us: 100_000, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        self.calls += 1;
+        if self.calls > 5 {
+            return Ok(None);
+        }
+        Ok(Some(Frame { width: 4, height: 2, pts_us: (self.calls - 1) * STEP_US, data: FrameData::I420 { y: vec![63; 8], u: vec![102; 2], v: vec![240; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn color(&self) -> convert::Color {
+        if self.calls >= 3 { convert::Color { matrix: convert::Matrix::Bt709, full_range: false } } else { convert::Color::default() }
+    }
+}
+
+#[test]
+fn a_color_label_found_after_the_first_picture_reaches_the_conversion() {
+    let h = Handle::loading(Arc::new(|| {}));
+    h.set_shown(4, 2);
+    h.start(|| Ok(Box::new(Late { calls: 0 })));
+    wait_for(&h, "fin", |s| s.phase == Phase::Ended);
+    // La dernière image publiée suit les couleurs annoncées entre-temps.
+    let (_, p) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+    let px = [p.bytes()[0], p.bytes()[1], p.bytes()[2]];
+    h.close();
+    assert!(px[0] >= 254 && px[1] <= 1 && px[2] <= 1, "BT.709 attendu : {px:?}");
+}
+
+/// 30 images à 50 i/s dont le cinquième appel de `video()` dort 300 ms (un bloc
+/// que le réseau n'a pas encore rendu).
+struct Stalls {
+    calls: u64,
+}
+
+impl Source for Stalls {
+    fn info(&self) -> Info {
+        Info { duration_us: 30 * STEP_US, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        if self.calls >= 30 {
+            return Ok(None);
+        }
+        if self.calls == 4 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.calls += 1;
+        Ok(Some(Frame { width: 4, height: 2, pts_us: (self.calls - 1) * STEP_US, data: FrameData::I420 { y: vec![100; 8], u: vec![128; 2], v: vec![128; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_slow_source_call_does_not_make_the_playback_jump() {
+    let h = Handle::loading(Arc::new(|| {}));
+    h.set_shown(4, 2);
+    h.start(|| Ok(Box::new(Stalls { calls: 0 })));
+    wait_for(&h, "fin", |s| s.phase == Phase::Ended);
+    let s = h.snapshot();
+    h.close();
+    // Sans recalage, l'horloge aurait avancé de 300 ms pendant l'attente et une
+    // quinzaine d'images auraient été jetées ; ici la plupart sont montrées.
+    assert!(s.generation >= 20, "{} images montrées sur 30", s.generation);
+}
+
+/// `Fake` image et son dont le onzième appel de `video()` dort 300 ms.
+struct SlowVideo(Fake);
+
+impl Source for SlowVideo {
+    fn info(&self) -> Info {
+        self.0.info()
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        if self.0.next_video == 10 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.0.video()
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        self.0.audio()
+    }
+
+    fn seek(&mut self, us: u64) -> Result<(), String> {
+        self.0.seek(us)
+    }
+}
+
+#[test]
+fn a_slow_source_call_keeps_the_sound_and_the_picture_together() {
+    let h = Handle::loading(Arc::new(|| {}));
+    let out = h.audio();
+    let stop = Arc::new(AtomicBool::new(false));
+    // Dernier morceau entendu (son numéro + 1).
+    let heard = Arc::new(AtomicUsize::new(0));
+    let (stop2, heard2) = (stop.clone(), heard.clone());
+    // Fil audio factice à vitesse réelle : puise exactement ce que la durée écoulée
+    // permet (48 kHz, stéréo), comme une vraie carte son.
+    let mixer = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut pulled = 0usize;
+        while !stop2.load(Ordering::Relaxed) {
+            let due = (t0.elapsed().as_micros() as usize * RATE as usize / 1_000_000) * 2;
+            while pulled + 960 <= due {
+                let mut buf = [0.0f32; 960];
+                out.mix(&mut buf);
+                if let Some(v) = buf.iter().rev().find(|v| **v != 0.0) {
+                    heard2.store((v * 1000.0).round() as usize, Ordering::Relaxed);
+                }
+                pulled += 960;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    h.start(|| Ok(Box::new(SlowVideo(Fake::new(60, true, true)))));
+    wait_for(&h, "après l'attente", |s| s.pos_us >= 800_000);
+    let s = h.snapshot();
+    let n = heard.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    let _ = mixer.join();
+    h.close();
+    // Le morceau entendu et la position publiée ne s'écartent pas de plus de trois
+    // morceaux (60 ms) ; sans correction, le son devance l'image de 150 ms.
+    let pos = (s.pos_us / STEP_US) as i64;
+    assert!((n as i64 - 1 - pos).abs() <= 3, "son {} contre image {pos}", n as i64 - 1);
+}
+
+#[test]
+fn the_network_wait_of_a_ranged_file_is_shown_then_cleared() {
+    use crate::video::play::ranges::{Fetch, Ranged, BLOCK};
+    struct Slow;
+    impl Fetch for Slow {
+        fn fetch(&self, _: u64, len: usize) -> Result<Vec<u8>, String> {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(vec![0; len])
+        }
+    }
+    let file = Ranged::new(Slow, 4 * BLOCK as u64, vec![0; BLOCK]);
+    let h = Handle::loading(Arc::new(|| {}));
+    h.watch_network(&file);
+    assert!(!h.snapshot().buffering);
+    // Un bloc absent : la lecture attend, l'interface le sait.
+    let reader = file.clone();
+    let t = std::thread::spawn(move || reader.read_at(2 * BLOCK as u64, &mut [0u8; 10]));
+    wait_for(&h, "attente", |s| s.buffering);
+    assert_eq!(t.join().unwrap_or_else(|_| panic!("fil")).unwrap_or(0), 10);
+    wait_for(&h, "fin de l'attente", |s| !s.buffering);
+    file.close();
+}

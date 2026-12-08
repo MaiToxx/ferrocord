@@ -190,7 +190,7 @@ impl Worker {
         if let Some(p) = &self.memo_path {
             // Le fichier est relu : la proposition d'installation y est écrite par ailleurs.
             let kept = memo::read(p);
-            let _ = memo::write(p, &Memo { proposition_vue: kept.proposition_vue, proposition_chemin: kept.proposition_chemin, ..self.memo.clone() });
+            let _ = memo::write(p, &Memo { proposition_vue: kept.proposition_vue, proposition_chemin: kept.proposition_chemin, raccourcis_version: kept.raccourcis_version, ..self.memo.clone() });
         }
     }
 

@@ -687,6 +687,7 @@ impl Store {
                 }
             }
             Event::AccountRestricted(on) => self.account_restricted = on,
+            Event::Garde { genre, n } => self.relations.notify(super::relations::RelationsNotice::Rafale { genre, n }),
             Event::PeopleHub(hub) => {
                 self.people = hub;
                 self.keep_friend_presences();
@@ -3195,6 +3196,15 @@ mod tests {
         assert!(s.account_restricted);
         s.clear();
         assert!(!s.account_restricted);
+    }
+
+    /// L'avis de la garde anti-rafale arrive à l'interface comme une notification, sans rien bloquer.
+    #[test]
+    fn the_spam_guard_notice_reaches_the_interface() {
+        let mut s = store();
+        s.apply(Event::Garde { genre: crate::state::Genre::MemeTexte, n: 4 });
+        assert_eq!(s.relations.take_notice(), Some(crate::state::relations::RelationsNotice::Rafale { genre: crate::state::Genre::MemeTexte, n: 4 }));
+        assert_eq!(s.relations.take_notice(), None);
     }
 
     #[test]

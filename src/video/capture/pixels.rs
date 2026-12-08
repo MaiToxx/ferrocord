@@ -226,6 +226,28 @@ pub fn scale_bgra(src: &[u8], sw: u32, sh: u32, stride: usize, dw: u32, dh: u32,
     true
 }
 
+/// RGB24 de Windows (octets B, G, R ; lignes alignées sur 4 octets ; la
+/// dernière ligne de l'image en premier quand `bottom_up`) vers BGRA serré,
+/// dans le bon sens, alpha opaque. Faux si `w` × `h` est nul ou si le tampon
+/// n'a pas la taille exacte attendue : les images des caméras virtuelles
+/// DirectShow ne sont jamais crues sur parole.
+pub fn rgb24_to_bgra(src: &[u8], w: u32, h: u32, bottom_up: bool, out: &mut Vec<u8>) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    out.clear();
+    let Some(stride) = w.checked_mul(3).map(|n| n.next_multiple_of(4)) else { return false };
+    if w == 0 || h == 0 || stride.checked_mul(h) != Some(src.len()) {
+        return false;
+    }
+    out.reserve_exact(4 * w * h);
+    for row in 0..h {
+        let r = if bottom_up { h - 1 - row } else { row };
+        for px in src[r * stride..r * stride + 3 * w].as_chunks::<3>().0 {
+            out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    true
+}
+
 /// BGRA serré vers RGBA serré (textures egui des vignettes), sur place.
 pub fn bgra_to_rgba_in_place(px: &mut [u8]) {
     for p in px.as_chunks_mut::<4>().0 {
@@ -236,6 +258,26 @@ pub fn bgra_to_rgba_in_place(px: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb24_gets_its_padding_removed_and_its_orientation_fixed() {
+        // 1 × 2 : une ligne de 3 octets + 1 octet de bourrage, la ligne du bas en premier.
+        let bytes = [1, 2, 3, 0, 4, 5, 6, 0];
+        let mut out = Vec::new();
+        assert!(rgb24_to_bgra(&bytes, 1, 2, true, &mut out));
+        assert_eq!(out, [4, 5, 6, 255, 1, 2, 3, 255], "ligne du bas d'abord : retournée");
+        assert!(rgb24_to_bgra(&bytes, 1, 2, false, &mut out));
+        assert_eq!(out, [1, 2, 3, 255, 4, 5, 6, 255]);
+        // 2 × 1 : 6 octets de pixels + 2 de bourrage.
+        assert!(rgb24_to_bgra(&[1, 2, 3, 4, 5, 6, 0, 0], 2, 1, false, &mut out));
+        assert_eq!(out, [1, 2, 3, 255, 4, 5, 6, 255]);
+        // Tailles incohérentes : refusées, sans lire hors du tampon.
+        assert!(!rgb24_to_bgra(&bytes[..7], 1, 2, false, &mut out) && out.is_empty());
+        assert!(!rgb24_to_bgra(&bytes, 1, 1, false, &mut out));
+        assert!(!rgb24_to_bgra(&bytes, 0, 2, false, &mut out));
+        assert!(!rgb24_to_bgra(&bytes, 1, 0, false, &mut out));
+        assert!(!rgb24_to_bgra(&bytes, u32::MAX, u32::MAX, false, &mut out));
+    }
 
     #[test]
     fn nv12_with_padding_to_i420() {

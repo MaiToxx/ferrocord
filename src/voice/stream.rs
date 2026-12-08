@@ -274,7 +274,7 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                     }
                 }
                 // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
-                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::EndToEnd(_)) => {}
+                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
                 // Le direct garde son état « connecté » pendant une reprise ; le journal seul le dit.
                 Some(NetEvent::Reconnecting) => crate::sharelog::line(format_args!("direct : coupure, reprise en cours")),
                 Some(NetEvent::Resumed) => crate::sharelog::line(format_args!("direct : reprise réussie")),
@@ -306,12 +306,16 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         continue;
                     }
                     if old.0 != source_id || old.1 != quality {
-                        // L'ancienne capture s'arrête avant que la nouvelle s'ouvre ;
-                        // la première image de la nouvelle est une image clé.
-                        drop(sending.take());
-                        sending = Some(start_sending(&s, &source_id, quality, send_codec, &tile, &net));
-                        if held && let Some(v) = &sending {
-                            v.hold(true);
+                        if let Some(v) = &sending {
+                            // Le fil d'envoi ouvre la nouvelle capture à côté de l'ancienne
+                            // et bascule à sa première image : même horloge, une image clé,
+                            // aucun trou chez ceux qui regardent.
+                            v.switch(&source_id, quality);
+                        } else {
+                            sending = Some(start_sending(&s, &source_id, quality, send_codec, &tile, &net));
+                            if held && let Some(v) = &sending {
+                                v.hold(true);
+                            }
                         }
                     }
                     if old.0 != source_id || old.2 != audio {

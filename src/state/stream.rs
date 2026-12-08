@@ -121,11 +121,35 @@ impl StreamConn {
     }
 }
 
+/// Interface -> réseau.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamCmd {
+    /// `GET /streams/{clé}/preview` : image d'aperçu d'un direct de serveur.
+    Preview { key: String },
+}
+
+/// Durée pendant laquelle l'aperçu d'un direct (ou son échec) est gardé : pas de nouvelle requête avant.
+pub const PREVIEW_KEEP_MS: i64 = 60_000;
+/// Une demande sans réponse depuis ce temps ne retient plus les autres.
+const PREVIEW_LOST_MS: i64 = 30_000;
+/// Aperçus gardés au plus.
+const PREVIEW_MAX: usize = 32;
+
+/// Aperçu d'un direct : adresse reçue (`None` : refusée ou en échec), instant de la demande.
+#[derive(Debug, Default)]
+struct PreviewSlot {
+    url: Option<String>,
+    asked: i64,
+    loading: bool,
+}
+
 /// Réseau (et connexion du direct, lot M5) -> magasin.
 #[derive(Debug)]
 pub enum StreamEvent {
     /// Nouvelle session (READY) : aucun direct ne survit.
     Reset,
+    /// Réponse à [`StreamCmd::Preview`] : l'adresse de l'image, ou `None`.
+    Preview { key: String, url: Option<String> },
     Create { key: String, rtc_server_id: Option<u64>, rtc_channel_id: Option<u64>, region: Option<String>, viewers: Vec<u64>, paused: bool },
     /// STREAM_UPDATE : `None` = absent du paquet, rien ne change.
     Update { key: String, region: Option<String>, viewers: Option<Vec<u64>>, paused: Option<bool> },
@@ -144,9 +168,49 @@ pub struct Streams {
     conns: HashMap<String, StreamConn>,
     /// Dernière fin annoncée par Discord (lue une fois par l'interface).
     ended: Option<(String, EndReason)>,
+    /// Aperçus des directs de serveur vus au survol, par clé.
+    previews: HashMap<String, PreviewSlot>,
 }
 
 impl Streams {
+    /// Adresse de l'image d'aperçu d'un direct, si Discord en a donné une valable.
+    pub fn preview(&self, key: &str) -> Option<&str> {
+        self.previews.get(key)?.url.as_deref()
+    }
+
+    /// Une demande d'aperçu a déjà été faite pour ce direct (réponse ou attente).
+    pub fn preview_known(&self, key: &str) -> bool {
+        self.previews.contains_key(key)
+    }
+
+    /// L'adresse de l'aperçu de ce direct est attendue (demande partie, sans réponse).
+    pub fn preview_waiting(&self, key: &str) -> bool {
+        self.previews.get(key).is_some_and(|s| s.loading)
+    }
+
+    /// Une demande d'aperçu est-elle à envoyer maintenant pour `key` ? Oui si
+    /// aucune autre n'est en vol et si la précédente (réponse ou échec) a plus
+    /// de [`PREVIEW_KEEP_MS`] ; la demande est alors notée comme partie.
+    pub(super) fn want_preview(&mut self, key: &str, now: i64) -> bool {
+        let lost = |s: &PreviewSlot| now.saturating_sub(s.asked) >= PREVIEW_LOST_MS;
+        if self.previews.values().any(|s| s.loading && !lost(s)) {
+            return false;
+        }
+        if self.previews.get(key).is_some_and(|s| !s.loading && now.saturating_sub(s.asked).abs() < PREVIEW_KEEP_MS) {
+            return false;
+        }
+        if self.previews.len() >= PREVIEW_MAX && !self.previews.contains_key(key) {
+            self.previews.retain(|_, s| now.saturating_sub(s.asked).abs() < PREVIEW_KEEP_MS);
+        }
+        if self.previews.len() >= PREVIEW_MAX && !self.previews.contains_key(key) {
+            return false;
+        }
+        // L'adresse d'avant reste affichée pendant le rafraîchissement.
+        let url = self.previews.get_mut(key).and_then(|s| s.url.take());
+        self.previews.insert(key.to_string(), PreviewSlot { url, asked: now, loading: true });
+        true
+    }
+
     pub fn clear(&mut self) {
         *self = Streams::default();
     }
@@ -182,6 +246,12 @@ impl Streams {
     pub(super) fn apply(&mut self, e: StreamEvent) -> Option<(String, bool)> {
         match e {
             StreamEvent::Reset => self.clear(),
+            StreamEvent::Preview { key, url } => {
+                if let Some(s) = self.previews.get_mut(&key) {
+                    s.url = url;
+                    s.loading = false;
+                }
+            }
             StreamEvent::Create { key, rtc_server_id, rtc_channel_id, region, viewers, paused } => {
                 // Direct que je n'ai ni créé ni demandé : ignoré.
                 let c = self.conns.get_mut(&key)?;

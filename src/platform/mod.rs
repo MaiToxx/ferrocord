@@ -56,6 +56,10 @@ mod prefs_desk;
 pub mod speech;
 // Horloge de dernière entrée, pour le statut inactif automatique (lot FF).
 pub mod idle;
+// Identité d'application de Windows (AppUserModelID) du processus (audit 2, lot L90).
+pub mod app_identity;
+// Résolution des minuteries pendant un média (audit 2, lot L90).
+pub mod media_timer;
 // Retour du réseau et sortie de veille (audit 2, lot L06).
 pub mod netwatch;
 // Vue de vérification (captcha) temporaire, WebView2 sous Windows (lot L106).

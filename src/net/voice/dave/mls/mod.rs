@@ -737,7 +737,7 @@ impl Group {
 }
 
 /// Longueur du MLSMessage de Commit en tête de `buf` (l'op 28 y colle le Welcome).
-#[cfg(test)]
+#[cfg(any(test, feature = "essais-dave"))]
 pub fn commit_len(buf: &[u8]) -> R<usize> {
     let mut r = open_public(buf)?;
     read_commit(&mut r)?;

@@ -1481,7 +1481,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "ferrocord"
-version = "0.1.78"
+version = "0.1.79"
 dependencies = [
  "aws-lc-rs",
  "bytemuck",
@@ -1492,6 +1492,7 @@ dependencies = [
  "eframe",
  "egui",
  "epaint",
+ "ferrocord",
  "flate2",
  "futures-util",
  "glutin-winit",
@@ -1506,6 +1507,7 @@ dependencies = [
  "opus",
  "png",
  "qrcodegen",
+ "realfft",
  "reqwest",
  "resvg",
  "rfd",
@@ -1518,6 +1520,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "tray-icon",
+ "unicode-bidi",
  "vello_cpu",
  "webpki-root-certs",
  "wgpu",
@@ -4959,6 +4962,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
 name = "unicode-general-category"

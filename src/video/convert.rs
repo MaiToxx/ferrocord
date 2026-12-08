@@ -2,8 +2,10 @@
 //!
 //! Tout écrit dans des tampons fournis par l'appelant (`&mut Vec<u8>`) :
 //! ils ne sont agrandis que si l'image grandit, donc aucune allocation par
-//! image en régime établi. Couleurs : BT.601 à plage limitée (16–235), ce
-//! que produisent et attendent les codecs du temps réel (WebRTC, OpenH264).
+//! image en régime établi. Couleurs : par défaut BT.601 à plage limitée
+//! (16–235), ce que produisent et attendent les codecs du temps réel (WebRTC,
+//! OpenH264) ; le lecteur des fichiers joints passe une [`Color`] (BT.709,
+//! plage pleine) lue dans le fichier.
 
 use super::{Frame, FrameData};
 
@@ -104,20 +106,88 @@ fn sat8(x: i16) -> u8 {
 // division et quatre contrôles de bornes par pixel), lecteur vidéo 9,5 ms →
 // 0,27 ms.
 
-/// Une ligne : un Y, un U et un V par pixel → RGBA opaque. BT.601 à plage
-/// limitée, virgule fixe ×64 : 1,164 (74,5 : ×149 puis ÷2), 1,596, 0,391,
-/// 0,813, 2,018. Tout tient sur 16 bits, sauf le bleu d'une couleur hors
-/// gamme, que l'addition saturée borne comme l'aurait fait le calcul exact.
+/// Matrice de passage des couleurs : celle des définitions publiques des
+/// normes (Recommandations UIT-R BT.601 et BT.709).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Matrix {
+    /// Définition standard : les codecs du temps réel, et les vidéos sous 720 lignes.
+    #[default]
+    Bt601,
+    /// Haute définition : la plupart des fichiers de 720 lignes et plus.
+    Bt709,
+}
+
+/// Couleurs d'une vidéo : matrice et plage. Par défaut BT.601 à plage limitée
+/// (16–235), comme les directs et les tuiles d'appel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Color {
+    pub matrix: Matrix,
+    /// Plage pleine (0–255) au lieu de la plage limitée.
+    pub full_range: bool,
+}
+
+impl Color {
+    /// Couleurs d'une vidéo sans étiquette : BT.709 à partir de 720 lignes,
+    /// BT.601 en dessous (règle de Serein, © 2026 Serein contributors).
+    pub fn untagged(height: u32) -> Color {
+        Color { matrix: if height >= 720 { Matrix::Bt709 } else { Matrix::Bt601 }, full_range: false }
+    }
+}
+
+/// Coefficients de [`row444`], en virgule fixe ×64 (le rouge, le vert et le
+/// bleu sortent de `>> 6`), recalculés depuis les coefficients de luminance
+/// de la norme : `Kr` et `Kb`, et le rapport de plage (255/219 pour la
+/// luminance, 255/224 pour la chrominance en plage limitée).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Coeffs {
+    /// Gain de luminance ×128 (la boucle divise par 2 : 74,5 est un demi-entier).
+    ky: u16,
+    /// Décalage de luminance : noir de la plage × gain, moins 32 d'arrondi.
+    off: i16,
+    /// Rouge selon V.
+    rv: i16,
+    /// Vert selon U, puis selon V (à retrancher).
+    gu: i16,
+    gv: i16,
+    /// Bleu selon U.
+    bu: i16,
+}
+
+impl Coeffs {
+    fn of(color: Color) -> Coeffs {
+        let (kr, kb) = match color.matrix {
+            Matrix::Bt601 => (0.299f64, 0.114f64),
+            Matrix::Bt709 => (0.2126, 0.0722),
+        };
+        let kg = 1.0 - kr - kb;
+        let (ys, cs, black): (f64, f64, f64) = if color.full_range { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0) };
+        let q = |x: f64| (x * 64.0).round() as i16;
+        let ky = (ys * 128.0).round();
+        Coeffs {
+            ky: ky as u16,
+            off: (black * ky / 2.0 - 32.0) as i16,
+            rv: q(2.0 * (1.0 - kr) * cs),
+            gu: q(2.0 * kb * (1.0 - kb) / kg * cs),
+            gv: q(2.0 * kr * (1.0 - kr) / kg * cs),
+            bu: q(2.0 * (1.0 - kb) * cs),
+        }
+    }
+}
+
+/// Une ligne : un Y, un U et un V par pixel → RGBA opaque, en virgule fixe
+/// ×64 (voir [`Coeffs`] ; BT.601 à plage limitée : 1,164 soit 74,5 (×149
+/// puis ÷2), 1,596, 0,391, 0,813, 2,018). Tout tient sur 16 bits, sauf le
+/// bleu d'une couleur hors gamme, que l'addition saturée borne comme
+/// l'aurait fait le calcul exact.
 #[inline(always)]
-fn row444(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+fn row444(k: Coeffs, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
     for (((px, &y), &u), &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(u).zip(v) {
-        // −16 × 74,5 = −1192, et +32 d'arrondi avant la division par 64.
-        let c = ((u16::from(y) * 149) >> 1) as i16 - 1160;
+        let c = ((u16::from(y) * k.ky) >> 1) as i16 - k.off;
         let d = i16::from(u) - 128;
         let e = i16::from(v) - 128;
-        let r = c + 102 * e;
-        let g = c - 25 * d - 52 * e;
-        let b = c.saturating_add(129 * d);
+        let r = c + k.rv * e;
+        let g = c - k.gu * d - k.gv * e;
+        let b = c.saturating_add(k.bu * d);
         *px = [sat8(r >> 6), sat8(g >> 6), sat8(b >> 6), 255];
     }
 }
@@ -150,7 +220,7 @@ impl Rows {
 }
 
 #[inline(always)]
-fn i420_rows(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+fn i420_rows(k: Coeffs, src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
     let (sw, sh) = (src.width, src.height);
     let cw = sw.div_ceil(2);
     let (ty, rest) = rows.yuv.split_at_mut(w);
@@ -172,7 +242,7 @@ fn i420_rows(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows)
                 tu[w - 1] = us[cw - 1];
                 tv[w - 1] = vs[cw - 1];
             }
-            row444(ys, tu, tv, line);
+            row444(k, ys, tu, tv, line);
         } else {
             for (((a, b), c), &x) in ty.iter_mut().zip(tu.iter_mut()).zip(tv.iter_mut()).zip(&rows.xs) {
                 let x = x as usize;
@@ -180,20 +250,20 @@ fn i420_rows(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows)
                 *b = us[x / 2];
                 *c = vs[x / 2];
             }
-            row444(ty, tu, tv, line);
+            row444(k, ty, tu, tv, line);
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn i420_rows_avx2(src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
-    i420_rows(src, w, h, out, rows)
+fn i420_rows_avx2(k: Coeffs, src: I420<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    i420_rows(k, src, w, h, out, rows)
 }
 
 /// [`i420_rows`] pour une source NV12 : la chrominance se lit entrelacée.
 #[inline(always)]
-fn nv12_to_rgba_rows(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+fn nv12_to_rgba_rows(k: Coeffs, src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
     let (sw, sh) = (src.width, src.height);
     let cw = sw.div_ceil(2);
     let (ty, rest) = rows.yuv.split_at_mut(w);
@@ -211,7 +281,7 @@ fn nv12_to_rgba_rows(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &m
                 tu[w - 1] = uvs[cw * 2 - 2];
                 tv[w - 1] = uvs[cw * 2 - 1];
             }
-            row444(ys, tu, tv, line);
+            row444(k, ys, tu, tv, line);
         } else {
             for (((a, b), c), &x) in ty.iter_mut().zip(tu.iter_mut()).zip(tv.iter_mut()).zip(&rows.xs) {
                 let x = x as usize;
@@ -219,20 +289,26 @@ fn nv12_to_rgba_rows(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &m
                 *b = uvs[(x / 2) * 2];
                 *c = uvs[(x / 2) * 2 + 1];
             }
-            row444(ty, tu, tv, line);
+            row444(k, ty, tu, tv, line);
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn nv12_to_rgba_rows_avx2(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
-    nv12_to_rgba_rows(src, w, h, out, rows)
+fn nv12_to_rgba_rows_avx2(k: Coeffs, src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], rows: &mut Rows) {
+    nv12_to_rgba_rows(k, src, w, h, out, rows)
 }
 
 /// NV12 → RGBA (alpha opaque) de `w` × `h`, au plus proche voisin, dans une
 /// tranche de `w * h * 4` octets : l'aperçu local d'une caméra, sans repasser par l'I420.
 pub fn nv12_to_rgba_into(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8]) -> Result<(), BadSize> {
+    nv12_to_rgba_into_color(src, w, h, out, Color::default())
+}
+
+/// Comme [`nv12_to_rgba_into`], avec les couleurs `color`.
+pub fn nv12_to_rgba_into_color(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8], color: Color) -> Result<(), BadSize> {
+    let k = Coeffs::of(color);
     let (sw, sh) = (src.width, src.height);
     if sw == 0 || sh == 0 || w == 0 || h == 0 || out.len() != w * h * 4 {
         return Err(BadSize);
@@ -243,9 +319,9 @@ pub fn nv12_to_rgba_into(src: Nv12<'_>, w: usize, h: usize, out: &mut [u8]) -> R
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 vient d'être constaté sur ce processeur.
-            return unsafe { nv12_to_rgba_rows_avx2(src, w, h, out, rows) };
+            return unsafe { nv12_to_rgba_rows_avx2(k, src, w, h, out, rows) };
         }
-        nv12_to_rgba_rows(src, w, h, out, rows)
+        nv12_to_rgba_rows(k, src, w, h, out, rows)
     });
     Ok(())
 }
@@ -277,6 +353,12 @@ pub fn i420_to_rgba_sized(src: I420<'_>, w: usize, h: usize, out: &mut Vec<u8>) 
 
 /// Comme [`i420_to_rgba_sized`], dans une tranche de `w * h * 4` octets.
 pub fn i420_to_rgba_into(src: I420<'_>, w: usize, h: usize, out: &mut [u8]) -> Result<(), BadSize> {
+    i420_to_rgba_into_color(src, w, h, out, Color::default())
+}
+
+/// Comme [`i420_to_rgba_into`], avec les couleurs `color`.
+pub fn i420_to_rgba_into_color(src: I420<'_>, w: usize, h: usize, out: &mut [u8], color: Color) -> Result<(), BadSize> {
+    let k = Coeffs::of(color);
     let (sw, sh) = (src.width, src.height);
     let c = sw.div_ceil(2) * sh.div_ceil(2);
     if sw == 0 || sh == 0 || w == 0 || h == 0 || out.len() != w * h * 4 || src.y.len() < sw * sh || src.u.len() < c || src.v.len() < c {
@@ -287,9 +369,9 @@ pub fn i420_to_rgba_into(src: I420<'_>, w: usize, h: usize, out: &mut [u8]) -> R
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 vient d'être constaté sur ce processeur.
-            return unsafe { i420_rows_avx2(src, w, h, out, rows) };
+            return unsafe { i420_rows_avx2(k, src, w, h, out, rows) };
         }
-        i420_rows(src, w, h, out, rows)
+        i420_rows(k, src, w, h, out, rows)
     });
     Ok(())
 }
@@ -389,14 +471,20 @@ pub fn frame_to_rgba(f: &Frame, out: &mut Vec<u8>) -> Result<(), BadSize> {
 /// N'importe quelle [`Frame`] → RGBA à sa taille, dans une tranche de
 /// `largeur * hauteur * 4` octets.
 pub fn frame_to_rgba_into(f: &Frame, out: &mut [u8]) -> Result<(), BadSize> {
+    frame_to_rgba_into_color(f, out, Color::default())
+}
+
+/// Comme [`frame_to_rgba_into`], avec les couleurs `color` (les images BGRA, déjà
+/// en RVB, n'en dépendent pas).
+pub fn frame_to_rgba_into_color(f: &Frame, out: &mut [u8], color: Color) -> Result<(), BadSize> {
     let (w, h) = (f.width as usize, f.height as usize);
     match &f.data {
         FrameData::I420 { y, u, v } => {
             let src = I420 { width: w, height: h, y, u, v };
             src.check()?;
-            i420_to_rgba_into(src, w, h, out)
+            i420_to_rgba_into_color(src, w, h, out, color)
         }
-        FrameData::Nv12 { y, uv } => nv12_to_rgba_into(Nv12 { width: w, height: h, y, uv }, w, h, out),
+        FrameData::Nv12 { y, uv } => nv12_to_rgba_into_color(Nv12 { width: w, height: h, y, uv }, w, h, out, color),
         FrameData::Bgra(b) if b.len() == w * h * 4 => bgra_to_rgba_into(w, h, b, w, h, out),
         FrameData::Bgra(_) => Err(BadSize),
     }
@@ -653,6 +741,11 @@ fn halve_plane(src: &[u8], pw: usize, ph: usize, ch: usize, dst: &mut Vec<u8>) {
 /// une tranche de [`halved_size`] × 4 octets. `work` garde les plans réduits :
 /// aucune allocation d'une image à l'autre.
 pub fn frame_to_rgba_halved_into(f: &Frame, n: u32, work: &mut Halved, out: &mut [u8]) -> Result<(), BadSize> {
+    frame_to_rgba_halved_into_color(f, n, work, out, Color::default())
+}
+
+/// Comme [`frame_to_rgba_halved_into`], avec les couleurs `color`.
+pub fn frame_to_rgba_halved_into_color(f: &Frame, n: u32, work: &mut Halved, out: &mut [u8], color: Color) -> Result<(), BadSize> {
     let (w, h) = (f.width as usize, f.height as usize);
     let (hw, hh) = halved_size(w, h, n);
     if n == 0 || w == 0 || h == 0 || out.len() != hw * hh * 4 {
@@ -710,7 +803,7 @@ pub fn frame_to_rgba_halved_into(f: &Frame, n: u32, work: &mut Halved, out: &mut
         (pw, ph) = half_size(pw, ph);
         (qw, qh) = half_size(qw, qh);
     }
-    i420_to_rgba_into(I420 { width: hw, height: hh, y, u, v }, hw, hh, out)
+    i420_to_rgba_into_color(I420 { width: hw, height: hh, y, u, v }, hw, hh, out, color)
 }
 
 /// Mise à l'échelle bilinéaire d'images RGBA. Garde ses tables de
@@ -833,6 +926,68 @@ mod tests {
         i420_to_rgba(I420 { width: 2, height: 2, y: &y, u: &u, v: &v }, &mut out).unwrap();
         assert_eq!(&out[0..4], &[255, 255, 255, 255]);
         assert_eq!(&out[4..8], &[0, 0, 0, 255]);
+    }
+
+    /// Couleur RVB → (Y, U, V) selon la définition de la norme, sur 8 bits.
+    fn yuv_of(rgb: [f64; 3], kr: f64, kb: f64, full: bool) -> [u8; 3] {
+        let kg = 1.0 - kr - kb;
+        let y = kr * rgb[0] + kg * rgb[1] + kb * rgb[2];
+        let (u, v) = ((rgb[2] - y) / (2.0 * (1.0 - kb)), (rgb[0] - y) / (2.0 * (1.0 - kr)));
+        let (ys, yo, cs) = if full { (255.0, 0.0, 255.0) } else { (219.0, 16.0, 224.0) };
+        [(ys * y / 255.0 + yo).round() as u8, (cs * u / 255.0 + 128.0).round() as u8, (cs * v / 255.0 + 128.0).round() as u8]
+    }
+
+    fn one(color: Color, [y, u, v]: [u8; 3]) -> [u8; 3] {
+        let mut out = vec![0u8; 16];
+        let (py, pu, pv) = (vec![y; 4], vec![u], vec![v]);
+        i420_to_rgba_into_color(I420 { width: 2, height: 2, y: &py, u: &pu, v: &pv }, 2, 2, &mut out, color).unwrap();
+        [out[0], out[1], out[2]]
+    }
+
+    #[test]
+    fn bt709_rouge_pur_et_couleurs_connues() {
+        // Rouge pur en BT.709 à plage limitée : Y = 63, U = 102, V = 240.
+        let red = yuv_of([255.0, 0.0, 0.0], 0.2126, 0.0722, false);
+        assert_eq!(red, [63, 102, 240]);
+        let got = one(Color { matrix: Matrix::Bt709, full_range: false }, red);
+        assert!(got[0] >= 254 && got[1] <= 1 && got[2] <= 1, "{got:?}");
+        // Le même triplet lu en BT.601 donne un rouge faux : la table compte.
+        let wrong = one(Color::default(), red);
+        assert!(wrong[1] > 5 || wrong[0] < 250, "{wrong:?}");
+        // Aller-retour de couleurs variées, dans les deux matrices et les deux plages.
+        for (matrix, kr, kb) in [(Matrix::Bt601, 0.299, 0.114), (Matrix::Bt709, 0.2126, 0.0722)] {
+            for full_range in [false, true] {
+                for c in [[30.0, 60.0, 200.0], [200.0, 30.0, 60.0], [60.0, 200.0, 30.0], [255.0, 255.0, 255.0], [0.0, 0.0, 0.0]] {
+                    let got = one(Color { matrix, full_range }, yuv_of(c, kr, kb, full_range));
+                    for k in 0..3 {
+                        assert!((f64::from(got[k]) - c[k]).abs() <= 3.0, "{matrix:?} {full_range} {c:?} → {got:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plage_pleine_et_noir_blanc() {
+        let full = Color { matrix: Matrix::Bt709, full_range: true };
+        assert_eq!(one(full, [0, 128, 128]), [0, 0, 0]);
+        assert_eq!(one(full, [255, 128, 128]), [255, 255, 255]);
+        // En plage limitée, le noir et le blanc sont à 16 et 235.
+        assert_eq!(one(Color::default(), [16, 128, 128]), [0, 0, 0]);
+        assert_eq!(one(Color::default(), [235, 128, 128]), [255, 255, 255]);
+    }
+
+    #[test]
+    fn coefficients_601_inchanges() {
+        let k = Coeffs::of(Color::default());
+        assert_eq!((k.ky, k.off, k.rv, k.gu, k.gv, k.bu), (149, 1160, 102, 25, 52, 129));
+    }
+
+    #[test]
+    fn couleurs_sans_etiquette() {
+        assert_eq!(Color::untagged(719).matrix, Matrix::Bt601);
+        assert_eq!(Color::untagged(720).matrix, Matrix::Bt709);
+        assert_eq!(Color::untagged(1080), Color { matrix: Matrix::Bt709, full_range: false });
     }
 
     #[test]

@@ -51,6 +51,8 @@ pub mod t {
         CAPTURE_BROKEN = "La capture s'est interrompue (erreur graphique). Relancez le partage.", "Capture was interrupted (graphics error). Start sharing again.";
         CAMERA_STALLED = "Caméra éteinte\u{a0}: elle n'a envoyé aucune image depuis plusieurs secondes. Rallumez-la pour réessayer.", "Camera turned off: it hasn't sent a picture for several seconds. Turn it back on to try again.";
         SOURCE_ENDED = "La source partagée a disparu (fenêtre fermée, écran ou caméra débranché).", "The shared source is gone (window closed, screen or camera unplugged).";
+        SWITCH_SILENT = "elle n'a envoyé aucune image à temps", "it sent no picture in time";
+        ERR_UNKNOWN_SOURCE = "source inconnue", "unknown source";
     }
 }
 
@@ -73,6 +75,7 @@ pub mod f {
         screen_of(name) = "Écran de {name}", "{name}'s screen";
         ended(reason) = "Le direct s'est arrêté ({reason}).", "The stream ended ({reason}).";
         stream_failed(why) = "Échec du direct\u{a0}: {why}", "Stream failed: {why}";
+        switch_failed(why) = "Impossible de changer de source\u{a0}: {why}. La source actuelle continue d'être partagée.", "Couldn't switch source: {why}. The current source keeps being shared.";
     }
 }
 

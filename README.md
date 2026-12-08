@@ -102,7 +102,7 @@ Sur Android : jeton chiffré par une clé du Keystore d'Android (fichier dans le
 - Reconnexion automatique avec reprise de session (pas de messages perdus)
 - Gestion des limites de débit de Discord (429)
 - Permissions : salons inaccessibles masqués, saisie fermée (avec la raison) sans droit d'écrire ou pendant une exclusion temporaire, historique non demandé sans droit de le lire
-- Avatars (auteurs des messages, conversations privées, toi) et icônes des serveurs et des groupes, téléchargés depuis le CDN de Discord sans jamais y envoyer ton jeton, gardés dans un cache disque borné (`%LOCALAPPDATA%\ferrocord\images`, 256 Mo au plus)
+- Avatars (auteurs des messages, conversations privées, toi) et icônes des serveurs et des groupes, téléchargés depuis le CDN de Discord sans jamais y envoyer ton jeton, gardés dans un cache disque borné (`%LOCALAPPDATA%\ferrocord\images`, un dossier par compte de 256 Mo au plus et une partie commune de 64 Mo)
 
 ## Ajouté depuis
 
@@ -155,7 +155,7 @@ La majorité de la mémoire restante vient du pilote graphique chargé par Windo
 
 ### Images
 
-- Cache disque : `%LOCALAPPDATA%\ferrocord\images` (le dossier de cache de ton compte Windows), 256 Mo au plus. Un fichier inutilisé depuis 30 jours est supprimé ; au-delà du plafond, les moins récemment utilisés partent jusqu'à redescendre à 90 %. Le dossier peut être supprimé à tout moment (les images sont alors retéléchargées).
+- Cache disque : `%LOCALAPPDATA%\ferrocord\images` (le dossier de cache de ton compte Windows), un dossier par compte (256 Mo au plus chacun, effacé à la déconnexion et quand le compte est retiré de la liste) et une partie commune `commun` (emojis, autocollants, badges, décorations ; 64 Mo au plus). Une pièce jointe est gardée sous une clé sans sa signature : quand Discord la renouvelle, l'image n'est pas retéléchargée. Un fichier inutilisé depuis 30 jours est supprimé ; au-delà du plafond, les moins récemment utilisés partent jusqu'à redescendre à 90 %. Un compte ouvert par un jeton saisi et non retenu (ou par `DISCORD_TOKEN`) ne figure pas dans la liste : son dossier est supprimé à chaque lancement, son cache d'images ne survit donc pas au redémarrage. Le dossier peut être supprimé à tout moment (les images sont alors retéléchargées).
 - Une image en échec réseau est retentée au premier redessin qui suit la fin de son délai (5 s, doublé à chaque échec, 10 min au plus) : aucun réveil n'est programmé pour cela, une fenêtre au repos ne retente rien. Une image introuvable (404) n'est plus redemandée pendant la session.
 - Si le CDN répond 429 (trop de requêtes), plus aucune image n'est demandée pendant le délai qu'il indique (30 s s'il n'en indique pas, 5 min au plus), puis une seule à la fois avant de reprendre le rythme normal.
 - L'adresse des icônes de groupe (`cdn.discordapp.com/channel-icons/…`) n'est pas documentée par Discord : c'est celle qu'utilise l'app officielle. Si elle changeait, ces icônes seraient remplacées par des pastilles aux initiales.
@@ -222,7 +222,7 @@ cargo run --example preview -- --set mise_en_page.avatar_shape=carres --set mise
 | `src/theme/` | Jetons d'apparence, préréglages, lecture/écriture de `theme.toml` et surveillance du fichier dans un fil à part. |
 | `src/desk/` | Bureau de Windows : notifications (toasts WinRT), lecture des sons d'interface (fabriqués par `src/audio/sons/`), icône de la zone de notification, `notify.toml`. Fil à part bloqué sur sa file ; la décision de notifier est dans `src/state/notify.rs`. |
 | `src/ui/` | Interface egui, un module par zone (rail, salons, discussion, connexion, fenêtre Paramètres). Lit le magasin et parle au réseau par le trait `ui::Backend`. Quelques accès directs au disque restent (polices, export, domaines de confiance) et aux utilitaires de `net::cdn`. |
-| `src/audio/`, `src/video/` | Moteur audio (périphériques, traitement, sons) ; capture d'écran et de caméra, codecs H.264 et VP8 (Media Foundation, OpenH264 en repli), lecteur de fichiers. |
+| `src/audio/`, `src/video/` | Moteur audio (périphériques, traitement, sons) ; capture d'écran et de caméra (Media Foundation, et DirectShow pour les caméras virtuelles qu'il est seul à déclarer), codecs H.264 et VP8 (Media Foundation, OpenH264 en repli), lecteur de fichiers. |
 | `src/images/` | Téléchargement, décodage et cache des images (PNG, JPEG, WebP, GIF, SVG, Lottie). |
 | `src/install/` | Installation, désinstallation, mise à jour signée, ouverture des liens, instance unique. |
 | `src/offline/` | Historique hors ligne chiffré (AES-256-GCM, clé protégée par DPAPI). |

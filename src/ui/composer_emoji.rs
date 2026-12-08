@@ -166,7 +166,7 @@ pub(super) fn input_layout(ui: &egui::Ui, kept: &mut Kept, text: &str, links: &[
         return (g.clone(), kept.spots.clone());
     }
     let (job, spots) = input_job(ui, text, links, font, wrap, fmt);
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let galley = super::bidi::layout(ui, job);
     kept.key = key;
     kept.galley = Some(galley.clone());
     kept.spots = spots.clone();
@@ -575,5 +575,30 @@ mod tests {
         // Atlas remis à zéro : refait.
         kept.fill = 2.0;
         assert_eq!(run(&mut kept, "bonjour :fire: !", 200.0, &other), 5);
+    }
+
+    /// Lot L104 : la saisie d'une phrase hébraïque garde sa mise en page d'une image à l'autre et
+    /// range ses glyphes dans l'ordre logique, un par caractère.
+    #[test]
+    fn input_layout_orders_right_to_left_text_once() {
+        let ctx = egui::Context::default();
+        let t = crate::theme::Tokens::default();
+        let links: Vec<(String, String)> = Vec::new();
+        let mut kept = Kept::default();
+        let font = FontId::proportional(14.0);
+        let text = "שלום hello עולם";
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let (galley, _) = input_layout(ui, &mut kept, text, &links, &font, 300.0, Some(&t));
+                let glyphs: String = galley.rows[0].glyphs.iter().map(|g| g.chr).collect();
+                assert_eq!(glyphs, text, "glyphes dans l'ordre logique");
+                // « hello » est à gauche du premier mot hébreu, qui ouvre le texte.
+                let x = |c: char| galley.rows[0].glyphs.iter().find(|g| g.chr == c).map_or(f32::NAN, |g| g.pos.x);
+                assert!(x('h') < x('\u{5e9}'), "{} {}", x('h'), x('\u{5e9}'));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(kept.built, 1);
     }
 }

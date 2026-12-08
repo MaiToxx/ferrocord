@@ -33,6 +33,9 @@ pub const THROTTLE_CHANNELS: usize = 64;
 pub const MAX_BODY: usize = 200;
 /// Nom affiché dans le titre de la fenêtre.
 pub const APP_NAME: &str = "Ferrocord";
+/// Identité d'application de Windows (AppUserModelID) : celle du processus, du
+/// raccourci et des notifications, pour que Windows les relie.
+pub const APP_USER_MODEL_ID: &str = "Ferrocord";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {

@@ -17,6 +17,7 @@
 //! puiser : la suite reprend à l'échantillon près.
 
 mod webm;
+pub mod ranges;
 
 use crate::audio::io::resample::Resampler;
 use crate::video::{convert, Frame};
@@ -24,8 +25,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Fichier joué, au plus (il est tenu en mémoire le temps de la lecture).
+/// Fichier joué, au plus (il est tenu en mémoire le temps de la lecture) ;
+/// au-delà, jusqu'à [`MAX_RANGED`], la lecture se fait par plages (`ranges`).
 pub const MAX_BYTES: usize = 64 << 20;
+pub use ranges::MAX_RANGED;
+
+/// Types que la lecture par plages sait ouvrir : ceux que Media Foundation
+/// lit sans tenir le fichier entier (les autres démultiplexeurs, WebM, MP3 et
+/// Ogg, veulent le fichier en mémoire).
+pub fn ranged_mime(mime: &str) -> bool {
+    cfg!(windows) && ["video/mp4", "video/quicktime", "audio/mp4", "audio/x-m4a", "audio/m4a"].iter().any(|m| m.eq_ignore_ascii_case(mime))
+}
 /// Fréquence de la sortie audio.
 pub const RATE: u32 = 48_000;
 /// Une seconde de son stéréo en attente, au plus.
@@ -74,6 +84,10 @@ pub trait Source {
     fn audio(&mut self) -> Result<Option<Chunk>, String>;
     /// Reprend à cette position (ou à l'image clé qui la précède).
     fn seek(&mut self, us: u64) -> Result<(), String>;
+    /// Couleurs des images rendues (BT.601 à plage limitée sans précision).
+    fn color(&self) -> convert::Color {
+        convert::Color::default()
+    }
     /// Rend une image montrée : la source peut en reprendre les plans pour la suivante.
     fn recycle(&mut self, _frame: Frame) {}
 }
@@ -212,6 +226,8 @@ pub struct Snapshot {
     pub pos_us: u64,
     /// Numéro de la dernière image publiée (0 : aucune).
     pub generation: u64,
+    /// La lecture attend le réseau (bloc d'un gros fichier pas encore reçu).
+    pub buffering: bool,
 }
 
 struct State {
@@ -235,6 +251,11 @@ struct Shared {
     gif: AtomicBool,
     /// Fenêtre non vue : le son continue, mais aucune image n'est convertie ni publiée.
     quiet: AtomicBool,
+    /// Le lecteur attend le réseau (lecture par plages) ; voir [`Handle::watch_network`].
+    buffering: AtomicBool,
+    /// Attentes du réseau commencées depuis le départ : le fil du lecteur
+    /// y voit qu'un appel de la source a bloqué.
+    stalls: AtomicU64,
     audio: Arc<AudioOut>,
     wake: Wake,
 }
@@ -277,7 +298,7 @@ impl Handle {
     pub fn loading(wake: Wake) -> Handle {
         let (tx, rx) = mpsc::channel();
         let state = State { phase: Phase::Loading, info: Info::default(), picture: None, spare: Vec::new(), generation: 0, rx: Some(rx) };
-        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), audio: Arc::new(AudioOut::default()), wake };
+        let shared = Shared { state: Mutex::new(state), pos_us: AtomicU64::new(0), shown: AtomicU64::new(0), closed: AtomicBool::new(false), gif: AtomicBool::new(false), quiet: AtomicBool::new(false), buffering: AtomicBool::new(false), stalls: AtomicU64::new(0), audio: Arc::new(AudioOut::default()), wake };
         Handle { shared: Arc::new(shared), tx }
     }
 
@@ -330,6 +351,20 @@ impl Handle {
         self.shared.gif.store(true, Ordering::Relaxed);
     }
 
+    /// Relie la lecture à l'attente du réseau d'un fichier lu par plages :
+    /// `Snapshot::buffering` se lève tant qu'un bloc manque, et l'interface en
+    /// est réveillée à chaque changement.
+    pub fn watch_network(&self, file: &ranges::Ranged) {
+        let shared = self.shared.clone();
+        file.on_stall(move |waiting| {
+            if waiting {
+                shared.stalls.fetch_add(1, Ordering::SeqCst);
+            }
+            shared.buffering.store(waiting, Ordering::SeqCst);
+            (shared.wake)();
+        });
+    }
+
     /// La fenêtre n'est pas vue : les images ne sont plus publiées (le son continue).
     pub fn set_quiet(&self, quiet: bool) {
         self.shared.quiet.store(quiet, Ordering::Relaxed);
@@ -350,7 +385,7 @@ impl Handle {
 
     pub fn snapshot(&self) -> Snapshot {
         let g = self.shared.lock();
-        Snapshot { phase: g.phase.clone(), info: g.info, pos_us: self.shared.pos_us.load(Ordering::Relaxed), generation: g.generation }
+        Snapshot { phase: g.phase.clone(), info: g.info, pos_us: self.shared.pos_us.load(Ordering::Relaxed), generation: g.generation, buffering: self.shared.buffering.load(Ordering::Relaxed) }
     }
 
     /// L'image publiée, si elle est plus récente que `seen` (elle est alors retirée).
@@ -570,14 +605,14 @@ impl Player<'_> {
             // tient dans la moitié de l'image réduite, puis conversion (les traits
             // fins survivent, et la carte réduit de moins de 2 : 1).
             let (hw, hh) = convert::halved_size(sw, sh, n);
-            if convert::frame_to_rgba_halved_into(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh)).is_err() {
+            if convert::frame_to_rgba_halved_into_color(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh), self.src.color()).is_err() {
                 return;
             }
             (hw as u32, hh as u32)
         } else {
             // Sinon, à la taille de la source : la texture est en filtrage
             // linéaire, la carte graphique réduit seule.
-            if convert::frame_to_rgba_into(f, convert::pixel_bytes(&mut pixels, sw * sh)).is_err() {
+            if convert::frame_to_rgba_into_color(f, convert::pixel_bytes(&mut pixels, sw * sh), self.src.color()).is_err() {
                 return;
             }
             (f.width, f.height)
@@ -647,13 +682,31 @@ impl Player<'_> {
         self.shared.set_phase(if playing { Phase::Playing } else { Phase::Paused });
     }
 
+    /// Appelle la source (`call`) ; si elle a attendu le réseau (une attente
+    /// annoncée, ou un appel bien plus long qu'un décodage), l'horloge est
+    /// recalée sur `pos` avancée du son que la sortie a joué pendant l'appel
+    /// (le fil audio puise dans la file pendant que le lecteur est bloqué) : rien
+    /// n'est sauté, et l'image et le son restent calés.
+    fn timed<T>(&mut self, pos: u64, call: impl FnOnce(&mut dyn Source) -> T) -> T {
+        let stalls = self.shared.stalls.load(Ordering::SeqCst);
+        let queued = self.shared.audio.buffered();
+        let t = Instant::now();
+        let out = call(&mut *self.src);
+        if self.playing && (self.shared.stalls.load(Ordering::SeqCst) != stalls || t.elapsed() > STALL) {
+            // Seul ce fil écrit dans la file : l'écart est exactement le son joué.
+            let played = queued.saturating_sub(self.shared.audio.buffered()) / 2;
+            self.clock.set(pos + played as u64 * 1_000_000 / u64::from(RATE), true);
+        }
+        out
+    }
+
     /// Pousse le son dû jusqu'à `pos` + avance ; sans sortie, il est lu et jeté.
     fn feed_audio(&mut self, pos: u64) -> Result<(), String> {
         let attached = self.attached();
         while !self.audio_done || self.ready.is_some() {
             let mut r = match self.ready.take() {
                 Some(r) => r,
-                None => match self.src.audio()? {
+                None => match self.timed(pos, |s| s.audio())? {
                     Some(c) => self.to_output.convert(c),
                     None => {
                         self.audio_done = true;
@@ -688,7 +741,7 @@ impl Player<'_> {
         let mut due = None;
         for _ in 0..MAX_SKIP {
             if self.pending.is_none() && !self.video_done {
-                match self.src.video()? {
+                match self.timed(pos, |s| s.video())? {
                     Some(f) => self.pending = Some(f),
                     None => self.video_done = true,
                 }
@@ -727,6 +780,10 @@ impl Player<'_> {
         }
     }
 }
+
+/// Durée d'un appel de la source au-delà de laquelle on y voit une attente
+/// (réseau lent) et non un décodage : l'horloge est recalée.
+const STALL: Duration = Duration::from_millis(200);
 
 /// Pas de l'horloge quand rien d'autre ne presse (son seul, attente de la sortie).
 const TICK: Duration = Duration::from_millis(10);
@@ -904,11 +961,28 @@ pub enum OpenError {
 
 #[cfg(windows)]
 fn system_open(data: &[u8], mime: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
-    match crate::video::codec::FileReader::open(data, mime) {
+    reader_result(crate::video::codec::FileReader::open(data, mime))
+}
+
+#[cfg(windows)]
+fn reader_result(r: Result<crate::video::codec::FileReader, crate::video::codec::CodecError>) -> Result<Box<dyn Source>, OpenError> {
+    match r {
         Ok(r) => Ok(Box::new(r)),
         Err(crate::video::codec::CodecError::Internal(_)) if !crate::video::codec::FileReader::available() => Err(OpenError::NoDecoder),
         Err(_) => Err(OpenError::Unsupported),
     }
+}
+
+/// Ouvre un gros fichier lu par plages : il n'est jamais tenu en entier en
+/// mémoire. Seul le lecteur de Windows s'en sert.
+#[cfg(windows)]
+pub fn open_ranged(file: ranges::Ranged, mime: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
+    reader_result(crate::video::codec::FileReader::open_ranged(file, mime))
+}
+
+#[cfg(not(windows))]
+pub fn open_ranged(_: ranges::Ranged, _: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
+    Err(OpenError::NoDecoder)
 }
 
 #[cfg(not(windows))]

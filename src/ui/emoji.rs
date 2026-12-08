@@ -225,12 +225,23 @@ pub(super) fn job(ui: &egui::Ui, text: &str, font: &FontId, color: Color32) -> (
     (job, spots)
 }
 
+/// Mise en page d'un nom : celle d'egui pour du texte latin (que son cache garde d'une image à
+/// l'autre) ; un nom arabe ou hébreu passe par [`super::bidi`] et le cache de [`super::text_cache`],
+/// pour ne pas refaire l'ordre visuel à chaque image (lot L104).
+fn laid(ui: &egui::Ui, job: LayoutJob) -> std::sync::Arc<egui::Galley> {
+    if super::bidi::needs_bidi(&job.text) {
+        super::text_cache::layout(ui, job)
+    } else {
+        ui.fonts_mut(|f| f.layout_job(job))
+    }
+}
+
 /// Mise en page sur une ligne, coupée à `width` (« … »), emojis en image ;
 /// à dessiner avec [paint_spots] puis le texte.
 pub(super) fn truncated(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, width: f32) -> (std::sync::Arc<egui::Galley>, Vec<Spot>) {
     let (mut job, spots) = job(ui, text, font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    (ui.fonts_mut(|f| f.layout_job(job)), spots)
+    (laid(ui, job), spots)
 }
 
 /// Étiquette dont les emojis sont des images ; `truncate` : coupée sur une ligne.
@@ -299,7 +310,7 @@ pub(super) fn name_galley(ui: &egui::Ui, text: egui::WidgetText, width: f32) -> 
     let job = text.into_layout_job(ui.style(), egui::FontSelection::Default, egui::Align::Center);
     let (mut job, spots) = imaged(ui, (*job).clone());
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    (ui.fonts_mut(|f| f.layout_job(job)), spots)
+    (laid(ui, job), spots)
 }
 
 /// Image seule d'un emoji, dans un carré de `side` points (réactions, sélecteur).
@@ -357,5 +368,55 @@ mod tests {
             assert!((widths[2] - side).abs() < side * 0.1, "{widths:?} {side}");
         });
         assert_eq!(queued, 2);
+    }
+
+    /// Retouche L104 : une séquence d'emoji (teinte, famille à joints) dans un pseudo de droite à
+    /// gauche n'est jamais coupée : glyphes contigus, dans l'ordre logique, sur la largeur de
+    /// l'image, qui se pose sur le premier glyphe.
+    #[test]
+    fn name_galley_keeps_emoji_sequences_whole() {
+        let mut checked = 0;
+        run(|ui| {
+            for text in ["مرحبا \u{1f44d}\u{1f3fd}", "שלום \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"] {
+                let (galley, spots) = name_galley(ui, egui::WidgetText::from(text), 300.0);
+                assert_eq!(spots.len(), 1, "{text}");
+                let row = &galley.rows[0];
+                assert_eq!(row.glyphs.len(), galley.job.text.chars().count(), "{text}");
+                let spot = &spots[0];
+                let part = &row.glyphs[spot.chars.clone()];
+                for w in part.windows(2) {
+                    assert!(w[1].pos.x >= w[0].pos.x - 0.01, "ordre logique : {text}");
+                    assert!((w[1].pos.x - (w[0].pos.x + w[0].advance_width)).abs() < 0.05, "contigus : {text}");
+                }
+                let total: f32 = part.iter().map(|g| g.advance_width).sum();
+                assert!((total - spot.side).abs() < spot.side * 0.1, "largeur {total} contre {} : {text}", spot.side);
+                checked += 1;
+            }
+        });
+        assert!(checked >= 2);
+    }
+
+    /// Lot L104 : un pseudo arabe suivi d'un emoji garde l'emoji à la fin du texte (un glyphe par
+    /// caractère) et les mots dans l'ordre visuel de droite à gauche.
+    #[test]
+    fn name_galley_orders_arabic_names() {
+        let mut checked = false;
+        run(|ui| {
+            let (galley, spots) = name_galley(ui, egui::WidgetText::from("مرحبا \u{1f525}"), 300.0);
+            assert_eq!(spots.len(), 1);
+            let row = &galley.rows[0];
+            assert_eq!(row.glyphs.len(), galley.job.text.chars().count(), "un glyphe par caractère");
+            let last = row.glyphs.last().expect("glyphe");
+            let min = row.glyphs.iter().map(|g| g.pos.x).fold(f32::INFINITY, f32::min);
+            assert!(last.pos.x <= min + 0.01, "l'emoji, dernier du texte, est à gauche d'un nom de droite à gauche");
+            // Le premier caractère du mot arabe est à sa droite.
+            let first = row.glyphs.first().expect("glyphe");
+            assert!(row.glyphs.iter().all(|g| g.pos.x <= first.pos.x + 0.01));
+            // Un nom latin garde sa mise en page d'avant.
+            let (plain, _) = name_galley(ui, egui::WidgetText::from("Alice \u{1f525}"), 300.0);
+            assert!(plain.rows[0].glyphs.windows(2).all(|w| w[0].pos.x <= w[1].pos.x));
+            checked = true;
+        });
+        assert!(checked);
     }
 }

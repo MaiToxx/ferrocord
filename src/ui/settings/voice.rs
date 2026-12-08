@@ -404,7 +404,7 @@ impl App {
         section(ui, t, at::SEC_PROCESSING.get(lang));
         // Suppression de bruit : seulement avec le plugin RNNoise (l'étage
         // d'origine a été retiré, 0.1.13).
-        let rnn_on = crate::plugins::on(crate::plugins::Id::NoiseRnn);
+        let rnn_on = crate::plugins::noise_on();
         for (slot, label, tip, shown) in [(&mut v.noise_suppression, at::NOISE, at::NOISE_TIP, rnn_on), (&mut v.echo_cancellation, at::ECHO, at::ECHO_TIP, true), (&mut v.auto_gain, at::AGC, at::AGC_TIP, true)] {
             if shown && let Some(on) = toggle(ui, label.get(lang), tip.get(lang), Some(*slot), true) {
                 *slot = on;
@@ -414,6 +414,10 @@ impl App {
         // Plugin « Suppression de bruit RNNoise » (lot E4) : intensité et essai.
         if crate::plugins::on(crate::plugins::Id::NoiseRnn) {
             toggle_test |= self.rnnoise_row(ui, t, testing, v.noise_suppression);
+        }
+        // Plugin « Suppression de bruit DeepFilterNet » (lot L113) : essai « S'entendre ».
+        if crate::plugins::on(crate::plugins::Id::NoiseDfn) {
+            toggle_test |= self.dfn_row(ui, t, testing, v.noise_suppression);
         }
 
         self.video_section(ui, t);
@@ -463,7 +467,7 @@ impl App {
         let mut v = base.clone();
 
         section(ui, t, at::SEC_VIDEO.get(lang));
-        if let Some(d) = device_combo(ui, lang, "video_camera", (at::CAMERA.get(lang), at::CAMERA_TIP.get(lang)), v.camera.as_deref(), self.voice_cfg.cameras.as_deref()) {
+        if let Some(d) = device_combo(ui, lang, "video_camera", (at::CAMERA.get(lang), at::CAMERA_TIP.get(lang)), v.camera.as_deref().map(crate::video::capture::canonical_id).as_deref(), self.voice_cfg.cameras.as_deref()) {
             v.camera = d;
         }
         if self.voice_cfg.cameras.as_ref().is_some_and(Vec::is_empty) {
@@ -565,6 +569,24 @@ impl App {
         }
         if !dragged && (n != saved || was_dragging) {
             self.save_local_prefs();
+        }
+        hear
+    }
+
+    /// Ligne du plugin DeepFilterNet : le bouton « S'entendre » (le test du micro), les crans
+    /// d'intensité et le repli se règlent dans la page des plugins. Rend vrai si le bouton est cliqué.
+    fn dfn_row(&mut self, ui: &mut egui::Ui, t: &Tokens, testing: bool, noise_on: bool) -> bool {
+        use crate::i18n::table::e4::t as xt;
+        let lang = self.lang;
+        let mut hear = false;
+        super::super::appearance::row(ui, xt::DFN.get(lang), xt::DFN_ABOUT.get(lang), |ui| {
+            hear = ui.button(if testing { xt::RNN_HEAR_STOP } else { xt::DFN_HEAR }.get(lang)).clicked();
+        });
+        if !noise_on {
+            note(ui, t, xt::DFN_NEEDS_NOISE.get(lang));
+        }
+        if crate::plugins::on(crate::plugins::Id::NoiseRnn) {
+            note(ui, t, xt::RNN_REPLACED.get(lang));
         }
         hear
     }

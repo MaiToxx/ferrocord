@@ -99,6 +99,7 @@ pub mod f {
         kw_word(word) = "Mot-clé «\u{a0}{word}\u{a0}»", "Keyword “{word}”";
         ls_note(count) = "Recherche locale\u{a0}: {count} messages gardés sur cet ordinateur. Rien n'est demandé à Discord.", "Local search: {count} messages kept on this computer. Nothing is asked of Discord.";
         ex_bad_date(value) = "Date illisible\u{a0}: «\u{a0}{value}\u{a0}» (attendu AAAA-MM-JJ).", "Unreadable date: “{value}” (expected YYYY-MM-DD).";
+        ex_reading_eta(count, left) = "Lecture de l'historique… {count} messages rassemblés, environ {left} restantes.", "Reading history… {count} messages gathered, about {left} left.";
         ex_reading(count) = "Lecture de l'historique… {count} messages rassemblés.", "Reading history… {count} messages gathered.";
         ex_files_ask(count, size) = "{count} pièces jointes, {size} à télécharger depuis Discord.", "{count} attachments, {size} to download from Discord.";
         ex_downloading(done, total) = "Téléchargement des pièces jointes\u{a0}: {done} sur {total}.", "Downloading attachments: {done} of {total}.";

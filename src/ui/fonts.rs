@@ -509,8 +509,9 @@ pub(super) fn route_symbols(ui: &egui::Ui, job: &mut egui::text::LayoutJob) {
 //
 // Limites d'egui 0.37, notées ici pour ne pas les redécouvrir :
 // - pas d'algorithme bidirectionnel : un passage arabe ou hébreu est bien mis
-//   en forme et écrit de droite à gauche (HarfBuzz), mais les passages d'une
-//   ligne mixte restent rangés dans l'ordre logique, de gauche à droite ;
+//   en forme et écrit de droite à gauche (HarfBuzz), mais egui laisse les
+//   passages d'une ligne mixte dans l'ordre logique, de gauche à droite ;
+//   `bidi` (lot L104) les range dans l'ordre visuel après la mise en page ;
 // - la police d'un groupe (lettre et diacritiques) est celle de sa lettre :
 //   voir `route_marks` ;
 // - drapeaux : Windows n'a pas de glyphes de drapeaux (lettres du pays à la

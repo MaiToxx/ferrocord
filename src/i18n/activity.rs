@@ -26,6 +26,11 @@ pub mod t {
         NONE_ADDED = "Aucun programme ajouté.", "No program added.";
         ADD = "Ajouter un programme…", "Add a program…";
         ADD_TIP = "Choisir un programme (.exe) à montrer comme jeu quand il tourne", "Pick a program (.exe) to show as a game while it runs";
+        RUNNING = "Programmes en cours…", "Running programs…";
+        RUNNING_CLOSE = "Masquer les programmes en cours", "Hide running programs";
+        RUNNING_TIP = "Choisir parmi les programmes qui tournent en ce moment", "Pick from the programs running right now";
+        RUNNING_REFRESH = "Actualiser", "Refresh";
+        RUNNING_NONE = "Aucun programme à proposer.", "No program to suggest.";
         PICK_TITLE = "Programme à montrer comme jeu", "Program to show as a game";
         PICK_FILTER = "Programmes", "Programs";
         REMOVE = "Retirer", "Remove";

@@ -67,6 +67,7 @@
 //!   changent aucun pixel de la vue choisie, puis quitte ; `--only` limite
 //!   l'audit à quelques jetons ;
 //! - `--ptt` : avec `--settings voix` ou `--settings raccourcis`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
+//! - `--bureau-bloque` : avec `--settings notifications`, un bureau branché (`desk::Recorder`) auquel Windows a déjà répondu « notifications bloquées » : ligne rouge de la section Bureau ;
 //! - `--set section.clé=valeur` (répétable) : change un jeton du préréglage,
 //!   par exemple `--set mise_en_page.avatar_shape=carres` ;
 //! - `--no-images` : avatars et icônes jamais chargés (remplaçants seuls) ;
@@ -1792,7 +1793,7 @@ enum Scene {
     VocalCodes,
     /// `Vocal` et un plugin vocal (lot E4, `App::voice_e4_preview`) :
     /// `enregistrement` (0), `enregistrement-demarrer` (1), `incrustation` (2),
-    /// `rnnoise` (3).
+    /// `rnnoise` (3), `deepfilternet` (4), `deepfilternet-repli` (5), `deepfilternet-plugin` (6).
     VoixE4(u8),
     /// Vue d'appel (phase 5, lot M4) : salon de « Serveur Vocal », 4 personnes
     /// dont 2 en caméra (Dana et moi), mires animées à la place des images.
@@ -3546,7 +3547,7 @@ impl Backend for Offline {
                 }
                 Cmd::Voice(_) => {}
                 // Vidéo (phase 5) : rien ne répond hors ligne.
-                Cmd::Video(_) => {}
+                Cmd::Video(_) | Cmd::Stream(_) => {}
                 // Activité (lot C3) : rien ne répond hors ligne.
                 Cmd::Activity(_) => {}
                 // GIF, favoris du compte, super réaction (lot G) : jeux d'essai synthétiques.
@@ -3972,6 +3973,8 @@ struct Args {
     avatar_image: bool,
     /// `--ptt` : page Voix en appui-pour-parler (lot L03).
     ptt: bool,
+    /// `--bureau-bloque` : un bureau branché qui a déjà rendu « notifications bloquées par Windows ».
+    desk_blocked: bool,
     /// Disposition mobile imposée, sur cet écran (`--mobile`, phase 7).
     mobile: Option<String>,
     /// Fichier JSON du relevé de l'image stable (`--releve`).
@@ -4014,6 +4017,7 @@ fn args() -> Result<Args, String> {
         settings_page: None,
         avatar_image: false,
         ptt: false,
+        desk_blocked: false,
         mobile: None,
         releve: None,
         zone: None,
@@ -4060,6 +4064,7 @@ fn args() -> Result<Args, String> {
             "--settings" => a.settings_page = Some(it.next().ok_or("--settings attend une page (compte, profil, statut, confidentialite, applications, appareils, comptes-lies, facturation, apparence, texte, notifications, langue, dossiers, ferrocord, accessibilite, streamer, avances, donnees, activite, a-propos, raccourcis, voix, plugins, plugins-reglages)")?),
             "--avatar-image" => a.avatar_image = true,
             "--ptt" => a.ptt = true,
+            "--bureau-bloque" => a.desk_blocked = true,
             "--mobile" => a.mobile = Some(it.next().ok_or("--mobile attend salons, discussion, membres, messages, notifications, vous ou appui-long")?),
             "--hover-none" => a.hover_none = true,
             "--screenshot" => a.screenshot = Some(it.next().ok_or("--screenshot attend un fichier .png")?.into()),
@@ -4269,6 +4274,9 @@ fn args() -> Result<Args, String> {
                     Some("enregistrement-demarrer") => Scene::VoixE4(1),
                     Some("incrustation") => Scene::VoixE4(2),
                     Some("rnnoise") => Scene::VoixE4(3),
+                    Some("deepfilternet") => Scene::VoixE4(4),
+                    Some("deepfilternet-repli") => Scene::VoixE4(5),
+                    Some("deepfilternet-plugin") => Scene::VoixE4(6),
                     Some("appel") => Scene::Appel,
                     Some("appel-direct") => Scene::AppelDirect,
                     Some("appel-partage") => Scene::AppelPartage,
@@ -5154,6 +5162,12 @@ fn main() -> eframe::Result {
                 p.update_manifest = "https://exemple.invalid/ferrocord/manifeste.json".into();
                 app.set_local_prefs(p);
                 app.attach_install(Box::new(PreviewInstall { sent: false }), None, &Default::default());
+            }
+            if args.desk_blocked {
+                // Lot L90 : Windows bloque les notifications de l'application (ligne rouge de la section Bureau).
+                let desk = ferrocord::desk::Recorder::default();
+                desk.push(ferrocord::desk::DeskEvent::Blocked(true));
+                app.attach_desktop(Box::new(desk));
             }
             if args.settings_page.as_deref() == Some("plugins") {
                 // Lot P0 : deux plugins coupés, pour voir les deux états d'une carte.

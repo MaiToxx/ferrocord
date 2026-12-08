@@ -17,6 +17,9 @@ pub enum Event {
     /// écritures sont suspendues (`true`) jusqu'à une reconnexion demandée
     /// par l'utilisateur (`false`).
     AccountRestricted(bool),
+    /// Garde anti-rafale (`net::garde`) : `n` écritures de ce genre dans la
+    /// fenêtre surveillée. Avis seulement, rien n'est bloqué.
+    Garde { genre: super::notice::Genre, n: u32 },
     /// Tables des utilisateurs, membres et présences de cette connexion
     /// (partagées avec le réseau) ; premier événement de chaque connexion.
     PeopleHub(PeopleHub),
@@ -238,6 +241,8 @@ pub enum Cmd {
     Stage(super::stage::StageCmd),
     /// Caméra (op 4), directs (op 18, 19, 20), tuiles (phase 5, `state::video`).
     Video(super::video::VideoCmd),
+    /// Aperçu d'un direct de serveur (`GET /streams/{clé}/preview`), au survol de sa carte.
+    Stream(super::stream::StreamCmd),
     /// Liste des jeux, sondage, ma présence (op 3), boutons (lot C3).
     Activity(super::activity::ActivityCmd),
     /// GIF (tendances, recherche, choix), favoris du compte, super réaction (lot G, `state::gifs`).

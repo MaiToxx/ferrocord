@@ -4,7 +4,7 @@
 //! raccord avec le magasin (programmes ajoutés, adresse d'un bouton).
 
 use super::App;
-use crate::game_pick::GamePicker;
+use crate::game_pick::{GamePicker, Running};
 use crate::i18n::table::activity::{f as af, p as ap, t as at};
 use crate::i18n::Lang;
 use crate::images::{self, Image, Images};
@@ -545,8 +545,73 @@ impl App {
                 #[cfg(not(windows))]
                 drop(p);
             }
+            self.running_programs_ui(ui);
         }
     }
+
+    /// Menu « Programmes en cours » : la liste est relevée par un fil à part
+    /// (une fois à l'ouverture, ou au clic sur « Actualiser »), jamais par image.
+    fn running_programs_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let ctx = ui.ctx().clone();
+        let id = running_id();
+        let menu = ctx.data_mut(|d| {
+            d.get_temp_mut_or_insert_with(id, || {
+                let wake = ctx.clone();
+                Arc::new(Mutex::new(RunningMenu { running: Running::new(Arc::new(move || wake.request_repaint())), list: Vec::new(), open: false }))
+            })
+            .clone()
+        });
+        let Ok(mut m) = menu.lock() else { return };
+        if let Some(list) = m.running.poll() {
+            m.list = list;
+        }
+        let label = if m.open { at::RUNNING_CLOSE } else { at::RUNNING }.get(lang);
+        if ui.button(label).on_hover_text(at::RUNNING_TIP.get(lang)).clicked() {
+            m.open = !m.open;
+            if m.open {
+                m.running.refresh();
+            }
+        }
+        if !m.open {
+            return;
+        }
+        let added: Vec<String> = self.local.prefs.games.iter().map(|g| g.file().to_string()).collect();
+        let choices: Vec<String> = m.list.iter().filter(|f| !added.contains(&crate::state::activity::normalize(f))).cloned().collect();
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            if ui.small_button(at::RUNNING_REFRESH.get(lang)).clicked() {
+                m.running.refresh();
+            }
+        });
+        if choices.is_empty() {
+            ui.label(RichText::new(at::RUNNING_NONE.get(lang)).small());
+        }
+        egui::ScrollArea::vertical().max_height(220.0).id_salt("programmes-en-cours").show(ui, |ui| {
+            for f in &choices {
+                if ui.selectable_label(false, f).clicked() {
+                    pick = Some(f.clone());
+                }
+            }
+        });
+        if let Some(f) = pick {
+            m.open = false;
+            drop(m);
+            // Même chemin que la boîte « Ouvrir » : seul le nom de fichier compte pour le sondage.
+            self.add_game(&f);
+        }
+    }
+}
+
+fn running_id() -> Id {
+    Id::unique("ferrocord.activite.programmes-en-cours")
+}
+
+/// Menu des programmes en cours : relevé, dernière liste, ouvert ou non.
+struct RunningMenu {
+    running: Running,
+    list: Vec<String>,
+    open: bool,
 }
 
 #[cfg(test)]

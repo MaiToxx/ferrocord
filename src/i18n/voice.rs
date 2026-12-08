@@ -68,6 +68,18 @@ pub mod t {
         IN_VOICE = "Dans un salon vocal", "In a voice channel";
         STREAMING = "Streame", "Streaming";
         WATCH_STREAM = "Regarder le stream", "Watch Stream";
+        // Étapes de la connexion vocale et latence.
+        STEP_DISCORD = "En attente de Discord…", "Waiting for Discord…";
+        STEP_ASSIGN = "Attribution d'un serveur vocal…", "Waiting for a voice server…";
+        STEP_SERVER = "Connexion au serveur vocal…", "Reaching the voice server…";
+        STEP_NETWORK = "Recherche d'une route réseau…", "Looking for a network route…";
+        STEP_DEVICES = "Ouverture du micro et du casque…", "Opening the microphone and headphones…";
+        STEP_E2EE = "Mise en place du chiffrement…", "Setting up encryption…";
+        ALONE = "Connecté, en attente des autres", "Connected, waiting for others";
+        RINGING_OTHERS = "Ça sonne…", "Ringing…";
+        PING_TITLE = "Latence de la connexion vocale", "Voice connection latency";
+        PING_PENDING = "Aucune mesure pour l'instant.", "No measurement yet.";
+        PING_NOTE = "Temps d'un aller-retour du battement de la connexion vocale avec le serveur de Discord.", "Round-trip time of the voice connection heartbeat with Discord's server.";
     }
 }
 
@@ -77,6 +89,9 @@ pub mod f {
 
     templates! {
         ping(ms) = "{ms}\u{a0}ms", "{ms} ms";
+        step_network(tries) = "Recherche d'une route réseau… ({tries} essais)", "Looking for a network route… ({tries} tries)";
+        ping_average(ms) = "Moyenne\u{a0}: {ms}\u{a0}ms", "Average: {ms} ms";
+        ping_last(ms) = "Dernière\u{a0}: {ms}\u{a0}ms", "Last: {ms} ms";
         place(channel, guild) = "{channel} / {guild}", "{channel} / {guild}";
         limit(count, max) = "{count}/{max}", "{count}/{max}";
         failed(why) = "Échec de la connexion vocale\u{a0}: {why}", "Voice connection failed: {why}";

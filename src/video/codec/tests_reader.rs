@@ -96,6 +96,21 @@ fn mp4(path: &std::path::Path, w: u32, h: u32, n: u32) -> windows::core::Result<
     }
 }
 
+/// Fichier tenu en mémoire, servi comme un serveur qui donne des plages.
+struct Mem(std::sync::Arc<Vec<u8>>);
+
+impl crate::video::play::ranges::Fetch for Mem {
+    fn fetch(&self, start: u64, len: usize) -> Result<Vec<u8>, String> {
+        let s = start as usize;
+        Ok(self.0.get(s..(s + len).min(self.0.len())).unwrap_or_default().to_vec())
+    }
+}
+
+fn ranged(bytes: &std::sync::Arc<Vec<u8>>) -> Ranged {
+    let first = bytes[..crate::video::play::ranges::BLOCK.min(bytes.len())].to_vec();
+    Ranged::new(Mem(bytes.clone()), bytes.len() as u64, first)
+}
+
 #[test]
 fn mp4_frames_come_in_order_and_seek_lands_before_the_target() {
     if !FileReader::available() {
@@ -127,6 +142,17 @@ fn mp4_frames_come_in_order_and_seek_lands_before_the_target() {
     r.seek(500_000).unwrap_or_else(|e| panic!("saut : {e}"));
     let f = r.video().ok().flatten().unwrap_or_else(|| panic!("rien après le saut"));
     assert!(f.pts_us <= 500_000, "{}", f.pts_us);
+    // Le même fichier par plages : mêmes images, mêmes couleurs.
+    let mut b = FileReader::open_ranged(ranged(&std::sync::Arc::new(data)), Some("video/mp4")).unwrap_or_else(|e| panic!("ouverture par plages : {e}"));
+    assert_eq!(b.info(), info);
+    assert_eq!(b.color(), r.color());
+    let mut n = 0;
+    while b.video().unwrap_or_else(|e| panic!("lecture par plages : {e}")).is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 30);
+    b.seek(500_000).unwrap_or_else(|e| panic!("saut par plages : {e}"));
+    assert!(b.video().ok().flatten().is_some_and(|f| f.pts_us <= 500_000));
 }
 
 /// Plans décodés plus larges et plus hauts que l'image (pas de ligne et
@@ -164,4 +190,63 @@ fn plans_avec_bourrage_et_cotes_impairs() {
     }
     // Tampon plus court qu'annoncé : refusé, jamais lu au-delà.
     assert!(i420_frame(&i420[..st * rows + cst * crows + cst], Shape { width: w, height: h, stride: st, rows, nv12: false }, 0, Default::default()).is_none());
+}
+
+#[test]
+fn colors_follow_the_tags_then_the_height() {
+    use crate::video::convert::{Color, Matrix};
+    // Étiquettes de la norme : BT.709 = 1, BT.601 = 2 ; plage 0–255 = 1, 16–235 = 2.
+    assert_eq!(color_from_tags(Some(1), Some(2), 480), Color { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(color_from_tags(Some(2), Some(1), 1080), Color { matrix: Matrix::Bt601, full_range: true });
+    // Sans étiquette : la hauteur décide, plage limitée.
+    assert_eq!(color_from_tags(None, None, 1080), Color { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(color_from_tags(None, None, 720), Color { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(color_from_tags(None, None, 719), Color { matrix: Matrix::Bt601, full_range: false });
+    // Étiquette inconnue (0 : non précisé) : comme sans étiquette.
+    assert_eq!(color_from_tags(Some(0), Some(0), 1080).matrix, Matrix::Bt709);
+}
+
+/// Les étiquettes lues sur un vrai type Media Foundation (matrice et plage posées par `SetUINT32`).
+#[test]
+fn colors_are_read_from_a_media_type() {
+    use crate::video::convert::{Color, Matrix};
+    if !FileReader::available() || !ready() {
+        return;
+    }
+    // SAFETY: type neuf et possédé ; entiers de 32 bits.
+    let t = unsafe { MFCreateMediaType() }.unwrap_or_else(|e| panic!("type : {e}"));
+    // Sans étiquette : la hauteur décide.
+    assert_eq!(color_of(&t, 1080), Color { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(color_of(&t, 480), Color { matrix: Matrix::Bt601, full_range: false });
+    // SAFETY: idem.
+    unsafe {
+        t.SetUINT32(&MF_MT_YUV_MATRIX, 2).unwrap_or_else(|e| panic!("{e}"));
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 1).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_eq!(color_of(&t, 1080), Color { matrix: Matrix::Bt601, full_range: true });
+}
+
+/// Le même WAV lu en mémoire et par plages (flux d'octets maison, serveur factice) : mêmes échantillons.
+#[test]
+fn ranged_reading_gives_the_same_samples_as_memory() {
+    if !FileReader::available() {
+        return;
+    }
+    let bytes = std::sync::Arc::new(wav(22_050, 2, 44_100));
+    let file = ranged(&bytes);
+    let (Ok(mut a), Ok(mut b)) = (FileReader::open(&bytes, Some("audio/wav")), FileReader::open_ranged(file, Some("audio/wav"))) else { panic!("ouverture") };
+    assert_eq!(a.info(), b.info());
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    while let Some(c) = a.audio().unwrap_or_else(|e| panic!("{e}")) {
+        x.extend(c.samples);
+    }
+    while let Some(c) = b.audio().unwrap_or_else(|e| panic!("{e}")) {
+        y.extend(c.samples);
+    }
+    assert!(!x.is_empty());
+    assert_eq!(x, y);
+    // Saut au milieu : la lecture reprend là.
+    b.seek(500_000).unwrap_or_else(|e| panic!("saut : {e}"));
+    let c = b.audio().ok().flatten().unwrap_or_else(|| panic!("rien après le saut"));
+    assert!((400_000..=500_000).contains(&c.pts_us), "{}", c.pts_us);
 }

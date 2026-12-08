@@ -932,8 +932,8 @@ Tout part sur un geste, par le limiteur commun, sans en-tête du client officiel
 
 | Requête | Corps | Quand | Documentée |
 |---|---|---|---|
-| `POST /channels/{id}/call/ring` | `recipients` : `null` (tout le monde) ou une liste | « Démarrer un appel » (une fois, quand CALL_CREATE montre l'appel), « Faire sonner » | non |
-| `POST /channels/{id}/call/stop-ringing` | `recipients` : moi (« Refuser ») ou ceux qui sonnent (« Arrêter la sonnerie ») | « Refuser », « Arrêter la sonnerie » | non |
+| `POST /channels/{id}/call/ring` | `recipients` : `null` (tout le monde) ou une liste | « Démarrer un appel » (une fois, quand CALL_CREATE montre l'appel), « Faire sonner », « Faire sonner {nom} » (menu d'une personne absente du bandeau) | non |
+| `POST /channels/{id}/call/stop-ringing` | `recipients` : moi (« Refuser ») ou ceux qui sonnent (« Arrêter la sonnerie ») | « Refuser », « Arrêter la sonnerie », « Arrêter de faire sonner {nom} » (une seule personne) | non |
 | `PUT /channels/{id}/voice-status` | `status` (500 caractères au plus, `null` pour l'effacer) | « Définir le statut » | non |
 | `POST /stage-instances` | `channel_id`, `topic` (1 à 120), `privacy_level: 2`, `send_start_notification` (seulement avec MENTION_EVERYONE) | « Démarrer la conférence » | oui |
 | `PATCH /stage-instances/{salon}` | `topic` | « Modifier le sujet » | oui |
@@ -1015,6 +1015,27 @@ et jeton) est l'affaire du câblage M5 : `state::stream::StreamConnState::Connec
 **Non vérifié sans le vrai compte** : acceptation de ces opcodes sans les
 en-têtes ni les capacités du client officiel, présence réelle de
 `viewer_ids` dans STREAM_UPDATE, nécessité de `preferred_region`.
+
+### Aperçu d'un direct de serveur
+
+| Requête | Corps | Quand | Documentée |
+|---|---|---|---|
+| `GET /streams/{clé}/preview` | — | à l'ouverture de la carte d'un direct de serveur (survol de la ligne de qui diffuse), une seule à la fois | non |
+
+La route est ordinaire (même limiteur, mêmes en-têtes que les autres). Elle ne
+part ni pour un appel privé (clé `call:`, pas d'aperçu public), ni hors ligne,
+ni sans VIEW_CHANNEL et CONNECT connus sur le salon ; la réponse (ou l'échec) est
+gardée 60 s par clé, sans rafraîchissement périodique. La réponse est
+`{ "url": … }`, bornée à 4 Kio ; l'adresse n'est gardée que si elle est sous
+`https://cdn.discordapp.com/streams/{clé}/` ou
+`https://media.discordapp.net/streams/{clé}/` (la clé de CE direct), si
+l'empreinte qui suit est hexadécimale de 16 à 128 caractères (suffixe `.png` et
+paramètres permis), sans caractère de contrôle ni barre oblique inverse, et si
+elle fait 2 048 octets au plus. Sinon, la carte reste sans image. Ferrocord
+n'envoie pas d'aperçu de son propre direct.
+
+**Non vérifié sans le vrai compte** : la forme exacte de la réponse et la
+durée de validité de l'adresse.
 
 ## Vidéo dans la connexion vocale (lot M1, phase 5)
 
@@ -1146,11 +1167,11 @@ Serveur des tubes `\\.\pipe\discord-ipc-{0..9}` (premier libre) pour les jeux et
 |---|---|---|
 | Une application branchée envoie SET_ACTIVITY (ou se débranche) | op 3 (documentée), comme pour un jeu détecté, plus une activité : `name` (nom de la liste des jeux de Discord, sinon celui donné, sinon le programme), `type` (0, 2, 3 ou 5), `application_id` (le `client_id` de la poignée de main), `details`, `state`, `timestamps`, `assets` (identifiants numériques et `mp:` seulement), `party` (`id`, `size`), `buttons` + `metadata.button_urls` | au plus une activité par seconde et par application vers le magasin, puis le limiteur de l'op 3 (4 s entre deux envois) |
 
-Une seule requête REST, et seulement au clic sur « Charger les images » (lot R, voir « Lot R : restes ») : la liste des images de l'application, qui traduit les images désignées par un nom. Non transmis : les secrets de groupe (`match`, `join`, `spectate`), `instance`, les images désignées par une adresse (le client officiel les résout par `external-assets`, que Ferrocord n'envoie pas), et les images nommées tant que la liste n'a pas été chargée. Même réglage que les jeux : « Afficher l'activité en cours » coupé ou statut invisible, rien n'est montré. Réglage de cet ordinateur : `local.toml`, section `[rich_presence]`.
+Deux requêtes REST possibles. La première, seulement au clic sur « Charger les images » (lot R, voir « Lot R : restes ») : la liste des images de l'application, qui traduit les images désignées par un nom. La seconde, quand l'activité montrée donne une image par adresse `https://` : `POST /applications/{application}/external-assets` avec `{ "urls": [..] }` (deux adresses au plus, `https://` seulement, 1 024 octets au plus, sans espace, contrôle ni `@`), route non officielle utilisée par le client de bureau ; ce qui part est l'adresse donnée par le programme local, à Discord seulement, par le limiteur REST ; Ferrocord ne télécharge jamais cette adresse. Discord rend `external_asset_path` (réponse de 8 Kio au plus), que l'op 3 porte sous la forme `mp:…` ; les huit dernières adresses sont gardées (application, adresse → chemin), une adresse déjà résolue ne redemande rien, et un refus, une réponse trop longue ou un compte bot retirent simplement l'image. Rien ne part tant que l'activité n'est pas celle qui est montrée (réglage coupé ou statut invisible). Non transmis : les secrets de groupe (`match`, `join`, `spectate`), `instance`, et les images nommées tant que la liste n'a pas été chargée. Même réglage que les jeux : « Afficher l'activité en cours » coupé ou statut invisible, rien n'est montré. Réglage de cet ordinateur : `local.toml`, section `[rich_presence]`.
 
 ### Ce que les programmes locaux reçoivent
 
-READY avec un utilisateur neutre (`id` « 0 », aucun nom ni avatar du compte) ; la réponse à SET_ACTIVITY ; une erreur 4002 pour toute autre commande (AUTHORIZE, AUTHENTICATE, SUBSCRIBE…), rien n'étant fait pour le compte. Clients distants refusés, trames de 64 Kio au plus, poignée de main attendue 10 s, 8 applications à la fois.
+READY avec un utilisateur neutre (`id` « 0 », aucun nom ni avatar du compte) ; la réponse à SET_ACTIVITY ; pour `SUBSCRIBE` et `UNSUBSCRIBE` d'un événement d'activité seulement (`ACTIVITY_JOIN`, `ACTIVITY_SPECTATE`, `ACTIVITY_JOIN_REQUEST`), un accusé neutre `{ cmd, data: { evt }, evt: null, nonce }` après lequel aucun événement n'est jamais envoyé (les SDK qui s'abonnent n'échouent plus) ; une erreur 4002 pour toute autre commande (AUTHORIZE, AUTHENTICATE, autres abonnements…), rien n'étant fait pour le compte. Clients distants refusés, trames de 64 Kio au plus, poignée de main attendue 10 s, 8 applications à la fois.
 
 ### À vérifier sur un vrai compte
 
@@ -1175,7 +1196,7 @@ Endpoints » (`soundboard-sounds/{sound_id}`).
 | `POST /channels/{id}/messages` multipart : `payload_json` avec `flags: 8192`, sans `content`, `attachments: [{ id: 0, filename: "voice-message.ogg", duration_secs, waveform }]`, puis `files[0]` en `audio/ogg` | bouton « Envoyer » d'un message vocal enregistré (geste) ; même file, même limiteur, même nonce que les autres envois de fichiers | non (docs.discord.food) |
 | `GET https://cdn.discordapp.com/soundboard-sounds/{id}` (sans jeton) | son du tableau joué dans le salon où l'on est (SOUNDBOARD/VOICE_CHANNEL_EFFECT_SEND reçu) ; décodé une fois, gardé en cache borné | oui (CDN) |
 | `GET` de l'adresse de la pièce jointe (cdn.discordapp.com ou media.discordapp.net, sans jeton) | clic sur « Écouter » d'un message vocal | oui (CDN) |
-| `GET` de l'adresse de la pièce jointe (mêmes hôtes seulement, sans jeton, 64 Mio au plus, tenue en mémoire le temps de la lecture) | clic sur « Lecture » d'une vidéo (MP4, MOV) ou d'un son (MP3, Ogg/Opus, WAV, M4A, AAC, FLAC) joint à un message : lecteur du fil (lot M, `voice/player.rs`) ; jamais avant le clic, un seul fichier à la fois | oui (CDN) |
+| `GET` de l'adresse de la pièce jointe (mêmes hôtes seulement, sans jeton, 64 Mio au plus tenus en mémoire le temps de la lecture ; au-delà, jusqu’à 1 Gio, MP4, MOV et M4A seulement : blocs d’1 Mio par requêtes `Range`, 8 au plus en mémoire) | clic sur « Lecture » d'une vidéo (MP4, MOV) ou d'un son (MP3, Ogg/Opus, WAV, M4A, AAC, FLAC) joint à un message : lecteur du fil (lot M, `voice/player.rs`) ; jamais avant le clic, un seul fichier à la fois | oui (CDN) |
 
 Jeux d'essai : `tests/fixtures/message_create_voice.json`
 (`net::media::tests::voice_message_fixture`), corps envoyé :

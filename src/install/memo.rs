@@ -26,6 +26,11 @@ pub struct Memo {
     /// Dernière vérification des mises à jour (secondes Unix), réussie ou non.
     #[serde(default)]
     pub derniere_verification: u64,
+    /// Version dont les raccourcis existants (menu Démarrer, bureau, barre
+    /// des tâches) ont reçu l'identité d'application : le contrôle ne se
+    /// refait qu'à la première ouverture de chaque version.
+    #[serde(default)]
+    pub raccourcis_version: Option<String>,
 }
 
 /// À côté de `local.toml`.
@@ -62,7 +67,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sous").join(FILE);
         assert_eq!(read(&path), Memo::default());
-        let m = Memo { proposition_vue: true, proposition_chemin: Some(r"c:\telechargements\ferrocord.exe".into()), verifier_auto: Some(false), derniere_verification: 42 };
+        let m = Memo { proposition_vue: true, proposition_chemin: Some(r"c:\telechargements\ferrocord.exe".into()), verifier_auto: Some(false), derniere_verification: 42, raccourcis_version: Some("0.1.79".into()) };
         write(&path, &m).unwrap();
         assert_eq!(read(&path), m);
         std::fs::write(&path, b"{").unwrap();

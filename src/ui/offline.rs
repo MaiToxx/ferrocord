@@ -44,11 +44,17 @@ pub(in crate::ui) struct OfflineUi {
     /// Ce que les instantanés de la session ont en commun (serveurs, MP,
     /// salons inchangés) : pas refait d'un enregistrement à l'autre.
     capture: Capture,
+    /// Compte dont la partie du cache d'images est ouverte (`Some(None)` : aucun).
+    images_user: Option<Option<u64>>,
+    /// Suivi du balayage des dossiers d'images, propre à elles : il ne dépend
+    /// pas de l'historique hors ligne (absent hors Windows).
+    images_known: Option<Vec<u64>>,
+    images_swept: bool,
 }
 
 impl Default for OfflineUi {
     fn default() -> Self {
-        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None, capture: Capture::default() }
+        OfflineUi { backend: Box::new(Quiet), attached: false, asked: None, shown_after: None, last_save: None, saved: None, known: None, swept: false, enabled: None, capture: Capture::default(), images_user: None, images_known: None, images_swept: false }
     }
 }
 
@@ -88,8 +94,27 @@ impl App {
         self.current.as_ref().is_some_and(|c| c.ready)
     }
 
+    /// Le compte de la session ouverte (connu dès que `store.me` l'est, donc
+    /// à READY) a sa partie du cache d'images ; sans session, il n'y en a pas. Rien n'est envoyé tant que
+    /// le compte ne change pas.
+    fn images_account_tick(&mut self) {
+        let user = self.store.me.as_ref().map(|u| u.id).filter(|_| self.current.is_some());
+        if self.offline.images_user != Some(user) {
+            self.offline.images_user = Some(user);
+            self.images.set_account(user);
+            self.desk.set_account(user);
+        }
+    }
+
     /// À chaque image : réponses du fil, effacements, demandes, enregistrement.
     pub(in crate::ui) fn offline_tick(&mut self) {
+        self.images_account_tick();
+        // Les dossiers d'images des comptes retirés suivent la liste des comptes,
+        // avec ou sans historique hors ligne.
+        let kept = self.kept_users();
+        if let Some(users) = sweep(&mut self.offline.images_known, &mut self.offline.images_swept, kept.clone()) {
+            self.images.keep_only(users);
+        }
         if !self.offline.attached {
             return;
         }
@@ -102,7 +127,6 @@ impl App {
             self.offline.enabled = Some(enabled);
         }
         // Comptes de la liste, hors ceux qu'on retire : les autres n'ont plus d'historique.
-        let kept = self.kept_users();
         if let Some(users) = sweep(&mut self.offline.known, &mut self.offline.swept, kept) {
             self.offline.backend.keep_only(users);
         }

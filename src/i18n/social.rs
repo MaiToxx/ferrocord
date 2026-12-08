@@ -75,6 +75,13 @@ pub mod t {
         MARK_GUILD_READ = "Marquer le serveur comme lu", "Mark Server As Read";
         CAPTCHA = "Discord demande une vérification (captcha)\u{a0}: faites cette action dans l'application officielle.", "Discord asks for a verification (captcha): do this in the official app.";
         REFUSED = "Discord a refusé cette action", "Discord refused this action";
+        RAFALE_MESSAGES = "Vous envoyez beaucoup de messages en peu de temps\u{a0}: Discord peut y voir du spam.", "You are sending many messages in a short time: Discord may see this as spam.";
+        RAFALE_MEME_TEXTE = "Le même texte part dans plusieurs salons\u{a0}: Discord peut y voir du spam.", "The same text is going to several channels: Discord may see this as spam.";
+        RAFALE_INVITATIONS = "Des invitations partent dans plusieurs salons\u{a0}: Discord peut y voir du spam.", "Invites are going to several channels: Discord may see this as spam.";
+        RAFALE_MENTIONS = "Plusieurs mentions de masse en peu de temps\u{a0}: Discord peut y voir du spam.", "Several mass mentions in a short time: Discord may see this as spam.";
+        RAFALE_OUVERTURES = "Beaucoup de conversations privées ouvertes en peu de temps\u{a0}: Discord peut y voir du spam.", "Many private conversations opened in a short time: Discord may see this as spam.";
+        RAFALE_AMIS = "Beaucoup de changements d'amis en peu de temps\u{a0}: Discord peut y voir du spam.", "Many friend changes in a short time: Discord may see this as spam.";
+        RAFALE_LIMITES = "Discord vous ralentit à répétition\u{a0}: patientez un moment avant de continuer.", "Discord keeps slowing you down: wait a moment before carrying on.";
         ACTION_ADD_FRIEND = "Demande d'ami", "Friend request";
         ACTION_ACCEPT = "Acceptation", "Accepting";
         ACTION_BLOCK = "Blocage", "Blocking";
@@ -105,6 +112,7 @@ pub mod f {
         confirm_leave(name) = "Quitter «\u{a0}{name}\u{a0}»\u{a0}?", "Leave “{name}”?";
         request_sent(name) = "Demande d'ami envoyée à {name}.", "Friend request sent to {name}.";
         failed(action, reason) = "{action} impossible\u{a0}: {reason}", "{action} failed: {reason}";
+        queued(head, secs) = "{head}\u{a0}: une toutes les {secs}\u{a0}s, pour protéger votre compte.", "{head}: one every {secs} s, to protect your account.";
         tab_count(tab, n) = "{tab} ({n})", "{tab} ({n})";
     }
 }
@@ -116,6 +124,7 @@ pub mod p {
     plurals! {
         friends = ["{n} ami", "{n} amis"], ["{n} friend", "{n} friends"];
         selected = ["{n} sélectionné", "{n} sélectionnés"], ["{n} selected", "{n} selected"];
+        actions_waiting = ["{n} action d'amis en attente", "{n} actions d'amis en attente"], ["{n} friend action waiting", "{n} friend actions waiting"];
         members = ["{n} membre", "{n} membres"], ["{n} member", "{n} members"];
     }
 }

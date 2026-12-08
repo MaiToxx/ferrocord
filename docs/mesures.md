@@ -2070,3 +2070,156 @@ une liaison saturée.
 À relever sur un partage 1440p60 pendant un jeu : « pire durée de traitement
 d'un tour (ms) » de la ligne de santé, et images clés par minute, avant et
 après ; processeur du fil de connexion en cycles (`QueryThreadCycleTime`).
+
+## Cache disque d'images : un dossier par compte, clé sans signature
+
+Le cache disque est en deux parties : `images/commun/` (emojis, autocollants,
+badges, décorations ; 64 Mo) et `images/<compte>/` (pièces jointes, embeds,
+avatars, bannières, icônes ; 256 Mo par compte, âge inchangé). Le dossier d'un
+compte est supprimé à la déconnexion et quand le compte quitte la liste
+(le balayage qui purge déjà l'historique hors ligne). L'ancien dossier à plat
+est supprimé au premier lancement, en tâche de fond. La clé d'une pièce jointe n'a plus ni `ex`,
+ni `is`, ni `hm` : la tête des fichiers ne les contient pas non plus.
+
+Essais : `images::disk` (aiguillage, comptes retirés, déconnexion, migration,
+tête de fichier), `net::cdn::tests::cache_key_ignores_the_attachment_signature`
+et `images::disk_cache_survives_restart` (bout en bout).
+
+À relever sur un vrai compte (non mesuré ici, hors ligne) : sur une session de
+30 minutes qui rouvre, le lendemain, des salons riches en pièces jointes dont
+les signatures ont été renouvelées, le nombre de requêtes d'images vers
+`media.discordapp.net`, avant et après. Avant : une par pièce jointe visible ;
+après : seulement celles que le disque n'a jamais vues. Une icône de serveur
+vue par deux comptes est téléchargée deux fois (une par compte), acceptée.
+
+## Minuterie à 1 ms pendant un appel (audit 2, lot L90)
+
+Windows arrondit les attentes chronométrées à 15,6 ms, et Windows 11 ignore la
+demande de précision d'un processus dont toutes les fenêtres sont masquées
+(derrière un jeu). `platform::media_timer::Resolution` prend la résolution à
+1 ms et sort le processus de l'économie d'énergie (`timeBeginPeriod(1)`,
+exemption de la limitation d'énergie du processus), comptée par référence :
+rendue à la dernière libération.
+
+État : le module est écrit et essayé (comptage, libération, montée refusée),
+mais **pas branché** sur l'appel ni sur le partage. La fiche du lot exige une
+mesure avant de le garder, et elle ne peut pas se faire hors ligne.
+
+À relever, sur un vrai appel, fenêtre masquée derrière un jeu, 5 minutes
+chacun, avant et après (une ligne `Resolution::acquire()` au début de la tâche
+d'appel, `voice::call::run`) :
+
+- gigue d'envoi des paquets Opus : écart à 20 ms entre deux envois (plus
+  grand écart, écart type) ;
+- cycles du processus pendant l'appel (`QueryProcessCycleTime`), pour chiffrer
+  le surcoût de la résolution à 1 ms.
+
+Sans gain mesuré sur la gigue, on laisse le module non branché (ou on le
+retire). Résultat de la mesure : à noter ici.
+
+## Lecteur des vidéos jointes : couleurs BT.709 et lecture par plages
+
+Couleurs : le lecteur lisait tout en BT.601 à plage limitée ; or les MP4 de 720
+lignes et plus sont presque toujours en BT.709 (rouges et verts légèrement
+faux). Il lit maintenant les étiquettes de la matrice (`MF_MT_YUV_MATRIX`) et
+de la plage (`MF_MT_VIDEO_NOMINAL_RANGE`) du type de sortie ; sans étiquette,
+BT.709 à partir de 720 lignes et BT.601 en dessous, plage limitée. Les
+coefficients (virgule fixe ×64) sont recalculés depuis les définitions de la
+norme et passés à la boucle de conversion avec l'image : les directs et les
+tuiles d'appel gardent BT.601. La boucle est la même (seuls les coefficients
+changent, lus dans une structure au lieu de constantes).
+
+Gros fichiers : au-delà de 64 Mio, et jusqu'à 1 Gio, un MP4, MOV ou M4A n'est
+plus refusé : un flux d'octets de Media Foundation (`video::codec::byte_stream`)
+tire des blocs d'1 Mio par requêtes `Range` (`net::cdn::fetch_range`, même
+client, mêmes hôtes, aucune redirection), garde 8 blocs au plus en mémoire et
+lit un bloc en avant tant que la lecture avance sans saut. Une recherche dans
+la vidéo demande le bloc voulu. Un serveur qui répond 200 au lieu de 206 donne
+l'échec « fichier trop gros pour le lecteur intégré » ; WebM, MP3 et Ogg, qui
+veulent le fichier en mémoire, restent limités à 64 Mio.
+
+Essais : `video::convert::tests` (rouge pur BT.709, plage pleine, BT.601
+inchangé), `video::codec::mf::reader::tests` (étiquettes, lecture par plages
+identique à la lecture en mémoire, saut), `video::play::ranges::tests` (blocs,
+saut, fin de fichier, mémoire bornée, lecture en avant), `net::cdn::tests`
+(plages sur un faux serveur local) et `voice::player::tests` (fichier de 65 Mio).
+
+Attente du réseau : un bloc absent du cache bloque la lecture du fichier
+jusqu'à son téléchargement. `Ranged` le dit (`on_stall`, la lecture en avant
+n'y compte pas) ; la poignée lève `Snapshot::buffering`, l'interface réveillée
+affiche l'avis de chargement par-dessus l'image, et le fil du lecteur recale
+l'horloge sur la position d'avant l'appel, avancée du son que la sortie a joué
+pendant l'attente, au lieu de jeter les images en retard
+(une attente annoncée, ou un appel de la source de plus de 200 ms). La couleur
+des images est relue de la source à chaque image publiée : une étiquette
+trouvée à la première image atteint la conversion.
+
+Cycles du fil de conversion (`QueryThreadCycleTime`, image 1080p I420 en RGBA à
+la taille de la source, 50 images par passe, 40 passes, banc hors ligne compilé
+en optimisé, sur un PC chargé) : à la base, 888 000 à 909 000 cycles par image
+(minimum de trois lancers) ; à la tête, 882 000 à 897 000. Les coefficients lus
+dans une structure ne coûtent rien de plus (écart sous le bruit de 2 %) : la
+boucle n'est pas monomorphisée par matrice et plage.
+
+À relever sur un vrai appel (non mesuré ici) : mémoire privée (`perf::memory`)
+et délai jusqu'à la première image pour une vidéo de 200 Mio ; pour une vidéo de
+50 Mio, comparer le chemin en mémoire et le chemin par plages.
+
+### Lot L113 : suppression de bruit DeepFilterNet (8 décembre 2026)
+
+Plugin coupé par défaut (`audio/dsp/dfn/`). Mesures faites hors ligne, sans version optimisée
+(aucune compilation de release dans ce lot) :
+
+- **Poids** : 2 133 871 nombres ; `dfn3.f16` 4 267 742 octets au lieu de 8 535 484 en `f32`
+  (+4,27 Mo sur l'exécutable). Conversion en `f32` à l'activation du plugin : 8,5 Mio de mémoire
+  de plus, rendus à la coupure ; plugin coupé, aucune allocation (compteur
+  `dfn::weights::conversions` inchangé, essai `nothing_is_converted_while_the_dfn_plugin_is_off`).
+- **Exactitude** : la sortie de référence de libDF (20 trames) est retrouvée avec un rapport
+  signal-écart de **63,8 dB** avec les poids en demi-précision (barrière du lot : 30 dB ; Serein,
+  en `f32` : plus de 90 dB). Les poids `f32` ne sont donc pas versionnés.
+- **Retard** : 30 ms du modèle (essai `the_output_trails_the_input_by_thirty_milliseconds`) plus
+  20 ms de la file vers le fil de traitement : 50 ms.
+- **Coût d'un pas de 10 ms** : essai `measure_the_cost_of_a_step` (`#[ignore]`), 1 000 pas (bruit,
+  voix d'essai, silence), en cycles du fil. En débogage, mesuré : médiane 16,2 ms (50,7 millions de
+  cycles), 99e centile 21,8 ms : le réseau n'est pas optimisé dans ce profil, et le repli
+  automatique le renvoie à RNNoise. **À relever en version optimisée** sur le PC de l'utilisateur,
+  au repos puis chargé :
+  `cargo test --release --lib measure_the_cost_of_a_step -- --ignored --nocapture` ; barrière :
+  médiane sous 1 ms et 99e centile sous 3 ms par pas, sinon le plugin n'est pas intégré. Référence
+  de Serein : 0,18 ms par pas (médiane) sur un Apple M5 Pro.
+- **Taille de l'exécutable** : à relever avant et après sur une version optimisée ; attendu :
+  +4,3 Mo.
+
+
+## Texte bidirectionnel : arabe et hébreu mêlés au latin (lot L104)
+
+egui 0.37 met chaque passage en forme avec HarfBuzz mais n'applique pas l'algorithme
+bidirectionnel d'Unicode : une ligne qui mêle hébreu ou arabe et latin se lisait dans le désordre.
+`src/ui/bidi.rs` (crate `unicode-bidi`) découpe le texte avant la mise en page (un mot de droite à
+gauche par section, chaque neutre ou chiffre arabe seul, le latin par morceaux de même niveau),
+puis range les passages de chaque ligne dans l'ordre visuel (règles L1 et L2) et refait le
+maillage de la ligne (fonds, glyphes, soulignés, barrés) : un glyphe par caractère, dans l'ordre
+logique, comme le reste de Ferrocord le suppose. Le texte latin ne passe que par `needs_bidi`
+(un test d'ASCII sur le texte entier, puis une recherche de classe sur les seuls caractères
+au-delà de U+0590). Messages, pseudos et saisie sont concernés ; les lignes restent alignées à
+gauche. Bornes : 16 Kio de texte et 128 lignes ; au-delà, ou si une ligne n'a pas la forme
+attendue (mot coupé par le retour à la ligne, texte tronqué), la mise en page d'avant est rendue.
+
+Cycles du fil (`QueryThreadCycleTime`), message de 150 à 200 caractères, **build de test non
+optimisé** (`cargo test --lib bidi::tests::measure_costs -- --ignored --nocapture
+--test-threads=1`, à refaire en `--release` sur la machine pour les chiffres définitifs) :
+
+| Étape | Cycles par message |
+|---|---|
+| `needs_bidi`, message latin | 15 000 (0,7 % de la mise en page latine : 2 000 000) |
+| mise en page egui, message mixte, avant le lot | 6 000 000 |
+| `split_sections` | 300 000 |
+| mise en page du texte coupé (une section par mot et par neutre) | 30 000 000 |
+| `reorder` | 1 300 000 |
+
+Une mise en page mixte coûte donc environ cinq fois celle d'avant, presque tout dans les sections
+de plus ; elle n'est faite qu'une fois par message (cache de `text_cache`, puis cache de galleys
+d'egui sur le texte coupé) et une fois par pseudo (même cache). Le texte latin ne change pas :
+`latin_text_is_untouched` vérifie que la galley est identique à celle d'egui. À relever sur une
+vraie conversation : temps d'image d'un fil de 50 messages mixtes, avant et après, au premier
+affichage puis au défilement.

@@ -40,6 +40,30 @@ impl Rnn {
         Rnn { state: DenoiseState::new(), input: [0.0; RNN_FRAME], output: [0.0; RNN_FRAME], dry: [0.0; RNN_FRAME], primed: false }
     }
 
+    /// RNNoise qui reprend un flux au point où un autre l'a laissé (repli de DeepFilterNet) :
+    /// `last` est la dernière demi-trame déjà rendue, qui réchauffe l'état (la première trame de
+    /// RNNoise est un fondu d'entrée) et ressort telle quelle en tête de la sortie, sans trou.
+    pub fn continued_from(last: &[f32; RNN_FRAME]) -> Self {
+        let mut rnn = Self::new();
+        for (i, x) in rnn.input.iter_mut().zip(last) {
+            *i = x * SCALE;
+        }
+        rnn.state.process_frame(&mut rnn.output, &rnn.input);
+        rnn.dry = *last;
+        rnn
+    }
+
+    /// Oublie la dernière demi-trame d'entrée : après une coupure, elle ne doit pas ressortir hors
+    /// de son contexte (le micro rouvert, parfois des minutes plus tard).
+    pub fn forget(&mut self) {
+        self.dry = [0.0; RNN_FRAME];
+        // Deux trames de silence chassent les 10 ms que garde `DenoiseState` (sans allocation).
+        self.input = [0.0; RNN_FRAME];
+        for _ in 0..2 {
+            self.state.process_frame(&mut self.output, &self.input);
+        }
+    }
+
     /// Débruite `mono` sur place, par trames entières de 10 ms (un reste plus
     /// court, qui n'arrive pas dans la chaîne, passe tel quel). `strength` :
     /// 1 à 100.

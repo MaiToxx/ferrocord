@@ -36,7 +36,7 @@ async fn next(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
 async fn next_raw(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
     loop {
         match within("événement vocal", rx.recv()).await {
-            Some(VoiceEvent::Ping(_)) => {}
+            Some(VoiceEvent::Ping(_) | VoiceEvent::Step(_)) => {}
             Some(e) => return e,
             None => panic!("connexion vocale arrêtée sans Closed"),
         }
@@ -580,4 +580,48 @@ async fn appel_sans_rapport_d_emetteur_du_son() {
         }
     }
     ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
+/// Prochain événement, étapes comprises (hors latence).
+async fn next_step(rx: &mut mpsc::Receiver<VoiceEvent>) -> VoiceEvent {
+    loop {
+        match within("événement vocal", rx.recv()).await {
+            Some(VoiceEvent::Ping(_)) => {}
+            Some(e) => return e,
+            None => panic!("connexion vocale arrêtée sans Closed"),
+        }
+    }
+}
+
+/// Les étapes de la connexion arrivent dans l'ordre, avant « prêt ».
+#[tokio::test]
+async fn voice_reports_its_steps_in_order() {
+    use ferrocord::net::voice::Phase;
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 0).await;
+    assert_eq!(next_step(&mut rx).await, VoiceEvent::Step(Phase::Signaling));
+    assert_eq!(next_step(&mut rx).await, VoiceEvent::Step(Phase::Network { tries: 1 }));
+    assert_eq!(next_step(&mut rx).await, VoiceEvent::Step(Phase::Media));
+    assert_eq!(next_step(&mut rx).await, VoiceEvent::Ready { ssrc: MY_SSRC });
+    drop(tx);
+}
+
+/// Découverte sans réponse : chaque relance annonce son numéro d'essai.
+#[tokio::test]
+async fn voice_counts_the_discovery_tries() {
+    use ferrocord::net::voice::Phase;
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    c.hello(30_000.0).await;
+    c.recv_op(0).await;
+    c.send(json!({"op": 2, "d": {"ssrc": MY_SSRC, "ip": "127.0.0.1", "port": server.udp_port(), "modes": [AES], "heartbeat_interval": 1}})).await;
+    assert_eq!(next_step(&mut rx).await, VoiceEvent::Step(Phase::Signaling));
+    for tries in 1..=3u8 {
+        server.recv_udp().await;
+        assert_eq!(next_step(&mut rx).await, VoiceEvent::Step(Phase::Network { tries }));
+    }
+    drop(tx);
 }

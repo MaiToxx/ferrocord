@@ -317,7 +317,7 @@ impl App {
             let profile = InputProfile::of(&v);
             // Suppression de bruit : seulement avec le plugin RNNoise (lot E4 ;
             // l'étage d'origine a été retiré, 0.1.13).
-            let rnn_on = crate::plugins::on(crate::plugins::Id::NoiseRnn);
+            let rnn_on = crate::plugins::noise_on();
             sub_line(ui, &t, pt::INPUT_PROFILE.get(lang), profile.label(lang), |ui| {
                 ui.set_min_width(MENU_WIDTH);
                 for p in [InputProfile::Isolation, InputProfile::Studio, InputProfile::Custom] {

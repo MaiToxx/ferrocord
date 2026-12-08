@@ -124,7 +124,7 @@ fn layout_within(ui: &egui::Ui, job: LayoutJob, max_bytes: usize) -> Arc<Galley>
         e.tick = tick;
         return e.galley.clone();
     }
-    let g = ui.fonts_mut(|f| f.layout_job(job));
+    let g = super::bidi::layout(ui, job);
     let bytes = weight(&g);
     // Une mise en page plus grosse que le quart du plafond (message immense)
     // n'est pas gardée : egui la garde déjà tant qu'elle reste affichée.
@@ -258,5 +258,30 @@ mod tests {
             let b = layout(ui, job("x"));
             assert!(!Arc::ptr_eq(a.as_ref().expect("mise en page"), &b));
         });
+    }
+
+    /// Lot L104 : un message qui mêle hébreu et latin est mis en page dans l'ordre visuel, gardé
+    /// d'une image à l'autre comme les autres, et pèse ce que sa mise en page pèse.
+    #[test]
+    fn mixed_direction_layouts_are_kept() {
+        let ctx = egui::Context::default();
+        super::super::fonts::install_quiet(&ctx);
+        // Les essais d'autres modules changent le compteur global des polices, qui vide le cache :
+        // sur huit images, au moins deux se suivent sans que cela arrive.
+        let mut prev: Option<Arc<Galley>> = None;
+        let mut kept = 0;
+        for _ in 0..8 {
+            run(&ctx, |ui| {
+                let g = layout(ui, job("hello שלום world"));
+                let chars: String = g.rows[0].glyphs.iter().map(|g| g.chr).collect();
+                assert_eq!(chars, "hello שלום world");
+                let x = |c: char| g.rows[0].glyphs.iter().find(|g| g.chr == c).map_or(f32::NAN, |g| g.pos.x);
+                assert!(x('\u{5dd}') < x('\u{5e9}'), "le mot hébreu se lit de droite à gauche");
+                kept += usize::from(prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, &g)));
+                prev = Some(g);
+            });
+        }
+        assert!(kept >= 1, "mise en page jamais gardée");
+        assert!(len(&ctx) <= 1);
     }
 }

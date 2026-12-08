@@ -40,6 +40,12 @@ pub mod t {
         ERR_SCREEN_PRIVACY = "Windows bloque la capture d'écran pour Ferrocord. Ouvrez Paramètres > Confidentialité et sécurité > Captures d'écran et enregistrement, autorisez Ferrocord (ou les applications de bureau), puis réessayez.", "Windows is blocking screen capture for Ferrocord. Open Settings > Privacy & security > Screenshots and screen recording, allow Ferrocord (or desktop apps), then try again.";
         ERR_GONE = "Cette source n'existe plus (fenêtre fermée, écran ou caméra débranché).", "This source is gone (window closed, screen or camera unplugged).";
         ERR_UNSUPPORTED = "Ce Windows ne permet pas cette capture.", "This version of Windows can't capture this.";
+        ERR_DSHOW_UNAVAILABLE = "caméra DirectShow indisponible", "DirectShow camera unavailable";
+        ERR_DSHOW_FORMAT = "format vidéo non pris en charge par cette caméra", "video format not supported by this camera";
+        ERR_DSHOW_NO_MODE = "la caméra n'offre aucun mode de capture jusqu'à 1920×1080", "the camera offers no capture mode up to 1920×1080";
+        ERR_DSHOW_NO_RGB = "Windows n'a pas pu convertir cette caméra en vidéo RGB", "Windows couldn't convert this camera to RGB video";
+        ERR_DSHOW_CHANGED = "la caméra a changé de format\u{a0}: rallumez-la", "the camera changed format: turn it on again";
+        ERR_NO_PICTURE = "aucune image", "no picture";
     }
 }
 

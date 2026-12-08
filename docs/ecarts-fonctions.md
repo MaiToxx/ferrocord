@@ -104,7 +104,7 @@ lancé pour cet audit.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` |
+| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même, et les raccourcis posés par une version antérieure (menu Démarrer, bureau, barre des tâches) la reçoivent au premier lancement de chaque version installée |
 | Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) ; sans niveau choisi, le réglage par défaut du serveur s'applique (`default_message_notifications`, `notify::level`, 0.1.57) et il est montré coché |
 | Muet et niveau **par catégorie** | **fait** | menu de la ligne de catégorie et fenêtre des notifications du serveur (`ui/notif_settings.rs`, lot N) |
 | Fenêtre « Paramètres de notification » du serveur (tableau des exceptions par salon, mentions surlignées, événements muets, notifications mobiles) | partiel | fenêtre et exceptions par salon faites (lot N) ; mentions surlignées, événements muets et notifications mobiles absents |
@@ -188,9 +188,9 @@ lancé pour cet audit.
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
 | Statut « traîne » (hang status) | absent | — |
-| Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` |
+| Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` ; changer de fenêtre, d'écran ou de qualité pendant un direct ouvre la nouvelle capture à côté de l'ancienne et bascule à sa première image (même horloge, une image clé : le direct n'est pas coupé) ; si la bascule échoue, l'ancienne source continue et le bandeau y revient, caméras virtuelles DirectShow (`video/capture/dshow.rs`) |
 | Arrière-plan vidéo flou ou image | absent | — |
-| Aperçu de son direct, pointeur, changer de fenêtre sans arrêter | partiel *(à confirmer)* | aperçu avant de partager ; changement à chaud non repéré |
+| Aperçu de son direct, pointeur | partiel *(à confirmer)* | aperçu avant de partager ; changer de fenêtre sans arrêter : fait, voir la ligne précédente |
 | Panneau vocal : boutons caméra, partage, tableau de sons, suppression de bruit | **fait** | bruit, caméra, partage, tableau de sons dans le panneau (`ui/voice/panel.rs`, lot V) |
 | Appels privés et de groupe, sonnerie | fait | `ui/call.rs` |
 | Réglages d'un **salon vocal** : débit, nombre maximal, région, qualité vidéo | **fait** | débit, limite, région, qualité vidéo (`net/admin/channels.rs`, `ui/channel_settings/overview.rs`, lot S) |
@@ -279,7 +279,7 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 
 | Fonction | État |
 |---|---|
-| Statut en ligne, inactif, ne pas déranger, invisible | fait |
+| Statut en ligne, inactif, ne pas déranger, invisible | fait ; inactif après dix minutes sans geste ou au verrouillage de la session (jamais pendant un appel), et « absent » (`afk`, notifications vers le téléphone) au délai d'inactivité des notifications push du compte |
 | Statut personnalisé : texte, emoji, expiration (30 min, 1 h, 4 h, 24 h, jamais) | **fait** — `ui/settings/synced.rs`, emoji animé compris ; seul « effacer aujourd'hui » manque |
 | Menu du panneau utilisateur (clic sur l'avatar : statut, statut personnalisé, changer de compte, copier l'identifiant) | **fait** — clic : carte de mon compte ; clic droit : statut, statut personnalisé, compte, identifiant (`ui/quick_profile.rs`) |
 | Changement de compte, plusieurs comptes | fait (`ui/accounts.rs`) |

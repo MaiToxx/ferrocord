@@ -19,6 +19,10 @@ mod mls;
 mod verify;
 mod video;
 
+/// Passerelle simulée, pour les essais seulement (voir `sim.rs`).
+#[cfg(any(test, feature = "essais-dave"))]
+#[doc(hidden)]
+pub mod sim;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -167,6 +171,14 @@ impl DaveSession {
     /// Le groupe MLS est établi et nos trames partent chiffrées.
     pub fn is_encrypting(&self) -> bool {
         self.protocol > 0 && self.encryptor.has_key()
+    }
+
+    /// Indice de feuille de ce membre dans le groupe (essais : la passerelle
+    /// simulée en a besoin pour proposer son retrait).
+    #[cfg(any(test, feature = "essais-dave"))]
+    #[doc(hidden)]
+    pub fn leaf_index(&self) -> Option<u32> {
+        self.group.as_ref().map(|g| g.me)
     }
 
     /// Époque MLS courante (0 hors groupe établi).

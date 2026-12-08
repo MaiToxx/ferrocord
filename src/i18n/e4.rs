@@ -9,12 +9,28 @@ pub mod t {
     texts! {
         // Suppression de bruit RNNoise.
         RNN = "Suppression de bruit RNNoise", "RNNoise noise suppression";
-        RNN_ABOUT = "Nettoie votre micro sur cet ordinateur, avant l'envoi, avec le réseau de neurones RNNoise\u{a0}: clavier, ventilateur et bruits de fond sont retirés bien mieux que par le filtre d'origine, qu'il remplace quand «\u{a0}Suppression du bruit\u{a0}» est activée. Intensité et essai «\u{a0}S'entendre\u{a0}» dans Paramètres > Voix et vidéo.", "Cleans your microphone on this computer, before sending, with the RNNoise neural network: keyboard, fan and background noise are removed far better than by the original filter, which it replaces while “Noise suppression” is on. Strength and the “Hear yourself” test are in Settings > Voice & Video.";
+        RNN_ABOUT = "Nettoie votre micro sur cet ordinateur, avant l'envoi, avec le réseau de neurones RNNoise\u{a0}: clavier, ventilateur et bruits de fond sont retirés bien mieux que par le filtre d'origine, qu'il remplace quand «\u{a0}Suppression du bruit\u{a0}» est activée. Intensité et essai «\u{a0}S'entendre\u{a0}» dans Paramètres > Voix et vidéo. Si DeepFilterNet est activé aussi, c'est lui qui travaille\u{a0}; RNNoise ne sert alors que de repli.", "Cleans your microphone on this computer, before sending, with the RNNoise neural network: keyboard, fan and background noise are removed far better than by the original filter, which it replaces while “Noise suppression” is on. Strength and the “Hear yourself” test are in Settings > Voice & Video. If DeepFilterNet is on too, it does the work; RNNoise is then only the fallback.";
         RNN_STRENGTH = "Intensité de RNNoise", "RNNoise strength";
         RNN_STRENGTH_TIP = "À 100\u{a0}%, seul le son nettoyé est envoyé\u{a0}; plus bas, un peu du son d'origine est gardé, ce qui sonne plus naturel.", "At 100%, only the cleaned sound is sent; lower, some of the original sound is kept, which sounds more natural.";
         RNN_HEAR = "S'entendre", "Hear yourself";
         RNN_HEAR_STOP = "Arrêter l'essai", "Stop the test";
         RNN_NEEDS_NOISE = "RNNoise n'agit que si «\u{a0}Suppression du bruit\u{a0}» est activée ci-dessus.", "RNNoise only works while “Noise suppression” above is on.";
+
+        // Suppression de bruit DeepFilterNet (lot L113).
+        DFN = "Suppression de bruit DeepFilterNet", "DeepFilterNet noise suppression";
+        DFN_ABOUT = "Nettoie votre micro sur cet ordinateur, avant l'envoi, avec le réseau de neurones DeepFilterNet3\u{a0}: clavier, ventilateur et bruits de rue sont retirés avec moins de voix métallique que RNNoise, mais le calcul est plus lourd et le son a 50\u{a0}ms de retard (le relâchement de l'appui-pour-parler est allongé d'autant). Actif, il remplace RNNoise, même activé\u{a0}; RNNoise ne reprend la place que si l'ordinateur ne suit pas et que le repli automatique est coché. Sans effet sur le son reçu.", "Cleans your microphone on this computer, before sending, with the DeepFilterNet3 neural network: keyboard, fan and street noise are removed with less metallic voice than RNNoise, but it costs more processing and the sound is delayed by 50 ms (push-to-talk release is extended by as much). While on, it replaces RNNoise, even if that is on too; RNNoise takes over only if the computer cannot keep up and automatic fallback is ticked. Has no effect on received sound.";
+        DFN_LEVEL = "Intensité de DeepFilterNet", "DeepFilterNet strength";
+        DFN_LEVEL_TIP = "Faible et moyen gardent un peu du bruit de la pièce (retrait limité à 12 ou 24\u{a0}dB)\u{a0}; fort laisse le modèle faire tout\u{a0}; très fort ajoute un filtre qui retire encore du bruit entre les mots.", "Low and medium keep some of the room sound (reduction limited to 12 or 24 dB); high lets the model do everything; very high adds a filter that removes more noise between words.";
+        DFN_LOW = "Faible (12\u{a0}dB au plus)", "Low (12 dB at most)";
+        DFN_MEDIUM = "Moyen (24\u{a0}dB au plus)", "Medium (24 dB at most)";
+        DFN_HIGH = "Fort", "High";
+        DFN_VERY_HIGH = "Très fort", "Very high";
+        DFN_AUTO = "Repli automatique sur RNNoise si le processeur ne suit pas", "Fall back to RNNoise automatically if the processor cannot keep up";
+        DFN_AUTO_TIP = "Si le calcul dépasse 3\u{a0}ms par pas de 10\u{a0}ms en moyenne (un jeu qui occupe la machine, par exemple), RNNoise prend la place jusqu'au prochain réglage ou appel, sans couper la voix.", "If the computation averages more than 3 ms per 10 ms step (a game keeping the machine busy, for example), RNNoise takes over until the next setting change or call, without cutting your voice.";
+        DFN_HEAR = "S'entendre", "Hear yourself";
+        DFN_NEEDS_NOISE = "DeepFilterNet n'agit que si «\u{a0}Suppression du bruit\u{a0}» est activée ci-dessus.", "DeepFilterNet only works while “Noise suppression” above is on.";
+        DFN_FELL_BACK = "Suppression de bruit passée à RNNoise\u{a0}: processeur trop occupé", "Noise suppression switched to RNNoise: processor too busy";
+        RNN_REPLACED = "DeepFilterNet est activé et prend la place de RNNoise\u{a0}; RNNoise ne sert que s'il doit le remplacer.", "DeepFilterNet is on and takes RNNoise's place; RNNoise is only used if it has to step in.";
 
         // Égaliseur.
         EQ = "Égaliseur des voix", "Voice equalizer";

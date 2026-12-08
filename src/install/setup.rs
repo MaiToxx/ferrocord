@@ -88,6 +88,9 @@ pub struct Places {
     /// Dossier « Programmes » du menu Démarrer.
     pub start_menu: PathBuf,
     pub desktop: Option<PathBuf>,
+    /// Dossier des raccourcis épinglés à la barre des tâches (l'utilisateur
+    /// y a pu épingler Ferrocord : ces raccourcis-là ne sont pas les nôtres).
+    pub pinned: Option<PathBuf>,
     /// Réglages et cache, effacés seulement sur demande.
     pub data: Vec<PathBuf>,
 }
@@ -102,6 +105,7 @@ impl Places {
             programs: local.join("Programs").join("Ferrocord"),
             start_menu: roaming.join("Microsoft").join("Windows").join("Start Menu").join("Programs"),
             desktop: crate::platform::desktop_dir(),
+            pinned: Some(roaming.join("Microsoft").join("Internet Explorer").join("Quick Launch").join("User Pinned").join("TaskBar")),
             data: vec![roaming.join("ferrocord"), local.join("ferrocord")],
         })
     }
@@ -155,6 +159,37 @@ pub fn should_offer(exe: &Path, places: &Places, command: Command, plain_launch:
     command == Command::Run && plain_launch && !seen && !dev_build(exe) && !same_path(exe, &places.target())
 }
 
+/// Donne l'identité d'application de Ferrocord aux raccourcis que des versions
+/// antérieures ont posés : menu Démarrer, bureau et raccourcis épinglés à la
+/// barre des tâches qui visent l'exécutable installé. Windows doit trouver la
+/// même identité dans le processus et dans tous les raccourcis, sinon la
+/// fenêtre ouverte prend un bouton à part, à côté de l'icône épinglée.
+/// Chaque raccourci est relu d'abord ; seuls ceux qui n'ont pas la bonne
+/// identité sont réécrits, aucun raccourci absent n'est créé. Rend le nombre
+/// de raccourcis réécrits.
+pub fn stamp_shortcuts(sh: &mut dyn Shell, places: &Places) -> usize {
+    let target = places.target();
+    let id = crate::state::notify::APP_USER_MODEL_ID;
+    let mut candidates: Vec<PathBuf> = places.links().collect();
+    if let Some(entries) = places.pinned.as_deref().and_then(|d| std::fs::read_dir(d).ok()) {
+        candidates.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))));
+    }
+    candidates.into_iter().filter(|lnk| sh.stamp_app_id(lnk, &target, id).unwrap_or(false)).count()
+}
+
+/// [`stamp_shortcuts`], une seule fois par version : le mémo retient la
+/// version dont les raccourcis ont été vus. À appeler hors du fil d'interface.
+pub fn stamp_shortcuts_once(sh: &mut dyn Shell, places: &Places, memo_path: &Path, version: &str) {
+    if super::memo::read(memo_path).raccourcis_version.as_deref() == Some(version) {
+        return;
+    }
+    stamp_shortcuts(sh, places);
+    // Relu juste avant d'écrire : le service de mise à jour écrit le même fichier.
+    let mut memo = super::memo::read(memo_path);
+    memo.raccourcis_version = Some(version.to_owned());
+    let _ = super::memo::write(memo_path, &memo);
+}
+
 fn remove_if_present(p: &Path) -> io::Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -183,7 +218,7 @@ pub fn install(h: &mut dyn Hive, sh: &mut dyn Shell, places: &Places, source: &P
         }
     }
     remove_if_present(&places.programs.join(LEGACY_UNINSTALLER))?;
-    let shortcut = Shortcut { target: &target, dir: &places.programs, description: DESCRIPTION };
+    let shortcut = Shortcut { target: &target, dir: &places.programs, description: DESCRIPTION, app_id: crate::state::notify::APP_USER_MODEL_ID };
     std::fs::create_dir_all(&places.start_menu)?;
     sh.create(&places.start_menu.join(LINK), &shortcut)?;
     if let (true, Some(desktop)) = (o.desktop, &places.desktop) {
@@ -515,6 +550,18 @@ pub fn at_startup(raw: &[String], plain_launch: bool) -> Next {
             Next::Exit(0)
         }
         Command::Run => {
+            // Copie installée : les raccourcis posés par une version antérieure
+            // reçoivent l'identité d'application (hors du fil d'interface, une
+            // fois par version). Jamais pendant une mesure.
+            if same_path(&exe, &places.target())
+                && std::env::var_os("FERROCORD_PERF").is_none()
+                && let Some(memo_path) = super::memo::default_path()
+            {
+                let places = places.clone();
+                let _ = std::thread::Builder::new().name("ferrocord-raccourcis".into()).spawn(move || {
+                    let _ = crate::panics::contain(|| stamp_shortcuts_once(&mut WindowsShell, &places, &memo_path, version));
+                });
+            }
             // D'abord ce qui ne coûte rien : un exécutable installé ou de
             // compilation ne lit même pas le fichier.
             // Jamais pendant une mesure (`tools/mesures.ps1`, FERROCORD_PERF).
@@ -588,6 +635,7 @@ mod tests {
                 programs: root.join("Local").join("Programs").join("Ferrocord"),
                 start_menu: root.join("Roaming").join("Menu").join("Programs"),
                 desktop: Some(root.join("Bureau")),
+                pinned: Some(root.join("Roaming").join("Epingles")),
                 data: vec![root.join("Roaming").join("ferrocord"), root.join("Local").join("ferrocord")],
             };
             std::fs::create_dir_all(root.join("Bureau")).unwrap();
@@ -739,6 +787,46 @@ mod tests {
         assert!(!dev_build(&p.download));
     }
 
+    /// Raccourcis d'une version antérieure : ceux qui existent sans identité la reçoivent
+    /// (menu Démarrer, bureau, barre des tâches), un absent n'est pas créé, un autre
+    /// programme épinglé n'est pas touché, et le contrôle ne se refait pas pour la même version.
+    #[test]
+    fn old_shortcuts_get_the_app_identity_once_per_version() {
+        let p = Profile::new("raccourcis");
+        let id = crate::state::notify::APP_USER_MODEL_ID;
+        let target = p.places.target();
+        let old = |t: &Path| format!("{}\n{}\nClient\n", t.display(), p.places.programs.display());
+        std::fs::create_dir_all(&p.places.start_menu).unwrap();
+        let pinned_dir = p.places.pinned.clone().unwrap();
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        let menu = p.places.start_menu.join(LINK);
+        let pinned = pinned_dir.join("Ferrocord.lnk");
+        let foreign = pinned_dir.join("Autre.lnk");
+        let desktop = p.root.join("Bureau").join(LINK);
+        std::fs::write(&menu, old(&target)).unwrap();
+        std::fs::write(&pinned, old(&target)).unwrap();
+        std::fs::write(&foreign, old(Path::new(r"C:\autre\autre.exe"))).unwrap();
+
+        let memo_path = p.root.join("installation.json");
+        stamp_shortcuts_once(&mut PlainShell, &p.places, &memo_path, "1.0.0");
+        for lnk in [&menu, &pinned] {
+            assert_eq!(std::fs::read_to_string(lnk).unwrap().lines().last(), Some(id), "{}", lnk.display());
+        }
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), old(Path::new(r"C:\autre\autre.exe")), "raccourci d'un autre programme");
+        assert!(!desktop.exists(), "un raccourci absent n'est pas créé");
+        assert_eq!(super::super::memo::read(&memo_path).raccourcis_version.as_deref(), Some("1.0.0"));
+
+        // Même version : plus de relecture (un raccourci remis sans identité reste tel quel) ;
+        // version suivante : contrôle refait, et ce qui a déjà l'identité n'est pas réécrit.
+        std::fs::write(&menu, old(&target)).unwrap();
+        stamp_shortcuts_once(&mut PlainShell, &p.places, &memo_path, "1.0.0");
+        assert_eq!(std::fs::read_to_string(&menu).unwrap(), old(&target));
+        assert_eq!(stamp_shortcuts(&mut PlainShell, &p.places), 1, "seul le raccourci remis sans identité est réécrit");
+        stamp_shortcuts_once(&mut PlainShell, &p.places, &memo_path, "1.0.1");
+        assert_eq!(super::super::memo::read(&memo_path).raccourcis_version.as_deref(), Some("1.0.1"));
+        let _ = std::fs::remove_dir_all(&p.root);
+    }
+
     #[test]
     fn install_then_uninstall_leaves_nothing_but_the_data() {
         let p = Profile::new("complet");
@@ -758,6 +846,8 @@ mod tests {
         assert!(!p.places.programs.join(COPY).exists());
         let menu = std::fs::read_to_string(p.places.start_menu.join(LINK)).unwrap();
         assert!(menu.starts_with(&target.display().to_string()), "{menu}");
+        // Le raccourci porte l'identité d'application des notifications et du processus.
+        assert_eq!(menu.lines().last(), Some(crate::state::notify::APP_USER_MODEL_ID), "{menu}");
         assert!(p.root.join("Bureau").join(LINK).exists());
         let q = format!("\"{}\"", target.display());
         assert_eq!(h.get(UNINSTALL_KEY, "DisplayName").as_deref(), Some("Ferrocord"));

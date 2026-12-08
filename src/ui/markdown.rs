@@ -752,6 +752,9 @@ fn spans_rects(galley: &egui::Galley, pos: egui::Pos2, ranges: &[Range<usize>], 
     let mut k = 0;
     for row in &galley.rows {
         let mut current: Option<(usize, egui::Rect)> = None;
+        // Ligne réordonnée (texte de droite à gauche, lot L104) : deux caractères voisins dans le
+        // texte ne le sont plus forcément à l'écran, un même passage donne alors plusieurs rectangles.
+        let mixed = super::bidi::is_reordered(row);
         for g in &row.glyphs {
             while k < ranges.len() && ranges[k].end <= c {
                 k += 1;
@@ -763,7 +766,7 @@ fn spans_rects(galley: &egui::Galley, pos: egui::Pos2, ranges: &[Range<usize>], 
                 egui::Rect::from_min_size(pos + row.pos.to_vec2() + egui::vec2(g.pos.x, 0.0), egui::vec2(g.advance_width, row.size.y))
             };
             current = match (current, hit) {
-                (Some((a, r)), Some(h)) if a == h => Some((a, r.union(rect))),
+                (Some((a, r)), Some(h)) if a == h && (!mixed || (rect.min.x <= r.max.x + 1.0 && rect.max.x >= r.min.x - 1.0)) => Some((a, r.union(rect))),
                 (prev, hit) => {
                     if let Some(p) = prev {
                         out.push(p);
@@ -1254,5 +1257,36 @@ mod tests {
             h
         };
         assert_eq!(height("a ||b|| c\n||```x```||"), height("a b c\n```x```"));
+    }
+
+    /// Lot L104 : rectangles des passages d'une ligne qui mêle hébreu et latin.
+    #[test]
+    fn spans_rects_follow_the_visual_order_of_mixed_lines() {
+        let ctx = egui::Context::default();
+        super::super::fonts::install_quiet(&ctx);
+        let galley_of = |text: &str| {
+            let mut out = None;
+            let mut f = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut job = LayoutJob::simple(text.into(), FontId::proportional(14.0), Color32::WHITE, 400.0);
+                job.wrap.max_width = 400.0;
+                out = Some(super::super::bidi::layout(ui, job));
+            });
+            f.textures_delta.clear();
+            out.expect("mise en page")
+        };
+        // Un mot latin au milieu d'une phrase hébraïque : un seul rectangle, de la largeur du mot.
+        let g = galley_of("אבג abc דהו");
+        let rects = spans_rects(&g, egui::Pos2::ZERO, std::slice::from_ref(&(4..7)), false);
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        let glyphs = &g.rows[0].glyphs[4..7];
+        let (a, b) = (glyphs.iter().map(|g| g.pos.x).fold(f32::INFINITY, f32::min), glyphs.iter().map(|g| g.pos.x + g.advance_width).fold(f32::NEG_INFINITY, f32::max));
+        assert!((rects[0].1.min.x - a).abs() < 0.01 && (rects[0].1.max.x - b).abs() < 0.01, "{rects:?} / {a}..{b}");
+        // Un passage qui traverse un saut visuel (la fin d'un mot hébreu et le latin qui suit) : deux rectangles.
+        let g = galley_of("hello שלום world");
+        let rects = spans_rects(&g, egui::Pos2::ZERO, std::slice::from_ref(&(7..14)), false);
+        assert_eq!(rects.iter().filter(|(k, _)| *k == 0).count(), 2, "{rects:?}");
+        // Texte latin : un rectangle, comme avant.
+        let g = galley_of("hello world");
+        assert_eq!(spans_rects(&g, egui::Pos2::ZERO, std::slice::from_ref(&(2..9)), false).len(), 1);
     }
 }

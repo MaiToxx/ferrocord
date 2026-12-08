@@ -11,6 +11,7 @@ use super::proto::{wrapper, DecodeError, Msg, Value};
 /// Champs de premier niveau de `PreloadedUserSettings`.
 pub mod top {
     pub const VERSIONS: u32 = 1;
+    pub const VOICE_AND_VIDEO: u32 = 5;
     pub const TEXT_AND_IMAGES: u32 = 6;
     pub const NOTIFICATIONS: u32 = 7;
     pub const PRIVACY: u32 = 8;
@@ -74,6 +75,9 @@ pub enum Key {
     InAppNotifications,
     GoLiveNotify,
     BurstReactionNotify,
+    /// Délai d'absence (secondes) avant que Discord envoie les notifications au téléphone
+    /// (`voice_and_video.afk_timeout`).
+    AfkTimeout,
     // Statut, langue, apparence.
     Status,
     Locale,
@@ -116,6 +120,8 @@ impl Key {
             Key::InAppNotifications => (&[NOTIFICATIONS, 1], BoolWrap(true)),
             Key::GoLiveNotify => (&[NOTIFICATIONS, 2], BoolWrap(true)),
             Key::BurstReactionNotify => (&[NOTIFICATIONS, 4], BoolWrap(true)),
+            // Absent : dix minutes, comme l'inactivité automatique.
+            Key::AfkTimeout => (&[VOICE_AND_VIDEO, 6], U32Wrap(600)),
             Key::Status => (&[STATUS, 1], StrWrap),
             Key::Locale => (&[LOCALIZATION, 1], StrWrap),
             Key::Theme => (&[APPEARANCE, 1], Enum),
@@ -285,6 +291,18 @@ mod tests {
         assert_eq!(read(&m, Key::ExplicitOtherDm).unwrap(), SValue::Enum(0));
         assert_eq!(read_custom_status(&m).unwrap(), None);
         assert!(read_folders(&m).unwrap().is_empty());
+    }
+
+    /// Délai d'absence des notifications push : `voice_and_video` (5), champ 6, enveloppe de
+    /// `UInt32Value` ; dix minutes quand il est absent.
+    #[test]
+    fn afk_timeout_is_read_from_voice_and_video() {
+        let mut m = Msg::default();
+        assert_eq!(read(&m, Key::AfkTimeout).unwrap(), SValue::U32(600));
+        write(&mut m, Key::AfkTimeout, &SValue::U32(90)).unwrap();
+        assert_eq!(read(&m, Key::AfkTimeout).unwrap(), SValue::U32(90));
+        assert_eq!(Key::AfkTimeout.def().0, &[5, 6]);
+        assert_eq!(m.message(5).unwrap().and_then(|v| v.message(6).unwrap()).and_then(|w| w.varint(1)), Some(90));
     }
 
     #[test]

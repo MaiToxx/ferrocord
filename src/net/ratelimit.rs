@@ -635,9 +635,137 @@ impl RateLimits {
     }
 }
 
+/// Seau à jetons, pur (l'heure est un paramètre) : `capacite` jetons au
+/// plus, `par_s` jetons rendus par seconde. Un jeton réservé d'avance met le
+/// seau en négatif ; le délai rendu est le temps qu'il faut pour le payer.
+#[derive(Clone, Debug)]
+pub struct Seau {
+    jetons: f64,
+    capacite: f64,
+    par_s: f64,
+    a: Instant,
+}
+
+impl Seau {
+    /// Seau plein à l'instant `now`.
+    pub fn new(capacite: u32, par_s: f64, now: Instant) -> Self {
+        Self { jetons: f64::from(capacite), capacite: f64::from(capacite), par_s: par_s.max(f64::MIN_POSITIVE), a: now }
+    }
+
+    fn remplir(&mut self, now: Instant) {
+        let ecoule = now.saturating_duration_since(self.a).as_secs_f64();
+        self.a = self.a.max(now);
+        self.jetons = (self.jetons + ecoule * self.par_s).min(self.capacite);
+    }
+
+    /// Délai à attendre pour un jeton réservé maintenant (nul s'il en reste).
+    fn delai(&mut self, now: Instant) -> Duration {
+        self.remplir(now);
+        if self.jetons >= 1.0 { Duration::ZERO } else { Duration::from_secs_f64((1.0 - self.jetons) / self.par_s) }
+    }
+
+    fn prendre(&mut self) {
+        self.jetons -= 1.0;
+    }
+
+    /// Rend un jeton réservé qui ne servira pas (requête abandonnée).
+    pub fn rendre(&mut self) {
+        self.jetons = (self.jetons + 1.0).min(self.capacite);
+    }
+}
+
+/// Cadence des pages d'historique vers le passé (`before`), commune à tous
+/// les salons : deux seaux, un à court terme (quelques pages d'un coup puis
+/// une par intervalle) et un à long terme (plafond sur la durée, contre une
+/// remontée sans fin). Valeurs propres à Ferrocord : 3 pages immédiates puis
+/// une par seconde, et 90 pages de réserve rendues au rythme de 30 par minute
+/// (un export de dix mille messages dure ainsi de l'ordre de six minutes).
+#[derive(Clone, Debug)]
+pub struct Cadence {
+    court: Seau,
+    long: Seau,
+}
+
+/// Attente au-delà de laquelle une page d'historique est refusée tout de suite.
+pub const HISTORY_PACE_MAX: Duration = Duration::from_secs(60);
+
+impl Cadence {
+    pub fn new(now: Instant) -> Self {
+        Self { court: Seau::new(3, 1.0, now), long: Seau::new(90, 0.5, now) }
+    }
+
+    /// Réserve un jeton dans chaque seau : le plus long des deux délais, ou
+    /// `None` (rien n'est pris) s'il dépasse `max`.
+    pub fn reserver(&mut self, now: Instant, max: Duration) -> Option<Duration> {
+        let (a, b) = (self.court.delai(now), self.long.delai(now));
+        let attente = a.max(b);
+        if attente > max {
+            return None;
+        }
+        self.court.prendre();
+        self.long.prendre();
+        Some(attente)
+    }
+
+    /// Rend la réservation d'une page abandonnée pendant son attente.
+    pub fn rendre(&mut self) {
+        self.court.rendre();
+        self.long.rendre();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_pace_gives_three_pages_then_one_per_interval() {
+        let t = Instant::now();
+        let mut c = Cadence::new(t);
+        let max = HISTORY_PACE_MAX;
+        for _ in 0..3 {
+            assert_eq!(c.reserver(t, max), Some(Duration::ZERO));
+        }
+        // Quatrième, cinquième : une seconde de plus chacune.
+        assert_eq!(c.reserver(t, max), Some(Duration::from_secs(1)));
+        assert_eq!(c.reserver(t, max), Some(Duration::from_secs(2)));
+        // Deux secondes plus tard : le seau a payé les deux dernières.
+        assert_eq!(c.reserver(t + Duration::from_secs(3), max), Some(Duration::from_secs(0)));
+    }
+
+    #[test]
+    fn long_term_bucket_caps_a_long_climb() {
+        let t = Instant::now();
+        let mut c = Cadence::new(t);
+        // Une page par seconde, sans pause : le seau long (90 + 0,5 par s) finit par imposer 2 s.
+        let mut now = t;
+        let mut dernier = Duration::ZERO;
+        for _ in 0..400 {
+            let d = c.reserver(now, HISTORY_PACE_MAX).unwrap_or(Duration::MAX);
+            assert_ne!(d, Duration::MAX, "refusée trop tôt");
+            dernier = d;
+            now += Duration::from_secs(1) + d;
+        }
+        assert!(dernier >= Duration::from_millis(900), "{dernier:?}");
+        // Mais plus de 90 pages d'un coup sont refusées au-delà de 60 s d'attente.
+        let mut c = Cadence::new(t);
+        let refusee = (0..300).any(|_| c.reserver(t, HISTORY_PACE_MAX).is_none());
+        assert!(refusee);
+    }
+
+    #[test]
+    fn a_refused_or_given_back_reservation_costs_nothing() {
+        let t = Instant::now();
+        let mut c = Cadence::new(t);
+        for _ in 0..3 {
+            c.reserver(t, HISTORY_PACE_MAX);
+        }
+        assert_eq!(c.reserver(t, Duration::from_millis(500)), None);
+        // Le refus n'a rien pris : la page suivante attend une seconde, pas deux.
+        assert_eq!(c.reserver(t, HISTORY_PACE_MAX), Some(Duration::from_secs(1)));
+        c.rendre();
+        assert_eq!(c.reserver(t, HISTORY_PACE_MAX), Some(Duration::from_secs(1)));
+    }
 
     const A: u64 = 3000000000000000011;
     const B: u64 = 3000000000000000012;

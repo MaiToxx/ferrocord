@@ -123,6 +123,46 @@ fn button(ui: &mut egui::Ui, t: &Tokens, icon: VIcon, tip: &str, on: bool) -> eg
     if t.calque() { crate::ui::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip) } else { resp.on_hover_text(tip) }
 }
 
+/// Texte et couleur de l'état du panneau (sans la latence), selon l'étape de
+/// la connexion, la présence des autres et le chiffrement.
+pub(in crate::ui) fn status_text(store: &crate::state::Store, lang: crate::i18n::Lang) -> (String, VoiceStatus) {
+    use crate::state::voice::{ConnStep, E2ee};
+    let v = &store.voice;
+    let connecting = |s: &str| (s.to_string(), VoiceStatus::Connecting);
+    match &v.conn {
+        VoiceConnState::Failed(why) => (vf::failed(lang, why), VoiceStatus::Failed),
+        // Coupure en cours de reprise : « Connexion au vocal… », sans la dernière latence.
+        VoiceConnState::Connected { .. } if v.link_down => connecting(vt::JOINING.get(lang)),
+        VoiceConnState::Connected { .. } => {
+            if v.step == Some(ConnStep::Devices) {
+                return connecting(vt::STEP_DEVICES.get(lang));
+            }
+            let me = store.me.as_ref().map(|m| m.id);
+            let channel = v.me.map(|m| m.channel_id);
+            let others = channel.is_some_and(|c| v.members(c).any(|s| Some(s.user_id) != me));
+            if !others {
+                // Seul dans l'appel : un appel privé qui sonne encore le dit autrement.
+                let ringing = channel.and_then(|c| store.calls.call(c)).is_some_and(|c| c.ringing.iter().any(|u| Some(*u) != me));
+                let text = if ringing { vt::RINGING_OTHERS } else { vt::ALONE };
+                return (text.get(lang).to_string(), VoiceStatus::Connected);
+            }
+            if v.e2ee == E2ee::Pending {
+                return connecting(vt::STEP_E2EE.get(lang));
+            }
+            (vt::CONNECTED.get(lang).to_string(), VoiceStatus::Connected)
+        }
+        VoiceConnState::Idle => connecting(vt::JOINING.get(lang)),
+        VoiceConnState::Joining | VoiceConnState::Connecting { .. } => match v.conn_step() {
+            Some(ConnStep::Gateway) => connecting(vt::STEP_DISCORD.get(lang)),
+            Some(ConnStep::Server) => connecting(vt::STEP_ASSIGN.get(lang)),
+            Some(ConnStep::Network(tries)) if tries > 2 => (vf::step_network(lang, tries), VoiceStatus::Connecting),
+            Some(ConnStep::Network(_) | ConnStep::Media) => connecting(vt::STEP_NETWORK.get(lang)),
+            Some(ConnStep::Devices) => connecting(vt::STEP_DEVICES.get(lang)),
+            Some(ConnStep::Signaling) | None => connecting(vt::STEP_SERVER.get(lang)),
+        },
+    }
+}
+
 impl App {
     /// Muet et sourdine, dans le panneau utilisateur (de droite à gauche).
     pub(in crate::ui) fn voice_buttons(&mut self, ui: &mut egui::Ui) {
@@ -167,13 +207,13 @@ impl App {
         let t = self.theme.clone();
         let lang = self.lang;
         let v = &self.store.voice;
-        let (status, color, ping) = match &v.conn {
-            // Coupure en cours de reprise : « Connexion au vocal… », sans la dernière latence.
-            VoiceConnState::Connected { .. } if v.link_down => (vt::JOINING.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connecting), None),
-            VoiceConnState::Connected { ping_ms } => (vt::CONNECTED.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connected), ping_ms.map(|p| vf::ping(lang, p))),
-            VoiceConnState::Failed(why) => (vf::failed(lang, why), t.voice_status_ink(VoiceStatus::Failed), None),
-            VoiceConnState::Idle | VoiceConnState::Joining | VoiceConnState::Connecting { .. } => (vt::JOINING.get(lang).to_string(), t.voice_status_ink(VoiceStatus::Connecting), None),
+        let (status, kind) = status_text(&self.store, lang);
+        let color = t.voice_status_ink(kind);
+        let ping = match &v.conn {
+            VoiceConnState::Connected { ping_ms } if !v.link_down => ping_ms.map(|p| vf::ping(lang, p)),
+            _ => None,
         };
+        let pings = v.pings;
         let channel = v.channel(my.channel_id).map(|c| c.name.clone()).unwrap_or_default();
         let guild = my.guild_id.and_then(|g| self.store.guilds.iter().find(|x| x.id == g)).map(|g| crate::ui::words::guild_name(lang, &g.name).to_string()).unwrap_or_default();
         // Appel d'un MP : le nom de la conversation (ni salon ni serveur).
@@ -225,15 +265,20 @@ impl App {
                     let ui = &mut inner;
                     // Enregistrement en cours : bandeau rouge, toujours visible.
                     self.voice_rec_banner(ui);
+                    // DeepFilterNet a cédé la place à RNNoise : processeur trop occupé.
+                    if crate::audio::dsp::dfn::stage::fell_back() && crate::plugins::on(crate::plugins::Id::NoiseDfn) {
+                        crate::ui::settings::note(ui, &t, crate::i18n::table::e4::t::DFN_FELL_BACK.get(lang));
+                        ui.add_space(t.spacing.item_y);
+                    }
                     ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = t.voice_button_gap();
                         if button(ui, &t, VIcon::Hangup, vt::LEAVE.get(lang), false).clicked() {
                             act = Some(Act::Leave);
                         }
-                        // Suppression de bruit : seulement avec le plugin RNNoise (0.1.13).
+                        // Suppression de bruit : seulement avec un plugin RNNoise ou DeepFilterNet (0.1.13).
                         let tip = if noise { lt::NOISE_ON } else { lt::NOISE_OFF }.get(lang);
-                        if crate::plugins::on(crate::plugins::Id::NoiseRnn) && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
+                        if crate::plugins::noise_on() && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
                             act = Some(Act::Noise);
                         }
                         if rec_shown {
@@ -247,7 +292,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Label::new(RichText::new(status).family(crate::ui::fonts::demi()).strong().color(color)).truncate().selectable(false));
                                 if let Some(p) = ping {
-                                    ui.label(RichText::new(p).small().color(t.colors.muted));
+                                    super::ping::label(ui, &t, lang, p, &pings);
                                 }
                             });
                             if place_link(ui, &t, &place).clicked() {
@@ -330,5 +375,68 @@ mod tests {
         assert_eq!(tool_width(200.0, 1, 8.0), 200.0);
         assert_eq!(tool_width(200.0, 0, 8.0), 0.0);
         assert_eq!(Tools { camera: true, share: false, sounds: true }.count(), 2);
+    }
+
+    /// Chaque étape de la connexion donne son libellé ; seul dans l'appel, ou
+    /// pendant que ça sonne, le dit ; `link_down` garde son libellé.
+    #[test]
+    fn each_connection_step_has_its_text() {
+        use crate::i18n::Lang;
+        use crate::state::calls::{Call, CallEvent};
+        use crate::state::model::{Avatar, User};
+        use crate::state::voice::{ConnStep, E2ee, MyVoice, Secret, VoiceState};
+        use crate::state::{Event, Store};
+        const MP: u64 = 50;
+        const ALICE: u64 = 7;
+        let fr = Lang::Fr;
+        let mut s = Store::new();
+        let dm = crate::state::model::Dm { id: MP, name: "Alice".into(), last_message: 0, avatar: Avatar::default_for(ALICE), recipients: vec![(ALICE, "Alice".into())] };
+        s.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![dm] });
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: MP });
+        let text = |s: &Store| status_text(s, fr);
+        let conn = || VoiceConnState::Connecting { endpoint: "v.example.invalid".into(), token: Secret::new("t".into()), session_id: "s".into() };
+        let connecting = |t: &str| (t.to_string(), VoiceStatus::Connecting);
+
+        s.voice.conn = VoiceConnState::Idle;
+        assert_eq!(text(&s), connecting(vt::JOINING.get(fr)));
+        s.voice.conn = VoiceConnState::Joining;
+        assert_eq!(text(&s), connecting(vt::STEP_DISCORD.get(fr)));
+        s.voice.awaiting_server = true;
+        assert_eq!(text(&s), connecting(vt::STEP_ASSIGN.get(fr)));
+        s.voice.awaiting_server = false;
+        s.voice.conn = conn();
+        assert_eq!(text(&s), connecting(vt::STEP_SERVER.get(fr)), "avant toute étape reçue");
+        s.voice.step = Some(ConnStep::Signaling);
+        assert_eq!(text(&s), connecting(vt::STEP_SERVER.get(fr)));
+        s.voice.step = Some(ConnStep::Media);
+        assert_eq!(text(&s), connecting(vt::STEP_NETWORK.get(fr)), "pas de retour en arrière");
+        s.voice.step = Some(ConnStep::Network(1));
+        assert_eq!(text(&s), connecting(vt::STEP_NETWORK.get(fr)));
+        s.voice.step = Some(ConnStep::Network(2));
+        assert_eq!(text(&s), connecting(vt::STEP_NETWORK.get(fr)), "pas de compte avant le troisième essai");
+        s.voice.step = Some(ConnStep::Network(3));
+        let (t3, kind) = text(&s);
+        assert!(t3.contains(vt::STEP_NETWORK.get(fr)) && t3.contains('3') && kind == VoiceStatus::Connecting, "{t3}");
+
+        // Connecté : seul, puis avec Alice.
+        s.voice.step = None;
+        s.voice.conn = VoiceConnState::Connected { ping_ms: None };
+        assert_eq!(text(&s), (vt::ALONE.get(fr).to_string(), VoiceStatus::Connected));
+        s.voice.e2ee = E2ee::Pending;
+        assert_eq!(text(&s).0, vt::ALONE.get(fr), "seul, le chiffrement en attente ne change rien");
+        s.apply(Event::Calls(CallEvent::Upsert { call: Call { channel_id: MP, message_id: Some(1 << 30), ringing: vec![ALICE], ..Default::default() }, voice_states: Some(vec![VoiceState { user_id: 1, channel_id: MP, ..Default::default() }]) }));
+        assert_eq!(text(&s), (vt::RINGING_OTHERS.get(fr).to_string(), VoiceStatus::Connected), "l'appel sonne encore chez Alice");
+        s.apply(Event::Calls(CallEvent::Upsert { call: Call { channel_id: MP, message_id: Some(1 << 30), ringing: vec![], ..Default::default() }, voice_states: Some(vec![VoiceState { user_id: 1, channel_id: MP, ..Default::default() }, VoiceState { user_id: ALICE, channel_id: MP, ..Default::default() }]) }));
+        assert_eq!(text(&s), connecting(vt::STEP_E2EE.get(fr)), "Alice est là, le chiffrement se met en place");
+        s.voice.e2ee = E2ee::On;
+        assert_eq!(text(&s), (vt::CONNECTED.get(fr).to_string(), VoiceStatus::Connected));
+        s.voice.step = Some(ConnStep::Devices);
+        assert_eq!(text(&s), connecting(vt::STEP_DEVICES.get(fr)));
+        s.voice.step = None;
+        s.voice.link_down = true;
+        assert_eq!(text(&s), connecting(vt::JOINING.get(fr)), "coupure en reprise : libellé d'avant");
+        s.voice.link_down = false;
+        s.voice.conn = VoiceConnState::Failed("nope".into());
+        assert_eq!(text(&s).1, VoiceStatus::Failed);
     }
 }

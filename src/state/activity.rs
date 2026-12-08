@@ -481,6 +481,10 @@ pub struct OwnPresence {
     /// Inactif (F2) : instant du dernier geste au clavier ou à la souris
     /// (ms Unix) ; `None` : présent.
     pub idle_since: Option<i64>,
+    /// Absent : plus de geste depuis le délai d'inactivité des notifications push du compte
+    /// (`afk` de l'op 3 : Discord envoie alors les notifications au téléphone), sans que le
+    /// statut passe à « inactif ».
+    pub afk: bool,
 }
 
 impl OwnPresence {
@@ -488,7 +492,7 @@ impl OwnPresence {
     /// première op 3 n'est pas envoyée (comportement d'avant ce lot).
     /// Une inactivité part toujours : Discord ne la devine pas.
     pub fn has_game(&self) -> bool {
-        ((self.game.is_some() || self.rich.is_some()) && self.status != "invisible") || self.idle_since.is_some()
+        ((self.game.is_some() || self.rich.is_some()) && self.status != "invisible") || self.idle_since.is_some() || self.afk
     }
 
     /// Activités montrées dans mon propre profil, comme les autres les voient.
@@ -502,6 +506,25 @@ impl OwnPresence {
     }
 }
 
+/// Ce que la tâche d'inactivité du réseau doit savoir du magasin : le délai
+/// du compte avant `afk`, et si je suis en appel (jamais inactif alors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleCfg {
+    /// Délai d'absence avant `afk`, en secondes (réglage « délai d'inactivité des
+    /// notifications push » du compte, plafonné à l'inactivité automatique).
+    pub afk_after_s: u32,
+    pub in_call: bool,
+}
+
+/// Délai d'absence avant `afk` quand le compte n'en dit rien : celui de l'inactivité (dix minutes).
+pub const AFK_DEFAULT_S: u32 = 600;
+
+impl Default for IdleCfg {
+    fn default() -> Self {
+        IdleCfg { afk_after_s: AFK_DEFAULT_S, in_call: false }
+    }
+}
+
 /// Magasin → réseau.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ActivityCmd {
@@ -510,6 +533,8 @@ pub enum ActivityCmd {
     LoadDetectable { cache: Option<PathBuf>, delay: Duration },
     /// Configuration du sondage des programmes.
     Scan(ScanConfig),
+    /// Seuils de la détection d'absence (audit 2, lot L90).
+    Idle(IdleCfg),
     /// Ma présence (op 3, passerelle).
     Presence(OwnPresence),
     /// Adresse d'un bouton d'activité d'un autre (après un clic) :
@@ -521,6 +546,9 @@ pub enum ActivityCmd {
     /// Images d'une application Rich Presence, par nom (après « Charger
     /// les images ») : `GET /oauth2/applications/{app}/assets`.
     Assets { app_id: u64 },
+    /// Images données par adresse (une ou deux) : `POST
+    /// /applications/{app}/external-assets`, Discord rend des chemins `mp:`.
+    External { app_id: u64, urls: Vec<String> },
 }
 
 /// Réseau → magasin.
@@ -538,8 +566,12 @@ pub enum ActivityEvent {
     Rpc(super::rpc::RpcEvent),
     /// Clavier et souris au repos depuis cet instant (ms Unix), ou de retour (F2).
     Idle(Option<i64>),
+    /// Plus de geste depuis le délai d'inactivité des notifications push, ou de retour (`afk` de l'op 3).
+    Away(bool),
     /// Images d'une application : (nom, identifiant) ; `None` : échec.
     Assets { app_id: u64, list: Option<Vec<(String, String)>> },
+    /// Chemins rendus pour des adresses d'images : (adresse, chemin) ; `None` : refusée.
+    External { app_id: u64, results: Vec<(String, Option<String>)> },
 }
 
 /// État de l'activité dans le magasin.
@@ -556,12 +588,15 @@ pub struct Activities {
     pub recent: Vec<RecentGame>,
     /// Inactif depuis (ms Unix), d'après l'horloge de dernière entrée du système (F2).
     pub idle_since: Option<i64>,
+    /// Absent depuis le délai d'inactivité des notifications push (`afk`), sans être inactif.
+    pub away: bool,
     pub manual: Vec<ManualGame>,
     load_asked: bool,
     /// Dernier échec du chargement de la liste (ni réponse ni cache).
     failed_at: Option<std::time::Instant>,
     sent_scan: Option<ScanConfig>,
     sent_presence: Option<OwnPresence>,
+    sent_idle: Option<IdleCfg>,
     /// Adresse d'un bouton reçue, que l'interface ouvre puis retire.
     pub open_url: Option<String>,
     pub button_busy: bool,
@@ -590,6 +625,8 @@ impl Activities {
         self.sent_presence = None;
         self.running.clear();
         self.idle_since = None;
+        self.away = false;
+        self.sent_idle = None;
         self.button_busy = false;
         self.rpc.session_reset();
         self.sent_rpc = None;
@@ -621,12 +658,14 @@ impl Activities {
             }
             ActivityEvent::Rpc(e) => self.rpc.apply(e, Self::listed_name(&self.index)),
             ActivityEvent::Assets { app_id, list } => self.rpc.set_assets(app_id, list),
+            ActivityEvent::External { app_id, results } => self.rpc.set_externals(app_id, results),
             ActivityEvent::DetectableFailed => {
                 self.failed = true;
                 self.failed_at = Some(std::time::Instant::now());
             }
             ActivityEvent::Running(r) => self.running = r,
             ActivityEvent::Idle(since) => self.idle_since = since,
+            ActivityEvent::Away(away) => self.away = away,
             ActivityEvent::ButtonUrl(u) => {
                 self.button_busy = false;
                 if u.starts_with("https://") || u.starts_with("http://") {
@@ -681,7 +720,7 @@ impl Activities {
         // Le jeu détecté de la même application est déjà dit par sa Rich Presence.
         let game = shown.then(|| self.current().cloned()).flatten().filter(|g| rich.as_ref().is_none_or(|r| g.app_id != Some(r.app_id)));
         let custom = if invisible { None } else { custom };
-        Some(OwnPresence { status: status.to_string(), game, custom, rich, idle_since: self.idle_since })
+        Some(OwnPresence { status: status.to_string(), game, custom, rich, idle_since: self.idle_since, afk: self.away })
     }
 
     /// Commandes à envoyer quand quelque chose a changé (appelé à chaque
@@ -716,6 +755,13 @@ impl Activities {
             self.sent_rpc = Some(rpc.clone());
             out.push(ActivityCmd::Rpc(rpc));
         }
+        // Images données par adresse : confiées à Discord seulement quand
+        // l'activité est celle qui part dans l'op 3 (réglage actif, pas invisible).
+        if presence.as_ref().is_some_and(|p| p.rich.is_some())
+            && let Some((app_id, urls)) = self.rpc.ask_externals()
+        {
+            out.push(ActivityCmd::External { app_id, urls });
+        }
         // Même règle que la passerelle : sans jeu, rien d'abord.
         if let Some(p) = presence
             && self.sent_presence.as_ref() != Some(&p)
@@ -725,6 +771,16 @@ impl Activities {
             out.push(ActivityCmd::Presence(p));
         }
         out
+    }
+
+    /// Seuils de la détection d'absence, s'ils ont changé depuis le dernier envoi
+    /// (une connexion neuve les redemande : sa tâche repart des valeurs par défaut).
+    pub fn idle_command(&mut self, cfg: IdleCfg) -> Option<ActivityCmd> {
+        if self.sent_idle == Some(cfg) || (self.sent_idle.is_none() && cfg == IdleCfg::default()) {
+            return None;
+        }
+        self.sent_idle = Some(cfg);
+        Some(ActivityCmd::Idle(cfg))
     }
 
     /// « Charger les images » d'une application branchée (geste de
@@ -986,7 +1042,7 @@ mod tests {
         let c = a.commands(true, Some(false), None);
         assert!(matches!(&c[..], [ActivityCmd::Scan(c)] if c.idle()));
         assert!(a.running.is_empty());
-        let p = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: None };
+        let p = OwnPresence { status: "online".into(), game: None, custom: None, rich: None, idle_since: None, afk: false };
         assert!(a.commands(true, Some(false), Some(p.clone())).is_empty(), "sans jeu, rien d'abord");
         let playing = OwnPresence { game: Some(RunningGame { app_id: Some(1), name: "J".into(), start_ms: 1 }), ..p.clone() };
         assert_eq!(a.commands(true, Some(false), Some(playing.clone())), vec![ActivityCmd::Presence(playing)]);
@@ -1038,6 +1094,42 @@ mod tests {
         assert!(a.rpc.clients.is_empty() && a.wish(Some("online"), true, None).is_some_and(|w| w.rich.is_none()));
         a.session_reset();
         assert!(!a.commands(true, Some(true), None).contains(&ActivityCmd::Rpc(None)), "connexion neuve : déjà fermé");
+    }
+
+    /// Seuils d'absence : rien d'envoyé tant qu'ils valent ceux d'une connexion neuve, un envoi
+    /// par changement, et tout est redemandé à la connexion suivante.
+    #[test]
+    fn idle_thresholds_are_sent_on_change_and_after_a_reset() {
+        let mut a = Activities::default();
+        assert_eq!(a.idle_command(IdleCfg::default()), None, "valeurs par défaut de la tâche");
+        let cfg = IdleCfg { afk_after_s: 120, in_call: false };
+        assert_eq!(a.idle_command(cfg), Some(ActivityCmd::Idle(cfg)));
+        assert_eq!(a.idle_command(cfg), None);
+        let call = IdleCfg { in_call: true, ..cfg };
+        assert_eq!(a.idle_command(call), Some(ActivityCmd::Idle(call)));
+        // Connexion neuve : la tâche repart des valeurs par défaut, le magasin redit les siennes.
+        a.session_reset();
+        assert_eq!(a.idle_command(call), Some(ActivityCmd::Idle(call)));
+        a.session_reset();
+        assert_eq!(a.idle_command(IdleCfg::default()), None);
+    }
+
+    /// Absent (`afk`) part dans la présence voulue, sans toucher au statut ; inactif la complète.
+    #[test]
+    fn away_reaches_the_wished_presence() {
+        let mut a = Activities::default();
+        assert!(a.wish(Some("online"), true, None).is_some_and(|w| !w.afk && w.idle_since.is_none()));
+        a.apply(ActivityEvent::Away(true));
+        let w = a.wish(Some("online"), true, None).unwrap_or_else(|| panic!("statut connu"));
+        assert!(w.afk && w.idle_since.is_none() && w.status == "online");
+        assert!(w.has_game(), "l'absence part toujours");
+        // Premier envoi sans jeu : part quand même (Discord ne devine pas l'absence).
+        assert_eq!(a.commands(true, Some(false), Some(w.clone())), vec![ActivityCmd::Presence(w)]);
+        a.apply(ActivityEvent::Away(false));
+        assert!(a.wish(Some("online"), true, None).is_some_and(|w| !w.afk));
+        a.apply(ActivityEvent::Away(true));
+        a.session_reset();
+        assert!(a.wish(Some("online"), true, None).is_some_and(|w| !w.afk), "connexion neuve : de retour");
     }
 
     #[test]

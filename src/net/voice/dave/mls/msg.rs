@@ -225,7 +225,7 @@ impl Proposal {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "essais-dave"))]
     pub fn write(&self, w: &mut Writer) {
         match self {
             Proposal::Add(kp) => {

@@ -10,6 +10,7 @@ pub mod t {
     texts! {
         SECTION_DESKTOP = "Bureau", "Desktop";
         DESKTOP_TIP = "Réglages de cet ordinateur (fichier notify.toml)\u{a0}: ils ne partent pas chez Discord. Les réglages par serveur et par salon décident quels messages notifient\u{a0}; rien ne notifie en statut Ne pas déranger, ni le salon ouvert quand la fenêtre est au premier plan.", "Settings of this computer (notify.toml file): they aren't sent to Discord. Per-server and per-channel settings decide which messages notify; nothing notifies in Do Not Disturb, nor the open channel while the window is in front.";
+        BLOCKED = "Windows bloque les notifications de Ferrocord. Autorisez-les dans Paramètres de Windows › Système › Notifications.", "Windows is blocking Ferrocord's notifications. Allow them in Windows Settings › System › Notifications.";
         TOASTS = "Notifications de bureau", "Desktop notifications";
         TOASTS_TIP = "Une notification de Windows par message qui vous notifie (au plus une par salon toutes les quelques secondes). Un clic ouvre le salon.", "A Windows notification for each message that notifies you (at most one per channel every few seconds). Clicking opens the channel.";
         SOUNDS = "Sons", "Sounds";

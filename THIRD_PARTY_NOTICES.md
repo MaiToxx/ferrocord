@@ -9,11 +9,14 @@ aussi montré dans Paramètres > À propos.
 | Fichier de Ferrocord | Fichier source | Modifications |
 |---|---|---|
 | `src/video/capture/screen.rs` (`request_access`) | Serein, `crates/discord-voice/src/screen/capture_windows.rs` | Demande d'autorisation de capture de Windows 11 : attente bornée par un délai, refus net classé en `CaptureError::ScreenDenied`, interface absente ou réponse indécise laissées à l'ouverture de la capture. |
+| `src/ui/voice/ping.rs` | Serein, `crates/ui/src/voice_latency.rs` | Dernières mesures de latence et graphique (axe à la centaine supérieure, au moins 100 ms) adaptés au thème de Ferrocord ; l'historique vit dans `state::voice` (`PingHistory`), libellés réécrits. |
+| `src/net/stream_preview.rs` | Serein, `crates/discord-api/src/lib.rs` (`stream_preview_url`) | Validation de l'adresse d'aperçu d'un direct (hôtes du CDN, clé du direct, empreinte hexadécimale, taille, caractères de contrôle) reprise, avec des essais réécrits. |
 | `src/net/restrictions.rs` | Serein, `crates/discord-api/src/restrictions.rs` | Freins sur les codes 40002, 40003, 40004 et 50007 repris et adaptés à `reqwest::Method`, `std::time::Instant` et aux problèmes de Ferrocord ; arrêt du compte levé par une reconnexion demandée, tables bornées, essais réécrits. |
 | `src/video/capture/cursor.rs` | RustCord, `crates/voice/src/screen/cursor_windows.rs` | Pointeur système composé dans les images après la réduction, sur le tampon de sortie ; poignées gardées en entiers (sans `unsafe impl Send`) ; forme rastérisée une fois par poignée puis remise à l'échelle de la réduction ; position rapportée à l'écran ou à la fenêtre partagés. |
 | `src/voice/sante.rs` | RustCord, `crates/voice/src/health.rs` | Compteurs atomiques à libellés français, rapporteur appelé depuis la boucle de connexion existante (une ligne au journal toutes les 30 s si un compteur a bougé, une en fin d'appel) ; compteurs propres à Ferrocord. |
 | `src/net/voice/video/pacer.rs` | Serein, `crates/discord-voice/src/video.rs` (`Pacer`) | File d'étalement des paquets vidéo : échéance sans blocage, crédit initial, rattrapage borné à 100 ms, crédit de réparation pour les renvois, abandon après 500 ms sans progrès ; adaptée aux paquets de Ferrocord, débit d'étalement en octets par seconde fourni par la connexion, file d'images successives et abandon au-delà d'une seconde d'envoi en attente. |
 | `src/net/voice/video/feedback.rs`, `src/net/voice/video/transport_feedback.rs`, `src/net/voice/rtp.rs` (`transport_sequence`) | Serein, `crates/discord-voice/src/video_feedback.rs`, `transport_feedback.rs` et `crypto.rs` | Rapports de réception (RFC 3550 : pertes, gigue, LSR, DLSR), retour de transport (RTPFB, FMT 15, historique borné) et lecture du numéro de l'extension 5 ; adaptés au suivi des flux de Ferrocord (paquets RTCP rendus en clair, envoi par la minuterie vidéo, aucune source pour un flux non regardé), compteur d'abandons retiré, essais réécrits. |
+| `src/ui/bidi.rs` | Serein, `crates/ui/src/rtl.rs` | Idée seule : découpe des passages aux frontières d'écriture forte, ordre visuel ligne par ligne après la coupure dans l'ordre logique, côté du curseur selon la direction du glyphe, bornes de taille. Code propre à Ferrocord, sur `unicode-bidi` ; aucune fonction reprise. |
 | `src/voice/video.rs` (fil d'envoi) | Serein, `crates/discord-voice/src/screen.rs` | Idée seule : pas d'encodage quand la file vers la connexion est pleine. |
 | `src/net/voice/conn.rs` (`bind_udp`, `ws_send`) | RustCord, `crates/voice/src/stream.rs` et `transport.rs` | Tailles des tampons de la socket UDP (réécrites avec `socket2`) et délai de 5 s sur l'envoi WebSocket, dépassement traité comme une perte de connexion. |
 | `src/voice/teardown.rs` | Serein, `crates/discord-voice/src/teardown.rs` | Compteur des fils médias et attente bornée de leur fin avant la sortie, repris tel quel (noms de fonctions, essai) ; commentaires réécrits en français, décompte protégé contre un retrait en trop. |
@@ -23,8 +26,18 @@ aussi montré dans Paramètres > À propos.
 | `src/net/login.rs`, `src/state/login.rs` | Serein, `crates/discord-api/src/login.rs` | Connexion par identifiant et mot de passe puis A2F (application, SMS, code de secours) : empreinte lue dans `/experiments` et envoyée une fois, corps et réponses dans des tampons effacés, tailles bornées, refus réduits à des cas fixes (jamais le texte de Discord), aucune nouvelle tentative sur un 429. |
 | `src/platform/captcha.rs`, `captcha.html`, `captcha.js` | Serein, `crates/platform/src/captcha.rs`, `captcha.html`, `captcha.js` | Vue WebView2 temporaire pour le défi : page et protocole propres à Ferrocord, capacité aléatoire par vue, une seule origine admise, couleurs et textes de Ferrocord, vue lâchée dès le résultat. |
 | `src/ui/captcha.rs`, `src/ui/login_form.rs` | Serein, `apps/desktop/src/captcha.rs` et `native_login.rs` | Fenêtre de vérification partagée (connexion, QR code, serveur rejoint, demande d'ami, message privé) et formulaire de connexion de Ferrocord : mot de passe dans un tampon effacé, historique d'annulation vidé, une tentative à la fois. |
+| `src/platform/idle.rs` (`session_locked`) | Serein, `crates/platform/src/idle.rs` | Lecture du verrouillage de la session par `WTSQuerySessionInformationW` (`WTSSessionInfoEx`, drapeau de verrouillage) ; la tâche d'inactivité de Ferrocord (`src/net/idle.rs`) en tire deux seuils (absent, inactif) et ne passe jamais inactif pendant un appel. |
+| `src/platform/media_timer.rs` | Serein, `crates/platform/src/media_timer.rs` | Résolution de minuterie à 1 ms et sortie de l'économie d'énergie du processus, comptées par référence ; comptage séparé des appels système (trait) pour être essayé sans Windows. Pas encore branché sur l'appel : voir `docs/mesures.md`. |
+| `src/desk/system.rs` (`blocked_by`) | Serein, `crates/platform/src/notifications.rs` | Lecture du réglage de Windows sur les notifications de l'application (`ToastNotifier::Setting`) ; toute erreur, dont `0x80070490` (entrée absente), compte comme « non bloqué ». |
+| `src/net/idle.rs`, `src/state/usersettings/schema.rs` (`Key::AfkTimeout`) | RustCord, `apps/rustcord/src/presence.rs` | Idée seule : l'indicateur `afk` de l'op 3 suit le délai d'inactivité des notifications push du compte, distinct du passage à « inactif ». Aucun code, aucun délai par défaut repris ; le numéro du champ (`voice_and_video.afk_timeout`) vient des définitions publiques nommées en tête de `schema.rs`. |
+| `src/net/external_assets.rs`, `src/state/rpc.rs` (`valid_external_url`, cache des images par adresse) | Serein, `crates/discord-api/src/external_assets.rs` et `apps/desktop/src/game_activity.rs` | Règles de l'adresse d'image (`https://`, 1 024 octets, ni contrôle, ni espace, ni `@`, chemin non vide), `POST /applications/{id}/external-assets` et petit cache de huit entrées (application, adresse → chemin `mp:`) ; réponse bornée à 8 Kio, résultat rangé dans le magasin, essais réécrits. |
+| `src/game_pick.rs` (`proposable`) | Serein, `apps/desktop/src/registered_games.rs` | Idée seule : programmes en cours sans doublon, sans assistants du système, triés par nom ; liste d'exclusion et code réécrits. |
+| `src/rpc/proto.rs` (`SUBSCRIBE`, `UNSUBSCRIBE`) | RustCord | Idée seule : accusé de réception sans effet pour les abonnements aux événements d'activité. Aucun code ni valeur repris. |
+| `src/audio/dsp/dfn/` (`mod.rs`, `net.rs`, `dsp.rs`, `weights.rs`, `dfn3.f16`, `tests/fixtures/dfn_reference.f32`), `src/audio/dsp/dfn/stage.rs` (`Budget`) | Serein, `crates/deepfilternet` (réseau DeepFilterNet3 en Rust pur, poids, essai de référence) et `crates/discord-voice/src/audio/echo.rs` (`Budget`) | Portage repris : passe avant, trames et gains spectraux, essai de la sortie de référence. Poids arrondis en demi-précision (4,27 Mo au lieu de 8,5 Mo) et convertis en `f32` à l'activation du plugin ; réseau qui possède ses poids au lieu de les lire dans l'exécutable ; `Budget` repris tel quel, branché sur un fil de traitement propre à Ferrocord (file bornée, repli sur RNNoise sans trou). Commentaires et essais réécrits. |
+| `src/video/capture/dshow.rs`, `src/video/capture/mod.rs` (`merge_cameras`) | Serein, `crates/discord-voice/src/camera/windows/directshow.rs` et `camera/windows.rs` | Caméras virtuelles déclarées seulement auprès de DirectShow : graphe SampleGrabber et NullRenderer, entrée bornée à 1080p, RGB24 vérifié avant toute lecture ; adapté à la capture de Ferrocord (fil à part qui possède son COM, images BGRA réduites par `pixels.rs`, mode choisi par `closest_format`, cadence propre) ; listes Media Foundation et DirectShow fusionnées par nom, identifiants préfixés `mf:` et `dshow:`, essais réécrits. |
+| `src/voice/video.rs` (`Sending::switch`) | Serein, `crates/discord-voice/src/screen.rs` (`prepare_live_change`) | Idée seule : la nouvelle capture est prête avant la bascule, même horloge, image clé, repli sur l'ancienne source en cas d'échec ; réécrit sur le chemin de réouverture de Ferrocord. |
 
-Les deux projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
+Ces projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
 elles le sont ici sous la licence MIT, dont le texte suit.
 
 ## Serein
@@ -48,6 +61,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## DeepFilterNet (modèle DeepFilterNet3)
+
+Copyright (c) 2021 Hendrik Schröter (DeepFilterNet, https://github.com/Rikorose/DeepFilterNet,
+commit d375b2d8309e0935d165700c91da9de862a99c31, licence MIT OR Apache-2.0, reprise sous MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Les poids de `src/audio/dsp/dfn/dfn3.f16` (4 267 742 octets, SHA-256
+`a40de27692a3fb372f9cf895d26dcedcdef2c59e6f7c09293baffbc940ff0ce7`) sont l'arrondi en
+demi-précision (IEEE 754, au plus proche) du fichier de poids `f32` de Serein
+(`crates/deepfilternet/src/dfn3.weights`, 8 535 484 octets, SHA-256
+`7a66ac8f2dc465839070037cc2487bcad1854c974188df4a3046cd0940dcfc22`), lui-même tiré du modèle
+DeepFilterNet3 de ce commit ; l'essai `regenerate_the_half_precision_weights` le vérifie. Le
+texte Apache-2.0 de la double licence est dans le dépôt de DeepFilterNet, au même commit.
 
 ## RustCord, crates/voice
 

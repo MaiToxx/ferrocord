@@ -82,6 +82,9 @@ pub mod f {
     templates! {
         calling_you(name) = "{name} vous appelle…", "{name} is calling you…";
         person_ringing(name) = "{name}, sonnerie…", "{name}, ringing…";
+        person_absent(name) = "{name}, pas dans l'appel", "{name}, not in the call";
+        ring_user(name) = "Faire sonner {name}", "Ring {name}";
+        stop_ring_user(name) = "Arrêter de faire sonner {name}", "Stop ringing {name}";
         person_state(name, state) = "{name}, {state}", "{name}, {state}";
         leave_after(time) = "Raccrocher ({time})", "Disconnect ({time})";
         others(n) = "+{n}", "+{n}";

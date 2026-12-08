@@ -29,6 +29,9 @@ use crate::video::{Codec, EncodedFrame, Frame, FrameData, convert, us_to_90k};
 
 #[path = "mf_reader.rs"]
 pub(super) mod reader;
+/// Flux d'octets lu par plages, pour les gros fichiers joints.
+#[path = "byte_stream.rs"]
+pub(super) mod byte_stream;
 
 /// 100 ns par microseconde (unité de temps de Media Foundation).
 pub(super) const HNS_PER_US: i64 = 10;

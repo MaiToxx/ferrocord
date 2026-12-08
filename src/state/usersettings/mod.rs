@@ -310,7 +310,7 @@ impl AccountState {
     fn refresh(&mut self) {
         self.snapshot = match &self.proto {
             ProtoState::Ready(root) => {
-                const ALL: [Key; 31] = [
+                const ALL: [Key; 32] = [
                     Key::GuildDmsRestricted,
                     Key::MessageRequestsRestricted,
                     Key::FriendSources,
@@ -334,6 +334,7 @@ impl AccountState {
                     Key::InAppNotifications,
                     Key::GoLiveNotify,
                     Key::BurstReactionNotify,
+                    Key::AfkTimeout,
                     Key::Status,
                     Key::Locale,
                     Key::Theme,

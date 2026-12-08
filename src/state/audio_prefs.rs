@@ -72,7 +72,7 @@ impl Default for AudioPrefs {
 impl AudioPrefs {
     /// Étages du traitement de la voix ; le passe-haut est toujours là.
     pub fn dsp(&self) -> DspSettings {
-        DspSettings { high_pass: true, noise_suppression: self.noise_suppression, echo_cancellation: self.echo_cancellation, auto_gain: self.auto_gain, rnnoise: 0 }
+        DspSettings { high_pass: true, noise_suppression: self.noise_suppression, echo_cancellation: self.echo_cancellation, auto_gain: self.auto_gain, rnnoise: 0, dfn: 0, dfn_auto: false }
     }
 
     pub fn input_gain(&self) -> f32 {

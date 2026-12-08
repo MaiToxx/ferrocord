@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.78"
+version = "0.1.79"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -42,6 +42,9 @@ vello_cpu = { version = "0.2.0", default-features = false, features = ["std", "u
 # Décompression du flux de la passerelle (zlib-stream). Déjà présente dans
 # l'exécutable (PNG, via image), avec le moteur Rust pur miniz_oxide.
 flate2 = "1.1.11"
+# Algorithme bidirectionnel d'Unicode (UAX n° 9) : ordre visuel des lignes qui mêlent arabe ou
+# hébreu et latin (src/ui/bidi.rs, lot L104). Aucune dépendance obligatoire.
+unicode-bidi = "0.3.18"
 futures-util ={ version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # Décodage des avatars et icônes (PNG, JPEG, WebP, GIF), sans les autres formats
 # ni rayon. Déjà présente dans l'exécutable (PNG, via eframe et arboard) ; seuls
@@ -91,6 +94,9 @@ opus = "0.4.0"
 # (ni outil en ligne de commande, ni lecture de fichiers) : s'ajoutent easyfft,
 # realfft, rustfft et leurs petites dépendances, toutes en Rust pur.
 nnnoiseless = { version = "0.5.2", default-features = false }
+# Transformée de Fourier du plugin DeepFilterNet (audio/dsp/dfn) : déjà dans Cargo.lock (tirée par
+# nnnoiseless), seulement rendue directe, à la version verrouillée ; aucune crate en plus.
+realfft = "=3.5.1"
 # Codec H.264 de la vidéo (lot M2), REPLI LOGICIEL : OpenH264 de Cisco (C++,
 # BSD-2), compilé depuis ses sources et lié statiquement, derrière une
 # interface sûre. Sert quand Windows n'a ni encodeur matériel ni décodeur
@@ -116,6 +122,10 @@ zeroize = "1.9.1"
 # nettement plus lourd et plus lent qu'OpenGL (docs/mesures-d3d.md). Gardée pour refaire
 # la mesure avec un wgpu ou un pilote plus récent ; rien n'en entre dans l'exécutable livré.
 rendu-wgpu = ["eframe/wgpu_no_default_features", "dep:wgpu"]
+# Passerelle DAVE simulée (src/net/voice/dave/sim.rs) pour les essais de bout en bout de tests/,
+# qui l'activent par la dépendance de développement sur le paquet lui-même. Coupée par défaut :
+# rien n'en entre dans l'exécutable livré.
+essais-dave = []
 
 [target.'cfg(windows)'.dependencies]
 # Vue WebView2 du défi de vérification (lot L106) : fenêtre enfant temporaire, Windows seulement.
@@ -152,7 +162,11 @@ winapi-util = "0.1.11"
 # Win32_Graphics_Dwm, Win32_UI_Controls (structure MARGINS) : fond Mica ou acrylique de
 # Windows 11 (lot E5, `unsafe` isolé dans src/platform/backdrop.rs). Liaisons seules, aucune crate.
 # Win32_UI_Shell : raccourcis .lnk de l'installation (IShellLinkW, lot distrib, `unsafe` isolé dans src/install/shortcut.rs).
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "Media_SpeechSynthesis", "UI_Notifications", "Devices_Enumeration", "Foundation_Collections", "Graphics_Imaging", "Media_Capture", "Media_Capture_Frames", "Media_Devices", "Media_MediaProperties", "Storage_Streams", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Globalization", "Win32_Graphics_Gdi", "Win32_System_WinRT", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Wdk_System_Threading", "Win32_Storage_FileSystem", "Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_UI_HiDpi", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_IO"] }
+# Win32_UI_Shell_PropertiesSystem, Win32_Storage_EnhancedStorage : identité d'application (AppUserModelID) du processus et des raccourcis (IPropertyStore, PKEY_AppUserModel_ID ; src/platform/app_identity.rs, src/install/shortcut.rs). Liaisons seules.
+# Win32_System_RemoteDesktop : session verrouillée (WTSQuerySessionInformationW), inactivité au verrouillage (src/platform/idle.rs). Liaisons seules.
+# Win32_Media : minuterie système à 1 ms (timeBeginPeriod, src/platform/media_timer.rs ; pas encore branchée). Liaisons seules.
+# Win32_Media_DirectShow : caméras virtuelles que seul DirectShow déclare (graphe SampleGrabber, `unsafe` isolé dans src/video/capture/dshow.rs). Liaisons seules, aucune crate.
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "Media_SpeechSynthesis", "UI_Notifications", "Devices_Enumeration", "Foundation_Collections", "Graphics_Imaging", "Media_Capture", "Media_Capture_Frames", "Media_Devices", "Media_MediaProperties", "Storage_Streams", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Globalization", "Win32_Graphics_Gdi", "Win32_System_WinRT", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Wdk_System_Threading", "Win32_Storage_FileSystem", "Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_UI_HiDpi", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_IO", "Win32_System_RemoteDesktop", "Win32_Media", "Win32_Media_DirectShow", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage"] }
 # Win32_System_Diagnostics_Debug, Win32_System_Kernel, Win32_System_IO (WriteFile) : filtre d'exception non gérée, rapport de plantage natif (src/crash/native.rs). Liaisons seules.
 # Nom et icône des notifications (clé AppUserModelId du registre de
 # l'utilisateur) : interface sûre des mêmes auteurs, sur les mêmes crates de base.
@@ -210,6 +224,8 @@ ndk-context = "0.1.1"
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
+# Les essais de tests/ activent la passerelle DAVE simulée (voir [features]).
+ferrocord = { path = ".", features = ["essais-dave"] }
 # Captures PNG de l'aperçu hors ligne (examples/preview.rs) ; absent de l'exécutable.
 png = "0.18.1"
 # Tests seulement : lecture/écriture ligne à ligne du faux serveur HTTP (aucune nouvelle crate).

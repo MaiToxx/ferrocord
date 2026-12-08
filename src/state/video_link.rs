@@ -105,6 +105,10 @@ pub enum VideoUp {
     ShareFailed(String),
     /// À signaler sans rien arrêter (définition réduite, codec absent…).
     Problem(String),
+    /// Le changement de source ou de qualité de mon partage a échoué (message à
+    /// afficher) : l'ancienne capture continue. `wanted` : ce qui était demandé ;
+    /// `kept` : ce qui est resté en service (identifiant, qualité).
+    SwitchFailed { why: String, wanted: (String, Quality), kept: (String, Quality) },
 }
 
 /// Qualité à demander (op 15, 0 à 100) pour une tuile affichée à cette
@@ -178,6 +182,10 @@ impl Store {
                 Some(why)
             }
             VideoUp::Problem(why) => Some(why),
+            VideoUp::SwitchFailed { why, wanted, kept } => {
+                self.video_revert_share((&wanted.0, wanted.1), (&kept.0, kept.1));
+                Some(why)
+            }
             VideoUp::ShareStats(st) => {
                 if let Some(sh) = self.video.share.as_mut() {
                     sh.stats = Some(st);
