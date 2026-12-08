@@ -256,8 +256,7 @@ impl<'a> Vue<'a> {
                     sp.t == "sonde" && sp.s.get("background-color") == m.s.get("background-color") && (sp.x - m.x).abs() <= 1.0 && (sp.y - m.y).abs() <= 1.0 && (sp.w - m.w).abs() <= 1.0 && (sp.h - m.h).abs() <= 1.0
                 })
         };
-        for q in 0..rel.noeuds.len() {
-            let m = &rel.noeuds[q];
+        for (q, m) in rel.noeuds.iter().enumerate() {
             if q == pos {
                 continue;
             }
