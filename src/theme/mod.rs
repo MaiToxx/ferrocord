@@ -21,6 +21,7 @@ mod presets;
 mod chat;
 mod amis;
 mod salon;
+mod selecteur;
 mod shell;
 // Thèmes partageables : fichiers `.ferrotheme` (lot E5).
 pub mod share;
@@ -46,6 +47,8 @@ pub use amis::ActiveCard;
 pub use appel::TileLabelLook;
 pub use commun::{client_grey, client_grey_pct, BannerButton, ButtonStates, ButtonTone, JumpBar, ScrollKind, SliderLook, CLIENT_OVERLAY_ALPHA};
 pub use salon::ComposerPlus;
+pub use field::QUIET_FIELD;
+pub use selecteur::{SwitcherField, SwitcherRow};
 pub use shell::{over, RowInk, RowState, ThreadTree, VoiceRowLook, VoiceStatus, Weight};
 pub use watch::{default_path, Document, FileLink, FileUpdate, ThemeLink, Update, WatchConfig};
 

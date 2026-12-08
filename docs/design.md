@@ -318,6 +318,15 @@ Tout se fait sans souris, et ce que l'écran ne fait que dessiner se dit
   refuse tout élément qui prend le clavier sans nom, quel que soit son rôle.
   Le voile derrière une fenêtre (sélecteur rapide, palette) se clique mais ne
   prend pas le clavier.
+- **Sélecteur rapide.** Dans les préréglages calqués, il suit le client : cadre
+  centré dans la fenêtre (marges 20, 20, 20, 16 ; contenu de 638,67 ; ombre de
+  menu), champ de 70 de haut au texte de 20 sans anneau d'accent, liste de 236
+  même courte, lignes jointives de 34 (rayon 3, case d'icône de 20 à 10 du bord,
+  nom à 35 en graisse moyenne, contexte à droite). L'encre est `muted` ; une
+  conversation non lue passe le nom en `text_strong`. Le contexte est estompé au
+  repos (79 %) sans jamais passer sous 4,5:1. Dans Onyx, le voile est noir à 72 %
+  (celui de la palette aussi) et la ligne choisie est le gris du client à 24 %.
+  Les autres préréglages gardent leur rendu d'avant (`theme/selecteur.rs`).
 - **Pages plein écran.** Paramètres, Paramètres du serveur et « Modifier le
   salon » couvrent l'interface : ce qui est dessous reste dessiné, mais ne
   prend plus le clavier et n'est plus lu (`App::under_ui`).

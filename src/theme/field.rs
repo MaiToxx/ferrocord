@@ -10,22 +10,28 @@
 use super::{Preset, Tokens};
 use eframe::egui::{
     self,
-    class::HasClasses,
+    class::{ClassName, HasClasses},
     theme::{DefaultStyle, StyleProvider},
     widget_style::{ButtonStyle, StyleArgs, TextEditStyle, WidgetState},
     Button, Color32, ComboBox, Stroke, TextEdit,
 };
 
-/// Style des champs de texte : celui d'egui, sauf le trait d'un champ actif.
-struct ActiveField(Stroke);
+/// Classe d'un champ qui garde son contour gris quand il a le clavier, sans anneau d'accent
+/// (champ du sélecteur rapide, comme le client).
+pub const QUIET_FIELD: ClassName = ClassName::from_static("ferrocord::champ_discret");
+
+/// Style des champs de texte : celui d'egui, sauf le trait d'un champ actif (et, dans les
+/// préréglages calqués, le contour gris d'un champ de classe [`QUIET_FIELD`]).
+struct ActiveField(Stroke, Option<Stroke>);
 
 impl StyleProvider<TextEditStyle> for ActiveField {
     fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
         let mut style: TextEditStyle = DefaultStyle.style(args);
         // Un champ en lecture seule n'a pas de contour de saisie.
         if args.state == WidgetState::Active && !args.classes.has_class(&TextEdit::CLASS_READ_ONLY) {
+            let quiet = if args.classes.has_class(&QUIET_FIELD) { self.1 } else { None };
             let frame = &mut style.atom_layout.frame;
-            *frame = frame.apply_stroke_and_expansion_without_layout_shift(self.0, 0.0);
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(quiet.unwrap_or(self.0), 0.0);
         }
         style
     }
@@ -101,7 +107,7 @@ impl StyleProvider<ButtonStyle> for ChoiceStyle {
 
 /// Pose le style des champs de texte et des boutons du thème dans `ctx`.
 pub(super) fn install(t: &Tokens, ctx: &egui::Context) {
-    ctx.replace_widget_theme::<TextEditStyle>(ActiveField(t.field_active_stroke()));
+    ctx.replace_widget_theme::<TextEditStyle>(ActiveField(t.field_active_stroke(), t.calque().then(|| Stroke::new(t.border().width, t.edge_normal()))));
     // Posé à chaque application du thème, hors des calqués aussi : sans cela, passer
     // de Sombre à Rouille garderait les couleurs de Sombre.
     ctx.replace_widget_theme::<ButtonStyle>(ChoiceStyle(ChoiceSpec::of(t)));
