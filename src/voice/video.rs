@@ -463,7 +463,12 @@ impl Sending {
         let report = cfg.report.clone();
         let fail = cfg.fail;
         let generation = GENERATION.fetch_add(1, Relaxed);
-        let spawned = std::thread::Builder::new().name("ferrocord-video-envoi".into()).spawn(move || send_thread(cfg, m, generation));
+        // Compté avant le lancement, relâché quand le fil a rendu son encodeur : la sortie de l'application l'attend.
+        let counted = super::teardown::Thread::start();
+        let spawned = std::thread::Builder::new().name("ferrocord-video-envoi".into()).spawn(move || {
+            let _counted = counted;
+            send_thread(cfg, m, generation);
+        });
         if let Err(e) = spawned {
             report(fail(vf::video_error(crate::i18n::language(), e)));
         }
@@ -1398,7 +1403,12 @@ impl Receiving {
             let gap = Arc::new(AtomicBool::new(false));
             let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone() };
-            if std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || decode_thread(job)).is_err() {
+            let counted = super::teardown::Thread::start();
+            let spawned = std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || {
+                let _counted = counted;
+                decode_thread(job);
+            });
+            if spawned.is_err() {
                 return;
             }
             self.users.insert(user, Dec { tx, gap, waiting });

@@ -190,6 +190,13 @@ impl Calls {
         *self = Calls::default();
     }
 
+    /// « Appeler » est oublié pour ce salon (appel quitté, échoué, repris ailleurs) :
+    /// la sonnerie ne partira pas au nom de Ferrocord dans un appel qu'il n'a pas rejoint.
+    pub fn forget_ring(&mut self, channel: u64) {
+        self.pending_ring.remove(&channel);
+        self.answered.remove(&channel);
+    }
+
     /// Session neuve (READY) : les appels et états connus peuvent être périmés.
     pub fn session_reset(&mut self) {
         self.calls.clear();
@@ -405,7 +412,9 @@ impl Store {
                     c.answered.remove(&channel_id);
                 }
                 c.calls.insert(channel_id, call);
-                if c.pending_ring.remove(&channel_id) {
+                // Ne sonne que si je suis bien dans cet appel : « Appeler » oublié ne revient pas.
+                let here = self.voice.me == Some(super::voice::MyVoice { guild_id: None, channel_id });
+                if c.pending_ring.remove(&channel_id) && here {
                     self.call_cmd(CallCmd::Ring { channel_id, recipients: None });
                 }
             }
@@ -604,6 +613,53 @@ mod tests {
         assert_eq!(s.calls.take_notice().map(|n| n.action), Some(CallAction::StopRinging));
         assert!(s.ring(DM, Some(BOB)));
         assert_eq!(s.take_commands(), vec![Cmd::Calls(CallCmd::Ring { channel_id: DM, recipients: Some(vec![BOB]) })]);
+    }
+
+    /// « Appeler » est oublié en raccrochant, en échouant ou en changeant d'appel :
+    /// l'appel lancé plus tard par l'autre personne ne fait pas sonner en mon nom.
+    #[test]
+    fn a_forgotten_start_call_never_rings_later() {
+        let ring_later = |s: &mut Store| {
+            s.apply(Event::Calls(CallEvent::Upsert { call: call(vec![ALICE]), voice_states: Some(vec![vs(None, DM, ALICE)]) }));
+            call_cmds(s)
+        };
+        // Raccrocher.
+        let mut s = store();
+        s.start_call(DM);
+        s.voice_leave();
+        assert!(!s.calls.calling(DM));
+        assert!(ring_later(&mut s).is_empty(), "raccroché : aucune sonnerie");
+        // Échec de la connexion.
+        let mut s = store();
+        s.start_call(DM);
+        s.apply(Event::Voice(VoiceEvent::Failed("non".into())));
+        assert!(!s.calls.calling(DM));
+        assert!(ring_later(&mut s).is_empty(), "échec : aucune sonnerie");
+        // Autre appel rejoint.
+        let mut s = store();
+        s.start_call(DM);
+        s.voice_join_call(DM + 1);
+        assert!(!s.calls.calling(DM));
+        assert!(ring_later(&mut s).is_empty(), "autre appel : aucune sonnerie");
+        // Appel repris par un autre appareil.
+        let mut s = store();
+        s.start_call(DM);
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: None, endpoint: Some("v.example.invalid".into()), token: crate::state::voice::Secret::new("t".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(vs(None, DM, ME)), session_id: Some("a".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(vs(None, DM, ME)), session_id: Some("b".into()) }));
+        assert!(s.voice.me.is_none() && !s.calls.calling(DM));
+        assert!(ring_later(&mut s).is_empty(), "repris ailleurs : aucune sonnerie");
+    }
+
+    /// Hors de l'appel, un « Appeler » encore posé ne sonne pas.
+    #[test]
+    fn the_ring_needs_me_to_be_in_that_call() {
+        let mut s = store();
+        s.start_call(DM);
+        s.voice.me = None;
+        s.apply(Event::Calls(CallEvent::Upsert { call: call(vec![]), voice_states: None }));
+        assert!(call_cmds(&mut s).is_empty());
+        assert!(!s.calls.calling(DM));
     }
 
     #[test]

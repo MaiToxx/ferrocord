@@ -53,7 +53,8 @@ pub mod t {
         UNREACHABLE = "serveur vocal injoignable", "voice server unreachable";
         EXPIRED_LOOP = "la session vocale expire sans cesse, rejoignez le salon à nouveau", "the voice session keeps expiring; join the channel again";
         INTERRUPTED = "appel interrompu par la reconnexion, rejoignez le salon à nouveau", "call interrupted by the reconnection; join the channel again";
-        AUDIO_FAILED = "Impossible d'ouvrir les périphériques audio.", "Couldn't open the audio devices.";
+        TAKEN_OVER = "L'appel continue sur un autre appareil.", "The call continues on another device.";
+        AUDIO_FAILED ="Impossible d'ouvrir les périphériques audio.", "Couldn't open the audio devices.";
         CODES = "Codes de vérification", "Verification codes";
         CODES_TIP = "Comparez ces codes avec ceux des autres participants pour vérifier le chiffrement de bout en bout.", "Compare these codes with the other participants' to verify end-to-end encryption.";
         CALL_CODE = "Code de l'appel", "Call code";

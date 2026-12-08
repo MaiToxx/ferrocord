@@ -645,8 +645,11 @@ mod tests {
 
     fn in_call() -> Store {
         let mut s = store();
-        s.voice_join_call(VOC);
-        upd(&mut s, VoiceState { guild_id: Some(G), ..state(ME, VOC, false, false) });
+        // Dans le salon du serveur, appel établi (session et serveur vocal connus).
+        s.voice.me = Some(crate::state::voice::MyVoice { guild_id: Some(G), channel_id: VOC });
+        s.voice.conn = crate::state::voice::VoiceConnState::Joining;
+        s.apply(Event::Voice(VoiceEvent::Server { guild_id: Some(G), endpoint: Some("v.example.invalid".into()), token: crate::state::voice::Secret::new("t".into()) }));
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, VOC, false, false)), session_id: Some("sess".into()) }));
         s.take_commands();
         s
     }

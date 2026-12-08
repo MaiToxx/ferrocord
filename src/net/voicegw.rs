@@ -238,6 +238,18 @@ fn id_or_null(id: Option<u64>) -> Value {
     id.map_or(Value::Null, |i| Value::String(i.to_string()))
 }
 
+/// Départs traités par la boucle de la passerelle (op 4 nulle écrite sur la
+/// connexion, ou rien à envoyer faute de salon ou de connexion).
+static LEAVES_HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn leave_handled() {
+    LEAVES_HANDLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(super) fn leaves_handled() -> u64 {
+    LEAVES_HANDLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Paquet de l'op 4 (Update Voice State).
 pub(super) fn op4(p: &Op4) -> String {
     json!({ "op": 4, "d": { "guild_id": id_or_null(p.guild_id), "channel_id": id_or_null(p.channel_id), "self_mute": p.self_mute, "self_deaf": p.self_deaf } }).to_string()

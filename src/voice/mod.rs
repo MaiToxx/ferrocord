@@ -36,6 +36,7 @@ pub(crate) fn vk_char(vk: u32) -> Option<char> {
 mod recorder;
 pub mod sante;
 mod stream;
+pub mod teardown;
 pub mod video;
 
 pub use media::{AudioBackend, AudioStreams, Devices};
@@ -149,6 +150,9 @@ enum Up {
     Event(VoiceEvent),
     /// La tâche de l'appel est finie.
     Ended,
+    /// Session vocale expirée, annoncée après le délai de grâce (numéro de la
+    /// tâche en tête du couple) : vaut tant qu'aucune tâche plus récente n'est lancée.
+    Expired,
     /// Fin de l'attente de la réponse à l'op 4 n° `.0`.
     Timeout(u64),
     Video(VideoUp),
@@ -513,6 +517,9 @@ impl Voice {
                 }
                 // Événements d'un appel remplacé ou arrêté : sans objet.
                 Up::Event(e) if current => self.voice_out.push(e),
+                // L'expiration annoncée en retard : la tâche est déjà finie (`running`
+                // vide), seule une tâche plus récente la rend sans objet.
+                Up::Expired if generation == self.generation => self.voice_out.push(VoiceEvent::Expired),
                 Up::Ended if current => {
                     self.rec_stop();
                     self.running = None;

@@ -985,6 +985,10 @@ where
                                 subs.op4_pending = Some(p);
                             }
                         }
+                        // Départ écrit (ou rien à écrire) : la sortie de l'application peut continuer.
+                        if matches!(c, crate::state::voice::VoiceCmd::Leave) {
+                            super::voicegw::leave_handled();
+                        }
                     }
                     None => subs.voice = None,
                 }

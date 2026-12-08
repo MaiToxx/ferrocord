@@ -206,7 +206,8 @@ mod tests {
         s.apply(Event::Ready { me: User { id: ME, name: "moi".into(), avatar: Avatar::default_for(ME) }, guilds: vec![], dms: vec![] });
         let st = |user_id, video, stream| VoiceState { user_id, guild_id: Some(G), channel_id: VOC, self_video: video, self_stream: stream, ..Default::default() };
         s.apply(Event::Voice(VoiceEvent::States(vec![st(BOB, true, true)])));
-        s.voice_join_call(VOC);
+        s.voice.me = Some(crate::state::voice::MyVoice { guild_id: Some(G), channel_id: VOC });
+        s.voice.conn = crate::state::voice::VoiceConnState::Joining;
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(st(ME, false, false)), session_id: Some("sess".into()) }));
         s.take_commands();
         s

@@ -93,6 +93,12 @@ mod announce;
 mod polls;
 // Vocal sur la passerelle principale et modération vocale (phase 4, lot V4).
 mod voicegw;
+
+/// Départs vocaux (op 4 nulle) traités par la passerelle depuis le lancement : la sortie de l'application
+/// attend qu'il augmente pour savoir que son départ est parti.
+pub fn leaves_handled() -> u64 {
+    voicegw::leaves_handled()
+}
 // Caméra et directs sur la passerelle principale (phase 5, lot M4).
 mod streamgw;
 // Appels privés, conférences, tableau de sons (lot V6).

@@ -1443,6 +1443,7 @@ impl eframe::App for App {
 
     /// Historique hors ligne : dernier instantané écrit avant la fermeture (lot H).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.voice_exit();
         self.offline_exit();
         self.local_search_exit();
         self.e3_exit();

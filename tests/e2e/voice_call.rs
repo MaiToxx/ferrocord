@@ -287,6 +287,36 @@ async fn a_failed_open_is_retried_and_clears_the_banner() {
     assert_eq!(dev.attempts.load(SeqCst), 2, "une seule relance");
 }
 
+/// Session expirée (4006) : la tâche s'arrête tout de suite, mais l'expiration n'est
+/// annoncée qu'après le délai de grâce, pour laisser passer l'état qui annonce une
+/// prise de relais par un autre appareil (rien ne doit alors renvoyer d'op 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_session_is_announced_after_the_grace_delay() {
+    let dev = FakeAudio::new();
+    let (_server, mut v, mut c) = connected(&dev).await;
+    until(&mut v, "Connected", |e| matches!(e, VoiceEvent::Connected)).await;
+    let t = std::time::Instant::now();
+    c.close(4006).await;
+    // La tâche s'arrête sans attendre ; l'annonce, elle, vient plus tard.
+    let (stopped, announced) = within("fin de l'appel puis expiration", async {
+        let (mut stopped, mut announced) = (None, None);
+        while announced.is_none() {
+            let events = v.poll();
+            if stopped.is_none() && !v.in_call() {
+                stopped = Some(t.elapsed());
+            }
+            if events.iter().any(|e| matches!(e, VoiceEvent::Expired)) {
+                announced = Some(t.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (stopped, announced.unwrap_or_default())
+    })
+    .await;
+    assert!(announced >= Duration::from_millis(1_900), "annoncée après environ 2 s : {announced:?}");
+    assert!(stopped.is_some_and(|s| s < announced), "la tâche s'arrête avant l'annonce : {stopped:?} / {announced:?}");
+}
+
 /// Une erreur du flux affiche le bandeau, son rétablissement l'efface.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_then_a_recovery_show_then_clear_the_banner() {

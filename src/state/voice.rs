@@ -97,6 +97,13 @@ pub struct MyVoice {
     pub channel_id: u64,
 }
 
+/// Avis du vocal à montrer une fois.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceNotice {
+    /// Un autre appareil du compte a repris l'appel : celui-ci est coupé, sans rien renvoyer.
+    TakenOver,
+}
+
 /// Geste de modération sur une personne connectée.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceMod {
@@ -360,6 +367,16 @@ pub struct VoiceStates {
     /// Ma session et mon serveur vocal, reçus dans un ordre quelconque.
     session_id: Option<String>,
     server: Option<(String, Secret)>,
+    /// Session de la connexion établie (celle de `Connecting`) : un état à moi
+    /// qui en porte une autre vient d'un autre appareil, qui a pris l'appel.
+    connected_session: Option<String>,
+    /// Mon compte est en appel sur un autre appareil (téléphone, autre PC) :
+    /// ce n'est pas mon appel, il n'ouvre ni panneau ni connexion ici.
+    pub elsewhere: Option<MyVoice>,
+    /// Avis à montrer une fois (lu par l'interface).
+    notice: Option<VoiceNotice>,
+    /// La session de l'état vocal a déjà été comparée à celle de la passerelle (journal, une fois par session).
+    session_checked: bool,
     /// Dernière modération terminée (lue une fois par l'interface).
     outcome: Option<ModOutcome>,
     /// Derniers codes de vérification reçus (lot V7) ; vidés dès que l'état
@@ -465,6 +482,11 @@ impl VoiceStates {
         self.mute_choice
     }
 
+    /// Avis à montrer, rendu une seule fois.
+    pub fn take_notice(&mut self) -> Option<VoiceNotice> {
+        self.notice.take()
+    }
+
     /// Dernière modération terminée, rendue une seule fois.
     pub fn take_outcome(&mut self) -> Option<ModOutcome> {
         self.outcome.take()
@@ -536,6 +558,7 @@ impl VoiceStates {
         self.me = None;
         self.conn = VoiceConnState::Idle;
         self.session_id = None;
+        self.connected_session = None;
         self.server = None;
         self.speaking.clear();
         self.codes = None;
@@ -552,6 +575,7 @@ impl VoiceStates {
             return;
         }
         if let (Some(session_id), Some((endpoint, token))) = (&self.session_id, &self.server) {
+            self.connected_session = Some(session_id.clone());
             self.conn = VoiceConnState::Connecting { endpoint: endpoint.clone(), token: token.clone(), session_id: session_id.clone() };
             // Connexion neuve : rien n'est encore chiffré de bout en bout.
             self.link_down = false;
@@ -611,6 +635,21 @@ impl Store {
     }
 
     pub(super) fn apply_voice(&mut self, e: VoiceEvent) {
+        let was = self.voice.me.filter(|m| m.guild_id.is_none());
+        let closing = matches!(e, VoiceEvent::Failed(_) | VoiceEvent::Closed);
+        // Session neuve : mon salon est retenu pour être rejoint (`Settled`), ce n'est pas un départ.
+        let renewed = matches!(e, VoiceEvent::Reset);
+        self.apply_voice_event(e);
+        // « Appeler » ne survit pas à l'appel qu'il visait : parti, repris ailleurs, échoué ou coupé.
+        if let Some(was) = was
+            && !renewed
+            && (self.voice.me != Some(was) || closing || matches!(self.voice.conn, VoiceConnState::Failed(_)))
+        {
+            self.calls.forget_ring(was.channel_id);
+        }
+    }
+
+    fn apply_voice_event(&mut self, e: VoiceEvent) {
         let me = self.me.as_ref().map(|u| u.id);
         let v = &mut self.voice;
         match e {
@@ -704,13 +743,51 @@ impl Store {
                     Some(s) => {
                         if is_me {
                             let here = MyVoice { guild_id: s.guild_id, channel_id: s.channel_id };
+                            // Session de l'état vocal et session de la passerelle : un fait à
+                            // vérifier en réel, noté une fois par session (jamais l'identifiant).
+                            if v.me.is_some()
+                                && !v.session_checked
+                                && let Some(sid) = &session_id
+                            {
+                                v.session_checked = true;
+                                if let Some(gateway) = self.interactions.session() {
+                                    let same = if gateway.0 == *sid { "oui" } else { "non" };
+                                    crate::sharelog::line(format_args!("appel : session de l'état vocal = session de la passerelle : {same}"));
+                                }
+                            }
+                            // Aucun appel ici : cet état vient d'un autre appareil du compte
+                            // (téléphone, autre PC). Le serveur vocal ne viendra jamais à cette
+                            // session : il est noté pour la liste, sans rien ouvrir ni envoyer.
+                            if v.me.is_none() {
+                                v.elsewhere = Some(here);
+                                v.put_user(s);
+                                return;
+                            }
+                            let connected = matches!(v.conn, VoiceConnState::Connecting { .. } | VoiceConnState::Connected { .. });
+                            // Un autre appareil a pris l'appel : sa session n'est pas celle de la
+                            // connexion établie. Rien ne se renvoie (une op 4 le lui reprendrait).
+                            if connected && session_id.as_deref().is_some_and(|sid| v.connected_session.as_deref().is_some_and(|cs| cs != sid)) {
+                                v.put_user(s);
+                                v.leave_locally();
+                                v.elsewhere = Some(here);
+                                v.notice = Some(VoiceNotice::TakenOver);
+                                crate::sharelog::line(format_args!("appel : repris par un autre appareil"));
+                                return;
+                            }
+                            // Mon op 4 est partie vers un autre salon et rien n'a encore répondu :
+                            // cet état n'est pas le mien (autre appareil, ou réponse à un salon abandonné).
+                            if matches!(v.conn, VoiceConnState::Joining) && v.connected_session.is_none() && v.me != Some(here) {
+                                v.put_user(s);
+                                return;
+                            }
                             // Déplacé par un modérateur, ou confirmation de mon op 4.
                             if v.me != Some(here) {
                                 v.me = Some(here);
-                                if !matches!(v.conn, VoiceConnState::Connecting { .. } | VoiceConnState::Connected { .. }) {
+                                if !connected {
                                     v.conn = VoiceConnState::Joining;
                                 }
                             }
+                            v.elsewhere = None;
                             if session_id.is_some() {
                                 v.session_id = session_id;
                             }
@@ -725,6 +802,9 @@ impl Store {
                         // serveur, l'arrivée peut précéder le départ.
                         if v.states.get(&user_id).is_none_or(|s| s.guild_id == guild_id) {
                             v.remove_user(user_id);
+                        }
+                        if is_me && v.elsewhere.is_some_and(|e| e.guild_id == guild_id) {
+                            v.elsewhere = None;
                         }
                         if is_me && v.me.is_some_and(|m| m.guild_id == guild_id) {
                             v.leave_locally();
@@ -821,6 +901,7 @@ impl Store {
                 crate::sharelog::line(format_args!("appel : session vocale expirée, op 4 renvoyée ({} sur {AUTO_REJOIN_MAX})", v.auto_rejoins.len()));
                 // Discord répond à l'op 4 par une session et un serveur neufs.
                 v.server = None;
+                v.connected_session = None;
                 v.conn = VoiceConnState::Joining;
                 self.push_command(Cmd::Voice(VoiceCmd::Join { guild_id: my.guild_id, channel_id: my.channel_id }));
             }
@@ -886,12 +967,18 @@ impl Store {
             self.push_command(Cmd::Voice(VoiceCmd::SetMute(mute)));
             self.push_command(Cmd::Voice(VoiceCmd::SetDeaf(deaf)));
         }
+        // Un autre appel que celui où je suis : « Appeler » ne vaut plus pour l'ancien.
+        if let Some(old) = self.voice.me.filter(|m| m.guild_id.is_none() && *m != here) {
+            self.calls.forget_ring(old.channel_id);
+        }
         let v = &mut self.voice;
         // Changement de serveur : session et serveur vocal seront nouveaux.
         if v.me.is_some_and(|m| m.guild_id != here.guild_id) {
             v.session_id = None;
         }
         v.server = None;
+        v.connected_session = None;
+        v.elsewhere = None;
         v.awaiting_server = false;
         v.link_down = false;
         v.rejoin = None;
@@ -902,10 +989,10 @@ impl Store {
     }
 
     pub fn voice_leave(&mut self) {
-        if self.voice.me.is_none() {
-            return;
-        }
+        let Some(was) = self.voice.me else { return };
         self.voice.leave_locally();
+        // Raccrocher oublie « Appeler » : un appel lancé plus tard par l'autre personne ne sonne pas en mon nom.
+        self.calls.forget_ring(was.channel_id);
         self.push_command(Cmd::Voice(VoiceCmd::Leave));
         // Caméra, partage et directs s'arrêtent avec l'appel (phase 5).
         self.video_follow_voice();
@@ -1168,8 +1255,9 @@ mod tests {
     #[test]
     fn being_moved_or_dropped_by_discord_is_followed() {
         let mut s = store(vec![]);
-        assert_eq!(s.voice_join(VOC), Ok(()));
-        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, SMALL)), session_id: Some("s".into()) }));
+        connecting(&mut s, "t");
+        // Déplacé par un modérateur : même session, autre salon, appel établi.
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, SMALL)), session_id: Some("sess".into()) }));
         assert_eq!(s.voice.me, Some(MyVoice { guild_id: Some(G), channel_id: SMALL }));
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: None, session_id: None }));
         assert_eq!((s.voice.me, &s.voice.conn), (None, &VoiceConnState::Idle));
@@ -1384,6 +1472,87 @@ mod tests {
         s.apply(Event::Voice(VoiceEvent::Reset));
         s.apply(Event::Voice(VoiceEvent::Settled));
         assert_eq!(voice_cmds(&mut s), vec![VoiceCmd::Join { guild_id: None, channel_id: 77 }]);
+    }
+
+    fn update(s: &mut Store, st: Option<VoiceState>, session: Option<&str>) {
+        let guild_id = st.as_ref().map_or(Some(G), |x| x.guild_id);
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id, user_id: ME, state: st, session_id: session.map(Into::into) }));
+    }
+
+    /// Mon compte en appel sur un téléphone, rien ici : ce n'est pas mon appel.
+    #[test]
+    fn a_state_of_mine_from_another_device_opens_nothing_here() {
+        use crate::state::audio_prefs::AudioPrefs;
+        use crate::state::voice_link::CallWant;
+        let mut s = store(vec![]);
+        update(&mut s, Some(state(ME, VOC)), Some("telephone"));
+        assert_eq!((s.voice.me, &s.voice.conn), (None, &VoiceConnState::Idle));
+        assert!(voice_cmds(&mut s).is_empty(), "aucune op 4");
+        assert_eq!(s.voice.elsewhere, Some(MyVoice { guild_id: Some(G), channel_id: VOC }));
+        assert!(s.voice.members(VOC).any(|m| m.user_id == ME), "la liste du salon me montre");
+        assert_eq!(s.voice_want(&AudioPrefs::default()).call, CallWant::Stop);
+        // Un appel privé de l'autre appareil : pareil.
+        update(&mut s, Some(VoiceState { user_id: ME, guild_id: None, channel_id: 9001, ..Default::default() }), Some("telephone"));
+        assert_eq!((s.voice.me, s.voice.elsewhere), (None, Some(MyVoice { guild_id: None, channel_id: 9001 })));
+        assert!(voice_cmds(&mut s).is_empty());
+        // Il raccroche : plus ailleurs.
+        update(&mut s, None, None);
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: None, session_id: None }));
+        assert_eq!(s.voice.elsewhere, None);
+        assert!(s.voice.members(VOC).all(|m| m.user_id != ME));
+        // Rejoindre ici efface l'autre appareil des yeux.
+        update(&mut s, Some(state(ME, SMALL)), Some("telephone"));
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        assert_eq!(s.voice.elsewhere, None);
+    }
+
+    /// Un autre appareil prend l'appel : coupé sans op 4, avis, rien ne reprend.
+    #[test]
+    fn an_other_device_taking_over_the_call_cuts_it_without_an_op4() {
+        use crate::state::audio_prefs::AudioPrefs;
+        use crate::state::voice_link::CallWant;
+        for (taken_in, label) in [(VOC, "même salon"), (SMALL, "autre salon")] {
+            let mut s = store(vec![]);
+            connecting(&mut s, "t");
+            s.apply(Event::Voice(VoiceEvent::Connected));
+            update(&mut s, Some(state(ME, taken_in)), Some("b"));
+            assert_eq!((s.voice.me, &s.voice.conn), (None, &VoiceConnState::Idle), "{label}");
+            assert!(voice_cmds(&mut s).is_empty(), "{label} : aucune op 4");
+            assert_eq!(s.voice.take_notice(), Some(VoiceNotice::TakenOver), "{label}");
+            assert_eq!(s.voice.take_notice(), None, "une seule fois");
+            assert_eq!(s.voice.elsewhere, Some(MyVoice { guild_id: Some(G), channel_id: taken_in }), "{label}");
+            assert_eq!(s.voice_want(&AudioPrefs::default()).call, CallWant::Stop, "{label}");
+            // La fermeture de l'ancienne connexion, annoncée après coup : rien ne repart.
+            s.apply(Event::Voice(VoiceEvent::Expired));
+            s.apply(Event::Voice(VoiceEvent::Closed));
+            assert!(voice_cmds(&mut s).is_empty(), "{label} : Expired sans effet");
+            assert_eq!(s.voice.me, None);
+        }
+    }
+
+    /// Op 4 partie vers un salon : l'état d'un autre salon n'est pas le mien.
+    #[test]
+    fn while_joining_a_state_in_another_channel_is_not_mine() {
+        let mut s = store(vec![]);
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        voice_cmds(&mut s);
+        update(&mut s, Some(state(ME, SMALL)), Some("telephone"));
+        assert_eq!((s.voice.me, &s.voice.conn), (Some(MyVoice { guild_id: Some(G), channel_id: VOC }), &VoiceConnState::Joining));
+        assert!(voice_cmds(&mut s).is_empty());
+        // Dans le salon demandé : la confirmation de mon op 4.
+        update(&mut s, Some(state(ME, VOC)), Some("sess"));
+        assert_eq!(s.voice.session_id(), Some("sess"));
+    }
+
+    /// Même session, autre salon, appel établi : déplacement, pas une prise de relais.
+    #[test]
+    fn the_same_session_in_another_channel_is_a_move() {
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        update(&mut s, Some(state(ME, SMALL)), Some("sess"));
+        assert_eq!(s.voice.me, Some(MyVoice { guild_id: Some(G), channel_id: SMALL }));
+        assert_eq!(s.voice.take_notice(), None);
+        assert_eq!(s.voice.elsewhere, None);
     }
 
     #[test]
