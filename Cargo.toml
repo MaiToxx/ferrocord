@@ -116,6 +116,10 @@ zeroize = "1.9.1"
 # nettement plus lourd et plus lent qu'OpenGL (docs/mesures-d3d.md). Gardée pour refaire
 # la mesure avec un wgpu ou un pilote plus récent ; rien n'en entre dans l'exécutable livré.
 rendu-wgpu = ["eframe/wgpu_no_default_features", "dep:wgpu"]
+# Passerelle DAVE simulée (src/net/voice/dave/sim.rs) pour les essais de bout en bout de tests/,
+# qui l'activent par la dépendance de développement sur le paquet lui-même. Coupée par défaut :
+# rien n'en entre dans l'exécutable livré.
+essais-dave = []
 
 [target.'cfg(windows)'.dependencies]
 # Vue WebView2 du défi de vérification (lot L106) : fenêtre enfant temporaire, Windows seulement.
@@ -210,6 +214,8 @@ ndk-context = "0.1.1"
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
+# Les essais de tests/ activent la passerelle DAVE simulée (voir [features]).
+ferrocord = { path = ".", features = ["essais-dave"] }
 # Captures PNG de l'aperçu hors ligne (examples/preview.rs) ; absent de l'exécutable.
 png = "0.18.1"
 # Tests seulement : lecture/écriture ligne à ligne du faux serveur HTTP (aucune nouvelle crate).

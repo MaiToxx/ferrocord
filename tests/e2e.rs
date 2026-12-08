@@ -77,6 +77,8 @@ mod admin_events;
 mod expressions;
 #[path = "e2e/voice_transport.rs"]
 mod voice_transport;
+#[path = "e2e/dave_bout_en_bout.rs"]
+mod dave_bout_en_bout;
 #[path = "e2e/vocal_etats.rs"]
 mod vocal_etats;
 #[path = "e2e/calls.rs"]

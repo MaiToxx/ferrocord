@@ -1492,6 +1492,7 @@ dependencies = [
  "eframe",
  "egui",
  "epaint",
+ "ferrocord",
  "flate2",
  "futures-util",
  "glutin-winit",

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::super::codec::{Reader, build};
+use super::super::codec::Reader;
 use super::super::crypto::{self, HpkeKey, NH, SigKey};
-use super::msg::{CT_PROPOSAL, ExternalSender, KeyPackage, LeafNode, LeafSource, Proposal, SENDER_EXTERNAL, VERSION, WF_PUBLIC, default_capabilities};
+use super::msg::{KeyPackage, LeafNode, LeafSource, Proposal, default_capabilities};
 use super::*;
 
 pub fn hex(s: &str) -> Vec<u8> {
@@ -141,38 +141,7 @@ fn vecteurs_client_passif_welcome() {
 
 // ---------------------------------------------------------------- scénarios
 
-/// Passerelle simulée : l'expéditeur externe qui signe les propositions.
-pub struct ExtSim {
-    key: SigKey,
-    pub sender: ExternalSender,
-}
-
-impl ExtSim {
-    pub fn new() -> Self {
-        let key = SigKey::generate().unwrap();
-        let sender = ExternalSender { sig: key.public().to_vec(), identity: b"voice-gateway".to_vec() };
-        ExtSim { key, sender }
-    }
-
-    pub fn encoded_sender(&self) -> Vec<u8> {
-        build(|w| self.sender.write(w))
-    }
-
-    /// MLSMessage d'une proposition externe.
-    pub fn propose(&self, gid: &[u8], epoch: u64, p: &Proposal) -> Vec<u8> {
-        let content = build(|w| {
-            w.vec(gid).u64(epoch).u8(SENDER_EXTERNAL).u32(0).vec(&[]).u8(CT_PROPOSAL);
-            p.write(w);
-        });
-        let tbs = build(|w| {
-            w.u16(VERSION).u16(WF_PUBLIC).raw(&content);
-        });
-        let sig = self.key.sign_with_label("FramedContentTBS", &tbs).unwrap();
-        build(|w| {
-            w.u16(VERSION).u16(WF_PUBLIC).raw(&content).vec(&sig);
-        })
-    }
-}
+pub use super::super::sim::ExtSim;
 
 pub struct Member {
     sig: Arc<SigKey>,

@@ -2,199 +2,13 @@
 //! choix du premier Commit, transitions), en mémoire puis sur une vraie
 //! WebSocket 127.0.0.1 avec le format binaire des ops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
 use super::mls::msg::Proposal;
-use super::mls::tests::ExtSim;
+use super::sim::{Gateway, ToClient, decode_server, encode_client, encode_server, h264_frame, proposals};
 use super::*;
-
-/// Message de la passerelle vers un client.
-#[derive(Clone, Debug)]
-pub enum ToClient {
-    Json(Value),
-    Bin(u8, Vec<u8>),
-}
-
-/// Proposition en vol : (ajouté, retiré).
-type Pending = (Option<u64>, Option<u64>);
-
-/// Passerelle vocale réduite à ce que DAVE lui demande (protocol.md).
-pub struct Gateway {
-    ext: ExtSim,
-    gid: [u8; 8],
-    connected: Vec<u64>,
-    established: bool,
-    epoch: u64,
-    members: Vec<u64>,
-    /// Paquets de clés reçus, en attente d'ajout.
-    kps: HashMap<u64, Vec<u8>>,
-    /// Propositions d'ajout en vol avant l'établissement : (auteur, message).
-    initial: Vec<(u64, Vec<u8>)>,
-    /// Propositions envoyées à chaque client pendant l'époque : (ajouté ?, message).
-    queued: HashMap<u64, Vec<Pending>>,
-    commit_taken: bool,
-    tid: u16,
-    waiting: HashSet<u64>,
-    ready: HashSet<u64>,
-    pub invalid_reports: usize,
-}
-
-impl Gateway {
-    pub fn new(channel: u64) -> Self {
-        Gateway {
-            ext: ExtSim::new(),
-            gid: channel.to_be_bytes(),
-            connected: Vec::new(),
-            established: false,
-            epoch: 0,
-            members: Vec::new(),
-            kps: HashMap::new(),
-            initial: Vec::new(),
-            queued: HashMap::new(),
-            commit_taken: false,
-            tid: 0,
-            waiting: HashSet::new(),
-            ready: HashSet::new(),
-            invalid_reports: 0,
-        }
-    }
-
-    pub fn connect(&mut self, uid: u64) -> Vec<(u64, ToClient)> {
-        self.connected.push(uid);
-        let ids: Vec<String> = self.connected.iter().map(u64::to_string).collect();
-        let mut out: Vec<(u64, ToClient)> =
-            self.connected.iter().map(|&c| (c, ToClient::Json(json!({ "op": 11, "d": { "user_ids": ids } })))).collect();
-        out.push((uid, ToClient::Json(json!({ "op": 4, "d": { "dave_protocol_version": 1, "mode": "aead_aes256_gcm_rtpsize" } }))));
-        out.push((uid, ToClient::Bin(25, self.ext.encoded_sender())));
-        out
-    }
-
-    /// Déconnexion : retrait proposé avec l'indice de feuille du partant.
-    pub fn disconnect(&mut self, uid: u64, leaf: u32) -> Vec<(u64, ToClient)> {
-        self.connected.retain(|&c| c != uid);
-        self.members.retain(|&c| c != uid);
-        let mut out: Vec<(u64, ToClient)> =
-            self.connected.iter().map(|&c| (c, ToClient::Json(json!({ "op": 13, "d": { "user_id": uid.to_string() } })))).collect();
-        let msg = self.ext.propose(&self.gid, self.epoch, &Proposal::Remove(leaf));
-        for &m in &self.members {
-            self.queued.entry(m).or_default().push((None, Some(uid)));
-            out.push((m, proposals(std::slice::from_ref(&msg))));
-        }
-        out
-    }
-
-    /// Op venu d'un client, déjà découpé comme sur le fil.
-    pub fn handle_client(&mut self, uid: u64, msg: &Outgoing) -> Vec<(u64, ToClient)> {
-        let mut out = Vec::new();
-        match msg {
-            Outgoing::Binary(26, kp) => {
-                self.kps.insert(uid, kp.clone());
-                let kp_parsed = KeyPackage::read(&mut Reader::new(kp)).expect("paquet de clés valide");
-                let msg = self.ext.propose(&self.gid, self.epoch, &Proposal::Add(Box::new(kp_parsed)));
-                if self.established {
-                    for &m in &self.members {
-                        self.queued.entry(m).or_default().push((Some(uid), None));
-                        out.push((m, proposals(std::slice::from_ref(&msg))));
-                    }
-                } else {
-                    for (author, m) in &self.initial {
-                        self.queued.entry(uid).or_default().push((Some(*author), None));
-                        out.push((uid, proposals(std::slice::from_ref(m))));
-                    }
-                    for (author, _) in self.initial.clone() {
-                        self.queued.entry(author).or_default().push((Some(uid), None));
-                        out.push((author, proposals(std::slice::from_ref(&msg))));
-                    }
-                    self.initial.push((uid, msg));
-                }
-            }
-            Outgoing::Binary(28, payload) => {
-                if self.commit_taken {
-                    return out;
-                }
-                self.commit_taken = true;
-                let n = mls::commit_len(payload).expect("Commit lisible");
-                let (commit, welcome) = payload.split_at(n);
-                self.tid += 1;
-                let mut tid_commit = self.tid.to_be_bytes().to_vec();
-                tid_commit.extend_from_slice(commit);
-                let queue = self.queued.remove(&uid).unwrap_or_default();
-                let added: Vec<u64> = queue.iter().filter_map(|(a, _)| *a).collect();
-                let removed: Vec<u64> = queue.iter().filter_map(|(_, r)| *r).collect();
-                let mut recipients = self.members.clone();
-                if !recipients.contains(&uid) {
-                    recipients.push(uid);
-                }
-                for &m in &recipients {
-                    out.push((m, ToClient::Bin(29, tid_commit.clone())));
-                }
-                for &a in &added {
-                    let mut w = self.tid.to_be_bytes().to_vec();
-                    w.extend_from_slice(welcome);
-                    out.push((a, ToClient::Bin(30, w)));
-                    self.kps.remove(&a);
-                }
-                let mut members: Vec<u64> = recipients.into_iter().filter(|m| !removed.contains(m)).collect();
-                members.extend(added);
-                self.members = members;
-                self.established = true;
-                self.epoch += 1;
-                self.queued.clear();
-                self.initial.clear();
-                self.waiting = self.members.iter().copied().collect();
-                self.ready.clear();
-            }
-            Outgoing::Json(v) => match v["op"].as_u64() {
-                Some(23) => {
-                    self.ready.insert(uid);
-                    if self.waiting.is_subset(&self.ready) && !self.waiting.is_empty() {
-                        self.waiting.clear();
-                        self.commit_taken = false;
-                        let tid = v["d"]["transition_id"].clone();
-                        for &m in &self.members {
-                            out.push((m, ToClient::Json(json!({ "op": 22, "d": { "transition_id": tid } }))));
-                        }
-                    }
-                }
-                Some(31) => self.invalid_reports += 1,
-                _ => {}
-            },
-            _ => {}
-        }
-        out
-    }
-}
-
-fn proposals(msgs: &[Vec<u8>]) -> ToClient {
-    let mut p = vec![0u8];
-    let body: Vec<u8> = msgs.concat();
-    p.extend(codec::build(|w| {
-        w.vec(&body);
-    }));
-    ToClient::Bin(27, p)
-}
-
-/// Trame binaire serveur -> client : numéro de séquence, opcode, charge.
-pub fn encode_server(seq: u16, op: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = seq.to_be_bytes().to_vec();
-    v.push(op);
-    v.extend_from_slice(payload);
-    v
-}
-
-pub fn decode_server(frame: &[u8]) -> Option<(u16, u8, &[u8])> {
-    let (head, payload) = frame.split_at_checked(3)?;
-    Some((u16::from_be_bytes([head[0], head[1]]), head[2], payload))
-}
-
-/// Client -> serveur : opcode puis charge, sans séquence.
-pub fn encode_client(op: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = vec![op];
-    v.extend_from_slice(payload);
-    v
-}
 
 /// Banc en mémoire : passerelle + sessions, messages passés par le format du fil.
 struct Bench {
@@ -563,19 +377,6 @@ fn bout_en_bout_websocket_locale() {
     });
 }
 
-/// Image H.264 synthétique : SPS, PPS, IDR puis une tranche, corps sans code de début émulé.
-fn h264_frame(seed: u8, idr_len: usize) -> Vec<u8> {
-    let body = |len: usize, s: u8| (0..len).map(move |i| (i as u8).wrapping_mul(29).wrapping_add(s) | 1);
-    let mut f = vec![0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f];
-    f.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
-    // En-tête de tranche : first_mb 0, slice_type 7, pps 0 (1 0001000 1).
-    f.extend_from_slice(&[0, 0, 1, 0x65, 0b1000_1000, 0b1000_0000 | 1]);
-    f.extend(body(idr_len, seed));
-    f.extend_from_slice(&[0, 0, 0, 1, 0x41, 0b1000_1000, 0b1000_0001]);
-    f.extend(body(700, seed ^ 0x55));
-    f
-}
-
 #[test]
 fn video_chiffree_entre_deux_sessions() {
     use crate::net::voice::video::{h264, vp8};
@@ -619,4 +420,34 @@ fn video_chiffree_entre_deux_sessions() {
     let n = bad.len();
     bad[n / 2] ^= 0x10;
     assert_eq!(b.s(2).decrypt_video(1, Codec::H264, &bad), None);
+}
+
+/// Le simulateur de passerelle n'entre pas dans l'exécutable livré : la
+/// fonctionnalité qui le compile n'est ni par défaut ni demandée par une
+/// dépendance ou une autre fonctionnalité, seuls les essais de `tests/` (par la
+/// dépendance de développement sur le paquet lui-même) l'activent, et le
+/// module n'est déclaré que sous cette condition (ou `test`).
+#[test]
+fn simulateur_hors_de_l_executable() {
+    let manifest = std::fs::read_to_string(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut section = String::new();
+    let mut mentions: Vec<(String, String)> = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+        } else if line.contains("essais-dave") {
+            mentions.push((section.clone(), line.to_string()));
+        }
+        if section == "[features]" {
+            assert!(!line.starts_with("default"), "aucune fonctionnalité par défaut ne doit tirer le simulateur : {line}");
+        }
+    }
+    let sections: Vec<&str> = mentions.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(sections, ["[features]", "[dev-dependencies]"], "mentions de la fonctionnalité : {mentions:?}");
+    assert!(mentions[0].1.starts_with("essais-dave = []"), "{:?}", mentions[0]);
+    assert!(mentions[1].1.starts_with("ferrocord = "), "{:?}", mentions[1]);
+    // Déclaration du module : sous `test` ou la fonctionnalité, jamais seule.
+    let source = include_str!("mod.rs").replace("\r\n", "\n");
+    assert!(source.contains("#[cfg(any(test, feature = \"essais-dave\"))]\n#[doc(hidden)]\npub mod sim;"), "déclaration de `sim` sans condition");
+    assert_eq!(source.matches("pub mod sim;").count(), 1);
 }

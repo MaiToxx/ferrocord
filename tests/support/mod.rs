@@ -39,6 +39,8 @@ use tokio_tungstenite::{
 
 /// Faux serveur vocal (lot V1).
 pub mod voice;
+/// Salle vocale à plusieurs clients, relais UDP et passerelle DAVE (lot L114).
+pub mod salle;
 /// Faux périphérique audio (lot V7).
 pub mod audio;
 /// Fausse source vidéo et faux codecs (lot M5).
