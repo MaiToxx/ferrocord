@@ -528,6 +528,14 @@ mod tests {
         assert_eq!(classify(&ok, true), Issue::Limite, "429 isolé rejoué avec succès");
         assert_eq!(classify(&Err(ApiError::Other(Problem::TooManyRequests)), false), Issue::Limite);
         assert_eq!(classify(&Err(ApiError::Captcha), true), Issue::Captcha);
+        let defi = || {
+            let corps = br#"{"captcha_key":["x"],"captcha_sitekey":"s","captcha_service":"hcaptcha"}"#;
+            Err::<String, _>(ApiError::Challenge(Box::new(
+                crate::net::captcha::Challenge::from_refusal(corps).unwrap().unwrap(),
+            )))
+        };
+        assert_eq!(classify(&defi(), false), Issue::Captcha);
+        assert_eq!(classify(&defi(), true), Issue::Captcha, "le défi l'emporte sur le 429");
         assert_eq!(classify(&Err(ApiError::Other(Problem::Http(404))), false), Issue::Fait);
     }
 
