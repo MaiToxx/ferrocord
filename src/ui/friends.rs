@@ -313,7 +313,7 @@ pub(super) fn notice_text(lang: Lang, n: &RelationsNotice, h24: bool) -> String 
     match n {
         RelationsNotice::RequestSent { username } => f::request_sent(lang, username),
         RelationsNotice::Captcha { .. } => st::CAPTCHA.get(lang).to_string(),
-        RelationsNotice::Queued { waiting, every_s } => f::queued(lang, waiting, every_s),
+        RelationsNotice::Queued { waiting, every_s } => f::queued(lang, p::actions_waiting(lang, u64::from(*waiting)), every_s),
         RelationsNotice::Rafale { genre, .. } => match genre {
             Genre::Messages => st::RAFALE_MESSAGES,
             Genre::MemeTexte => st::RAFALE_MEME_TEXTE,
@@ -1497,6 +1497,8 @@ mod tests {
         }
         assert_eq!(notice_text(Lang::Fr, &RelationsNotice::Queued { waiting: 9, every_s: 2 }, true), "9 actions d'amis en attente\u{a0}: une toutes les 2\u{a0}s, pour protéger votre compte.");
         assert!(notice_text(Lang::En, &RelationsNotice::Queued { waiting: 9, every_s: 2 }, true).starts_with("9 friend actions waiting"));
+        assert_eq!(notice_text(Lang::Fr, &RelationsNotice::Queued { waiting: 1, every_s: 2 }, true), "1 action d'amis en attente\u{a0}: une toutes les 2\u{a0}s, pour protéger votre compte.");
+        assert!(notice_text(Lang::En, &RelationsNotice::Queued { waiting: 1, every_s: 2 }, true).starts_with("1 friend action waiting:"));
         assert!(notice_text(Lang::Fr, &RelationsNotice::Rafale { genre: Genre::MemeTexte, n: 4 }, true).contains("même texte"));
     }
 }

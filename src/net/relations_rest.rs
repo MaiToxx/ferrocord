@@ -136,8 +136,10 @@ pub(super) fn spaced(cmd: &RelationsCmd) -> bool {
 const GAP: Duration = Duration::from_secs(2);
 /// Écart plus long une fois `BURST` changements faits dans la dernière minute.
 const GAP_LONG: Duration = Duration::from_secs(6);
-const BURST: usize = 5;
-const BURST_WINDOW: Duration = Duration::from_secs(60);
+/// 4 changements en 45 s : « tout accepter » passe en écart long dès le
+/// quatrième, avant que la cadence ne ressemble à un script.
+const BURST: usize = 4;
+const BURST_WINDOW: Duration = Duration::from_secs(45);
 /// Pause de la file après un refus pour limite de débit.
 const PAUSE_LIMITED: Duration = Duration::from_secs(60);
 
@@ -245,7 +247,7 @@ pub(super) async fn run_spaced(ctx: Arc<Ctx>, rx: tokio::sync::mpsc::UnboundedRe
         move |cmd| {
             // Captcha : le reste de la file est abandonné, chaque action le dit.
             let action = cmd.action();
-            c2.out.send(Event::Relations(RelationsEvent::Failed { action, problem: Problem::Http(400) }));
+            c2.out.send(Event::Relations(RelationsEvent::Captcha { action }));
         },
         {
             let ctx = ctx.clone();
@@ -281,16 +283,27 @@ pub(super) async fn run_issue(ctx: Arc<Ctx>, cmd: RelationsCmd) -> Issue {
     run_with(ctx, cmd, None).await
 }
 
+/// Issue d'un changement d'ami d'après le résultat de la requête et le fait
+/// qu'elle ait reçu au moins un 429 (même rejoué avec succès). Un défi de
+/// vérification vide la file comme un captcha : le geste défié est déjà gardé
+/// pour être rejoué une fois, les suivants échouent.
+fn classify(result: &Result<String, ApiError>, got_429: bool) -> Issue {
+    match result {
+        Err(ApiError::Captcha | ApiError::Challenge(_)) => Issue::Captcha,
+        Err(ApiError::Blocked(_) | ApiError::Other(Problem::TooManyRequests)) => Issue::Limite,
+        _ if got_429 => Issue::Limite,
+        _ => Issue::Fait,
+    }
+}
+
 async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)>) -> Issue {
     let action = cmd.action();
     let req = request(&cmd, chrono::Utc::now().timestamp_millis());
     let url = format!("{}{}", ctx.api_root, req.path);
+    let limits_before = ctx.limited_count();
     let result = api_with(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await;
-    let issue = match &result {
-        Err(ApiError::Captcha | ApiError::Challenge(_)) => Issue::Captcha,
-        Err(ApiError::Blocked(_) | ApiError::Other(Problem::TooManyRequests)) => Issue::Limite,
-        _ => Issue::Fait,
-    };
+    // Un 429 rejoué avec succès compte aussi : la file marque sa pause.
+    let issue = classify(&result, ctx.limited_count() != limits_before);
     match result {
         Ok(body) => match cmd {
             RelationsCmd::AddFriend { username, .. } => ctx.out.send(Event::Relations(RelationsEvent::RequestSent { username })),
@@ -505,6 +518,17 @@ mod tests {
         assert!(!spaced(&RelationsCmd::Rename { channel_id: 1, name: "x".into() }));
         assert!(!spaced(&RelationsCmd::Ack { channel_id: 1, message_id: 2 }));
         assert!(!spaced(&RelationsCmd::Nickname { user_id: 1, nickname: None }));
+    }
+
+    /// Un 429 rejoué avec succès donne tout de même la pause ; sans 429, rien.
+    #[test]
+    fn the_outcome_is_classified_with_the_429_seen_during_the_request() {
+        let ok: Result<String, ApiError> = Ok(String::new());
+        assert_eq!(classify(&ok, false), Issue::Fait);
+        assert_eq!(classify(&ok, true), Issue::Limite, "429 isolé rejoué avec succès");
+        assert_eq!(classify(&Err(ApiError::Other(Problem::TooManyRequests)), false), Issue::Limite);
+        assert_eq!(classify(&Err(ApiError::Captcha), true), Issue::Captcha);
+        assert_eq!(classify(&Err(ApiError::Other(Problem::Http(404))), false), Issue::Fait);
     }
 
     #[test]

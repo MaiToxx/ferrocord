@@ -112,8 +112,8 @@ pub mod f {
         confirm_leave(name) = "Quitter «\u{a0}{name}\u{a0}»\u{a0}?", "Leave “{name}”?";
         request_sent(name) = "Demande d'ami envoyée à {name}.", "Friend request sent to {name}.";
         failed(action, reason) = "{action} impossible\u{a0}: {reason}", "{action} failed: {reason}";
-        queued(n, secs) = "{n} actions d'amis en attente\u{a0}: une toutes les {secs}\u{a0}s, pour protéger votre compte.", "{n} friend actions waiting: one every {secs} s, to protect your account.";
-        tab_count(tab, n) ="{tab} ({n})", "{tab} ({n})";
+        queued(head, secs) = "{head}\u{a0}: une toutes les {secs}\u{a0}s, pour protéger votre compte.", "{head}: one every {secs} s, to protect your account.";
+        tab_count(tab, n) = "{tab} ({n})", "{tab} ({n})";
     }
 }
 
@@ -124,6 +124,7 @@ pub mod p {
     plurals! {
         friends = ["{n} ami", "{n} amis"], ["{n} friend", "{n} friends"];
         selected = ["{n} sélectionné", "{n} sélectionnés"], ["{n} selected", "{n} selected"];
+        actions_waiting = ["{n} action d'amis en attente", "{n} actions d'amis en attente"], ["{n} friend action waiting", "{n} friend actions waiting"];
         members = ["{n} membre", "{n} membres"], ["{n} member", "{n} members"];
     }
 }

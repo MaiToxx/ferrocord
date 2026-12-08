@@ -25,7 +25,7 @@ use std::{
 pub const AVIS_ECART: Duration = Duration::from_secs(180);
 /// Textes plus courts que cela (« ok », « merci ») : jamais comptés comme « même texte ».
 const TEXTE_MIN: usize = 12;
-/// Empreintes de texte gardées au plus (mémoire bornée).
+/// Empreintes de texte gardées au plus (mémoire bornée ; au-delà, la table est vidée).
 const EMPREINTES_MAX: usize = 128;
 
 /// Règle d'un genre : au moins `seuil` événements dans `fenetre` donnent un avis.
@@ -44,17 +44,20 @@ const fn secondes(s: u64) -> Duration {
 ///   frappe d'une conversation vive.
 /// - Même texte : 4 salons différents en 2 min (un copier-coller dans trois
 ///   salons reste un usage courant).
-/// - Invitations : 3 salons différents en 10 min.
+/// - Invitations : 4 salons différents en 15 min (annoncer son serveur dans
+///   trois salons de suite reste un geste courant ; le quatrième en un quart
+///   d'heure ressemble déjà à de la publicité).
 /// - Mentions de masse : 3 messages en 10 min.
-/// - Ouvertures de MP : 5 en 10 min.
+/// - Ouvertures de MP : 7 en 15 min (lancer quelques conversations à la suite
+///   est normal, une dizaine en un quart d'heure ne l'est plus).
 /// - Amis : 8 changements en 10 min (la file de `relations_rest` les espace déjà).
 /// - Limites : 5 refus de débit en 2 min.
 const REGLES: [Regle; 7] = [
     Regle { genre: Genre::Messages, fenetre: secondes(30), seuil: 15 },
     Regle { genre: Genre::MemeTexte, fenetre: secondes(120), seuil: 4 },
-    Regle { genre: Genre::Invitations, fenetre: secondes(600), seuil: 3 },
+    Regle { genre: Genre::Invitations, fenetre: secondes(900), seuil: 4 },
     Regle { genre: Genre::Mentions, fenetre: secondes(600), seuil: 3 },
-    Regle { genre: Genre::Ouvertures, fenetre: secondes(600), seuil: 5 },
+    Regle { genre: Genre::Ouvertures, fenetre: secondes(900), seuil: 7 },
     Regle { genre: Genre::Amis, fenetre: secondes(600), seuil: 8 },
     Regle { genre: Genre::Limites, fenetre: secondes(120), seuil: 5 },
 ];
@@ -153,7 +156,7 @@ impl Garde {
                 !f.is_empty()
             });
             if self.textes.len() >= EMPREINTES_MAX {
-                // Plus d'empreintes que de place : les plus anciennes ne comptent plus.
+                // Plus d'empreintes que de place : la table repart de zéro (borne simple).
                 self.textes.clear();
             }
             let f = self.textes.entry(empreinte(&norm)).or_default();
@@ -247,10 +250,10 @@ mod tests {
     fn invitations_and_mass_mentions_are_recognised() {
         let (mut g, t) = (Garde::default(), t0());
         let mut avis = Vec::new();
-        for salon in 1..=3u64 {
+        for salon in 1..=4u64 {
             avis.extend(g.note_texte(salon, &format!("rejoins discord.gg/abc{salon} vite"), t + s(salon)));
         }
-        assert_eq!(avis, vec![(Genre::Invitations, 3)]);
+        assert_eq!(avis, vec![(Genre::Invitations, 4)]);
         let mut avis = Vec::new();
         for i in 0..3u64 {
             avis.extend(g.note_texte(1, "@everyone venez", t + s(i)));

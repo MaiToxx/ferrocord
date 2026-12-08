@@ -594,6 +594,8 @@ impl App {
             c.page(&[first], true);
             job.stage = Stage::Paging { waiting: Some(first), next_at: Instant::now(), retries: 0 };
             job.collector = Some(c);
+            // Lecture entamée depuis un moment : la ligne du temps restant apparaît.
+            job.started = Some(Instant::now() - Duration::from_secs(40));
         }
     }
 }
@@ -674,6 +676,44 @@ mod tests {
 
     fn stage(app: &App) -> &Stage {
         &app.export.job.as_ref().expect("export en cours").stage
+    }
+
+    /// Texte peint par la fenêtre de l'export à une image.
+    fn painted(app: &mut App) -> String {
+        fn walk(s: &egui::Shape, out: &mut String) {
+            match s {
+                egui::Shape::Text(t) => {
+                    out.push_str(&t.galley.job.text);
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = app.ctx.clone();
+        let mut out = String::new();
+        // Quelques images : la fenêtre se dimensionne avant de se peindre.
+        for _ in 0..4 {
+            out.clear();
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| app.export_ui(&ui.ctx().clone()));
+            full.textures_delta.clear();
+            full.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        }
+        out
+    }
+
+    /// Une lecture entamée depuis un moment, à moitié faite, montre le temps restant.
+    #[test]
+    fn a_partial_reading_shows_the_time_left() {
+        let net = Net::default();
+        let mut app = app(net, 100, 3);
+        app.export_preview(true);
+        let text = painted(&mut app);
+        assert!(text.contains("messages rassemblés, environ") && text.contains("restantes."), "{text}");
+        // Sans départ connu, la ligne simple.
+        app.export.job.as_mut().unwrap().started = None;
+        let text = painted(&mut app);
+        assert!(text.contains("messages rassemblés.") && !text.contains("environ"), "{text}");
     }
 
     /// Plugin coupé : pas de fenêtre, rien n'est demandé ni écrit.

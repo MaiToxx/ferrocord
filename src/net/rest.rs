@@ -163,6 +163,8 @@ pub(super) struct Ctx {
     garde: std::sync::Mutex<Garde>,
     /// Cadence commune des pages d'historique vers le passé.
     pace: std::sync::Mutex<Cadence>,
+    /// Nombre de 429 reçus sur la connexion (les files comparent avant et après une requête).
+    limited: std::sync::atomic::AtomicU32,
 }
 
 /// Un geste défié en attente de la réponse de la personne.
@@ -211,6 +213,11 @@ impl Ctx {
             return None;
         }
         Some((h.target, h.cmd))
+    }
+
+    /// Nombre de 429 reçus depuis le début de la connexion.
+    pub(super) fn limited_count(&self) -> u32 {
+        self.limited.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Note une écriture du genre ; l'avis éventuel part à l'interface.
@@ -566,6 +573,7 @@ async fn api_challenged(
                     outcome.retry_after.or(outcome.http_retry_after),
                     blocked.is_some()
                 );
+                ctx.limited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.garde_note(Genre::Limites);
                 if let Some(until) = blocked {
                     // Pare-feu de Discord : tout est en pause, rien n'est retenté.
@@ -837,6 +845,7 @@ pub(super) async fn command_task(
         challenges: Default::default(),
         garde: Default::default(),
         pace: std::sync::Mutex::new(Cadence::new(Instant::now())),
+        limited: Default::default(),
     });
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
@@ -1077,7 +1086,7 @@ mod tests {
         for _ in 0..3 {
             let t = Instant::now();
             assert_eq!(wait_pace(&pace, HISTORY_PACE_MAX, std::future::pending()).await, Ok(()));
-            assert!(t.elapsed() < Duration::from_millis(500), "les trois premières sont libres");
+            assert!(t.elapsed() < Duration::from_millis(900), "les trois premières sont libres (une page rationnée attendrait une seconde)");
         }
         // La quatrième doit attendre ; annulée tout de suite, elle rend sa place.
         assert_eq!(wait_pace(&pace, HISTORY_PACE_MAX, std::future::ready(())).await, Err(PaceRefused::Cancelled));

@@ -274,8 +274,8 @@ Discord :
 
 | Flux | Règle | Effet |
 |---|---|---|
-| Garde anti-rafale (`net::garde`) | fenêtre glissante par genre : 15 messages en 30 s, le même texte dans 4 salons en 2 min, des invitations dans 3 salons en 10 min, 3 mentions de masse en 10 min, 5 MP ouverts en 10 min, 8 changements d'amis en 10 min, 5 refus de débit en 2 min | un avis non bloquant (une notification), au plus un par genre toutes les 3 minutes ; rien n'est retenu ni envoyé à Discord |
-| Changements d'amis (ajout, acceptation, retrait, blocage, « ignorer ») | une file unique | **2 s fixes** entre deux changements, 6 s une fois 5 faits dans la minute, 60 s de pause après un refus de débit ; un captcha vide la file (chaque action restante est signalée en échec) ; la notification dit combien d'actions attendent. Aucun hasard dans ces écarts |
+| Garde anti-rafale (`net::garde`) | fenêtre glissante par genre : 15 messages en 30 s, le même texte dans 4 salons en 2 min, des invitations dans 4 salons en 15 min, 3 mentions de masse en 10 min, 7 MP ouverts en 15 min, 8 changements d'amis en 10 min, 5 refus de débit en 2 min | un avis non bloquant (une notification), au plus un par genre toutes les 3 minutes ; rien n'est retenu ni envoyé à Discord |
+| Changements d'amis (ajout, acceptation, retrait, blocage, « ignorer ») | une file unique | **2 s fixes** entre deux changements, 6 s une fois 4 faits en 45 s, 60 s de pause après un refus de débit (même un 429 rejoué avec succès) ; un captcha vide la file (chaque action restante dit de faire la vérification dans l’application officielle) ; la notification dit combien d'actions attendent. Aucun hasard dans ces écarts |
 | Pages d'historique vers le passé (`before`) | deux seaux à jetons communs à tous les salons | 3 pages d'un coup puis une par seconde, et 90 pages de réserve rendues à 30 par minute ; au-delà de 60 s d'attente, la page est refusée (« réessayer ») ; la première page d'un salon et les pages vers le présent restent libres ; l'export affiche le temps restant estimé |
 
 Tests : `net::garde::tests`, `net::rest::relations::tests` (file d'amis),
