@@ -9,7 +9,7 @@
 //! son fil « ferrocord-camera », qui la ferme quand on lâche la capture.
 
 use super::pixels::{nv12_split, scale_bgra, Plane};
-use super::{closest_format, fit, recycle, source_id, spare, CamFormat, CaptureError, CaptureHandle, Quality, Source, SourceKind, E_ACCESSDENIED};
+use super::{closest_format, fit, recycle, spare, CamFormat, CaptureError, CaptureHandle, Quality, E_ACCESSDENIED, MF_PREFIX};
 use crate::video::{Frame, FrameData};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -31,12 +31,10 @@ fn backend(e: windows::core::Error) -> CaptureError {
     if e.code().0 == E_ACCESSDENIED { CaptureError::CameraDenied } else { CaptureError::Backend(e.message()) }
 }
 
-pub(super) fn list() -> Vec<Source> {
+/// Caméras de Media Foundation : (identifiant brut précédé de `mf:`, nom).
+pub(super) fn list() -> Vec<(String, String)> {
     let Ok(all) = DeviceInformation::FindAllAsyncDeviceClass(DeviceClass::VideoCapture).and_then(|op| op.join()) else { return Vec::new() };
-    all.into_iter()
-        .filter(|d| d.IsEnabled().unwrap_or(true))
-        .filter_map(|d| Some(Source { id: source_id(SourceKind::Camera, &d.Id().ok()?.to_string_lossy()), name: d.Name().ok()?.to_string_lossy(), kind: SourceKind::Camera }))
-        .collect()
+    all.into_iter().filter(|d| d.IsEnabled().unwrap_or(true)).filter_map(|d| Some((format!("{MF_PREFIX}{}", d.Id().ok()?.to_string_lossy()), d.Name().ok()?.to_string_lossy()))).collect()
 }
 
 enum Sink {

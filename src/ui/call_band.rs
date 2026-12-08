@@ -728,7 +728,7 @@ impl App {
             }
             Some(list) => {
                 for d in list {
-                    if menu::radio(ui, &t, &d.name, v.camera.as_deref() == Some(d.id.as_str())).clicked() {
+                    if menu::radio(ui, &t, &d.name, v.camera.as_deref().map(crate::video::capture::canonical_id).as_deref() == Some(d.id.as_str())).clicked() {
                         v.camera = Some(d.id.clone());
                     }
                 }

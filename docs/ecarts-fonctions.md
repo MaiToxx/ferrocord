@@ -188,7 +188,7 @@ lancé pour cet audit.
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
 | Statut « traîne » (hang status) | absent | — |
-| Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` |
+| Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` ; changer de fenêtre, d'écran ou de qualité pendant un direct ouvre la nouvelle capture à côté de l'ancienne et bascule à sa première image (même horloge, une image clé : le direct n'est pas coupé), caméras virtuelles DirectShow (`video/capture/dshow.rs`) |
 | Arrière-plan vidéo flou ou image | absent | — |
 | Aperçu de son direct, pointeur, changer de fenêtre sans arrêter | partiel *(à confirmer)* | aperçu avant de partager ; changement à chaud non repéré |
 | Panneau vocal : boutons caméra, partage, tableau de sons, suppression de bruit | **fait** | bruit, caméra, partage, tableau de sons dans le panneau (`ui/voice/panel.rs`, lot V) |

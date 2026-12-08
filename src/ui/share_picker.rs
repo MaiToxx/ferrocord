@@ -327,7 +327,9 @@ impl App {
     pub fn open_share_picker(&mut self, tab: ShareTab) {
         self.share.backend.cancel();
         let v = &self.local.prefs.video;
-        self.share.picker = Some(Picker::new(tab, v.share_quality, v.share_sound));
+        // Pendant un partage, le sélecteur propose de changer : il part de la qualité et du son en cours.
+        let (quality, audio) = self.store.video.share.as_ref().map_or((v.share_quality, v.share_sound), |sh| (sh.quality, sh.audio));
+        self.share.picker = Some(Picker::new(tab, quality, audio));
         self.share.backend.watch(tab);
     }
 
@@ -465,9 +467,11 @@ impl App {
         // Jamais plus grand que la fenêtre de Ferrocord : la grille défile, les barres restent.
         let margin = MARGIN.min(screen.width() * 0.04);
         let size = vec2(MAX_SIZE.x.min(screen.width() - 2.0 * margin), MAX_SIZE.y.min(screen.height() - 2.0 * margin)).max(vec2(1.0, 1.0));
+        // Pendant un partage, le sélecteur sert à changer de source ou de qualité sans couper le direct.
+        let title = if self.store.video.share.is_some() { crate::i18n::table::video::t::CHANGE_SOURCE.get(lang) } else { st::TITLE.get(lang) };
         let Some(p) = &mut self.share.picker else { return };
         let mut asked = Asked::default();
-        let modal = super::widgets::pane(ui.ctx(), &t, Id::unique("selecteur_de_partage"), size, st::TITLE.get(lang), |ui, inner| {
+        let modal = super::widgets::pane(ui.ctx(), &t, Id::unique("selecteur_de_partage"), size, title, |ui, inner| {
             let top = Rect::from_min_size(inner.min, vec2(inner.width(), BAR.min(inner.height() / 4.0)));
             let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - top.height()), inner.max);
             let mid = Rect::from_min_max(pos2(inner.left(), top.bottom() + GAP), pos2(inner.right(), foot.top() - GAP));
@@ -789,6 +793,21 @@ mod tests {
         assert_eq!(fake.seen.lock().unwrap().watches, [ShareTab::Windows, ShareTab::Screens]);
         let out = settle(&mut app, BIG);
         assert!(find(&out, "Écran 1").is_some() && find(&out, "Écran 2").is_some() && find(&out, "Fenêtre d'essai 1").is_none());
+    }
+
+    /// Pendant un partage, le sélecteur s'appelle « Changer de source » et part
+    /// de la qualité et du son en cours, pas de ceux de la page des réglages.
+    #[test]
+    fn while_sharing_the_picker_changes_the_source_from_the_current_quality() {
+        let (mut app, _fake) = app(2);
+        assert!(app.store.video_start_share("screen:1", "Écran 1", Quality::FHD_60, true));
+        app.open_share_picker(ShareTab::Screens);
+        let out = settle(&mut app, BIG);
+        assert!(anywhere(&out, crate::i18n::table::video::t::CHANGE_SOURCE.get(Lang::Fr)).is_some(), "fenêtre nommée « Changer de source »");
+        assert_eq!(app.share_picker_defaults(), Some((Quality::FHD_60, true)));
+        // Autre écran : le partage change de source dans le magasin, sans passer par un arrêt.
+        click(&mut app, BIG, "Écran 2");
+        assert_eq!(sent(&app), (Some(("screen:2".to_string(), Quality::FHD_60, true)), None));
     }
 
     /// Un clic sur une vignette d'écran demande le partage tout de suite,

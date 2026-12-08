@@ -1,7 +1,9 @@
-//! Capture vidéo (lot M3) : caméras (`Windows.Media.Capture`), écrans et
+//! Capture vidéo (lot M3) : caméras (`Windows.Media.Capture`, et DirectShow
+//! pour les caméras virtuelles qu'il est seul à déclarer), écrans et
 //! fenêtres (Windows Graphics Capture, par la crate `windows-capture`), et le
 //! son d'un partage (`sound`). `process_sound` (boucle WASAPI par processus),
-//! `cursor` (pointeur système dessiné dans les images, formes GDI) et, pour
+//! `cursor` (pointeur système dessiné dans les images, formes GDI), `dshow`
+//! (caméras virtuelles de DirectShow) et, pour
 //! l'initialisation WinRT de la demande d'autorisation, `screen` contiennent
 //! de l'`unsafe`, que Windows n'offre pas autrement.
 //!
@@ -20,6 +22,8 @@ mod camera;
 pub mod pixels;
 #[cfg(windows)]
 mod cursor;
+#[cfg(windows)]
+mod dshow;
 #[cfg(windows)]
 mod process_sound;
 #[cfg(windows)]
@@ -407,10 +411,69 @@ pub fn closest_format(formats: &[CamFormat], want: Quality) -> Option<usize> {
 /// seulement pour l'instant (Android : boutons masqués, phase 7).
 pub const AVAILABLE: bool = cfg!(windows);
 
-/// Caméras branchées (vide si aucune, ou hors de Windows).
+/// Préfixe, dans la partie système de l'identifiant d'une caméra, du moteur
+/// qui la lit : Media Foundation (`Windows.Media.Capture`) ou DirectShow.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MF_PREFIX: &str = "mf:";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const DSHOW_PREFIX: &str = "dshow:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum CameraEngine {
+    MediaFoundation,
+    DirectShow,
+}
+
+/// Moteur d'une caméra et identifiant propre à ce moteur, d'après la partie
+/// système de son identifiant. Sans préfixe (source enregistrée avant les
+/// caméras DirectShow) : Media Foundation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn camera_engine(raw: &str) -> (CameraEngine, &str) {
+    if let Some(id) = raw.strip_prefix(DSHOW_PREFIX) {
+        (CameraEngine::DirectShow, id)
+    } else {
+        (CameraEngine::MediaFoundation, raw.strip_prefix(MF_PREFIX).unwrap_or(raw))
+    }
+}
+
+/// Identifiant d'une source sous sa forme actuelle : une caméra enregistrée
+/// sans préfixe de moteur (`camera:…`) devient `camera:mf:…`, pour être
+/// retrouvée dans la liste des caméras ; les autres identifiants ne changent pas.
+pub fn canonical_id(id: &str) -> std::borrow::Cow<'_, str> {
+    match id.strip_prefix(CAMERA) {
+        Some(raw) if !raw.starts_with(MF_PREFIX) && !raw.starts_with(DSHOW_PREFIX) => std::borrow::Cow::Owned(format!("{CAMERA}{MF_PREFIX}{raw}")),
+        _ => std::borrow::Cow::Borrowed(id),
+    }
+}
+
+/// Fusionne les caméras des deux moteurs (identifiant brut préfixé, nom) :
+/// celles de Media Foundation d'abord, puis celles de DirectShow dont le nom
+/// n'y figure pas déjà (la même caméra physique apparaît dans les deux
+/// listes ; deux caméras de même nom comptent pour deux). Si Media
+/// Foundation ne liste rien, DirectShow reste seul.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn merge_cameras(mf: Vec<(String, String)>, dshow: Vec<(String, String)>) -> Vec<Source> {
+    let key = |name: &str| name.trim().to_lowercase();
+    let mut known: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, name) in &mf {
+        *known.entry(key(name)).or_default() += 1;
+    }
+    let extra = dshow.into_iter().filter(|(_, name)| match known.get_mut(&key(name)) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    });
+    mf.into_iter().chain(extra).map(|(raw, name)| Source { id: source_id(SourceKind::Camera, &raw), name, kind: SourceKind::Camera }).collect()
+}
+
+/// Caméras branchées (vide si aucune, ou hors de Windows) : Media Foundation
+/// et DirectShow fusionnés (voir [`merge_cameras`]).
 pub fn cameras() -> Vec<Source> {
     #[cfg(windows)]
-    return camera::list();
+    return merge_cameras(camera::list(), dshow::list().into_iter().map(|(id, name)| (format!("{DSHOW_PREFIX}{id}"), name)).collect());
     #[cfg(not(windows))]
     Vec::new()
 }
@@ -451,7 +514,10 @@ pub fn snapshot(s: &Source, max_w: u32) -> Result<Frame, CaptureError> {
     let raw = raw_id(s).ok_or(CaptureError::NotFound)?;
     #[cfg(windows)]
     return match s.kind {
-        SourceKind::Camera => camera::snapshot(raw, max_w),
+        SourceKind::Camera => match camera_engine(raw) {
+            (CameraEngine::DirectShow, id) => dshow::snapshot(id, max_w),
+            (CameraEngine::MediaFoundation, id) => camera::snapshot(id, max_w),
+        },
         SourceKind::Screen | SourceKind::Window => screen::snapshot(s.kind, raw, max_w),
     };
     #[cfg(not(windows))]
@@ -471,7 +537,10 @@ pub fn open_with(s: &Source, want: Quality, opts: Options, on_frame: Box<dyn FnM
     let raw = raw_id(s).ok_or(CaptureError::NotFound)?;
     #[cfg(windows)]
     return match s.kind {
-        SourceKind::Camera => camera::open(raw, want, on_frame),
+        SourceKind::Camera => match camera_engine(raw) {
+            (CameraEngine::DirectShow, id) => dshow::open(id, want, on_frame),
+            (CameraEngine::MediaFoundation, id) => camera::open(id, want, on_frame),
+        },
         SourceKind::Screen | SourceKind::Window => screen::open(s.kind, raw, want, opts, on_frame),
     };
     #[cfg(not(windows))]
@@ -529,6 +598,40 @@ mod tests {
         assert_eq!(raw_id(&s), Some(r"\\?\usb#vid"));
         let wrong = Source { kind: SourceKind::Screen, ..s };
         assert_eq!(raw_id(&wrong), None, "préfixe d'un autre genre");
+    }
+
+    fn cams(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect()
+    }
+
+    #[test]
+    fn the_two_camera_lists_are_merged_without_duplicates_and_prefixed() {
+        let mf = cams(&[("mf:usb#a", "Webcam HD"), ("mf:usb#b", "Webcam HD")]);
+        let dshow = cams(&[("dshow:@device:1", "  webcam hd "), ("dshow:@device:2", "Webcam HD"), ("dshow:@device:3", "Webcam HD"), ("dshow:@device:4", "Virtual Cam")]);
+        let all = merge_cameras(mf, dshow);
+        let got: Vec<(&str, &str)> = all.iter().map(|s| (s.id.as_str(), s.name.as_str())).collect();
+        // Deux caméras de Media Foundation : deux doublons de DirectShow retirés, le troisième est une autre caméra.
+        assert_eq!(got, [("camera:mf:usb#a", "Webcam HD"), ("camera:mf:usb#b", "Webcam HD"), ("camera:dshow:@device:3", "Webcam HD"), ("camera:dshow:@device:4", "Virtual Cam")]);
+        assert!(all.iter().all(|s| s.kind == SourceKind::Camera));
+        // Media Foundation ne liste rien : DirectShow reste seul.
+        let only = merge_cameras(Vec::new(), cams(&[("dshow:x", "OBS Virtual Camera")]));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].id, "camera:dshow:x");
+        assert!(merge_cameras(Vec::new(), Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_camera_saved_without_an_engine_prefix_is_read_as_media_foundation() {
+        assert_eq!(camera_engine(r"\\?\usb#vid"), (CameraEngine::MediaFoundation, r"\\?\usb#vid"));
+        assert_eq!(camera_engine(r"mf:\\?\usb#vid"), (CameraEngine::MediaFoundation, r"\\?\usb#vid"));
+        assert_eq!(camera_engine("dshow:@device:pnp:x"), (CameraEngine::DirectShow, "@device:pnp:x"));
+        assert_eq!(canonical_id(r"camera:\\?\usb#vid"), r"camera:mf:\\?\usb#vid");
+        assert_eq!(canonical_id("camera:mf:abc"), "camera:mf:abc");
+        assert_eq!(canonical_id("camera:dshow:abc"), "camera:dshow:abc");
+        assert_eq!(canonical_id("screen:1"), "screen:1", "seules les caméras changent");
+        // L'ancien identifiant retrouve sa caméra dans la liste fusionnée.
+        let list = merge_cameras(cams(&[(r"mf:\\?\usb#vid", "Cam")]), Vec::new());
+        assert!(list.iter().any(|s| s.id == canonical_id(r"camera:\\?\usb#vid")));
     }
 
     #[test]

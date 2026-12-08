@@ -467,7 +467,7 @@ impl App {
         let mut v = base.clone();
 
         section(ui, t, at::SEC_VIDEO.get(lang));
-        if let Some(d) = device_combo(ui, lang, "video_camera", (at::CAMERA.get(lang), at::CAMERA_TIP.get(lang)), v.camera.as_deref(), self.voice_cfg.cameras.as_deref()) {
+        if let Some(d) = device_combo(ui, lang, "video_camera", (at::CAMERA.get(lang), at::CAMERA_TIP.get(lang)), v.camera.as_deref().map(crate::video::capture::canonical_id).as_deref(), self.voice_cfg.cameras.as_deref()) {
             v.camera = d;
         }
         if self.voice_cfg.cameras.as_ref().is_some_and(Vec::is_empty) {

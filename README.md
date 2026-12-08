@@ -222,7 +222,7 @@ cargo run --example preview -- --set mise_en_page.avatar_shape=carres --set mise
 | `src/theme/` | Jetons d'apparence, préréglages, lecture/écriture de `theme.toml` et surveillance du fichier dans un fil à part. |
 | `src/desk/` | Bureau de Windows : notifications (toasts WinRT), lecture des sons d'interface (fabriqués par `src/audio/sons/`), icône de la zone de notification, `notify.toml`. Fil à part bloqué sur sa file ; la décision de notifier est dans `src/state/notify.rs`. |
 | `src/ui/` | Interface egui, un module par zone (rail, salons, discussion, connexion, fenêtre Paramètres). Lit le magasin et parle au réseau par le trait `ui::Backend`. Quelques accès directs au disque restent (polices, export, domaines de confiance) et aux utilitaires de `net::cdn`. |
-| `src/audio/`, `src/video/` | Moteur audio (périphériques, traitement, sons) ; capture d'écran et de caméra, codecs H.264 et VP8 (Media Foundation, OpenH264 en repli), lecteur de fichiers. |
+| `src/audio/`, `src/video/` | Moteur audio (périphériques, traitement, sons) ; capture d'écran et de caméra (Media Foundation, et DirectShow pour les caméras virtuelles qu'il est seul à déclarer), codecs H.264 et VP8 (Media Foundation, OpenH264 en repli), lecteur de fichiers. |
 | `src/images/` | Téléchargement, décodage et cache des images (PNG, JPEG, WebP, GIF, SVG, Lottie). |
 | `src/install/` | Installation, désinstallation, mise à jour signée, ouverture des liens, instance unique. |
 | `src/offline/` | Historique hors ligne chiffré (AES-256-GCM, clé protégée par DPAPI). |
