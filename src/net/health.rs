@@ -137,6 +137,11 @@ impl Health {
         self.restricted.store(on, Relaxed);
     }
 
+    /// Pose l'état et rend l'ancien (atomique : deux refus simultanés n'annoncent qu'une fois).
+    pub(super) fn swap_restricted(&self, on: bool) -> bool {
+        self.restricted.swap(on, Relaxed)
+    }
+
     pub(super) fn restricted(&self) -> bool {
         self.restricted.load(Relaxed)
     }

@@ -60,15 +60,17 @@ async fn data_frames_push_the_ready_deadline_back_but_acks_do_not() {
     assert!(start.elapsed() < Duration::from_millis(1800), "des accusés ont repoussé l'échéance : {:?}", start.elapsed());
 }
 
-/// Une session qui a reçu son READY n'est plus soumise à l'échéance.
+/// Une session qui a reçu son READY n'est plus soumise à l'échéance : au repos,
+/// sans aucune trame de données bien au-delà de l'attente du READY (600 ms avec
+/// la base de 10 ms de `connected`), elle n'est ni fermée ni relancée.
 #[tokio::test]
 async fn an_established_session_is_not_cut_by_the_ready_wait() {
     let mut s = connected(USER_TOKEN, "ready_user_classic").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    s.conn.dispatch("TYPING_START", 2, json!({})).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    s.conn.dispatch("TYPING_START", 3, json!({})).await;
-    assert!(s.gw.try_accept().is_none());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(s.gw.try_accept().is_none(), "une nouvelle connexion est arrivée");
+    // La connexion est toujours ouverte : aucune fermeture n'arrive.
+    let closed = tokio::time::timeout(Duration::from_millis(100), s.conn.closed_with()).await;
+    assert!(closed.is_err(), "la session a été fermée au repos");
 }
 
 /// 401 portant un autre code que « jeton mort » : refus de l'action, le jeton est gardé.

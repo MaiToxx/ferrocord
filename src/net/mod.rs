@@ -294,6 +294,8 @@ pub struct Endpoints {
     /// Racine de l'API REST, sans `/` final.
     pub api: String,
     /// Délai avant une reconnexion ; doublé à chaque échec consécutif (×32 au plus).
+    /// Attention : l'attente du READY (× 60), la durée de stabilité (× 30) et
+    /// l'attente après un 4008 ou 4015 (× 60) en dérivent aussi.
     pub reconnect_base: Duration,
     /// Attente minimale après une session invalidée (op 9) ; l'attente réelle
     /// est tirée au hasard entre cette durée et cinq fois plus (1 à 5 s).

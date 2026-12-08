@@ -109,7 +109,8 @@ Les tables sont bornées (16 routes retenues, 64 salons notés). Un 403 dont le
 code est absent, illisible ou autre suit le chemin ordinaire.
 
 **401.** Seul un 401 dont le code d'erreur est absent, 0 (« 401: Unauthorized »)
-ou 50014 (« Invalid authentication token provided ») désigne un jeton mort :
+40001 (« Unauthorized. Provide a valid token and try again ») ou 50014
+(« Invalid authentication token provided ») désigne un jeton mort :
 retour à l'écran de connexion. Tout autre code est le refus d'une action : le
 message est affiché et le jeton est gardé.
 

@@ -583,6 +583,7 @@ impl Store {
     /// Oublie tout ce qui vient du compte (déconnexion). Le statut est gardé.
     pub fn clear(&mut self) {
         self.me = None;
+        self.account_restricted = false;
         self.guilds.clear();
         self.unread_rev.bump();
         self.picker_rev.bump();
@@ -3179,6 +3180,16 @@ mod tests {
         s.ensure_history(CHAN); // déjà chargé
         s.select_channel(CHAN);
         assert!(s.take_commands().is_empty());
+    }
+
+    /// La bannière « compte à vérifier » d'un compte ne suit pas le suivant.
+    #[test]
+    fn clear_lifts_the_account_restriction_banner() {
+        let mut s = store();
+        s.apply(Event::AccountRestricted(true));
+        assert!(s.account_restricted);
+        s.clear();
+        assert!(!s.account_restricted);
     }
 
     #[test]

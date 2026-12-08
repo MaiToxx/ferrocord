@@ -236,7 +236,13 @@ mod tests {
             r.rejected(&Method::PUT, &format!("/x{channel}/1"), Some(40003), None, now);
         }
         assert_eq!(r.unreachable.len(), MAX_UNREACHABLE);
-        assert!(r.held.len() <= MAX_HELD_ROUTES);
+        // Un seul code retient (40003) et une seule classe : la table ne grossit pas.
+        assert_eq!(r.held.len(), 1);
+        // La borne elle-même, éprouvée sur des classes distinctes.
+        for class in 0..100u64 {
+            r.hold(class, now + MAX_OPENING_HOLD, Problem::OpeningTooFast);
+        }
+        assert_eq!(r.held.len(), MAX_HELD_ROUTES);
         // Les plus anciens ont cédé leur place.
         assert!(r.check(&Method::POST, "/channels/0/messages", now).is_ok());
         assert!(r.check(&Method::POST, "/channels/199/messages", now).is_err());

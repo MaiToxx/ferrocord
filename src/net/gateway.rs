@@ -2184,15 +2184,4 @@ mod tests {
         assert_eq!(op_of(r#"{"d":1,"op":37}"#), Some(37));
         assert_eq!(op_of("pas du json"), None);
     }
-
-    /// Un intervalle de battement hors de 1 à 120 s est refusé (même cause).
-    #[test]
-    fn the_heartbeat_interval_is_bounded_on_both_sides() {
-        for ms in [MIN_HEARTBEAT_MS, 41_250, MAX_HEARTBEAT_MS] {
-            assert!((MIN_HEARTBEAT_MS..=MAX_HEARTBEAT_MS).contains(&ms), "{ms}");
-        }
-        for ms in [0, MIN_HEARTBEAT_MS - 1, MAX_HEARTBEAT_MS + 1, 130_000] {
-            assert!(!(MIN_HEARTBEAT_MS..=MAX_HEARTBEAT_MS).contains(&ms), "{ms}");
-        }
-    }
 }

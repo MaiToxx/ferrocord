@@ -172,10 +172,10 @@ impl Ctx {
     /// compte et les retenues sont levés. Rend `true` si quelque chose l'était.
     pub(super) fn lift_restrictions(&self) -> bool {
         let lifted = self.restrictions().reset();
-        if self.health.restricted() {
-            self.health.set_restricted(false);
-            self.out.send_now(Event::AccountRestricted(false));
-        }
+        // Toujours annoncé : une connexion neuve a un Health neuf, et la bannière
+        // d'une connexion précédente ne doit pas rester faute de le savoir.
+        self.health.set_restricted(false);
+        self.out.send_now(Event::AccountRestricted(false));
         lifted
     }
 
@@ -189,8 +189,7 @@ impl Ctx {
             return None;
         }
         let problem = self.restrictions().rejected(method, self.path_of(url), code, body["retry_after"].as_f64(), Instant::now());
-        if problem == Some(Problem::AccountRestricted) && !self.health.restricted() {
-            self.health.set_restricted(true);
+        if problem == Some(Problem::AccountRestricted) && !self.health.swap_restricted(true) {
             self.out.send_now(Event::AccountRestricted(true));
         }
         problem
@@ -243,13 +242,14 @@ fn mfa_required(text: &str) -> bool {
 }
 
 /// Un 401 dit que le jeton est mort quand son code d'erreur est absent, nul
-/// (« 401: Unauthorized ») ou 50014 (« Invalid authentication token provided »,
-/// documentation publique, « JSON Error Codes »). Tout autre code est le refus
+/// (« 401: Unauthorized »), 40001 (« Unauthorized. Provide a valid token and try
+/// again ») ou 50014 (« Invalid authentication token provided », documentation
+/// publique, « JSON Error Codes »). Tout autre code est le refus
 /// d'une action précise : le jeton reste bon et la session continue.
 fn unauthorized(text: &str, token: &str) -> ApiError {
     let body = serde_json::from_str::<serde_json::Value>(text).ok();
     let code = body.as_ref().and_then(restrictions::error_code);
-    if matches!(code, None | Some(0 | 50014)) {
+    if matches!(code, None | Some(0 | 40001 | 50014)) {
         return ApiError::Unauthorized;
     }
     let message = body.as_ref().and_then(|v| v["message"].as_str()).map(|m| Problem::Api(server_message(m, token)));
@@ -843,11 +843,11 @@ pub(super) async fn command_task(
 mod tests {
     use super::*;
 
-    /// 401 : seul un code absent, nul ou 50014 désigne un jeton mort ; tout autre
+    /// 401 : seul un code absent, nul, 40001 ou 50014 désigne un jeton mort ; tout autre
     /// code est le refus d'une action et laisse le jeton.
     #[test]
     fn only_a_dead_token_401_is_unauthorized() {
-        for body in [r#"{"message":"401: Unauthorized","code":0}"#, r#"{"message":"x"}"#, "<html>pare-feu</html>", "", r#"{"code":50014}"#, r#"{"code":"abc"}"#] {
+        for body in [r#"{"message":"401: Unauthorized","code":0}"#, r#"{"message":"x"}"#, "<html>pare-feu</html>", "", r#"{"code":50014}"#, r#"{"code":40001}"#, r#"{"code":"abc"}"#] {
             assert!(matches!(unauthorized(body, "jeton"), ApiError::Unauthorized), "{body}");
         }
         match unauthorized(r#"{"message":"Vérification requise jeton-secret","code":20001}"#, "jeton-secret") {
