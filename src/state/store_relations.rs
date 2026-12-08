@@ -132,6 +132,7 @@ impl Store {
                 }
                 self.relations.notify(RelationsNotice::Captcha { action });
             }
+            RelationsEvent::Queued { waiting, every_s } => self.relations.notify(RelationsNotice::Queued { waiting, every_s }),
         }
         None
     }

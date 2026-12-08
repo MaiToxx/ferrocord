@@ -196,6 +196,16 @@ impl Collector {
         ((top - snowflake_ms(self.cursor)) as f32 / (top - bottom) as f32).clamp(0.0, 1.0)
     }
 
+    /// Temps restant estimé de la remontée : le temps déjà passé, rapporté à
+    /// la part du chemin parcourue (`progress`). Rien tant que l'échantillon
+    /// est trop mince (moins de 3 % du chemin ou de 4 s) et une fois fini.
+    pub fn remaining(progress: f32, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+        if !(0.03..1.0).contains(&progress) || elapsed < std::time::Duration::from_secs(4) {
+            return None;
+        }
+        Some(elapsed.mul_f64(f64::from(1.0 - progress) / f64::from(progress)))
+    }
+
     /// Fichiers joints des messages gardés : (nombre, octets).
     pub fn files(&self) -> (usize, u64) {
         self.lines.values().flat_map(|l| &l.files).fold((0, 0), |(n, b), f| (n + 1, b + f.size))
@@ -447,6 +457,19 @@ pub fn file_name(title: &str, format: Format) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_time_is_estimated_from_progress_and_elapsed() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        // Trop tôt (peu de chemin ou peu de temps) ou fini : rien.
+        assert_eq!(Collector::remaining(0.01, s(60)), None);
+        assert_eq!(Collector::remaining(0.5, s(2)), None);
+        assert_eq!(Collector::remaining(1.0, s(60)), None);
+        // Moitié faite en 60 s : autant à attendre ; un quart fait en 30 s : 90 s.
+        assert_eq!(Collector::remaining(0.5, s(60)), Some(s(60)));
+        assert_eq!(Collector::remaining(0.25, s(30)), Some(s(90)));
+    }
 
     const DAY: i64 = 86_400_000;
     /// 2026-02-01 00:00 UTC.

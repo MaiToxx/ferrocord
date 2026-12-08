@@ -36,6 +36,12 @@ const PAGE_GAP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 600 
 fn page_gap() -> Duration {
     crate::net::backoff::between(PAGE_GAP, PAGE_GAP.mul_f64(2.5), crate::net::backoff::unit())
 }
+/// Durée restante en mots courts : « 45 s », « 3 min » (arrondie vers le haut).
+fn eta_text(left: Duration) -> String {
+    let s = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    if s < 60 { format!("{s}\u{a0}s") } else { format!("{}\u{a0}min", s.div_ceil(60)) }
+}
+
 /// Attente avant de redemander une page abandonnée par le réseau.
 const RETRY_GAP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1500 });
 const MAX_RETRIES: u8 = 3;
@@ -80,6 +86,8 @@ struct Job {
     offline: bool,
     saved_files: usize,
     failed_files: usize,
+    /// Début de la remontée de l'historique (estimation du temps restant).
+    started: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -151,6 +159,7 @@ impl App {
             offline: false,
             saved_files: 0,
             failed_files: 0,
+            started: None,
         }));
         self.ctx.request_repaint();
         true
@@ -205,6 +214,7 @@ impl App {
         if done {
             self.export_pages_done(job);
         } else {
+            job.started = Some(Instant::now());
             job.stage = Stage::Paging { waiting: None, next_at: Instant::now(), retries: 0 };
         }
     }
@@ -458,7 +468,13 @@ impl App {
                     }
                     Stage::Picking(_) => line(ui, jt::EX_PICKING.get(lang), t.colors.muted),
                     Stage::Paging { .. } => {
-                        line(ui, &jf::ex_reading(lang, count), t.colors.text);
+                        // Le réseau espace les pages vers le passé : le temps restant est estimé.
+                        let left = job.started.and_then(|s| Collector::remaining(progress, s.elapsed()));
+                        let text = match left {
+                            Some(left) => jf::ex_reading_eta(lang, count, eta_text(left)),
+                            None => jf::ex_reading(lang, count),
+                        };
+                        line(ui, &text, t.colors.text);
                         bar(ui, &t, progress);
                     }
                     Stage::PageFailed(why) => {

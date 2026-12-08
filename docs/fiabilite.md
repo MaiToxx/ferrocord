@@ -269,6 +269,20 @@ garder ajoute une requête atypique. Non tranché par ce lot.
 | Images | à l'écran | 6 à la fois, dédupliquées, cache disque, pause après un 429 | inchangé |
 | Reprise vocale après session expirée | code 4006 ou 4009 | sans borne | 3 par 5 minutes |
 
+Rythme des écritures sur la durée (lot L83), en plus des compartiments de
+Discord :
+
+| Flux | Règle | Effet |
+|---|---|---|
+| Garde anti-rafale (`net::garde`) | fenêtre glissante par genre : 15 messages en 30 s, le même texte dans 4 salons en 2 min, des invitations dans 3 salons en 10 min, 3 mentions de masse en 10 min, 5 MP ouverts en 10 min, 8 changements d'amis en 10 min, 5 refus de débit en 2 min | un avis non bloquant (une notification), au plus un par genre toutes les 3 minutes ; rien n'est retenu ni envoyé à Discord |
+| Changements d'amis (ajout, acceptation, retrait, blocage, « ignorer ») | une file unique | **2 s fixes** entre deux changements, 6 s une fois 5 faits dans la minute, 60 s de pause après un refus de débit ; un captcha vide la file (chaque action restante est signalée en échec) ; la notification dit combien d'actions attendent. Aucun hasard dans ces écarts |
+| Pages d'historique vers le passé (`before`) | deux seaux à jetons communs à tous les salons | 3 pages d'un coup puis une par seconde, et 90 pages de réserve rendues à 30 par minute ; au-delà de 60 s d'attente, la page est refusée (« réessayer ») ; la première page d'un salon et les pages vers le présent restent libres ; l'export affiche le temps restant estimé |
+
+Tests : `net::garde::tests`, `net::rest::relations::tests` (file d'amis),
+`net::ratelimit::tests::history_pace_*`,
+`net::rest::tests::history_pace_waits_its_turn_and_gives_the_place_back_when_cancelled`,
+`state::export::tests::remaining_time_is_estimated_from_progress_and_elapsed`.
+
 Tests : `state::store_relations::tests::mark_all_read_is_one_grouped_ack`,
 `net::games::tests::gate_sends_on_change_with_a_gap`,
 `state::activity::tests::a_failed_list_is_not_asked_again_at_every_ready`,

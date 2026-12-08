@@ -1,8 +1,9 @@
 //! API REST : appels HTTP passés par le limiteur de débit par compartiment
 //! (`ratelimit`), tâche de commandes.
 
+use super::garde::Garde;
 use super::health::{Health, Refusal, Refusals};
-use super::ratelimit::{self, Outcome, RateLimits, Refused, Route};
+use super::ratelimit::{self, Cadence, Outcome, RateLimits, Refused, Route, HISTORY_PACE_MAX};
 use super::raw::RawMessage;
 use super::restrictions::{self, Restrictions};
 use super::{wall_clock_ms, Out};
@@ -11,7 +12,7 @@ use crate::state::activity::ActivityCmd;
 use crate::state::challenge::{ChallengeEvent, Pending, Target};
 use crate::state::social::{SendKind, SocialCmd};
 use crate::state::upload::UploadCmd;
-use crate::state::{Cmd, Event, Problem, HISTORY_PAGE};
+use crate::state::{Cmd, Event, Genre, Problem, HISTORY_PAGE};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -158,6 +159,10 @@ pub(super) struct Ctx {
     held: std::sync::Mutex<Vec<Held>>,
     /// Numéros des défis posés à une écriture.
     challenges: std::sync::atomic::AtomicU64,
+    /// Rythme des écritures sur la durée : avis anti-rafale (`net::garde`).
+    garde: std::sync::Mutex<Garde>,
+    /// Cadence commune des pages d'historique vers le passé.
+    pace: std::sync::Mutex<Cadence>,
 }
 
 /// Un geste défié en attente de la réponse de la personne.
@@ -206,6 +211,23 @@ impl Ctx {
             return None;
         }
         Some((h.target, h.cmd))
+    }
+
+    /// Note une écriture du genre ; l'avis éventuel part à l'interface.
+    fn garde_note(&self, genre: Genre) {
+        // Verrou empoisonné : la table reste cohérente (chaque opération est d'un bloc).
+        let avis = self.garde.lock().unwrap_or_else(|e| e.into_inner()).note(genre, Instant::now());
+        if let Some((genre, n)) = avis {
+            self.out.send(Event::Garde { genre, n });
+        }
+    }
+
+    /// Note un message envoyé dans `salon` d'après son texte.
+    fn garde_texte(&self, salon: u64, texte: &str) {
+        let avis = self.garde.lock().unwrap_or_else(|e| e.into_inner()).note_texte(salon, texte, Instant::now());
+        for (genre, n) in avis {
+            self.out.send(Event::Garde { genre, n });
+        }
     }
 
     fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
@@ -347,6 +369,12 @@ pub(super) async fn api_with(
     cancel: impl Future<Output = ()>,
     solved: Option<&Solved>,
 ) -> Result<String, ApiError> {
+    // Texte d'un message qui part : même texte dans plusieurs salons, invitations, mentions de masse.
+    if route.template == "POST /channels/{}/messages"
+        && let Some(content) = body.as_ref().and_then(|b| b["content"].as_str())
+    {
+        ctx.garde_texte(route.major, content);
+    }
     let build = |req: reqwest::RequestBuilder| {
         let req = match &body {
             Some(b) => req.json(b),
@@ -405,6 +433,11 @@ async fn api_challenged(
             Refusal::Forbidden => ApiError::Forbidden,
             Refusal::NotFound(p) => ApiError::NotFound(p),
         });
+    }
+    // Une fois par requête (pas par nouvel essai), avant le compartiment : la
+    // garde ne retient rien, elle ne fait que prévenir.
+    if let Some(genre) = super::garde::genre_de_route(route.template) {
+        ctx.garde_note(genre);
     }
     let (mut limited, mut transient) = (0u32, 0u32);
     loop {
@@ -533,6 +566,7 @@ async fn api_challenged(
                     outcome.retry_after.or(outcome.http_retry_after),
                     blocked.is_some()
                 );
+                ctx.garde_note(Genre::Limites);
                 if let Some(until) = blocked {
                     // Pare-feu de Discord : tout est en pause, rien n'est retenté.
                     // L'heure du nouvel essai est annoncée par l'erreur de la requête.
@@ -604,6 +638,33 @@ struct Page {
     after: Option<u64>,
 }
 
+/// Pourquoi une page d'historique n'attend pas son tour.
+#[derive(Debug, PartialEq, Eq)]
+enum PaceRefused {
+    /// Trop de pages déjà réservées : l'attente dépasserait le plafond.
+    TooLong,
+    /// Salon quitté pendant l'attente.
+    Cancelled,
+}
+
+/// Réserve la place d'une page vers le passé dans la cadence commune et
+/// attend son tour. Annulée pendant l'attente, la place est rendue.
+async fn wait_pace(pace: &std::sync::Mutex<Cadence>, max: Duration, cancel: impl Future<Output = ()>) -> Result<(), PaceRefused> {
+    let reserved = pace.lock().unwrap_or_else(|e| e.into_inner()).reserver(Instant::now(), max);
+    match reserved {
+        None => Err(PaceRefused::TooLong),
+        Some(wait) if wait.is_zero() => Ok(()),
+        Some(wait) => {
+            if pause(wait, cancel).await {
+                Ok(())
+            } else {
+                pace.lock().unwrap_or_else(|e| e.into_inner()).rendre();
+                Err(PaceRefused::Cancelled)
+            }
+        }
+    }
+}
+
 async fn history(ctx: Arc<Ctx>, channel_id: u64, page: Page, cancel: impl Future<Output = ()>) {
     let Page { before, after } = page;
     let mut url = format!("{}/channels/{channel_id}/messages?limit={HISTORY_PAGE}", ctx.api_root);
@@ -612,6 +673,18 @@ async fn history(ctx: Arc<Ctx>, channel_id: u64, page: Page, cancel: impl Future
     }
     if let Some(a) = after {
         url.push_str(&format!("&after={a}"));
+    }
+    tokio::pin!(cancel);
+    // Pages vers le passé : cadence commune à tous les salons (deux seaux, court
+    // et long terme). La première page d'un salon et les pages vers le présent
+    // restent libres : seule la remontée sans fin est freinée.
+    if before.is_some() {
+        match wait_pace(&ctx.pace, HISTORY_PACE_MAX, cancel.as_mut()).await {
+            Ok(()) => {}
+            // Trop de pages d'avance : l'échec est annoncé, l'utilisateur réessaiera.
+            Err(PaceRefused::TooLong) => return ctx.out.send(Event::HistoryError { channel_id, before, after, error: Problem::TooManyRequests }),
+            Err(PaceRefused::Cancelled) => return ctx.out.send(Event::HistoryCancelled { channel_id, before, after }),
+        }
     }
     let route = Route::channel_messages_get(channel_id);
     let res = api(&ctx, route, reqwest::Method::GET, &url, None, HISTORY_MAX_WAIT, cancel)
@@ -750,7 +823,21 @@ pub(super) async fn command_task(
     identity: Arc<super::identity::Identity>,
     health: Arc<Health>,
 ) {
-    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default(), restrictions: Default::default(), held: Default::default(), challenges: Default::default() });
+    let ctx = Arc::new(Ctx {
+        http,
+        token,
+        api_root,
+        out,
+        limits: Arc::new(RateLimits::default()),
+        identity,
+        health,
+        refusals: Default::default(),
+        restrictions: Default::default(),
+        held: Default::default(),
+        challenges: Default::default(),
+        garde: Default::default(),
+        pace: std::sync::Mutex::new(Cadence::new(Instant::now())),
+    });
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
     let cancels = upload::Cancels::default();
@@ -759,6 +846,10 @@ pub(super) async fn command_task(
     // changement de compte), `command_task` s'arrête et l'ensemble, en
     // tombant, les arrête toutes. Rien ne continue avec l'ancien jeton.
     let mut tasks = JoinSet::<()>::new();
+    // File des changements d'amis (une seule tâche, dans l'ensemble des tâches filles).
+    let (friends_tx, friends_rx) = tmpsc::unbounded_channel();
+    let friends_waiting = Arc::new(AtomicUsize::new(0));
+    tasks.spawn(relations::run_spaced(ctx.clone(), friends_rx, friends_waiting.clone()));
     while let Some(cmd) = rx.recv().await {
         // Tâches terminées : récoltées au passage, l'ensemble reste petit.
         while tasks.try_join_next().is_some() {}
@@ -819,6 +910,16 @@ pub(super) async fn command_task(
             // réveillée par `net::connect` ; ici, les arrêts du compte sont levés.
             Cmd::Reconnect => {
                 ctx.lift_restrictions();
+            }
+            // Changements d'amis : un à la fois, espacés, par une tâche unique ;
+            // les renommages et accusés de lecture partent tout de suite.
+            Cmd::Relations(c) if relations::spaced(&c) => {
+                friends_waiting.fetch_add(1, Ordering::SeqCst);
+                if let Err(e) = friends_tx.send(c) {
+                    // La tâche s'est arrêtée (ne devrait pas arriver) : tout de suite, sans espacement.
+                    friends_waiting.fetch_sub(1, Ordering::SeqCst);
+                    tasks.spawn(relations::run(ctx.clone(), e.0));
+                }
             }
             Cmd::Relations(c) => {
                 tasks.spawn(relations::run(ctx.clone(), c));
@@ -967,6 +1068,27 @@ pub(super) async fn command_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages vers le passé : trois tout de suite, puis une par intervalle ;
+    /// l'attente est annulable et rend sa place.
+    #[tokio::test]
+    async fn history_pace_waits_its_turn_and_gives_the_place_back_when_cancelled() {
+        let pace = std::sync::Mutex::new(Cadence::new(Instant::now()));
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert_eq!(wait_pace(&pace, HISTORY_PACE_MAX, std::future::pending()).await, Ok(()));
+            assert!(t.elapsed() < Duration::from_millis(500), "les trois premières sont libres");
+        }
+        // La quatrième doit attendre ; annulée tout de suite, elle rend sa place.
+        assert_eq!(wait_pace(&pace, HISTORY_PACE_MAX, std::future::ready(())).await, Err(PaceRefused::Cancelled));
+        // Rendue : la suivante attend une seconde, pas deux.
+        let t = Instant::now();
+        assert_eq!(wait_pace(&pace, HISTORY_PACE_MAX, std::future::pending()).await, Ok(()));
+        let waited = t.elapsed();
+        assert!(waited >= Duration::from_millis(300) && waited < Duration::from_millis(1900), "{waited:?}");
+        // Au-delà du plafond d'attente : refusée sans attendre.
+        assert_eq!(wait_pace(&pace, Duration::ZERO, std::future::pending()).await, Err(PaceRefused::TooLong));
+    }
 
     /// 401 : seul un code absent, nul, 40001 ou 50014 désigne un jeton mort ; tout autre
     /// code est le refus d'une action et laisse le jeton.

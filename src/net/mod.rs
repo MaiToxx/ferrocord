@@ -29,6 +29,7 @@ mod games;
 pub mod idle;
 pub use games::{decode_detectable_list, decode_detectable_to_index};
 mod guilds;
+mod garde;
 mod gwlimit;
 // Identité annoncée à Discord : bureau ou Ferrocord (décision du 14 novembre 2026).
 pub mod identity;

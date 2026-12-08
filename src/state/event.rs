@@ -17,6 +17,9 @@ pub enum Event {
     /// écritures sont suspendues (`true`) jusqu'à une reconnexion demandée
     /// par l'utilisateur (`false`).
     AccountRestricted(bool),
+    /// Garde anti-rafale (`net::garde`) : `n` écritures de ce genre dans la
+    /// fenêtre surveillée. Avis seulement, rien n'est bloqué.
+    Garde { genre: super::notice::Genre, n: u32 },
     /// Tables des utilisateurs, membres et présences de cette connexion
     /// (partagées avec le réseau) ; premier événement de chaque connexion.
     PeopleHub(PeopleHub),

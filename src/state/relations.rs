@@ -184,6 +184,9 @@ pub enum RelationsEvent {
     Failed { action: RelationsAction, problem: Problem },
     /// Discord exige un captcha : l'action doit se faire dans l'application officielle.
     Captcha { action: RelationsAction },
+    /// Des actions d'amis attendent leur tour dans la file espacée du réseau
+    /// (`waiting` en attente, une toutes les `every_s` secondes).
+    Queued { waiting: u32, every_s: u32 },
 }
 
 /// Magasin -> réseau. Chaque variante suit un geste de l'utilisateur.
@@ -279,6 +282,10 @@ pub enum RelationsNotice {
     RequestSent { username: String },
     Failed { action: RelationsAction, problem: Problem },
     Captcha { action: RelationsAction },
+    /// Des actions d'amis attendent leur tour (file espacée du réseau).
+    Queued { waiting: u32, every_s: u32 },
+    /// Avis de la garde anti-rafale : `n` écritures de ce genre récemment.
+    Rafale { genre: super::notice::Genre, n: u32 },
 }
 
 /// Onglet de la page Amis.

@@ -21,7 +21,7 @@ use crate::i18n::table::social::{f, p, t as st};
 use crate::i18n::Lang;
 use crate::state::model::Avatar;
 use crate::state::relations::{Activity, ActivityKind, FriendTab, OnlineStatus, Presence, RelKind, RelationsAction, RelationsCmd, RelationsNotice, MAX_GROUP, NOTE_MAX};
-use crate::state::{Problem, Store};
+use crate::state::{Genre, Problem, Store};
 use crate::theme::{icons, icons::Icon, Tokens};
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Sense, TextStyle, TextWrapMode, WidgetText};
 
@@ -313,6 +313,18 @@ pub(super) fn notice_text(lang: Lang, n: &RelationsNotice, h24: bool) -> String 
     match n {
         RelationsNotice::RequestSent { username } => f::request_sent(lang, username),
         RelationsNotice::Captcha { .. } => st::CAPTCHA.get(lang).to_string(),
+        RelationsNotice::Queued { waiting, every_s } => f::queued(lang, waiting, every_s),
+        RelationsNotice::Rafale { genre, .. } => match genre {
+            Genre::Messages => st::RAFALE_MESSAGES,
+            Genre::MemeTexte => st::RAFALE_MEME_TEXTE,
+            Genre::Invitations => st::RAFALE_INVITATIONS,
+            Genre::Mentions => st::RAFALE_MENTIONS,
+            Genre::Ouvertures => st::RAFALE_OUVERTURES,
+            Genre::Amis => st::RAFALE_AMIS,
+            Genre::Limites => st::RAFALE_LIMITES,
+        }
+        .get(lang)
+        .to_string(),
         RelationsNotice::Failed { action, problem } => {
             let reason = match problem {
                 Problem::Forbidden => st::REFUSED.get(lang).to_string(),
@@ -1474,5 +1486,17 @@ mod tests {
         let n = RelationsNotice::Failed { action: RelationsAction::AddFriend, problem: Problem::Forbidden };
         assert_eq!(notice_text(fr, &n, true), "Demande d'ami impossible\u{a0}: Discord a refusé cette action");
         assert!(notice_text(fr, &RelationsNotice::Captcha { action: RelationsAction::AddFriend }, true).contains("application officielle"));
+    }
+
+    #[test]
+    fn spam_warning_and_queue_notices_are_worded_in_both_languages() {
+        for lang in Lang::ALL {
+            for genre in Genre::ALL {
+                assert!(!notice_text(lang, &RelationsNotice::Rafale { genre, n: 5 }, true).is_empty());
+            }
+        }
+        assert_eq!(notice_text(Lang::Fr, &RelationsNotice::Queued { waiting: 9, every_s: 2 }, true), "9 actions d'amis en attente\u{a0}: une toutes les 2\u{a0}s, pour protéger votre compte.");
+        assert!(notice_text(Lang::En, &RelationsNotice::Queued { waiting: 9, every_s: 2 }, true).starts_with("9 friend actions waiting"));
+        assert!(notice_text(Lang::Fr, &RelationsNotice::Rafale { genre: Genre::MemeTexte, n: 4 }, true).contains("même texte"));
     }
 }

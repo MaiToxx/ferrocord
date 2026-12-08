@@ -34,6 +34,35 @@ pub enum Cause {
     Transport(String),
 }
 
+/// Sorte de rythme d'écriture surveillé par la garde anti-rafale
+/// (`net::garde`) : un avis non bloquant est publié quand l'une dépasse son seuil.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Genre {
+    /// Beaucoup de messages envoyés en peu de temps.
+    Messages,
+    /// Le même texte posté dans plusieurs salons.
+    MemeTexte,
+    /// Des invitations postées dans plusieurs salons.
+    Invitations,
+    /// Des mentions de masse (tout le monde, les présents).
+    Mentions,
+    /// Beaucoup de conversations privées ouvertes.
+    Ouvertures,
+    /// Beaucoup de changements d'amis.
+    Amis,
+    /// Des refus pour limite de débit qui se répètent.
+    Limites,
+}
+
+impl Genre {
+    pub const ALL: [Genre; 7] = [Genre::Messages, Genre::MemeTexte, Genre::Invitations, Genre::Mentions, Genre::Ouvertures, Genre::Amis, Genre::Limites];
+
+    /// Rang du genre dans les tables de la garde.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Échec d'une requête ou de la connexion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {

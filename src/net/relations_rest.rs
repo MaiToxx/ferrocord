@@ -18,7 +18,7 @@ use super::{api_with, ApiError, Ctx};
 use crate::state::model::DISCORD_EPOCH;
 use crate::state::relations::{Done, RelationsAction, RelationsCmd, RelationsEvent};
 use crate::state::challenge::Target;
-use crate::state::{Cmd, Event};
+use crate::state::{Cmd, Event, Problem};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -113,11 +113,154 @@ fn request(cmd: &RelationsCmd, now_ms: i64) -> Request {
     }
 }
 
+/// Issue d'un changement d'ami, pour la file espacée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Issue {
+    Fait,
+    /// Limite de débit ou pare-feu : la file fait une pause.
+    Limite,
+    /// Discord veut un captcha : la file est vidée.
+    Captcha,
+}
+
+/// Changements d'amis qui passent un par un par la file espacée (les
+/// renommages, accusés de lecture et le reste partent comme avant).
+pub(super) fn spaced(cmd: &RelationsCmd) -> bool {
+    matches!(cmd, RelationsCmd::AddFriend { .. } | RelationsCmd::Accept { .. } | RelationsCmd::Remove { .. } | RelationsCmd::Block { .. } | RelationsCmd::Ignore { .. })
+}
+
+/// Écart fixe entre deux changements d'amis. Aucun hasard : un rythme
+/// régulier et documenté, pas une imitation de comportement humain. Valeurs
+/// propres à Ferrocord (un changement toutes les 2 s, « tout accepter » de
+/// vingt demandes dure donc moins d'une minute).
+const GAP: Duration = Duration::from_secs(2);
+/// Écart plus long une fois `BURST` changements faits dans la dernière minute.
+const GAP_LONG: Duration = Duration::from_secs(6);
+const BURST: usize = 5;
+const BURST_WINDOW: Duration = Duration::from_secs(60);
+/// Pause de la file après un refus pour limite de débit.
+const PAUSE_LIMITED: Duration = Duration::from_secs(60);
+
+/// Rythme de la file d'amis : pur, l'heure est un paramètre.
+pub(super) struct Rythme {
+    gap: Duration,
+    gap_long: Duration,
+    burst: usize,
+    window: Duration,
+    pause: Duration,
+    /// Fins des derniers changements (dans la fenêtre).
+    done: std::collections::VecDeque<std::time::Instant>,
+    /// Pas de changement avant cet instant.
+    not_before: Option<std::time::Instant>,
+}
+
+impl Rythme {
+    pub(super) fn new() -> Self {
+        Self::with(GAP, GAP_LONG, BURST, BURST_WINDOW, PAUSE_LIMITED)
+    }
+
+    fn with(gap: Duration, gap_long: Duration, burst: usize, window: Duration, pause: Duration) -> Self {
+        Self { gap, gap_long, burst, window, pause, done: Default::default(), not_before: None }
+    }
+
+    /// Attente avant de pouvoir envoyer le prochain changement à l'instant `now`.
+    pub(super) fn wait(&self, now: std::time::Instant) -> Duration {
+        self.not_before.map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+    }
+
+    /// Un changement vient de se terminer : l'écart suivant en découle.
+    pub(super) fn sent(&mut self, now: std::time::Instant) {
+        while self.done.front().is_some_and(|t| now.saturating_duration_since(*t) >= self.window) {
+            self.done.pop_front();
+        }
+        self.done.push_back(now);
+        let gap = if self.done.len() >= self.burst { self.gap_long } else { self.gap };
+        self.not_before = Some(self.not_before.map_or(now + gap, |t| t.max(now + gap)));
+    }
+
+    /// Refus pour limite de débit : pause fixe.
+    pub(super) fn limited(&mut self, now: std::time::Instant) {
+        self.not_before = Some(self.not_before.map_or(now + self.pause, |t| t.max(now + self.pause)));
+    }
+
+    /// Écart ordinaire, en secondes (pour l'affichage).
+    pub(super) fn gap_secs(&self) -> u32 {
+        u32::try_from(self.gap.as_secs().max(1)).unwrap_or(1)
+    }
+}
+
+/// File unique des changements d'amis : un à la fois, espacés par `rythme`.
+/// `waiting` : changements acceptés et pas encore traités. `announce(n,
+/// secondes)` est appelé une fois par rafale quand un changement doit
+/// attendre. Un captcha vide la file : chaque action restante signale son échec.
+pub(super) async fn spaced_queue<F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<RelationsCmd>,
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
+    mut rythme: Rythme,
+    mut execute: F,
+    fail: impl Fn(RelationsCmd),
+    announce: impl Fn(u32, u32),
+) where
+    F: FnMut(RelationsCmd) -> Fut,
+    Fut: std::future::Future<Output = Issue>,
+{
+    use std::sync::atomic::Ordering;
+    let mut announced = false;
+    while let Some(cmd) = rx.recv().await {
+        let wait = rythme.wait(std::time::Instant::now());
+        if !wait.is_zero() {
+            if !announced {
+                announced = true;
+                announce(u32::try_from(waiting.load(Ordering::SeqCst)).unwrap_or(u32::MAX), rythme.gap_secs());
+            }
+            tokio::time::sleep(wait).await;
+        }
+        let issue = execute(cmd).await;
+        let now = std::time::Instant::now();
+        rythme.sent(now);
+        match issue {
+            Issue::Fait => {}
+            Issue::Limite => rythme.limited(now),
+            Issue::Captcha => {
+                while let Ok(rest) = rx.try_recv() {
+                    waiting.fetch_sub(1, Ordering::SeqCst);
+                    fail(rest);
+                }
+            }
+        }
+        if waiting.fetch_sub(1, Ordering::SeqCst) <= 1 {
+            announced = false;
+        }
+    }
+}
+
+/// Tâche de la file d'amis d'une connexion.
+pub(super) async fn run_spaced(ctx: Arc<Ctx>, rx: tokio::sync::mpsc::UnboundedReceiver<RelationsCmd>, waiting: Arc<std::sync::atomic::AtomicUsize>) {
+    let (c1, c2) = (ctx.clone(), ctx.clone());
+    spaced_queue(
+        rx,
+        waiting,
+        Rythme::new(),
+        move |cmd| run_issue(c1.clone(), cmd),
+        move |cmd| {
+            // Captcha : le reste de la file est abandonné, chaque action le dit.
+            let action = cmd.action();
+            c2.out.send(Event::Relations(RelationsEvent::Failed { action, problem: Problem::Http(400) }));
+        },
+        {
+            let ctx = ctx.clone();
+            move |n, every_s| ctx.out.send(Event::Relations(RelationsEvent::Queued { waiting: n, every_s }))
+        },
+    )
+    .await;
+}
+
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: RelationsCmd) {
     run_with(ctx, cmd, None).await;
 }
 
-/// Rejeu après la vérification de la personne : une seule fois.
+/// Rejeu après la vérification de la personne : une seule fois, hors de la file
+/// espacée (c'est la suite d'un geste déjà passé par elle, l'écart n'est pas doublé).
 pub(super) async fn run_replayed(ctx: Arc<Ctx>, cmd: RelationsCmd, solved: Solved, request: u64) {
     run_with(ctx, cmd, Some((solved, request))).await;
 }
@@ -132,11 +275,23 @@ fn target(cmd: &RelationsCmd) -> Option<Target> {
     }
 }
 
-async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)>) {
+/// Un geste de la file espacée : le défi éventuel est d'abord offert à la personne
+/// (geste gardé, rejoué une fois), puis `Issue::Captcha` fait vider le reste de la file.
+pub(super) async fn run_issue(ctx: Arc<Ctx>, cmd: RelationsCmd) -> Issue {
+    run_with(ctx, cmd, None).await
+}
+
+async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)>) -> Issue {
     let action = cmd.action();
     let req = request(&cmd, chrono::Utc::now().timestamp_millis());
     let url = format!("{}{}", ctx.api_root, req.path);
-    match api_with(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await {
+    let result = api_with(&ctx, req.route, req.method, &url, req.body, SOCIAL_MAX_WAIT, std::future::pending(), replay.as_ref().map(|(s, _)| s)).await;
+    let issue = match &result {
+        Err(ApiError::Captcha | ApiError::Challenge(_)) => Issue::Captcha,
+        Err(ApiError::Blocked(_) | ApiError::Other(Problem::TooManyRequests)) => Issue::Limite,
+        _ => Issue::Fait,
+    };
+    match result {
         Ok(body) => match cmd {
             RelationsCmd::AddFriend { username, .. } => ctx.out.send(Event::Relations(RelationsEvent::RequestSent { username })),
             RelationsCmd::OpenDm { user_id } => opened(&ctx, &body, Some(user_id)),
@@ -183,6 +338,7 @@ async fn run_with(ctx: Arc<Ctx>, cmd: RelationsCmd, replay: Option<(Solved, u64)
             None => ctx.out.send(e.into_event(|problem| Event::Relations(RelationsEvent::Failed { action, problem }))),
         },
     }
+    issue
 }
 
 /// Sort d'un accusé de lecture qui échoue : `Some(événements)` quand l'échec
@@ -257,6 +413,117 @@ fn opened(ctx: &Ctx, body: &str, user_id: Option<u64>) {
 mod tests {
     use super::*;
     use crate::state::Problem;
+
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    use std::time::Instant;
+
+    /// Fait passer `cmds` par la file ; rend les instants d'exécution, les
+    /// échecs signalés et les annonces. `issues[i]` : issue du i-ème changement.
+    async fn run_queue(rythme: Rythme, cmds: Vec<RelationsCmd>, issues: Vec<Issue>) -> (Vec<Instant>, Vec<RelationsAction>, Vec<(u32, u32)>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        for c in cmds {
+            waiting.fetch_add(1, Ordering::SeqCst);
+            tx.send(c).unwrap_or_default();
+        }
+        drop(tx);
+        let (times, failed, told) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (t2, f2, a2) = (times.clone(), failed.clone(), told.clone());
+        let index = AtomicUsize::new(0);
+        spaced_queue(
+            rx,
+            waiting.clone(),
+            rythme,
+            |_cmd| {
+                t2.lock().unwrap_or_else(|e| e.into_inner()).push(Instant::now());
+                let issue = issues.get(index.fetch_add(1, Ordering::SeqCst)).copied().unwrap_or(Issue::Fait);
+                async move { issue }
+            },
+            move |cmd| f2.lock().unwrap_or_else(|e| e.into_inner()).push(cmd.action()),
+            move |n, s| a2.lock().unwrap_or_else(|e| e.into_inner()).push((n, s)),
+        )
+        .await;
+        assert_eq!(waiting.load(Ordering::SeqCst), 0, "compteur remis à zéro");
+        (take(&times), take(&failed), take(&told))
+    }
+
+    fn take<T>(m: &Mutex<Vec<T>>) -> Vec<T> {
+        std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn accepts(n: u64) -> Vec<RelationsCmd> {
+        (0..n).map(|user_id| RelationsCmd::Accept { user_id }).collect()
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[tokio::test]
+    async fn ten_accepts_leave_one_by_one_with_the_fixed_gap_and_a_longer_one_in_a_burst() {
+        // Écart 40 ms, 120 ms une fois 4 changements faits dans la fenêtre.
+        let rythme = Rythme::with(ms(40), ms(120), 4, Duration::from_secs(60), ms(500));
+        let (times, failed, told) = run_queue(rythme, accepts(10), Vec::new()).await;
+        assert_eq!(times.len(), 10);
+        assert!(failed.is_empty());
+        let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        // Les trois premiers écarts suivent le 1er, 2e, 3e changement : ordinaires ; ensuite, longs.
+        assert!(gaps[..2].iter().all(|g| *g >= ms(40)), "{gaps:?}");
+        assert!(gaps[3..].iter().all(|g| *g >= ms(120)), "{gaps:?}");
+        // Une seule annonce pour la rafale, avec l'écart ordinaire arrondi à la seconde.
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, 9);
+    }
+
+    #[tokio::test]
+    async fn the_queue_pauses_after_a_rate_limit() {
+        let rythme = Rythme::with(ms(10), ms(10), 100, Duration::from_secs(60), ms(250));
+        let (times, failed, _) = run_queue(rythme, accepts(3), vec![Issue::Fait, Issue::Limite, Issue::Fait]).await;
+        assert_eq!(times.len(), 3);
+        assert!(failed.is_empty());
+        assert!(times[2] - times[1] >= ms(250), "pause fixe après le refus : {:?}", times[2] - times[1]);
+    }
+
+    #[tokio::test]
+    async fn a_captcha_empties_the_queue_and_each_remaining_action_fails() {
+        let rythme = Rythme::with(ms(10), ms(10), 100, Duration::from_secs(60), ms(250));
+        let cmds = vec![RelationsCmd::Accept { user_id: 1 }, RelationsCmd::Remove { user_id: 2 }, RelationsCmd::Block { user_id: 3 }, RelationsCmd::Ignore { user_id: 4 }];
+        let (times, failed, _) = run_queue(rythme, cmds, vec![Issue::Captcha]).await;
+        assert_eq!(times.len(), 1, "seule la première est partie");
+        assert_eq!(failed, vec![RelationsAction::Remove, RelationsAction::Block, RelationsAction::Ignore]);
+    }
+
+    #[test]
+    fn only_friend_changes_are_spaced() {
+        assert!(spaced(&RelationsCmd::Accept { user_id: 1 }));
+        assert!(spaced(&RelationsCmd::AddFriend { username: "a".into(), note: None }));
+        assert!(spaced(&RelationsCmd::Remove { user_id: 1 }) && spaced(&RelationsCmd::Block { user_id: 1 }) && spaced(&RelationsCmd::Ignore { user_id: 1 }));
+        // Renommage, accusés de lecture, pseudo : hors de la file.
+        assert!(!spaced(&RelationsCmd::Rename { channel_id: 1, name: "x".into() }));
+        assert!(!spaced(&RelationsCmd::Ack { channel_id: 1, message_id: 2 }));
+        assert!(!spaced(&RelationsCmd::Nickname { user_id: 1, nickname: None }));
+    }
+
+    #[test]
+    fn the_rhythm_has_no_randomness() {
+        let t = Instant::now();
+        let (mut a, mut b) = (Rythme::new(), Rythme::new());
+        for r in [&mut a, &mut b] {
+            r.sent(t);
+        }
+        assert_eq!(a.wait(t), b.wait(t));
+        assert_eq!(a.wait(t), GAP);
+        assert_eq!(a.wait(t + GAP), Duration::ZERO);
+        for i in 1..BURST as u32 {
+            a.sent(t + ms(u64::from(i)));
+        }
+        assert_eq!(a.wait(t + ms(BURST as u64)), GAP_LONG - ms(1));
+        a.limited(t + ms(10));
+        assert_eq!(a.wait(t + ms(10)), PAUSE_LIMITED);
+    }
 
     #[test]
     fn a_lost_ack_is_reported_per_channel_or_stays_silent() {
