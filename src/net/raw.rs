@@ -658,6 +658,14 @@ pub(super) struct RawChannel {
     recipient_ids: Vec<String>,
     #[serde(default, deserialize_with = "de_opt_id")]
     last_message_id: Option<u64>,
+    /// Propriétaire d'un MP de groupe, demande de message et dossier de spam
+    /// (lus du READY pour les relations, `net/relations.rs`).
+    #[serde(default, deserialize_with = "de_loose_id")]
+    owner_id: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    is_message_request: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    is_spam: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient")]
     permission_overwrites: Option<Vec<Item<RawOverwrite>>>,
     /// Icône d'un MP de groupe : `None` absente du paquet, `Some(None)` nulle ou illisible.
@@ -681,6 +689,12 @@ pub(super) struct RawChannel {
 }
 
 impl RawChannel {
+    /// Dernier message du salon (0 : aucun), propriétaire, demande, spam, destinataires déclarés par
+    /// identifiant seul : ce que `net/relations.rs` tire d'un MP du READY.
+    pub(super) fn social(&self) -> (Option<u64>, Option<u64>, bool, bool, &[String]) {
+        (self.last_message_id, self.owner_id, self.is_message_request.unwrap_or(false), self.is_spam.unwrap_or(false), &self.recipient_ids)
+    }
+
     /// (identifiant, type) : `net/threads.rs`.
     pub(super) fn id_kind(&self) -> (u64, u8) {
         (self.id, self.kind)
@@ -1142,6 +1156,12 @@ pub(super) struct RawReady {
     pub user_settings_proto: Option<String>,
     #[serde(default, deserialize_with = "de_lenient")]
     pub user_guild_settings: Option<super::account::RawGuildSettingsList>,
+    /// Relations et états de lecture (comptes utilisateur) : lus ici, dans la même
+    /// passe que le reste, au lieu d'une relecture du READY (`net/relations.rs`).
+    #[serde(default, deserialize_with = "super::relations::lenient")]
+    pub relationships: Option<Vec<super::relations::Lenient<super::relations::RawRelation>>>,
+    #[serde(default, deserialize_with = "super::relations::lenient")]
+    pub read_state: Option<super::relations::RawReadStates>,
 }
 
 use super::media::{de_items, RawAttachment, RawEmbed};

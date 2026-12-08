@@ -277,17 +277,51 @@ impl Store {
     /// (exigé par la documentation de Follow Announcement Channel).
     /// (salon, nom du salon, nom du serveur).
     pub fn follow_targets(&self, source: u64) -> Vec<(u64, String, String)> {
-        self.guilds
-            .iter()
-            .flat_map(|g| g.channels.iter().map(move |c| (g, c)))
-            .filter(|(_, c)| c.kind == ChannelKind::Text && c.id != source && !self.is_hidden(c.id))
-            .filter(|(_, c)| self.can(c.id, Permissions::MANAGE_WEBHOOKS) == Verdict::Permis)
-            .map(|(g, c)| (c.id, c.name.clone(), g.name.clone()))
-            .collect()
+        self.with_follow_candidates(|ids| {
+            ids.iter()
+                .filter(|id| **id != source)
+                .filter_map(|id| {
+                    let c = self.channel_of(*id)?;
+                    let g = self.guilds.iter().find(|g| Some(&g.id) == self.chan_guild.get(id))?;
+                    Some((c.id, c.name.clone(), g.name.clone()))
+                })
+                .collect()
+        })
+    }
+
+    fn follow_candidates_contain(&self, source: u64, target: u64) -> bool {
+        source != target && self.with_follow_candidates(|ids| ids.contains(&target))
+    }
+
+    /// Y a-t-il un salon où suivre `source` ? Lit le cache, sans rien cloner
+    /// (bouton « Suivre » de l'en-tête, à chaque image).
+    pub fn has_follow_target(&self, source: u64) -> bool {
+        self.with_follow_candidates(|ids| ids.iter().any(|id| *id != source))
+    }
+
+    /// Salons textuels visibles où j'ai MANAGE_WEBHOOKS, tous serveurs
+    /// confondus : refaits seulement quand les permissions ont changé
+    /// (`perm_rev`), pas à chaque image.
+    fn with_follow_candidates<R>(&self, f: impl FnOnce(&[u64]) -> R) -> R {
+        let mut memo = self.follow_memo.borrow_mut();
+        if memo.as_ref().is_none_or(|(rev, _)| *rev != self.perm_rev) {
+            #[cfg(test)]
+            self.probes.follow_scans.set(self.probes.follow_scans.get() + 1);
+            let ids = self
+                .guilds
+                .iter()
+                .flat_map(|g| g.channels.iter())
+                .filter(|c| c.kind == ChannelKind::Text && !self.is_hidden(c.id))
+                .filter(|c| self.can(c.id, Permissions::MANAGE_WEBHOOKS) == Verdict::Permis)
+                .map(|c| c.id)
+                .collect();
+            *memo = Some((self.perm_rev, ids));
+        }
+        f(memo.as_ref().map_or(&[], |(_, ids)| ids.as_slice()))
     }
 
     pub fn follow(&mut self, source: u64, target: u64) -> bool {
-        if !self.is_announcement(source) || !self.follow_targets(source).iter().any(|(id, _, _)| *id == target) || !self.announce.begin_follow(source) {
+        if !self.is_announcement(source) || !self.follow_candidates_contain(source, target) || !self.announce.begin_follow(source) {
             return false;
         }
         self.outbox.push(Cmd::Announce(AnnounceCmd::Follow { source, target }));
@@ -445,6 +479,31 @@ mod tests {
         assert!(s.find_message(ANN, 60).is_some_and(|m| !s.can_publish(m)));
         // Permissions inconnues : aucun salon proposé pour suivre (MANAGE_WEBHOOKS exigé).
         assert!(s.follow_targets(ANN).is_empty() && !s.follow(ANN, TEXT));
+    }
+
+    /// Le bouton « Suivre » lit un cache : un seul parcours tant que les permissions ne bougent pas.
+    #[test]
+    fn follow_targets_are_cached_until_permissions_change() {
+        let mut s = Store::new();
+        let ch = |id, kind| Channel { id, name: format!("c{id}"), kind, position: 0, parent: None, overwrites: None, slowmode: 0 };
+        let mut g = Guild::new(G, "Alpha".into(), vec![ch(ANN, ChannelKind::Announcement), ch(TEXT, ChannelKind::Text)]);
+        g.owner_id = Some(ME);
+        s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![g], dms: Vec::new() });
+        s.probes.follow_scans.set(0);
+        for _ in 0..50 {
+            assert!(s.has_follow_target(ANN));
+        }
+        assert_eq!(s.follow_targets(ANN), vec![(TEXT, format!("c{TEXT}"), "Alpha".to_string())]);
+        assert_eq!(s.probes.follow_scans.get(), 1, "un seul parcours");
+        // Un salon de plus : permissions recalculées, cache refait.
+        s.apply(Event::ChannelUpsert { guild_id: G, channel: ch(12, ChannelKind::Text) });
+        assert_eq!(s.follow_targets(ANN).len(), 2);
+        assert_eq!(s.probes.follow_scans.get(), 2);
+        // Plus propriétaire, sans rôle : MANAGE_WEBHOOKS n'est plus acquis.
+        s.apply(Event::GuildUpdate { id: G, owner_id: Some(Some(7)), icon: None });
+        assert!(!s.has_follow_target(ANN) && s.follow_targets(ANN).is_empty());
+        assert_eq!(s.probes.follow_scans.get(), 3);
+        assert!(!s.follow(ANN, TEXT));
     }
 
     #[test]

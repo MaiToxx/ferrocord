@@ -1124,6 +1124,21 @@ manque après connexion (la tolérance est testée sur des formes fabriquées, p
 sur celles du vrai compte) ; la mémoire privée après plusieurs heures
 (`tools\mesures.ps1`), que le banc long ne fait que rejouer en accéléré.
 
+**Travail par image et par événement (état et réseau)**
+
+- Le bouton « Suivre » d'un salon d'annonces lit un cache des salons cibles,
+  refait seulement quand les permissions changent.
+- Les recherches de salon (nom, type, existence) passent par la table salon
+  vers serveur, au lieu de parcourir tous les serveurs.
+- Une rafale de créations ou de mises à jour de salons ne recalcule le
+  serveur et le compte des non-lus qu'une fois par passe ; les listes de
+  membres ne sont refaites que pour un changement de rôles ou de langue,
+  et seulement pour le serveur concerné.
+- L'heure de Discord (en-tête `Date`) n'éveille plus l'interface ; la
+  présence voulue n'est recalculée qu'une fois par passe.
+- Le READY n'est plus relu pour les relations, états de lecture et MP :
+  ils viennent du même décodage que le reste.
+
 **Non fait, par gain estimé**
 
 - Rail et liste des salons ne construisant que les lignes visibles : 300 à

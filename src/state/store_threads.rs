@@ -179,11 +179,7 @@ impl Store {
 
     /// Salon forum ou média.
     pub fn is_forum(&self, id: u64) -> bool {
-        self.chan_guild
-            .get(&id)
-            .and_then(|g| self.guilds.iter().find(|x| x.id == *g))
-            .and_then(|g| g.channels.iter().find(|c| c.id == id))
-            .is_some_and(|c| c.kind.is_forum())
+        self.channel_of(id).is_some_and(|c| c.kind.is_forum())
     }
 
     pub fn is_thread(&self, id: u64) -> bool {
@@ -193,7 +189,7 @@ impl Store {
     /// Salon dont l'en-tête propose le panneau « Fils » : textuel ou d'annonces
     /// (un forum liste déjà ses publications).
     pub fn lists_threads(&self, id: u64) -> bool {
-        self.guilds.iter().flat_map(|g| g.channels.iter()).any(|c| c.id == id && matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement))
+        self.channel_of(id).is_some_and(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement))
     }
 
     /// « Marquer comme lu » d'une catégorie : un accusé groupé pour ses

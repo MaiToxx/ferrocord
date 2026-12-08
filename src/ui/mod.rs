@@ -1049,7 +1049,14 @@ impl App {
     }
 
     fn poll_events(&mut self) {
+        // Les changements de salons d'une même passe ne recalculent un serveur qu'une fois.
+        self.store.begin_batch();
         for e in self.backend.poll() {
+            // Tout autre événement lit les permissions : celles en attente sont d'abord refaites.
+            if !matches!(e, Event::ChannelUpsert { .. }) {
+                let eff = self.store.flush_batch();
+                self.handle(eff);
+            }
             // Export (lot E1) : une page d'historique demandée pour lui ne va pas au magasin.
             if self.export_before(&e) {
                 continue;
@@ -1076,8 +1083,11 @@ impl App {
                 self.local_log(crate::i18n::table::s2::t::LOG_READY.get(self.lang));
             }
             self.handle(eff);
-            self.flush_commands();
         }
+        let eff = self.store.end_batch();
+        self.handle(eff);
+        // Commandes des événements de la passe : un seul passage (leur ordre est gardé).
+        self.flush_commands();
         self.thread_failures();
         self.interactions_tick();
         self.lot13_notices();
@@ -1606,6 +1616,9 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {

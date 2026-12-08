@@ -1154,6 +1154,8 @@ pub(super) fn dispatch(kind: &str, d: &str, hosts: ResumeHosts, resume: &mut Opt
                 Err(e) => return out.send(Event::Error(Problem::ReadyUnreadable(e.to_string()))),
             };
             super::people::ready(&r, &out.people);
+            // Relations, états de lecture, MP : tirés de ce même décodage, avant que `r` soit consommé.
+            let social = super::relations::ready(&mut r, &shared);
             let url = hosts.check(&r.resume_gateway_url);
             // Les interactions (lot T11) portent la session qui en recevra les événements.
             out.send(Event::Interactions(crate::state::interactions::InteractionEvent::Session(crate::state::interactions::SessionId(r.session_id.clone()))));
@@ -1201,7 +1203,9 @@ pub(super) fn dispatch(kind: &str, d: &str, hosts: ResumeHosts, resume: &mut Opt
             for e in account {
                 out.send(e);
             }
-            super::relations::ready(d, out);
+            if let Some(e) = social {
+                out.send(Event::Relations(e));
+            }
             out.send(Event::Status(Status::Connected));
             super::stickers::send(stickers, out);
             roles.into_iter().for_each(|e| out.send(e));
