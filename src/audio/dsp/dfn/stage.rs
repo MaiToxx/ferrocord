@@ -168,11 +168,15 @@ impl DfnStage {
         let (jobs, work) = sync_channel::<Block>(4);
         let (give, done) = sync_channel::<Block>(4);
         let worker = shared.clone();
+        #[cfg(test)]
+        WORKERS.fetch_add(1, Relaxed);
         let spawned = std::thread::Builder::new().name("ferrocord-dfn".into()).spawn(move || run(work, give, worker, watched));
         if spawned.is_err() {
             // Pas de fil : l'étage ne sera jamais prêt et ses manques ne compteront pas ; on
             // déclare le dépassement tout de suite pour que la chaîne prenne RNNoise.
             shared.exceeded.store(true, Relaxed);
+            #[cfg(test)]
+            WORKERS.fetch_sub(1, Relaxed);
         }
         DfnStage {
             jobs,
@@ -299,7 +303,31 @@ impl DfnStage {
 }
 
 /// Le fil de traitement : possède le réseau, rend chaque trame traitée.
+/// Fils « ferrocord-dfn » encore en vie (essais) : un étage lâché laisse le sien finir de
+/// convertir les poids après coup, ce qu'un essai suivant compterait à tort.
+#[cfg(test)]
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Attend la fin des fils laissés par les essais précédents (60 s au plus).
+#[cfg(test)]
+pub(crate) fn wait_workers_gone() {
+    let until = Instant::now() + Duration::from_secs(60);
+    while WORKERS.load(Relaxed) != 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn run(work: Receiver<Block>, give: SyncSender<Block>, shared: Arc<Shared>, watched: bool) {
+    #[cfg(test)]
+    struct Gone;
+    #[cfg(test)]
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            WORKERS.fetch_sub(1, Relaxed);
+        }
+    }
+    #[cfg(test)]
+    let _gone = Gone;
     let weights = weights::load();
     let mut filter = DeepFilterNet::new(&weights);
     shared.ready.store(true, Relaxed);

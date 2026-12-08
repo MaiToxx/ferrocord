@@ -498,6 +498,8 @@ mod tests {
     #[test]
     fn nothing_is_converted_while_the_dfn_plugin_is_off() {
         let _guard = dfn::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // Un étage lâché par un essai précédent peut encore convertir ses poids : on l'attend.
+        dfn::stage::wait_workers_gone();
         let before = dfn::weights::conversions();
         let mut chain = VoiceChain::new(DspSettings::default());
         chain.set_settings(only_noise_with(60, 0, true));
