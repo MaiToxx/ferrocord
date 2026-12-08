@@ -148,6 +148,7 @@ pub(super) fn natural_leading(m: &LineMetrics, size: f32) -> Option<f32> {
 /// Fichiers désignés par des paires (nom, donnée) des valeurs du registre :
 /// le nom commence par « gg sans » (casse ignorée) ; la donnée est un chemin
 /// complet, ou un nom de fichier relatif au dossier des polices de Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn registry_files(entries: &[(String, String)], fonts_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for (name, data) in entries {
@@ -156,6 +157,11 @@ pub(super) fn registry_files(entries: &[(String, String)], fonts_dir: Option<&Pa
         }
         let path = PathBuf::from(data.trim());
         let path = if path.is_absolute() {
+            // Chemin complet : sans « .. » ni partage réseau (UNC).
+            let unc = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)));
+            if unc || path.components().any(|c| matches!(c, Component::ParentDir)) {
+                continue;
+            }
             path
         } else if path.components().all(|c| matches!(c, Component::Normal(_))) && !path.as_os_str().is_empty() {
             match fonts_dir {
@@ -190,6 +196,7 @@ fn registry_entries() -> Vec<(String, String)> {
 }
 
 /// Fichiers du dossier des polices de l'utilisateur, en repli quand le registre ne dit rien.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn user_dir_files() -> Vec<PathBuf> {
     let Some(dir) = crate::look::user_font_dir() else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -201,6 +208,7 @@ fn user_dir_files() -> Vec<PathBuf> {
 }
 
 /// Les fichiers `paths` lus, gardés s'ils sont bien de la famille.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn read_files(paths: &[PathBuf]) -> Vec<(Bytes, SfntFacts)> {
     paths
         .iter()
@@ -212,6 +220,7 @@ fn read_files(paths: &[PathBuf]) -> Vec<(Bytes, SfntFacts)> {
         .collect()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_family(facts: &SfntFacts) -> bool {
     facts.family.trim().eq_ignore_ascii_case(FAMILY)
 }
@@ -370,6 +379,8 @@ mod tests {
             ("gg sans Regular (TrueType)", "ggsans-Regular.ttf"),
             ("GG SANS Bold (TrueType)", r"C:\Users\moi\AppData\Local\Microsoft\Windows\Fonts\ggsans-Bold.ttf"),
             ("gg sans Medium (TrueType)", r"..\evasion.ttf"),
+            ("gg sans Light (TrueType)", r"C:\Windows\Fonts\..\evasion.ttf"),
+            ("gg sans Thin (TrueType)", r"\\serveur\partage\ggsans-Thin.ttf"),
             ("Segoe UI (TrueType)", "segoeui.ttf"),
             ("gg sans Doublon", "ggsans-Regular.ttf"),
         ]
@@ -407,6 +418,20 @@ mod tests {
         assert_eq!(code_offset(&same, &same), baseline_offset(&same));
     }
 
+    /// Consolas prend le décalage `code_y` calculé sur gg sans ; sans lui, la constante.
+    #[test]
+    fn definitions_take_code_y_for_the_code_font() {
+        let code = LineMetrics { units_per_em: 2000, hhea: [1500, -500, 0], typo: [0; 3], win: [0; 2], use_typo: false };
+        let code_file = font("Consolas", true, 400, false, code);
+        let gg = assemble(&found(&[font("gg sans", true, 400, false, LINES)])).unwrap().with_code(Some(&code_file));
+        let mut files: [Option<Bytes>; super::super::N] = Default::default();
+        files[super::super::CODE] = Some(Arc::new(code_file) as Bytes);
+        let (with, _) = super::super::definitions_with(files.clone(), true, Some(&gg));
+        assert!((with.font_data["segoe-6"].tweak.y_offset_factor - 0.125).abs() < 1e-6);
+        let (without, _) = super::super::definitions_with(files, true, None);
+        assert!((without.font_data["segoe-6"].tweak.y_offset_factor - 0.19).abs() < 1e-6);
+    }
+
     #[test]
     fn gg_sans_leads_the_interface_families_with_figtree_behind() {
         use eframe::egui::FontFamily;
@@ -414,13 +439,17 @@ mod tests {
         let gg = assemble(&found(&files)).unwrap();
         let (defs, real) = super::super::definitions_with(Default::default(), true, Some(&gg));
         assert_eq!(real, super::super::Real { bold: true, italic: true });
-        for family in [FontFamily::Proportional, FontFamily::Name(super::super::MEDIUM.into()), FontFamily::Name(super::super::DEMI.into()), FontFamily::Name(super::super::BOLD.into()), FontFamily::Name(super::super::ITALIC.into()), FontFamily::Name(super::super::BOLD_ITALIC.into()), super::super::solo()] {
+        for family in [FontFamily::Proportional, FontFamily::Name(super::super::MEDIUM.into()), FontFamily::Name(super::super::DEMI.into()), FontFamily::Name(super::super::BOLD.into()), FontFamily::Name(super::super::ITALIC.into()), FontFamily::Name(super::super::BOLD_ITALIC.into())] {
             let chain = &defs.families[&family];
             assert!(chain[0].starts_with("gg-sans-"), "{family:?} : gg sans en tête");
             assert!(chain[1].starts_with("figtree-"), "{family:?} : Figtree derrière");
             let tweak = &defs.font_data[&chain[0]].tweak;
             assert!((tweak.y_offset_factor - baseline_offset(&LINES)).abs() < 1e-6, "ligne de base posée sur les tables");
         }
+        // Sonde de `route_marks` : gg sans seule, pour qu'un diacritique absent de gg sans bascule.
+        let solo = &defs.families[&super::super::solo()];
+        assert_eq!(solo.len(), 1);
+        assert!(solo[0].starts_with("gg-sans-"));
         // La demi-grasse retombe sur la grasse, la moyenne sur la normale.
         assert_eq!(defs.families[&FontFamily::Name(super::super::MEDIUM.into())][0], defs.families[&FontFamily::Proportional][0]);
         assert_eq!(defs.families[&FontFamily::Name(super::super::DEMI.into())][0], defs.families[&FontFamily::Name(super::super::BOLD.into())][0]);
@@ -447,6 +476,17 @@ mod tests {
     }
 
     #[test]
+    fn natural_leading_is_left_to_the_chosen_font() {
+        let files: Vec<Vec<u8>> = vec![font("gg sans", true, 400, false, LINES)];
+        let gg = assemble(&found(&files)).unwrap();
+        let on = super::super::leading_of(true, false, Some(&gg), 12.0);
+        assert!(on.is_some_and(|v| (v - 15.0).abs() < 1e-4));
+        assert_eq!(super::super::leading_of(true, true, Some(&gg), 12.0), None, "police choisie : gg sans non affichée");
+        assert_eq!(super::super::leading_of(false, false, Some(&gg), 12.0), None, "police du système");
+        assert_eq!(super::super::leading_of(true, false, None, 12.0), None);
+    }
+
+    #[test]
     fn natural_leading_only_when_it_differs() {
         // Page : (1000 + 250 + 0) / 1000 ; egui : (900 + 300) / 1000 → 15 points contre 14,4 à 12 points.
         assert!(natural_leading(&LINES, 12.0).is_some_and(|v| (v - 15.0).abs() < 1e-4));
@@ -455,5 +495,27 @@ mod tests {
         assert_eq!(natural_leading(&close, 12.0), None);
         // Bit 7 : l'interligne de la police entre dans la page : (800 + 200 + 100) contre (800 + 200 + 100) chez epaint.
         assert_eq!(natural_leading(&LineMetrics { use_typo: true, ..LINES }, 12.0), None);
+    }
+}
+
+/// Mesure (à lancer à la main : `cargo test --lib -- --ignored --nocapture detection_cycles`) :
+/// cycles du fil pour la détection, 15 passes, cas « absente » comme « trouvée ».
+#[cfg(all(test, windows))]
+mod mesure {
+    #[test]
+    #[ignore = "mesure à la main"]
+    fn detection_cycles() {
+        let dir = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("Fonts"));
+        let mut v: Vec<u64> = (0..15)
+            .map(|_| {
+                let t = crate::voice::sante::cycles();
+                let g = super::detect(dir.as_deref());
+                let c = crate::voice::sante::cycles() - t;
+                std::hint::black_box(&g);
+                c
+            })
+            .collect();
+        v.sort_unstable();
+        eprintln!("detection_cycles : minimum {} médiane {} maximum {} (trouvée : {})", v[0], v[7], v[14], super::detect(dir.as_deref()).is_some());
     }
 }

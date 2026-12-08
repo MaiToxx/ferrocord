@@ -192,10 +192,17 @@ pub(crate) fn gg_sans_found() -> bool {
 /// `None` sans elle, quand le thème a la police du système, ou quand il ne diffère pas de la
 /// hauteur de ligne d'egui. Lecture sans verrou.
 pub(crate) fn natural_leading(size: f32) -> Option<f32> {
-    if !FIGTREE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+    use std::sync::atomic::Ordering::Relaxed;
+    leading_of(FIGTREE_ON.load(Relaxed), CUSTOM_UI.load(Relaxed), GG.get().map(|g| &**g), size)
+}
+
+/// `natural_leading` sur des états donnés. Police d'interface choisie par l'utilisateur : elle
+/// garde la tête, gg sans n'est pas affichée, donc ses tables ne servent pas.
+fn leading_of(figtree: bool, custom_ui: bool, gg: Option<&gg_sans::GgSans>, size: f32) -> Option<f32> {
+    if !figtree || custom_ui {
         return None;
     }
-    GG.get()?.natural_leading(size)
+    gg?.natural_leading(size)
 }
 
 /// Interligne du texte courant : celui du thème quand il en impose un (toujours prioritaire),
@@ -407,13 +414,21 @@ fn definitions_with(data: [Option<Bytes>; N], figtree: bool, gg: Option<&gg_sans
             }
         };
         if let Some(chain) = defs.families.get_mut(&family) {
-            chain.insert(0, name);
+            if family == solo() {
+                // Sonde de `route_marks` : gg sans seule, sans Figtree derrière.
+                *chain = vec![name];
+            } else {
+                chain.insert(0, name);
+            }
         }
     }
+    // Avec une seule italique (400), le gras italique prend l'italique normale (`real.italic`
+    // vrai) : il perd sa graisse, egui n'appliquant ni gras ni pente synthétiques. Compromis voulu.
     (defs, Real { bold: true, italic: italic.is_some() })
 }
 
-/// Famille de Figtree seule : dit si un diacritique est dans la police d'interface.
+/// Famille de la police d'interface seule (gg sans quand elle est là, sinon Figtree) : dit si un
+/// diacritique est dans la police qui dessine la lettre de base.
 const SOLO: &str = "ferrocord-interface-seule";
 /// Suffixe des familles jumelles, où la police du système passe devant.
 const TWIN: &str = "+systeme";
@@ -1073,10 +1088,18 @@ pub(super) struct Custom {
 }
 
 static CUSTOM: std::sync::Mutex<Option<Custom>> = std::sync::Mutex::new(None);
+/// Une police d'interface est choisie (copie de `CUSTOM.ui`, lisible sans verrou).
+static CUSTOM_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// L'utilisateur a choisi sa propre police d'interface (gg sans n'est alors pas affichée).
+pub(crate) fn custom_ui_active() -> bool {
+    CUSTOM_UI.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Change les polices choisies ; les familles sont refaites à l'image suivante.
 pub(super) fn set_custom(ctx: &egui::Context, custom: Custom) {
     use std::sync::atomic::Ordering::Relaxed;
+    CUSTOM_UI.store(matches!(&custom.ui, Some([Some(_), ..])), Relaxed);
     if let Ok(mut c) = CUSTOM.lock() {
         *c = Some(custom);
     }

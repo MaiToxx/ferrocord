@@ -2278,8 +2278,15 @@ s'élimine et l'écart vaut `((A - D) - (a - d - g)) / 2`, divisé par le corps 
 calcul, appliqué à Figtree, Segoe UI et Consolas, redonne les constantes du code en ligne
 (0,19 et 0,25) à une fraction de millième près : 0,193 et 0,257 sur les fichiers de ce PC.
 
-À relever sur un PC qui a gg sans : temps de la détection en cycles (`QueryThreadCycleTime`) sur
-le fil « polices » (attendu : quelques millisecondes, le registre et quelques en-têtes), mémoire
-privée avant et après (fichiers projetés : pas de hausse notable attendue), et, à l'écran, texte
-courant, code en ligne, mention et emoji dans une même ligne, avec et sans gg sans. Ces mesures
-n'ont pas pu être faites ici : la police n'est pas installée sur la machine de développement.
+Cas « absente » (celui que paient tous les utilisateurs ; mesuré sur ce PC, build de test non
+optimisé, `QueryThreadCycleTime` sur le fil qui lance la détection, 15 passes, deux séries) :
+lecture des deux clés du registre, aucune valeur « gg sans », puis repli qui lit et analyse chaque
+`.ttf` ou `.otf` du dossier des polices de l'utilisateur. Médiane 12,5 et 13,6 millions de cycles
+(minimum 9,5 millions, maximum 17,8 millions), soit 3 à 4 ms à 3,5-4 GHz. Ce temps retarde
+d'autant l'installation de Segoe UI et des replis au lancement, car la détection se fait sur le fil
+« polices » avant `apply()` ; il est payé une fois par lancement, jamais par image. La mesure se
+relance par `cargo test --lib -- --ignored --nocapture detection_cycles`.
+
+À relever sur un PC qui a gg sans : le même temps dans le cas « trouvée » (quelques en-têtes de plus,
+fichiers projetés), mémoire privée avant et après (pas de hausse notable attendue), et, à l'écran,
+texte courant, code en ligne, mention et emoji dans une même ligne, avec et sans gg sans.
