@@ -1270,6 +1270,7 @@ impl App {
         self.deck_tick();
         self.window_seen_tick();
         crate::voice::set_extra_codecs(self.local.prefs.audio.extra_codecs);
+        crate::video::capture::sound::set_share_output(self.local.prefs.video.share_output.as_deref());
         // Quêtes « jouer » : battement tant que le jeu détecté tourne, et
         // réveil pour le suivant (aucun réveil sans quête en cours).
         if let Some(wait) = self.store.quests_tick(self.local.prefs.quest_progress) {

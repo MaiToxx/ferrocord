@@ -3,7 +3,11 @@
 //! - fenêtre : le son de son application seule (boucle WASAPI par
 //!   processus, `process_sound`) ;
 //! - écran : tout le son de l'ordinateur sauf celui de Ferrocord (les voix
-//!   de l'appel ne repartent pas vers l'appel).
+//!   de l'appel ne repartent pas vers l'appel), ou le son d'une seule
+//!   sortie choisie dans les réglages (`[video] sortie_son_partage`) : avec
+//!   un mélangeur comme Timbre, le même son passe par plusieurs sorties, et
+//!   le capter partout l'enverrait plusieurs fois. Sortie choisie absente :
+//!   tout l'ordinateur sauf Ferrocord, comme sans réglage.
 //!
 //! Windows trop ancien pour la boucle par processus (avant 10 build 20348) :
 //! pour un écran seulement, repli sur la boucle de la sortie par défaut
@@ -57,6 +61,26 @@ impl AudioStreams for SoundHandle {
     }
 }
 
+/// Sortie dont on partage le son avec un écran (identifiant de `cpal`,
+/// « wasapi:{…}.{…} », comme `[voix] sortie`) ; `None` : tout l'ordinateur
+/// sauf Ferrocord. Réglage lu à l'ouverture de chaque partage.
+static SHARE_OUTPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Pose le réglage ; il vaut pour les partages ouverts ensuite.
+pub fn set_share_output(id: Option<&str>) {
+    let mut g = SHARE_OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
+    if g.as_deref() != id {
+        *g = id.map(str::to_string);
+    }
+}
+
+/// Identifiant de point de terminaison Windows d'un identifiant de `cpal`
+/// (`None` : pas une sortie WASAPI).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn endpoint_id(cpal_id: &str) -> Option<&str> {
+    cpal_id.strip_prefix("wasapi:").filter(|s| !s.is_empty())
+}
+
 /// Ouvre la capture du son de `source` ; `on_capture` reçoit du mono à
 /// 48 kHz sur le fil audio.
 pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, AudioError> {
@@ -64,9 +88,13 @@ pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, Audio
     {
         use super::process_sound::{Running, Target};
         use std::sync::{Arc, Mutex};
+        let everything = Target::Exclude(std::process::id());
         let target = match source.kind {
             SourceKind::Camera => return Err(AudioError::NoDevice { input: true }),
-            SourceKind::Screen => Target::Exclude(std::process::id()),
+            SourceKind::Screen => {
+                let chosen = SHARE_OUTPUT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                chosen.as_deref().and_then(endpoint_id).map_or_else(|| everything.clone(), |id| Target::Output(id.to_string()))
+            }
             SourceKind::Window => Target::Include(super::raw_id(source).and_then(super::screen::window_pid).ok_or(AudioError::NoDevice { input: true })?),
         };
         // Un seul rappel pour la boucle par processus et son repli.
@@ -78,7 +106,13 @@ pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, Audio
                 }
             })
         };
-        match Running::start(target, relay(shared.clone())) {
+        let chose_output = matches!(target, Target::Output(_));
+        let mut started = Running::start(target, relay(shared.clone()));
+        if started.is_err() && chose_output {
+            // Sortie choisie absente ou refusée : tout l'ordinateur.
+            started = Running::start(everything, relay(shared.clone()));
+        }
+        match started {
             Ok(r) => Ok(SoundHandle { inner: Inner::Process(r) }),
             Err(_) if source.kind == SourceKind::Screen => imp::Running::start(relay(shared)).map(|r| SoundHandle { inner: Inner::System(r) }),
             Err(e) => Err(e),
@@ -275,6 +309,13 @@ mod imp {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_chosen_output_is_a_windows_endpoint() {
+        assert_eq!(endpoint_id("wasapi:{0.0.0.00000000}.{e6e62f90-1111-2222-3333-444455556666}"), Some("{0.0.0.00000000}.{e6e62f90-1111-2222-3333-444455556666}"));
+        assert_eq!(endpoint_id("wasapi:"), None);
+        assert_eq!(endpoint_id("asio:Focusrite USB"), None, "pas une sortie WASAPI : tout l'ordinateur");
+    }
 
     #[test]
     fn stereo_44k1_becomes_mono_48k() {

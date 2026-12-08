@@ -1,12 +1,24 @@
-//! Son d'un seul arbre de processus (boucle WASAPI par processus, Windows 10
-//! 20348 et plus) : celui de la fenêtre partagée, ou tout sauf Ferrocord
-//! pour un écran (les voix de l'appel ne repartent pas vers l'appel).
+//! Son d'un partage par boucle WASAPI :
+//! - d'un seul arbre de processus (Windows 10 20348 et plus) : celui de la
+//!   fenêtre partagée, ou tout sauf Ferrocord pour un écran (les voix de
+//!   l'appel ne repartent pas vers l'appel) ;
+//! - ou d'une sortie choisie pour les écrans (celle où un mélangeur comme
+//!   Timbre envoie le son à partager).
 //!
-//! Seul fichier de la capture avec de l'`unsafe` : Windows n'offre cette
-//! capture que par `ActivateAudioInterfaceAsync` (paramètres passés dans un
-//! PROPVARIANT brut) et `IAudioClient`/`IAudioCaptureClient`, dont toutes
-//! les méthodes sont `unsafe` dans la crate `windows`. Aucune voie WinRT ni
-//! crate sûre ne l'expose. Tout tient dans le fil « ferrocord-son-processus ».
+//! La capture est ouverte dans sa propre session audio
+//! ([`CAPTURE_SESSION`]) : Windows range une boucle dans une session de
+//! Ferrocord sur chaque sortie, et le volume de cette session s'applique au
+//! son capté. Dans la session de lecture de Ferrocord (celle par défaut),
+//! un mélangeur qui baisse Ferrocord pour le dévier rendait le partage muet
+//! (−99 dB mesurés avec Timbre). Timbre ne baisse jamais une session de ce
+//! GUID.
+//!
+//! Seul fichier de la capture avec de l'`unsafe` : Windows n'offre la
+//! boucle par processus que par `ActivateAudioInterfaceAsync` (paramètres
+//! passés dans un PROPVARIANT brut) et `IAudioClient`/`IAudioCaptureClient`,
+//! dont toutes les méthodes sont `unsafe` dans la crate `windows`. Aucune
+//! voie WinRT ni crate sûre ne l'expose. Tout tient dans le fil
+//! « ferrocord-son-processus ».
 
 use super::sound::Downmixer;
 use crate::audio::io::{AudioError, CaptureFn};
@@ -14,15 +26,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use windows::core::{implement, Interface, Ref, HRESULT, IUnknown};
+use windows::core::{implement, Interface, Ref, GUID, HRESULT, HSTRING, IUnknown};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
-use windows::Win32::System::Com::{CoInitializeEx, BLOB, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 
@@ -36,13 +49,22 @@ const ACTIVATE_WAIT: Duration = Duration::from_secs(5);
 /// Réveil au plus tard pour voir l'arrêt demandé.
 const WAIT_MS: u32 = 100;
 
+/// Session audio des captures de Ferrocord (dernier argument
+/// d'`IAudioClient::Initialize`). C'est le GUID que Timbre reconnaît
+/// (`AppSessionWatcher.CaptureSessionGuid`) : il ne baisse jamais ces
+/// sessions et ne les prend pas pour une lecture. Ne pas le changer.
+pub const CAPTURE_SESSION: GUID = GUID::from_u128(0x0eef1f06_9edb_4549_ad35_801cf3602c1d);
+
 /// Quel son capter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Ce processus et ses enfants (l'application d'une fenêtre partagée).
     Include(u32),
     /// Tout sauf ce processus et ses enfants (Ferrocord, pour un écran).
     Exclude(u32),
+    /// Tout ce que joue cette sortie (identifiant de point de terminaison
+    /// Windows, « {0.0.0.00000000}.{…} »), Ferrocord compris.
+    Output(String),
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -60,10 +82,11 @@ fn backend(e: windows::core::Error) -> AudioError {
 }
 
 /// Client audio en boucle sur `target`, prêt à démarrer.
-fn activate(target: Target) -> Result<IAudioClient, AudioError> {
+fn activate(target: &Target) -> Result<IAudioClient, AudioError> {
     let (pid, mode) = match target {
-        Target::Include(p) => (p, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
-        Target::Exclude(p) => (p, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+        Target::Include(p) => (*p, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+        Target::Exclude(p) => (*p, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+        Target::Output(id) => return activate_output(id),
     };
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -93,6 +116,18 @@ fn activate(target: Target) -> Result<IAudioClient, AudioError> {
     unknown.ok_or(AudioError::NoDevice { input: true })?.cast::<IAudioClient>().map_err(backend)
 }
 
+/// Client audio sur la sortie `id`, à ouvrir en boucle. Sortie absente
+/// (débranchée) : [`AudioError::DeviceLost`].
+fn activate_output(id: &str) -> Result<IAudioClient, AudioError> {
+    // SAFETY: COM est initialisé sur ce fil (`Running::start`) ; classe et
+    // interface du système.
+    let devices: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(backend)?;
+    // SAFETY: la chaîne vit pendant l'appel.
+    let device = unsafe { devices.GetDevice(&HSTRING::from(id)) }.map_err(|_| AudioError::DeviceLost { input: false, name: id.to_string() })?;
+    // SAFETY: point de terminaison valide ; pas de paramètres d'activation.
+    unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(backend)
+}
+
 fn capture_loop(client: &IAudioClient, stop: &AtomicBool, cb: &mut CaptureFn) -> Result<(), AudioError> {
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -104,9 +139,10 @@ fn capture_loop(client: &IAudioClient, stop: &AtomicBool, cb: &mut CaptureFn) ->
         cbSize: 0,
     };
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-    // SAFETY: `format` est une WAVEFORMATEX complète (cbSize 0) qui vit
-    // pendant l'appel ; pas de GUID de session.
-    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_100NS, 0, &format, None) }.map_err(backend)?;
+    let session = CAPTURE_SESSION;
+    // SAFETY: `format` est une WAVEFORMATEX complète (cbSize 0) ; `format`
+    // et `session` vivent pendant l'appel.
+    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_100NS, 0, &format, Some(&raw const session)) }.map_err(backend)?;
     // SAFETY: événement anonyme sans attributs ; fermé plus bas.
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.map_err(backend)?;
     let mut run = || -> Result<(), AudioError> {
@@ -182,7 +218,7 @@ impl Running {
             .spawn(move || {
                 // SAFETY: initialise COM (MTA) pour ce fil seulement, avant tout appel COM.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let client = match activate(target) {
+                let client = match activate(&target) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -226,6 +262,33 @@ impl Drop for Running {
 mod tests {
     use super::*;
 
+    /// Le GUID est celui que Timbre reconnaît : le changer rendrait de
+    /// nouveau le partage muet quand Timbre dévie Ferrocord.
+    #[test]
+    fn la_session_de_capture_est_celle_que_timbre_reconnait() {
+        assert_eq!(format!("{CAPTURE_SESSION:?}").to_ascii_lowercase(), "0eef1f06-9edb-4549-ad35-801cf3602c1d");
+    }
+
+    /// Une sortie qui n'existe pas (débranchée) est signalée comme perdue,
+    /// sans planter. Rien n'est capté.
+    #[test]
+    fn une_sortie_absente_est_signalee() {
+        let got = Running::start(Target::Output("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}".into()), Box::new(|_| {}));
+        assert!(matches!(got, Err(AudioError::DeviceLost { input: false, .. })), "{:?}", got.err());
+    }
+
+    /// La boucle d'une vraie sortie (celle par défaut) s'ouvre et se ferme,
+    /// au format demandé. Rien n'est joué ; sans sortie, rien à vérifier.
+    #[test]
+    fn la_boucle_d_une_sortie_s_ouvre() {
+        let Some(id) = crate::audio::io::outputs().into_iter().find(|d| d.is_default).and_then(|d| d.id.strip_prefix("wasapi:").map(str::to_string)) else {
+            return;
+        };
+        let r = Running::start(Target::Output(id), Box::new(|_| {})).expect("boucle de la sortie par défaut");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(r.take_error().is_none(), "{:?}", r.take_error());
+    }
+
     /// La capture du son de tout sauf ce processus s'ouvre et se ferme sans
     /// abîmer la mémoire (plantage au lancement d'un partage avec le son,
     /// constaté par l'utilisateur, 0.1.28). Aucun son n'est joué ; sur un
@@ -235,6 +298,8 @@ mod tests {
         for _ in 0..20 {
             if let Ok(r) = Running::start(Target::Exclude(std::process::id()), Box::new(|_| {})) {
                 std::thread::sleep(Duration::from_millis(20));
+                // Windows accepte la session de capture à part.
+                assert!(r.take_error().is_none(), "{:?}", r.take_error());
                 drop(r);
             }
             // Le tas est sollicité entre deux ouvertures : une libération

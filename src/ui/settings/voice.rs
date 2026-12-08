@@ -142,12 +142,21 @@ fn device_label(lang: Lang, current: Option<&str>, list: Option<&[DeviceInfo]>) 
 }
 
 /// Liste déroulante d'un périphérique ; renvoie le nouveau choix.
-fn device_combo(ui: &mut egui::Ui, lang: Lang, id: &str, (label, detail): (&str, &str), current: Option<&str>, list: Option<&[DeviceInfo]>) -> Option<Option<String>> {
+fn device_combo(ui: &mut egui::Ui, lang: Lang, id: &str, labels: (&str, &str), current: Option<&str>, list: Option<&[DeviceInfo]>) -> Option<Option<String>> {
+    device_combo_with(ui, lang, id, labels, None, current, list)
+}
+
+/// [`device_combo`] dont le choix « aucun périphérique » (`None`) porte
+/// `none` au lieu de « Par défaut (Windows) ».
+fn device_combo_with(ui: &mut egui::Ui, lang: Lang, id: &str, (label, detail): (&str, &str), none: Option<&str>, current: Option<&str>, list: Option<&[DeviceInfo]>) -> Option<Option<String>> {
     let mut out = None;
     super::super::appearance::row(ui, label, detail, |ui| {
-        let shown = device_label(lang, current, list);
+        let shown = match (none, current) {
+            (Some(text), None) => text.to_string(),
+            _ => device_label(lang, current, list),
+        };
         crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-            if crate::ui::widgets::option(ui, current.is_none(), at::DEFAULT_DEVICE.get(lang)).clicked() {
+            if crate::ui::widgets::option(ui, current.is_none(), none.unwrap_or(at::DEFAULT_DEVICE.get(lang))).clicked() {
                 out = Some(None);
             }
             match list {
@@ -513,6 +522,10 @@ impl App {
         }
         if let Some(on) = toggle(ui, at::SHARE_SOUND.get(lang), at::SHARE_SOUND_TIP.get(lang), Some(v.share_sound), true) {
             v.share_sound = on;
+        }
+        let labels = (at::SHARE_OUTPUT.get(lang), at::SHARE_OUTPUT_TIP.get(lang));
+        if let Some(d) = device_combo_with(ui, lang, "video_sortie_partage", labels, Some(at::SHARE_OUTPUT_ALL.get(lang)), v.share_output.as_deref(), self.voice_cfg.outputs.as_deref()) {
+            v.share_output = d;
         }
 
         if toggle_cam {
