@@ -2148,7 +2148,8 @@ Attente du réseau : un bloc absent du cache bloque la lecture du fichier
 jusqu'à son téléchargement. `Ranged` le dit (`on_stall`, la lecture en avant
 n'y compte pas) ; la poignée lève `Snapshot::buffering`, l'interface réveillée
 affiche l'avis de chargement par-dessus l'image, et le fil du lecteur recale
-l'horloge sur la position d'avant l'appel au lieu de jeter les images en retard
+l'horloge sur la position d'avant l'appel, avancée du son que la sortie a joué
+pendant l'attente, au lieu de jeter les images en retard
 (une attente annoncée, ou un appel de la source de plus de 200 ms). La couleur
 des images est relue de la source à chaque image publiée : une étiquette
 trouvée à la première image atteint la conversion.

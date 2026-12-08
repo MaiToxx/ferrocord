@@ -684,13 +684,18 @@ impl Player<'_> {
 
     /// Appelle la source (`call`) ; si elle a attendu le réseau (une attente
     /// annoncée, ou un appel bien plus long qu'un décodage), l'horloge est
-    /// recalée sur `pos`, la position d'avant l'appel : rien n'est sauté.
+    /// recalée sur `pos` avancée du son que la sortie a joué pendant l'appel
+    /// (le fil audio puise dans la file pendant que le lecteur est bloqué) : rien
+    /// n'est sauté, et l'image et le son restent calés.
     fn timed<T>(&mut self, pos: u64, call: impl FnOnce(&mut dyn Source) -> T) -> T {
         let stalls = self.shared.stalls.load(Ordering::SeqCst);
+        let queued = self.shared.audio.buffered();
         let t = Instant::now();
         let out = call(&mut *self.src);
         if self.playing && (self.shared.stalls.load(Ordering::SeqCst) != stalls || t.elapsed() > STALL) {
-            self.clock.set(pos, true);
+            // Seul ce fil écrit dans la file : l'écart est exactement le son joué.
+            let played = queued.saturating_sub(self.shared.audio.buffered()) / 2;
+            self.clock.set(pos + played as u64 * 1_000_000 / u64::from(RATE), true);
         }
         out
     }
