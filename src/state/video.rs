@@ -453,7 +453,17 @@ impl VideoSink {
             (slot.shown, std::mem::take(&mut slot.spare))
         };
         let (w, h) = fit((frame.width, frame.height), shown);
-        if !to_rgba(frame, w, h, &mut buf) {
+        // Rapport ≤ ½ (grilles) : moyenne 2 × 2 des plans, qui garde les traits
+        // fins (le texte d'un partage) ; sinon la taille affichée, au plus proche
+        // voisin (seuil provisoire, voir `convert::HALVE_AT`).
+        let halved = crate::video::convert::halves(frame.width, frame.height, w, h);
+        let (w, h) = if halved {
+            let (hw, hh) = crate::video::convert::half_size(frame.width as usize, frame.height as usize);
+            (hw as u32, hh as u32)
+        } else {
+            (w, h)
+        };
+        if !to_rgba(frame, w, h, halved, &mut buf) {
             return;
         }
         let (wake, after, plan) = {
@@ -559,11 +569,18 @@ fn fit((sw, sh): (u32, u32), (mw, mh): (u32, u32)) -> (u32, u32) {
 /// d'origine, pixel par pixel avec une division et un `extend_from_slice`
 /// chacun, prenait 22 ms pour une image de 1080p (57 % d'un cœur mesurés à
 /// 30 images par seconde) ; celles de `convert`, vectorisées, 0,3 ms.
-fn to_rgba(f: &Frame, w: u32, h: u32, out: &mut Vec<u32>) -> bool {
-    use crate::video::convert::{I420, Nv12, bgra_to_rgba_into, i420_to_rgba_into, nv12_to_rgba_into, pixel_bytes};
+fn to_rgba(f: &Frame, w: u32, h: u32, halved: bool, out: &mut Vec<u32>) -> bool {
+    use crate::video::convert::{Halved, I420, Nv12, bgra_to_rgba_into, frame_to_rgba_halved_into, i420_to_rgba_into, nv12_to_rgba_into, pixel_bytes};
+    thread_local! {
+        /// Plans réduits de moitié, gardés par fil : rien n'est alloué d'une image à l'autre.
+        static HALVED: std::cell::RefCell<Halved> = std::cell::RefCell::default();
+    }
     let (sw, sh) = (f.width as usize, f.height as usize);
     let (w, h) = (w as usize, h as usize);
     let bytes = pixel_bytes(out, w * h);
+    if halved {
+        return HALVED.with_borrow_mut(|work| frame_to_rgba_halved_into(f, work, bytes).is_ok());
+    }
     match &f.data {
         FrameData::Bgra(b) => bgra_to_rgba_into(sw, sh, b, w, h, bytes).is_ok(),
         // BT.601, plage réduite (ce que donnent les décodeurs H.264 courants).
@@ -774,6 +791,28 @@ mod tests {
         assert_eq!(ladder((641, 300)), (960, 540));
     }
 
+    #[test]
+    fn tile_at_half_or_less_averages_instead_of_dropping_lines() {
+        let sink = VideoSink::default();
+        let bob = Tile::Camera(BOB);
+        // Lignes d'un point, une sur deux claire (comme le texte d'un partage).
+        let (w, h) = (64usize, 36usize);
+        let y: Vec<u8> = (0..h).flat_map(|r| vec![if r % 2 == 0 { 235 } else { 16 }; w]).collect();
+        let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::I420 { y, u: vec![128; w * h / 4], v: vec![128; w * h / 4] } };
+        // Tuile de 20 × 11 : rapport sous ½, moyenne 2 × 2 (moitié de la source).
+        sink.show(&[(bob.clone(), (20, 11))]);
+        sink.push(bob.clone(), &frame);
+        let (_, img) = sink.take(&bob, 0).unwrap_or_else(|| panic!("image"));
+        assert_eq!((img.width, img.height), (32, 18));
+        assert!(img.bytes().chunks(4).all(|p| (100..160).contains(&p[0])), "un gris, pas une ligne sur deux");
+        // Tuile de 48 × 27 : rapport entre ½ et 1, taille affichée gardée.
+        sink.give_back(&bob, img.pixels);
+        sink.show(&[(bob.clone(), (48, 27))]);
+        sink.push(bob.clone(), &frame);
+        let (_, img) = sink.take(&bob, 1).unwrap_or_else(|| panic!("image"));
+        assert_eq!((img.width, img.height), (48, 27));
+    }
+
     /// Passes demandées (instants distincts, en secondes) quand des images sont
     /// poussées aux instants donnés (ms) ; les tuiles de `tiles` sont affichées.
     /// Chaque image doit avoir demandé un réveil, au plus tard à la fin de la
@@ -897,19 +936,19 @@ mod tests {
         // I420 2×2 : blanc (Y 235), noir (Y 16), U = V = 128.
         let f = Frame { width: 2, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![235, 16, 235, 16], u: vec![128], v: vec![128] } };
         let bytes = |out: &Vec<u32>| bytemuck::cast_slice::<u32, u8>(out).to_vec();
-        assert!(to_rgba(&f, 2, 2, &mut out));
+        assert!(to_rgba(&f, 2, 2, false, &mut out));
         assert_eq!(&bytes(&out)[..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
         // Rouge pur BT.601 : Y 81, U 90, V 240.
         let red = Frame { width: 2, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![81; 4], u: vec![90], v: vec![240] } };
-        assert!(to_rgba(&red, 1, 1, &mut out));
+        assert!(to_rgba(&red, 1, 1, false, &mut out));
         let px = bytes(&out);
         assert!(px[0] > 250 && px[1] < 5 && px[2] < 5, "{px:?}");
         let short = Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 4], u: vec![], v: vec![] } };
-        assert!(!to_rgba(&short, 4, 4, &mut out));
+        assert!(!to_rgba(&short, 4, 4, false, &mut out));
         let bgra = Frame { width: 1, height: 1, pts_us: 0, data: FrameData::Bgra(vec![1, 2, 3, 4]) };
-        assert!(to_rgba(&bgra, 1, 1, &mut out));
+        assert!(to_rgba(&bgra, 1, 1, false, &mut out));
         assert_eq!(bytes(&out), vec![3, 2, 1, 255]);
-        assert!(!to_rgba(&bgra, 0, 1, &mut out), "taille nulle");
+        assert!(!to_rgba(&bgra, 0, 1, false, &mut out), "taille nulle");
         assert_eq!(fit((1920, 1080), (480, 480)), (480, 270));
         assert_eq!(fit((320, 180), (1920, 1080)), (320, 180), "jamais agrandie");
     }

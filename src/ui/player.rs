@@ -103,6 +103,9 @@ struct Active {
     /// `None` : pas de lecteur (aperçu, tests).
     handle: Option<Handle>,
     tex: Option<egui::TextureHandle>,
+    /// Dernière image téléversée, partagée avec egui jusqu'à ce qu'il l'ait passée à la carte :
+    /// à l'image suivante son tampon retourne au lecteur (`Handle::give_back`).
+    last: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     /// Numéro de la dernière image reçue.
     seen: u64,
     muted: bool,
@@ -186,7 +189,7 @@ pub(super) fn progress(ctx: &egui::Context, attachment: u64) -> Option<(bool, u6
 
 /// Pose une lecture toute faite (aperçu, tests) : `handle` figé, sans orchestrateur.
 pub fn preview(ctx: &egui::Context, attachment: u64, handle: Handle, video: bool, full: bool) {
-    let a = Active { id: attachment, handle: Some(handle), tex: None, seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
+    let a = Active { id: attachment, handle: Some(handle), tex: None, last: Default::default(), seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
     ctx.data_mut(|d| d.insert_temp(id(), a));
 }
 
@@ -252,7 +255,7 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
                 if let Some(h) = &handle {
                     h.set_volume(volume);
                 }
-                let a = Active { id: attachment, handle, tex: None, seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
+                let a = Active { id: attachment, handle, tex: None, last: Default::default(), seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
                 ctx.data_mut(|d| d.insert_temp(id(), a));
             }
             Cmd::Close => {
@@ -265,10 +268,16 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
     let Some(h) = a.handle.clone() else { return };
     if let Some((generation, pic)) = h.take_picture(a.seen) {
         // Alpha plein partout : les octets sont déjà « prémultipliés ».
-        let image = crate::ui::util::rgba_image(pic.width, pic.height, pic.pixels);
+        let image = std::sync::Arc::new(crate::ui::util::rgba_image(pic.width, pic.height, pic.pixels));
         match a.tex.as_mut() {
-            Some(t) => t.set(image, egui::TextureOptions::LINEAR),
-            None => a.tex = Some(ctx.load_texture("ferrocord-lecteur", image, egui::TextureOptions::LINEAR)),
+            Some(t) => t.set(image.clone(), egui::TextureOptions::LINEAR),
+            None => a.tex = Some(ctx.load_texture("ferrocord-lecteur", image.clone(), egui::TextureOptions::LINEAR)),
+        }
+        // L'image d'avant est téléversée depuis au moins une image : si egui
+        // l'a lâchée, son tampon sert à la conversion suivante.
+        let old = a.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(image);
+        if let Some(Ok(old)) = old.map(std::sync::Arc::try_unwrap) {
+            h.give_back(crate::ui::util::image_pixels(old));
         }
         a.seen = generation;
         ctx.data_mut(|d| d.insert_temp(id(), a.clone()));
