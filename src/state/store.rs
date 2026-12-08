@@ -393,6 +393,8 @@ pub struct Store {
     /// Dernière empreinte du sélecteur : (version, salon, empreinte), pour ne la refaire qu'après un tel événement.
     pub(crate) picker_memo: std::cell::Cell<Option<(Rev, u64, u64)>>,
     pub status: Status,
+    /// Discord exige une vérification du compte : les écritures sont suspendues.
+    pub account_restricted: bool,
     /// Heures des balises `<t:…>` en 12 h plutôt qu'en 24 h.
     clock12: bool,
     /// Langue des textes rendus à la réception (donnée par l'interface : le
@@ -679,6 +681,7 @@ impl Store {
                     self.retry_failed_history();
                 }
             }
+            Event::AccountRestricted(on) => self.account_restricted = on,
             Event::PeopleHub(hub) => {
                 self.people = hub;
                 self.keep_friend_presences();

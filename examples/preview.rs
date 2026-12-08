@@ -3411,6 +3411,8 @@ impl Backend for Offline {
     fn send(&mut self, cmds: Vec<Cmd>) {
         for cmd in cmds {
             match cmd {
+                // Aperçu hors ligne : aucune passerelle à réveiller.
+                Cmd::Reconnect => {}
                 // Vue `connexion` : pas de réseau, l'historique hors ligne reste seul (lot H).
                 Cmd::History { channel_id, before } if self.view == View::Connecting => {
                     self.push(Event::HistoryError { channel_id, before, after: None, error: Problem::Network("aperçu hors ligne".into()) });

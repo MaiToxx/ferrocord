@@ -71,6 +71,12 @@ pub mod t {
         FORBIDDEN = "Vous n'avez pas accès à ce salon", "You don't have access to this channel";
         TOO_MANY = "Trop de requêtes, réessayez plus tard", "Too many requests, try again later";
         TOO_MANY_QUEUES = "Trop d'envois en attente, réessayez plus tard", "Too many messages waiting to be sent, try again later";
+        ACCOUNT_RESTRICTED = "Discord demande de vérifier votre compte\u{a0}: les actions sont suspendues. Faites-le dans l'application officielle, puis choisissez «\u{a0}Reconnecter maintenant\u{a0}».", "Discord is asking you to verify your account: actions are paused. Do it in the official app, then choose “Reconnect now”.";
+        ACCOUNT_RESTRICTED_SHORT = "Compte à vérifier dans l'application officielle", "Account needs verification in the official app";
+        OPENING_TOO_FAST = "Discord indique que vous ouvrez des messages privés trop vite\u{a0}; patientez avant d'en ouvrir un autre.", "Discord says you are opening direct messages too fast; wait a while before opening another.";
+        NOT_MESSAGEABLE = "Cette personne n'accepte pas de messages de votre part\u{a0}; rien n'a été envoyé.", "This person is not accepting messages from you; nothing was sent.";
+        RECONNECT_NOW = "Reconnecter maintenant", "Reconnect now";
+        RECONNECT_NOW_TIP = "Réessayer la connexion tout de suite, sans attendre la prochaine tentative", "Retry the connection right away instead of waiting for the next attempt";
 
         // Magasin.
         LOST_ACCESS = "Vous n'avez plus accès à ce salon.", "You no longer have access to this channel.";

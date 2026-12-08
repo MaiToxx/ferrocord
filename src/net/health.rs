@@ -14,7 +14,7 @@ use crate::state::Problem;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
@@ -31,6 +31,12 @@ pub struct Health {
     requests: AtomicU64,
     sessions: AtomicU64,
     identifies: AtomicU64,
+    /// Paquets sortants refusés avant l'envoi (trop gros pour la passerelle).
+    oversized: AtomicU64,
+    /// Session établie (READY ou RESUMED reçu, connexion non perdue depuis).
+    connected: AtomicBool,
+    /// Discord a exigé une vérification du compte : ni présence ni saisie ne partent.
+    restricted: AtomicBool,
 }
 
 /// Relevé des compteurs.
@@ -105,6 +111,34 @@ impl Health {
 
     pub(super) fn spared(&self) {
         self.spared.fetch_add(1, Relaxed);
+    }
+
+    /// Un paquet sortant a été refusé avant l'envoi.
+    pub(super) fn oversized(&self) {
+        self.oversized.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn oversized_count(&self) -> u64 {
+        self.oversized.load(Relaxed)
+    }
+
+    /// La passerelle a (ou n'a plus) une session établie.
+    pub(super) fn set_connected(&self, on: bool) {
+        self.connected.store(on, Relaxed);
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        self.connected.load(Relaxed)
+    }
+
+    /// Restriction du compte posée ou levée (`net::restrictions`).
+    pub(super) fn set_restricted(&self, on: bool) {
+        self.restricted.store(on, Relaxed);
+    }
+
+    pub(super) fn restricted(&self) -> bool {
+        self.restricted.load(Relaxed)
     }
 
     pub(super) fn session(&self, identify: bool) {

@@ -94,6 +94,47 @@ s'affiche. Les réponses 401, 403 et 429 sont comptées sur 10 minutes
 glissantes : à 1000 (dix fois sous la limite documentée de 10 000), plus rien
 ne part jusqu'à ce que la plus ancienne sorte de la fenêtre.
 
+## Restrictions du compte, 401 et gardes de session
+
+Codes d'erreur de la documentation publique de Discord (« JSON Error Codes »)
+qui freinent les écritures. Rien n'est jamais retenté de soi-même.
+
+| Code | Effet |
+|---|---|
+| 40002, 40004 (compte à vérifier ou limité) | Plus aucune requête authentifiée ne part, lectures comprises, et plus aucune présence sur la passerelle. Une bannière dans l'en-tête du salon renvoie à l'application officielle ; « Reconnecter maintenant » lève l'arrêt. |
+| 40003 (ouverture de MP trop rapide) | L'ouverture de MP est retenue le temps de `retry_after` (10 minutes à défaut, une heure au plus). |
+| 50007 (ce correspondant ne reçoit pas de messages) | Le salon est noté ; les envois suivants y sont refusés sur place, avec un message. Les autres salons ne sont pas touchés. |
+
+Les tables sont bornées (16 routes retenues, 64 salons notés). Un 403 dont le
+code est absent, illisible ou autre suit le chemin ordinaire.
+
+**401.** Seul un 401 dont le code d'erreur est absent, 0 (« 401: Unauthorized »)
+ou 50014 (« Invalid authentication token provided ») désigne un jeton mort :
+retour à l'écran de connexion. Tout autre code est le refus d'une action : le
+message est affiché et le jeton est gardé.
+
+**Gardes de la passerelle.**
+
+- Après l'Identify ou la reprise, le READY (ou RESUMED) est attendu 60 s ; le
+  délai est repoussé à chaque trame de données reçue (un READY de plusieurs Mo
+  sur une ligne lente passe), mais pas par un simple accusé de battement. À
+  l'échéance : fermeture et nouvelle tentative, comptée comme un échec.
+- `heartbeat_interval` hors de 1 à 120 s : refusé comme anomalie de protocole.
+- Le numéro de séquence ne recule jamais ; une réaction ou un vote
+  (`MESSAGE_REACTION_ADD`, `MESSAGE_REACTION_REMOVE`, `MESSAGE_POLL_VOTE_ADD`,
+  `MESSAGE_POLL_VOTE_REMOVE`) rejoué avec un numéro déjà vu est ignoré.
+- Un paquet sortant de plus de 4096 octets (limite documentée, fermeture 4002
+  au-delà) est refusé avant l'envoi et compté. Sur une fermeture 4002, le
+  journal technique note les six derniers envois (opération et taille, jamais
+  le contenu, ni les opérations 2 et 6).
+
+**Reconnexion à la demande.** Le bouton « Reconnecter maintenant » de la
+bannière de connexion, ou un message envoyé pendant que la session n'est pas
+établie, fait réessayer la passerelle sans attendre. Les demandes à moins de
+5 s l'une de l'autre fusionnent ; l'espacement des Identify et le plafond
+d'échecs restent tenus. Un jeton copié entre guillemets droits (console,
+fichier JSON) est reçu sans eux ; un guillemet isolé est refusé.
+
 ## Enregistreur de formes : ce qu'il note désormais
 
 Version **debug** seulement, avec `FERROCORD_RECORD_SHAPES=<dossier>` (voir

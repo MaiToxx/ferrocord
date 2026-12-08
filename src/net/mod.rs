@@ -46,6 +46,8 @@ mod cosmetics;
 mod ratelimit;
 mod raw;
 mod rest;
+// Freins sur les codes de restriction du compte (40002, 40003, 40004, 50007).
+mod restrictions;
 // Recherche de messages et saut vers un message (lot T12).
 mod search;
 pub mod social;
@@ -131,6 +133,8 @@ pub fn decode_expressions(cmd: &crate::state::admin::expressions::ExprCmd, body:
 
 pub use crate::account::Token;
 pub use crate::state::{Cmd, Event, PeopleHub};
+use crate::state::social::SocialCmd;
+use crate::state::upload::UploadCmd;
 use crate::state::members::{ListUpdate, ListWatch};
 use crate::state::interest::{Interest, Verdict};
 use crate::perf::wakes::{note, Wake as Noted};
@@ -374,6 +378,28 @@ impl ResumeHosts {
     }
 }
 
+/// Écart minimal entre deux réveils demandés par l'utilisateur (bouton
+/// « Reconnecter maintenant », message envoyé pendant la coupure) : une rafale
+/// de gestes ne devient pas une rafale de tentatives.
+const WAKE_GAP: Duration = Duration::from_secs(5);
+
+/// Espace les réveils demandés ; l'heure est passée en paramètre.
+#[derive(Default)]
+struct WakeGate {
+    last: Option<std::time::Instant>,
+}
+
+impl WakeGate {
+    /// Le réveil demandé à `now` doit-il partir ?
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < WAKE_GAP) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 pub struct Connection {
     pub cmd: tmpsc::UnboundedSender<Cmd>,
     pub events: mpsc::Receiver<Event>,
@@ -469,11 +495,26 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     let refresh = endpoints.identity.refresh.clone().filter(|_| who.is_desktop()).map(|r| identity::refresh(r, endpoints.identity.clone()));
     let scan_out = out.clone();
     let rpc_out = out.clone();
+    let sort_wake = net_wake.clone();
+    let sort_health = health.clone();
     let mut tasks = vec![
         rt.spawn(gateway::gateway_task(token.clone(), endpoints.clone(), out.clone(), subs)),
         rt.spawn(rest::command_task(http, token, endpoints.api, rest_rx, out, who.clone(), health.clone())),
         rt.spawn(async move {
+            let mut gate = WakeGate::default();
             while let Some(c) = cmd_rx.recv().await {
+                // Reconnexion à la demande : le bouton de la bannière, ou un message
+                // mis en file pendant que la session n'est pas établie. Les demandes
+                // rapprochées se fusionnent (un seul réveil, `Notify`), et
+                // l'espacement des Identify reste tenu par la passerelle.
+                let wanted = match &c {
+                    Cmd::Reconnect => true,
+                    Cmd::Send { .. } | Cmd::Social(SocialCmd::Send { .. }) | Cmd::Upload(UploadCmd::Send { .. }) => !sort_health.connected(),
+                    _ => false,
+                };
+                if wanted && gate.allow(std::time::Instant::now()) {
+                    sort_wake.notify_one();
+                }
                 match c {
                     Cmd::Subscribe(s) => {
                         let _ = sub_tx.send(s);
@@ -644,5 +685,16 @@ mod tests {
         for url in ["ws://localhost:1234", "ws://127.0.0.2:1", "wss://gateway.discord.gg", "ws://u@127.0.0.1:1", "ws://127.0.0.1.evil.tld"] {
             assert!(!ok(Loopback, url), "{url} devrait être refusée");
         }
+    }
+
+    /// Les demandes de reconnexion rapprochées fusionnent : une seule passe par tranche de 5 s.
+    #[test]
+    fn wake_requests_close_together_merge_into_one() {
+        let t0 = std::time::Instant::now();
+        let mut gate = super::WakeGate::default();
+        let passed = (0..10).filter(|i| gate.allow(t0 + std::time::Duration::from_millis(100 * i))).count();
+        assert_eq!(passed, 1, "dix demandes en une seconde : une seule tentative");
+        assert!(!gate.allow(t0 + super::WAKE_GAP - std::time::Duration::from_millis(1)));
+        assert!(gate.allow(t0 + super::WAKE_GAP), "la suivante repart après l'écart");
     }
 }

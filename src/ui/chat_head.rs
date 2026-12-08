@@ -210,6 +210,10 @@ impl App {
                                 self.call_button(ui, cid);
                             }
                             if let Some(text) = trouble.filter(|_| !compact) {
+                                // Dans l'ordre de la droite vers la gauche : le bouton est le plus près du bord.
+                                if super::widgets::compact(ui, crate::i18n::t::RECONNECT_NOW.get(self.lang)).on_hover_text(crate::i18n::t::RECONNECT_NOW_TIP.get(self.lang)).clicked() {
+                                    self.store.push_command(crate::state::Cmd::Reconnect);
+                                }
                                 ui.label(RichText::new(text).small().color(t.colors.danger));
                             }
                         }

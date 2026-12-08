@@ -38,6 +38,11 @@ impl Token {
     /// invisible) le fait refuser, pour ne jamais enregistrer un jeton abîmé.
     pub fn parse(text: &str) -> Result<Token, TokenError> {
         let t = text.trim_start_matches('\u{feff}').trim();
+        // Jeton copié depuis une console ou un fichier JSON : une seule paire de
+        // guillemets droits qui entoure tout le texte est retirée (Discord
+        // refuserait le jeton guillemets compris). Un guillemet d'un seul côté
+        // reste, et est refusé plus bas comme caractère qu'un jeton ne contient pas.
+        let t = ['"', '\''].iter().find_map(|q| t.strip_prefix(*q).and_then(|rest| rest.strip_suffix(*q))).unwrap_or(t);
         if t.is_empty() {
             return Err(TokenError::Empty);
         }
@@ -45,7 +50,7 @@ impl Token {
         if body.is_empty() {
             return Err(TokenError::Empty);
         }
-        if let Some(c) = body.chars().find(|c| !c.is_ascii_graphic()) {
+        if let Some(c) = body.chars().find(|c| !c.is_ascii_graphic() || matches!(c, '"' | '\'')) {
             return Err(TokenError::Invalid(if c.is_control() {
                 vt::TOKEN_CONTROL.get(language())
             } else if c.is_whitespace() {
@@ -165,6 +170,21 @@ mod tests {
         }
         // Un jeton de bot garde son préfixe (seul espace admis).
         assert_eq!(Token::parse(" Bot MTk4.Gx7Qz\n").map(|t| t.expose().to_string()), Ok("Bot MTk4.Gx7Qz".into()));
+    }
+
+    /// Jeton copié avec ses guillemets (console, fichier JSON) : une paire
+    /// qui entoure tout est retirée ; un guillemet d'un seul côté ou à
+    /// l'intérieur est refusé.
+    #[test]
+    fn parse_strips_one_pair_of_quotes() {
+        let got = |t: &str| Token::parse(t).map(|t| t.expose().to_string());
+        assert_eq!(got("\"abc.def.ghi\""), Ok("abc.def.ghi".into()));
+        assert_eq!(got("  'abc.def.ghi'\r\n"), Ok("abc.def.ghi".into()));
+        assert_eq!(got("\"Bot abc.def\""), Ok("Bot abc.def".into()));
+        assert_eq!(got("\"\""), Err(TokenError::Empty));
+        for bad in ["\"abc.def.ghi", "abc.def.ghi\"", "'abc.def.ghi\"", "\"\"abc.def\"\"", "ab\"c.def", "\"", "'"] {
+            assert!(matches!(got(bad), Err(TokenError::Invalid(_))), "{bad:?} : {:?}", got(bad));
+        }
     }
 
     #[test]

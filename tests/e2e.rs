@@ -102,3 +102,6 @@ mod fiable;
 // MP du compte système : aucune écriture (lot « messages »).
 #[path = "e2e/official.rs"]
 mod official;
+// Gardes de la passerelle et de l API : READY, restrictions du compte, 401, reconnexion a la demande.
+#[path = "e2e/garde_session.rs"]
+mod garde_session;

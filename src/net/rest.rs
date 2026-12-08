@@ -4,6 +4,7 @@
 use super::health::{Health, Refusal, Refusals};
 use super::ratelimit::{self, Outcome, RateLimits, Refused, Route};
 use super::raw::RawMessage;
+use super::restrictions::{self, Restrictions};
 use super::{wall_clock_ms, Out};
 use crate::state::activity::ActivityCmd;
 use crate::state::social::{SendKind, SocialCmd};
@@ -147,12 +148,52 @@ pub(super) struct Ctx {
     health: Arc<Health>,
     /// Lectures refusées récemment (403, 404) : pas redemandées en boucle.
     refusals: std::sync::Mutex<Refusals>,
+    /// Freins posés par les codes de restriction du compte (`net::restrictions`).
+    restrictions: std::sync::Mutex<Restrictions>,
 }
 
 impl Ctx {
     fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
         // Verrou empoisonné : la table reste cohérente (chaque opération est d'un bloc).
         self.refusals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn restrictions(&self) -> std::sync::MutexGuard<'_, Restrictions> {
+        // Même raison que pour `refusals` : chaque opération est d'un bloc.
+        self.restrictions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Chemin d'une adresse de l'API (sans la racine ni la requête), pour les freins.
+    fn path_of<'a>(&self, url: &'a str) -> &'a str {
+        url.strip_prefix(&self.api_root).unwrap_or(url)
+    }
+
+    /// Reconnexion demandée par l'utilisateur : les arrêts de sécurité du
+    /// compte et les retenues sont levés. Rend `true` si quelque chose l'était.
+    pub(super) fn lift_restrictions(&self) -> bool {
+        let lifted = self.restrictions().reset();
+        if self.health.restricted() {
+            self.health.set_restricted(false);
+            self.out.send_now(Event::AccountRestricted(false));
+        }
+        lifted
+    }
+
+    /// Note le refus d'une requête (corps lu) : si son code est une restriction
+    /// du compte, le problème à annoncer. Annonce l'arrêt du compte une seule fois.
+    fn note_rejection(&self, method: &reqwest::Method, url: &str, text: &str) -> Option<Problem> {
+        let body = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        let code = restrictions::error_code(&body);
+        // Seuls les codes de restriction comptent : tout le reste suit son chemin ordinaire.
+        if !matches!(code, Some(40002 | 40003 | 40004 | 50007)) {
+            return None;
+        }
+        let problem = self.restrictions().rejected(method, self.path_of(url), code, body["retry_after"].as_f64(), Instant::now());
+        if problem == Some(Problem::AccountRestricted) && !self.health.restricted() {
+            self.health.set_restricted(true);
+            self.out.send_now(Event::AccountRestricted(true));
+        }
+        problem
     }
 
     /// Le jeton est-il celui du compte `user_id` ? Sa première partie est
@@ -201,6 +242,20 @@ fn mfa_required(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["code"].as_u64() == Some(60003))
 }
 
+/// Un 401 dit que le jeton est mort quand son code d'erreur est absent, nul
+/// (« 401: Unauthorized ») ou 50014 (« Invalid authentication token provided »,
+/// documentation publique, « JSON Error Codes »). Tout autre code est le refus
+/// d'une action précise : le jeton reste bon et la session continue.
+fn unauthorized(text: &str, token: &str) -> ApiError {
+    let body = serde_json::from_str::<serde_json::Value>(text).ok();
+    let code = body.as_ref().and_then(restrictions::error_code);
+    if matches!(code, None | Some(0 | 50014)) {
+        return ApiError::Unauthorized;
+    }
+    let message = body.as_ref().and_then(|v| v["message"].as_str()).map(|m| Problem::Api(server_message(m, token)));
+    ApiError::Other(message.unwrap_or(Problem::Http(401)))
+}
+
 /// Erreur d'envoi : jamais partie (connexion impossible), ou issue inconnue.
 fn network_error(e: reqwest::Error) -> ApiError {
     let unsent = e.is_connect() || e.is_builder();
@@ -239,6 +294,11 @@ pub(super) async fn api_req(
     // Lecture sans effet de bord : seule sorte de requête retentée d'elle-même
     // après une coupure ou un 5xx, et seule retenue par la mémoire négative.
     let read = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+    // Restriction du compte, ouverture de MP retenue, salon fermé : refusé ici,
+    // sans compartiment ni requête, et jamais retenté de soi-même.
+    if let Err(problem) = ctx.restrictions().check(&method, ctx.path_of(url), Instant::now()) {
+        return Err(ApiError::Other(problem));
+    }
     if read && let Some(refusal) = ctx.refusals().lookup(url, Instant::now()) {
         // Déjà refusée il y a peu : même réponse, sans requête.
         ctx.health.spared();
@@ -317,6 +377,11 @@ pub(super) async fn api_req(
         if let Some(ms) = server_ms {
             ctx.out.send(Event::ServerTime(ms));
         }
+        // Code de restriction du compte (40002, 40003, 40004, 50007) : noté, et
+        // le refus annoncé tout de suite (un 429 de code 40003 n'est pas rejoué).
+        if (400..=499).contains(&status) && let Some(problem) = ctx.note_rejection(&method, url, &text) {
+            return Err(ApiError::Other(problem));
+        }
         match status {
             200..=299 => {
                 if read {
@@ -334,7 +399,7 @@ pub(super) async fn api_req(
             // Authentication »). Un seul chemin : à faire dans l'application officielle.
             401 | 403 if mfa_required(&text) => return Err(ApiError::Other(Problem::MfaRequired)),
             // 401, 403 : jamais de nouvel essai automatique.
-            401 => return Err(ApiError::Unauthorized),
+            401 => return Err(unauthorized(&text, &ctx.token)),
             403 => {
                 if read {
                     ctx.refusals().note(url, Refusal::Forbidden, Instant::now());
@@ -578,7 +643,7 @@ pub(super) async fn command_task(
     identity: Arc<super::identity::Identity>,
     health: Arc<Health>,
 ) {
-    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default() });
+    let ctx = Arc::new(Ctx { http, token, api_root, out, limits: Arc::new(RateLimits::default()), identity, health, refusals: Default::default(), restrictions: Default::default() });
     let (focus, _) = watch::channel(None::<u64>);
     let mut queues: HashMap<u64, SendQueue> = HashMap::new();
     let cancels = upload::Cancels::default();
@@ -643,6 +708,11 @@ pub(super) async fn command_task(
             Cmd::Upload(UploadCmd::Cancel { nonce }) => cancels.cancel(nonce),
             // Passerelle, pas REST : aiguillée avant d'arriver ici (`net::connect`).
             Cmd::Subscribe(_) | Cmd::CallConnect { .. } => {}
+            // Reconnexion demandée (bouton de la bannière) : la passerelle est
+            // réveillée par `net::connect` ; ici, les arrêts du compte sont levés.
+            Cmd::Reconnect => {
+                ctx.lift_restrictions();
+            }
             Cmd::Relations(c) => {
                 tasks.spawn(relations::run(ctx.clone(), c));
             }
@@ -772,6 +842,20 @@ pub(super) async fn command_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 401 : seul un code absent, nul ou 50014 désigne un jeton mort ; tout autre
+    /// code est le refus d'une action et laisse le jeton.
+    #[test]
+    fn only_a_dead_token_401_is_unauthorized() {
+        for body in [r#"{"message":"401: Unauthorized","code":0}"#, r#"{"message":"x"}"#, "<html>pare-feu</html>", "", r#"{"code":50014}"#, r#"{"code":"abc"}"#] {
+            assert!(matches!(unauthorized(body, "jeton"), ApiError::Unauthorized), "{body}");
+        }
+        match unauthorized(r#"{"message":"Vérification requise jeton-secret","code":20001}"#, "jeton-secret") {
+            ApiError::Other(Problem::Api(m)) => assert!(m.contains("Vérification") && !m.contains("jeton-secret"), "{m}"),
+            _ => panic!("refus d'action attendu"),
+        }
+        assert!(matches!(unauthorized(r#"{"code":20001}"#, "t"), ApiError::Other(Problem::Http(401))));
+    }
 
     #[test]
     fn http_date_header() {

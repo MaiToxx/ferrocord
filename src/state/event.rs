@@ -13,6 +13,10 @@ pub const HISTORY_PAGE: usize = 50;
 #[derive(Debug)]
 pub enum Event {
     Status(Status),
+    /// Discord exige une vérification du compte (codes 40002 et 40004) : les
+    /// écritures sont suspendues (`true`) jusqu'à une reconnexion demandée
+    /// par l'utilisateur (`false`).
+    AccountRestricted(bool),
     /// Tables des utilisateurs, membres et présences de cette connexion
     /// (partagées avec le réseau) ; premier événement de chaque connexion.
     PeopleHub(PeopleHub),
@@ -169,6 +173,9 @@ pub enum Event {
 /// Interface -> réseau
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
+    /// « Reconnecter maintenant » : la passerelle réessaie sans attendre, et les
+    /// arrêts de sécurité du compte (40002, 40004) sont levés.
+    Reconnect,
     History { channel_id: u64, before: Option<u64> },
     /// Page qui suit `after` : la fenêtre du cache redescend vers le présent.
     HistoryAfter { channel_id: u64, after: u64 },
