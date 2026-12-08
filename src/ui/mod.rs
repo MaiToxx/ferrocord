@@ -592,7 +592,9 @@ impl App {
         // Segoe UI (vrai gras, italique) lue dans un fil à part.
         fonts::install(&cc.egui_ctx);
         titlebar::attach(cc);
-        Self::with_context(cc.egui_ctx.clone(), boot)
+        let mut app = Self::with_context(cc.egui_ctx.clone(), boot);
+        app.video_ui.attach_gpu(cc.gl.as_ref());
+        app
     }
 
     /// Comme [`App::new`], sans fenêtre (tests de bout en bout).
@@ -1466,13 +1468,15 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         fonts::note_atlas(ui.ctx());
+        self.video_ui.gpu_frame(frame, &self.store.video.sink);
         self.ui_pass(ui);
         let ctx = ui.ctx().clone();
         self.captcha_ui(&ctx, frame);
     }
 
     /// Historique hors ligne : dernier instantané écrit avant la fermeture (lot H).
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.video_ui.gpu_exit(gl);
         self.voice_exit();
         self.offline_exit();
         self.local_search_exit();

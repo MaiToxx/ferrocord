@@ -12,7 +12,8 @@ use crate::i18n::table::video::{p as vp, t as vt};
 use crate::i18n::Lang;
 use crate::images::Images;
 use crate::state::model::Avatar;
-use crate::state::video::{Tile, TileKind, VideoSink};
+use super::gpu::{Gpu, Lease};
+use crate::state::video::{Image, Tile, TileKind, VideoSink};
 use crate::theme::Tokens;
 use crate::ui::util::{image_pixels, paint_avatar, rgba_image};
 use crate::ui::voice::icons::{self as vicons, VIcon};
@@ -91,16 +92,36 @@ fn voice_pick(ui: &mut egui::Ui, t: &Tokens, lang: Lang, user: u64, p: crate::st
     }
 }
 
-/// Texture d'une tuile.
+/// Texture d'une tuile : celle du processeur (image RGBA téléversée) ou, pour
+/// une grande tuile YUV, la case de la conversion par la carte graphique. La
+/// tuile garde la dernière des deux jusqu'à la première image de l'autre chemin.
+#[derive(Default)]
 struct Shown {
-    tex: TextureHandle,
+    tex: Option<TextureHandle>,
     /// Génération de l'image téléversée.
     generation: u64,
     /// L'image téléversée, partagée avec egui jusqu'à ce qu'il l'ait passée à
     /// la carte graphique : à l'image suivante, son tampon retourne au
     /// convertisseur ([`VideoSink::give_back`]). Rien n'est alloué ni recopié
     /// par image sur le fil d'interface.
-    last: Arc<egui::ColorImage>,
+    last: Option<Arc<egui::ColorImage>>,
+    /// Case de la réserve de la conversion par la carte, rendue avec la tuile.
+    lease: Option<Lease>,
+    /// La dernière image est celle de la carte (sinon celle du processeur).
+    on_gpu: bool,
+    /// Taille de l'image rendue par la carte.
+    gpu_size: Vec2,
+}
+
+impl Shown {
+    /// La texture à dessiner et sa taille.
+    fn view(&self) -> Option<(egui::TextureId, Vec2)> {
+        if self.on_gpu {
+            self.lease.as_ref().map(|l| (l.id, self.gpu_size))
+        } else {
+            self.tex.as_ref().map(|t| (t.id(), t.size_vec2()))
+        }
+    }
 }
 
 /// Textures des tuiles affichées et tuiles dessinées à cette image.
@@ -121,15 +142,52 @@ pub(super) struct Screens {
     /// Une page opaque couvre la fenêtre principale : les tuiles n'y sont plus
     /// dessinées, leurs textures restent.
     pub keep: bool,
+    /// Conversion par la carte graphique (`None` : processeur seul).
+    gpu: Option<Gpu>,
+    /// Le chemin carte est ouvert à `VideoSink` (réserve inscrite).
+    gpu_open: bool,
 }
 
 impl Screens {
+    /// Crée la conversion par la carte (création de l'application, contexte courant).
+    pub(super) fn attach_gpu(&mut self, gl: Option<&Arc<eframe::glow::Context>>) {
+        if let Some(gl) = gl.filter(|_| crate::state::video::gpu_allowed(std::env::var("FERROCORD_VIDEO_GPU").ok().as_deref())) {
+            self.gpu = Gpu::init(gl);
+        }
+    }
+
+    /// Chaque image : inscrit la réserve dans egui, ouvre le chemin carte à
+    /// `VideoSink` une fois prête, et le referme au premier échec.
+    pub(super) fn gpu_frame(&mut self, frame: &mut eframe::Frame, sink: &VideoSink) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if !self.gpu_open && !gpu.broken() {
+            gpu.register(frame);
+            if gpu.ready() {
+                sink.set_gpu(true);
+                self.gpu_open = true;
+            }
+        } else if self.gpu_open && gpu.broken() {
+            sink.set_gpu(false);
+            self.gpu_open = false;
+        }
+    }
+
+    /// Fermeture de l'application : la carte rend tout ce qu'elle tenait.
+    pub(super) fn gpu_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.textures.clear();
+        if let (Some(mut gpu), Some(gl)) = (self.gpu.take(), gl) {
+            gpu.exit(gl);
+        }
+    }
+
     /// Texture de la tuile, mise à jour si une image plus récente attend.
-    fn texture(&mut self, ctx: &egui::Context, sink: &VideoSink, tile: &Tile, rect: Rect) -> Option<(egui::TextureId, Vec2)> {
+    /// `painter` reçoit, pour une image YUV de la conversion par la carte, le
+    /// rappel de peinture qui la téléverse et la convertit.
+    fn texture(&mut self, ctx: &egui::Context, sink: &VideoSink, tile: &Tile, rect: Rect, painter: &egui::Painter) -> Option<(egui::TextureId, Vec2)> {
         let root = ctx.viewport_id() == egui::ViewportId::ROOT;
         if root && self.hidden {
             // Fenêtre principale non vue : ni inscription, ni image prise, la dernière texture reste.
-            return self.textures.get(tile).map(|e| (e.tex.id(), e.tex.size_vec2()));
+            return self.textures.get(tile).and_then(Shown::view);
         }
         let ppp = ctx.pixels_per_point();
         let px = ((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
@@ -145,26 +203,44 @@ impl Screens {
                 self.in_root.push(root);
             }
         }
+        if let Some(shape) = self.gpu.as_ref().and_then(|g| g.sweep_shape(rect)) {
+            painter.add(shape);
+        }
         let seen = self.textures.get(tile).map_or(0, |e| e.generation);
-        if let Some((generation, img)) = sink.take(tile, seen) {
-            let image = Arc::new(rgba_image(img.width, img.height, img.pixels));
-            match self.textures.get_mut(tile) {
-                Some(e) => {
-                    e.tex.set(image.clone(), TextureOptions::LINEAR);
-                    e.generation = generation;
+        if let Some((generation, img)) = sink.take_image(tile, seen) {
+            match img {
+                Image::Rgba(img) => {
+                    let image = Arc::new(rgba_image(img.width, img.height, img.pixels));
+                    let e = self.textures.entry(tile.clone()).or_default();
+                    match &mut e.tex {
+                        Some(tex) => tex.set(image.clone(), TextureOptions::LINEAR),
+                        None => e.tex = Some(ctx.load_texture("video", image.clone(), TextureOptions::LINEAR)),
+                    }
+                    (e.generation, e.on_gpu) = (generation, false);
                     // L'image d'avant est téléversée depuis au moins une image :
                     // si egui l'a lâchée, son tampon sert à la conversion suivante.
-                    if let Ok(old) = Arc::try_unwrap(std::mem::replace(&mut e.last, image)) {
+                    if let Some(old) = e.last.replace(image).and_then(|old| Arc::try_unwrap(old).ok()) {
                         sink.give_back(tile, image_pixels(old));
                     }
                 }
-                None => {
-                    let tex = ctx.load_texture("video", image.clone(), TextureOptions::LINEAR);
-                    self.textures.insert(tile.clone(), Shown { tex, generation, last: image });
+                Image::Planes(planes) => {
+                    let e = self.textures.entry(tile.clone()).or_default();
+                    if e.lease.is_none() {
+                        e.lease = self.gpu.as_ref().and_then(|g| g.lease());
+                    }
+                    match &e.lease {
+                        Some(lease) => {
+                            let out = planes.out;
+                            painter.add(lease.pass_shape(rect, planes, sink, tile));
+                            (e.generation, e.on_gpu, e.gpu_size) = (generation, true, Vec2::new(out.0 as f32, out.1 as f32));
+                        }
+                        // Plus de case libre : l'image est perdue, la tuile garde la dernière.
+                        None => sink.give_back_planes(tile, planes),
+                    }
                 }
             }
         }
-        self.textures.get(tile).map(|e| (e.tex.id(), e.tex.size_vec2()))
+        self.textures.get(tile).and_then(Shown::view)
     }
 
     /// Fin d'image : seules les tuiles dessinées gardent une texture et reçoivent des images.
@@ -283,7 +359,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     let resp = ui.interact(rect, id, Sense::click());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, t.r_media(), t.colors.bg3);
-    let tex = if v.has_video() { cx.screens.texture(ui.ctx(), cx.sink, &v.tile, rect) } else { None };
+    let tex = if v.has_video() { cx.screens.texture(ui.ctx(), cx.sink, &v.tile, rect, &painter) } else { None };
     let small = FontId::proportional(t.typography.small);
     // Où cliquer pour régler la voix de la personne : son avatar, ou son nom
     // quand sa caméra occupe la tuile.

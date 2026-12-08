@@ -174,6 +174,55 @@ impl Coeffs {
     }
 }
 
+/// Coefficients envoyés au shader de la conversion par la carte graphique
+/// (`ui::video::gpu`) : les mêmes constantes de norme que [`Coeffs`], en flottants
+/// sur des échantillons normalisés (0..1). [`ShaderCoeffs::apply`] est la même
+/// formule sur le processeur : elle sert d'étalon aux essais, sans contexte
+/// OpenGL.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShaderCoeffs {
+    /// Noir de la luminance (16/255 en plage limitée, 0 en plage pleine).
+    pub y_black: f32,
+    /// Gain de luminance (255/219 en plage limitée, 1 en plage pleine).
+    pub y_gain: f32,
+    /// Milieu de la chrominance (128/255).
+    pub c_mid: f32,
+    /// Rouge selon V ; vert selon U puis selon V (à retrancher) ; bleu selon U.
+    pub rv: f32,
+    pub gu: f32,
+    pub gv: f32,
+    pub bu: f32,
+}
+
+impl ShaderCoeffs {
+    pub fn of(color: Color) -> ShaderCoeffs {
+        let (kr, kb) = match color.matrix {
+            Matrix::Bt601 => (0.299f64, 0.114f64),
+            Matrix::Bt709 => (0.2126, 0.0722),
+        };
+        let kg = 1.0 - kr - kb;
+        let (ys, cs, black): (f64, f64, f64) = if color.full_range { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0) };
+        ShaderCoeffs {
+            y_black: (black / 255.0) as f32,
+            y_gain: ys as f32,
+            c_mid: (128.0 / 255.0) as f32,
+            rv: (2.0 * (1.0 - kr) * cs) as f32,
+            gu: (2.0 * kb * (1.0 - kb) / kg * cs) as f32,
+            gv: (2.0 * kr * (1.0 - kr) / kg * cs) as f32,
+            bu: (2.0 * (1.0 - kb) * cs) as f32,
+        }
+    }
+
+    /// Le calcul du shader sur un triplet d'octets (arrondi au plus proche, comme la carte).
+    pub fn apply(&self, [y, u, v]: [u8; 3]) -> [u8; 3] {
+        let c = (f32::from(y) / 255.0 - self.y_black) * self.y_gain;
+        let d = f32::from(u) / 255.0 - self.c_mid;
+        let e = f32::from(v) / 255.0 - self.c_mid;
+        let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [q(c + self.rv * e), q(c - self.gu * d - self.gv * e), q(c + self.bu * d)]
+    }
+}
+
 /// Une ligne : un Y, un U et un V par pixel → RGBA opaque, en virgule fixe
 /// ×64 (voir [`Coeffs`] ; BT.601 à plage limitée : 1,164 soit 74,5 (×149
 /// puis ÷2), 1,596, 0,391, 0,813, 2,018). Tout tient sur 16 bits, sauf le
@@ -975,6 +1024,28 @@ mod tests {
         // En plage limitée, le noir et le blanc sont à 16 et 235.
         assert_eq!(one(Color::default(), [16, 128, 128]), [0, 0, 0]);
         assert_eq!(one(Color::default(), [235, 128, 128]), [255, 255, 255]);
+    }
+
+    #[test]
+    fn coefficients_du_shader_donnent_les_memes_pixels_que_le_processeur() {
+        // Un maillage du cube (Y, U, V), dans les deux matrices et les deux plages.
+        for matrix in [Matrix::Bt601, Matrix::Bt709] {
+            for full_range in [false, true] {
+                let color = Color { matrix, full_range };
+                let k = ShaderCoeffs::of(color);
+                for y in (0..=255).step_by(17) {
+                    for u in (0..=255).step_by(17) {
+                        for v in (0..=255).step_by(17) {
+                            let want = one(color, [y, u, v]);
+                            let got = k.apply([y, u, v]);
+                            for c in 0..3 {
+                                assert!(want[c].abs_diff(got[c]) <= 1, "{color:?} {:?} : processeur {want:?}, shader {got:?}", [y, u, v]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

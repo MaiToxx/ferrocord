@@ -2290,3 +2290,24 @@ relance par `cargo test --lib -- --ignored --nocapture detection_cycles`.
 À relever sur un PC qui a gg sans : le même temps dans le cas « trouvée » (quelques en-têtes de plus,
 fichiers projetés), mémoire privée avant et après (pas de hausse notable attendue), et, à l'écran,
 texte courant, code en ligne, mention et emoji dans une même ligne, avec et sans gg sans.
+
+## Conversion YUV → RGB par la carte graphique, pour les directs vus en grand
+
+Chemin facultatif, éteint par défaut : `FERROCORD_VIDEO_GPU=1` l'allume, `0` l'éteint (sans valeur, le
+défaut est celui de `state::video::GPU_BY_DEFAULT`, éteint tant que la mesure ci-dessous n'est pas faite).
+
+Quand il sert : un rendu OpenGL (pas `rendu-wgpu`), une image NV12 ou I420, aucune moyenne 2 × 2 et une
+taille rendue d'au moins 70 % de la source sur chaque axe (`state::video::gpu_route`). Les grilles et
+les petites tuiles gardent la conversion du processeur, qui y envoie moins d'octets. Pour ces grandes
+tuiles, les plans partent tels quels (1,5 octet par pixel au lieu de 4), une passe de rendu les convertit
+dans une texture cible (`ui::video::gpu`), et la tuile dessine cette texture comme les autres. Un échec de
+shader ou de rendu coupe le chemin pour la session, avec une ligne au journal, et la conversion revient
+au processeur.
+
+À mesurer avant de l'allumer par défaut (PC au repos, direct de 1080p et de 1440p à 60 images/s lu depuis
+un fichier, tuile en plein écran, 60 s, avec puis sans `FERROCORD_VIDEO_GPU=1`) : cycles du fil du
+décodeur (conversion) et du fil d'interface (téléversement et passe) ; temps de trame de l'interface
+(moyenne et 99e centile). Il ne devient le défaut que si la somme baisse d'au moins 25 % et que le temps
+de trame ne monte pas.
+
+Relevés : à faire.

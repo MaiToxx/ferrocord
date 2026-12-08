@@ -3112,12 +3112,22 @@ fn spawn_test_patterns(sink: ferrocord::state::video::VideoSink, stop: bool) {
         (Tile::Stream(ferrocord::state::stream::stream_key(Some(VOICE_GUILD), VOICE_ROOM, ME)), (1280, 720)),
         (Tile::Stream(ferrocord::state::stream::stream_key(None, DM, 1_000_000_000_000_000_002)), (1280, 720)),
     ];
+    let yuv = std::env::var_os("APERCU_YUV").is_some();
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut step = 0u32;
         while !stop || started.elapsed() < Duration::from_secs(2) {
             for (i, (tile, (w, h))) in tiles.iter().enumerate() {
-                sink.push(tile.clone(), &test_pattern(*w, *h, step, i as u64 + 1));
+                let mut frame = test_pattern(*w, *h, step, i as u64 + 1);
+                // `APERCU_YUV=1` : images en I420 comme celles d'un décodeur, pour voir
+                // le chemin de la conversion par la carte (`FERROCORD_VIDEO_GPU=1`).
+                if yuv && let ferrocord::video::FrameData::Bgra(b) = &frame.data {
+                    let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+                    if ferrocord::video::convert::bgra_to_i420(frame.width as usize, frame.height as usize, b, &mut y, &mut u, &mut v).is_ok() {
+                        frame.data = ferrocord::video::FrameData::I420 { y, u, v };
+                    }
+                }
+                sink.push(tile.clone(), &frame);
             }
             step = step.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(33));
