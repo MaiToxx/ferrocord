@@ -211,6 +211,8 @@ pub(super) struct GuildSettingsUi {
     pub win: Option<GuildSettings>,
     /// Fenêtre étroite : la liste des pages est affichée à la place de la page.
     nav_shown: bool,
+    /// Fermeture refusée à cause d'un brouillon : la barre rougit et tremble.
+    guard: shell::Guard,
     overview: overview::Draft,
     hooks: webhooks::HooksUi,
     integrations: integrations::IntegrationsUi,
@@ -305,10 +307,44 @@ impl App {
         self.guild_settings.win.is_some_and(|w| w.page == page)
     }
 
+    /// Fermeture forcée (serveur quitté, droit perdu, autre fenêtre à ouvrir) : le brouillon est jeté.
     fn close_guild_settings(&mut self) {
         self.roles_admin.reset();
         self.guild_settings = GuildSettingsUi::default();
         self.store.forget_guild_admin();
+    }
+
+    /// Page qui porte un brouillon non enregistré, sinon `None` : la vue d'ensemble (valeurs, images en
+    /// recadrage ou en encodage) ou le rôle ouvert. La page affichée passe la première. Les autres
+    /// formulaires de la fenêtre (accueil, intégration, règle d'AutoMod, expressions) restent hors de
+    /// cette garde : ils ont leur propre bouton d'enregistrement et se refont à l'ouverture.
+    pub(super) fn guild_draft_page(&self) -> Option<Page> {
+        let win = self.guild_settings.win?;
+        let saving = self.store.guild_admin.saving;
+        let overview = self.store.guild_admin.profile.as_ref().and_then(crate::state::admin::guild::Load::ready).is_some_and(|p| self.guild_settings.overview.dirty(p, saving));
+        let roles = self.role_draft_dirty(win.guild_id);
+        match (overview, roles) {
+            (true, true) => Some(if win.page == Page::Roles { Page::Roles } else { Page::Overview }),
+            (true, false) => Some(Page::Overview),
+            (false, true) => Some(Page::Roles),
+            (false, false) => None,
+        }
+    }
+
+    /// Demande de fermeture (Échap, croix, « X », retour) : refusée s'il reste un brouillon, auquel cas
+    /// la fenêtre revient à la page qui le porte, liste des pages cachée, et sa barre tremble.
+    /// `true` si la fenêtre est fermée.
+    fn request_close_guild_settings(&mut self, ctx: &egui::Context) -> bool {
+        let Some(page) = self.guild_draft_page() else {
+            self.close_guild_settings();
+            return true;
+        };
+        if let Some(win) = self.guild_settings.win.as_mut() {
+            win.page = page;
+        }
+        self.guild_settings.nav_shown = false;
+        self.guild_settings.guard.refuse(ctx);
+        false
     }
 
     pub(super) fn guild_settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -377,9 +413,13 @@ impl App {
             || self.moderation.dialog_open()
             || self.events_ui.editor.is_some()
             || self.events_ui.list.is_some();
-        if !above && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.close_guild_settings();
+        // Une liste déroulante ou un menu ouvert la prend avant : le premier Échap le ferme, le second la fenêtre.
+        if !above && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && self.request_close_guild_settings(ui.ctx()) {
             return;
+        }
+        // Plus de brouillon : plus d'avertissement.
+        if self.guild_settings.guard.warned && self.guild_draft_page().is_none() {
+            self.guild_settings.guard.clear();
         }
         let t = self.theme.clone();
         let g = SETTINGS_WINDOW;
@@ -400,6 +440,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .frame(frame)
             .show(ui.ctx(), |ui| {
+                crate::ui::motion::pop_window(ui);
                 ui.set_min_size(size);
                 ui.set_max_size(size);
                 if !shell::wide(ui.ctx()) {
@@ -441,7 +482,7 @@ impl App {
                 close = shell::close_button(ui, &t, self.lang, zones.close);
             });
         if close {
-            self.close_guild_settings();
+            self.request_close_guild_settings(ui.ctx());
         }
         if back {
             self.guild_settings_back();
@@ -455,7 +496,8 @@ impl App {
             return false;
         }
         if self.guild_settings.nav_shown {
-            self.close_guild_settings();
+            let ctx = self.ctx.clone();
+            self.request_close_guild_settings(&ctx);
         } else {
             self.guild_settings.nav_shown = true;
         }
@@ -512,6 +554,13 @@ impl App {
             }
         });
         if let Some(p) = go {
+            // Changer de page jetterait le rôle en cours d'édition : refusé, la barre tremble.
+            // (Le brouillon de la vue d'ensemble survit au changement de page : rien à retenir.)
+            if p != win.page && self.role_draft_dirty(win.guild_id) {
+                self.guild_settings.nav_shown = false;
+                self.guild_settings.guard.refuse(ui.ctx());
+                return;
+            }
             if p != win.page {
                 self.roles_admin.reset();
                 self.guild_settings.form = Default::default();
@@ -526,7 +575,7 @@ impl App {
         let lang = self.lang;
         let close = shell::header(ui, t, lang, win.page.title().get(lang));
         if close {
-            self.close_guild_settings();
+            self.request_close_guild_settings(ui.ctx());
             return;
         }
         // Emojis, autocollants et sons (lot A6) : liste REST demandée à la première ouverture.
@@ -602,6 +651,7 @@ impl App {
                 Page::Prune => self.page_guild_prune(ui, t, g),
                 Page::Roles | Page::Members | Page::Safety | Page::AutoMod | Page::AuditLog | Page::Bans | Page::Emojis | Page::Stickers | Page::Sounds => {}
             }
+            shell::page_end(ui);
         });
     }
 }
@@ -614,6 +664,9 @@ pub(super) fn rgb(c: u32) -> egui::Color32 {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod expr_tests;
+
+#[cfg(test)]
+mod drafts;
 
 #[cfg(test)]
 mod tests {

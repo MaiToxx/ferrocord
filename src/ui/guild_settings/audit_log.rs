@@ -192,7 +192,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     ui.horizontal_wrapped(|ui| {
         let user_text = st.filter.user_id.and_then(|u| st.authors.iter().find(|(a, _)| *a == u).map(|(_, n)| n.clone())).unwrap_or_else(|| tx::ALL_USERS.get(lang).to_string());
         ui.label(RichText::new(tx::FILTER_USER.get(lang)).small().color(t.colors.muted));
-        egui::ComboBox::from_id_salt("journal-auteur").selected_text(user_text).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "journal-auteur", user_text).show_ui(ui, |ui| {
             ui.selectable_value(&mut st.filter.user_id, None, tx::ALL_USERS.get(lang));
             for (id, name) in &st.authors {
                 ui.selectable_value(&mut st.filter.user_id, Some(*id), name);
@@ -200,7 +200,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
         });
         let action_text = st.filter.action.map_or_else(|| tx::ALL_ACTIONS.get(lang).to_string(), |a| action_label(lang, a));
         ui.label(RichText::new(tx::FILTER_ACTION.get(lang)).small().color(t.colors.muted));
-        egui::ComboBox::from_id_salt("journal-action").selected_text(action_text).height(t.layout.card_width).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "journal-action", action_text).height(t.layout.card_width).show_ui(ui, |ui| {
             ui.selectable_value(&mut st.filter.action, None, tx::ALL_ACTIONS.get(lang));
             for a in audit::FILTERS {
                 ui.selectable_value(&mut st.filter.action, Some(a), action_label(lang, a));

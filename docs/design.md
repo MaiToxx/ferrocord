@@ -593,7 +593,22 @@ animé au survol).
 ### Paramètres (utilisateur, serveur, salon)
 Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
 
-- **Plein écran**, par-dessus l'application ; Échap ferme.
+- **Plein écran**, par-dessus l'application ; Échap ferme. Une liste déroulante
+  ou un menu ouvert prend Échap d'abord : le premier ferme la liste, le second
+  la fenêtre.
+- **Brouillons protégés** (serveur et salon, comme l'éditeur de profil) : tant
+  que la vue d'ensemble du serveur (valeurs changées, image en recadrage ou en
+  encodage), un rôle ouvert, la vue d'ensemble ou les permissions d'un salon
+  portent des modifications non enregistrées, Échap, la croix, le « X » d'en-tête
+  et le retour mobile ne ferment pas la fenêtre : elle revient à la page du
+  brouillon (liste des pages cachée), et la barre « modifications non
+  enregistrées » rougit et tremble. Changer de page ou « Retour » depuis un rôle
+  modifié est refusé de même (le brouillon du serveur et celui du salon, eux,
+  survivent au changement de page). « Réinitialiser » et « Enregistrer » lèvent
+  l'avertissement, un enregistrement en vol ne retient rien, et les fermetures
+  forcées (serveur quitté, droit perdu, salon supprimé) ferment toujours. Les
+  autres formulaires de la fenêtre du serveur (accueil, intégration, règle
+  d'AutoMod, expressions) ont leur propre bouton et restent hors de cette garde.
 - **Colonne des catégories** à gauche, sur `bg1` jusqu'au bord de la fenêtre,
   large de 218 et collée contre la page (la colonne et la page sont centrées
   ensemble). Titres de groupe en en-tête de groupe, filets entre les groupes,
@@ -603,8 +618,11 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   calqués), large de 660 au plus : titre de page en grand
   (20, demi-gras), sections titrées (`title`, demi-gras) sous un filet.
 - **Fermeture** : bouton rond « X » à 40 à droite de la page, « ÉCHAP »
-  dessous. La page arrive de l'échelle 1,1 à 1 avec un fondu de 0,15 s et
-  repart vers 1,1 en se fermant.
+  dessous (calqués : disque gris 12 % au survol, 16 % à l'appui avec le dessin
+  enfoncé de 1, nom de la touche à 6 et de la couleur du trait). La page des
+  paramètres du serveur et « Modifier le salon » s'ouvrent comme celle de
+  l'utilisateur : de l'échelle 1,1 à 1 avec un fondu de 0,15 s ; la fermeture
+  de ces fenêtres n'est pas animée.
 - **Ligne de réglage** (`shell::settings_row`) : libellé en `text_strong` et
   description grise à gauche (libellé en graisse moyenne et description en 14
   dans les préréglages calqués, `small` ailleurs), réglage à droite, centré sur
@@ -612,7 +630,18 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   Clair : `accent` quand il est activé, un cran plus sombre au survol, noir à
   12 % avec un contour gris à 20 % (40 % au survol) quand il est éteint ;
   ailleurs : vert `online` et gris `offline`), liste de choix, curseur avec sa
-  valeur, bouton.
+  valeur, bouton. Dans Sombre, Onyx et Clair, l'interrupteur éteint a son
+  contour (noir 16 % en Clair), le bouton gris foncé en Clair, un contour
+  allumé gris, un fond enfoncé à l'appui et l'anneau du clavier en `focus` ;
+  la description et les notes sont en `muted` (calqués).
+- **Listes déroulantes** (`widgets::combo`) : dans les préréglages calqués, le
+  champ de sélection de 40 de haut à chevron fin (retourné quand la liste est
+  ouverte), fond et filet du client (Cendre : géométrie seulement), anneau à
+  l'ouverture, options de 40 sur une marge de 4. L'option ou l'onglet choisi
+  porte `text_strong` sur le fond `selected` (fournisseur de style de bouton
+  de `theme/field.rs`, posé à chaque application du thème). Ailleurs : egui.
+- **Bas de page** : 64 sous le dernier réglage dans une fenêtre d'au moins 1080
+  de large, 80 en dessous (calqués).
 - **Dans une page**, une ligne a d'emblée la hauteur d'un bouton
   (`shell::page_style`) : un libellé posé devant un bouton est centré sur lui.
 - Fenêtre étroite ou disposition mobile : une colonne (la liste des pages, ou

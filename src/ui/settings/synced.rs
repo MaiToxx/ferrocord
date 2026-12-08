@@ -350,7 +350,7 @@ impl App {
         let mut pick = None;
         super::super::appearance::row(ui, st::ACCOUNT_LOCALE.get(lang), st::ACCOUNT_LOCALE_TIP.get(lang), |ui| {
             ui.add_enabled_ui(enabled && current.is_some(), |ui| {
-                egui::ComboBox::from_id_salt("langue_compte").selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                crate::ui::widgets::combo(ui, "langue_compte", shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                     for (code, name) in LOCALES {
                         if ui.selectable_label(current.as_deref() == Some(code), name).clicked() {
                             pick = Some(code);

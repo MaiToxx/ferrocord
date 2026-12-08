@@ -170,7 +170,7 @@ impl App {
             ui.label(RichText::new(format!("{}/{max}", d.topic.chars().count())).small().color(t.colors.faint));
 
             super::super::settings::section(ui, t, tx::SLOWMODE.get(lang));
-            egui::ComboBox::from_id_salt("salon-mode-lent").selected_text(duration(lang, u64::from(d.slowmode))).show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "salon-mode-lent", duration(lang, u64::from(d.slowmode))).show_ui(ui, |ui| {
                 for s in SLOWMODES {
                     ui.selectable_value(&mut d.slowmode, s, duration(lang, u64::from(s)));
                 }
@@ -191,7 +191,7 @@ impl App {
             super::super::settings::section(ui, t, tx::ARCHIVE.get(lang));
             let shown = d.auto_archive.unwrap_or(1440);
             let mut pick = shown;
-            egui::ComboBox::from_id_salt("salon-archivage").selected_text(duration(lang, u64::from(shown) * 60)).show_ui(ui, |ui| {
+            crate::ui::widgets::combo(ui, "salon-archivage", duration(lang, u64::from(shown) * 60)).show_ui(ui, |ui| {
                 for m in ARCHIVE_DURATIONS {
                     ui.selectable_value(&mut pick, m, duration(lang, u64::from(m) * 60));
                 }
@@ -218,7 +218,11 @@ impl App {
         if patch.is_empty() {
             return;
         }
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, tx::SAVE.get(lang));
+        let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, tx::SAVE.get(lang), guard);
+        if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
+            e.guard.clear();
+        }
         if reset && let Some(e) = self.chan_ui.edit.as_mut() {
             e.overview = Some(Draft::new(&details));
         }
@@ -253,7 +257,7 @@ fn voice_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft, bitr
     let auto = tx::REGION_AUTO.get(lang);
     let name = |id: &str| regions.and_then(|l| l.iter().find(|r| r.id == id)).map_or(id, |r| r.name.as_str()).to_string();
     let shown = d.region.as_deref().map_or_else(|| auto.to_string(), name);
-    egui::ComboBox::from_id_salt("salon-region").selected_text(shown).show_ui(ui, |ui| {
+    crate::ui::widgets::combo(ui, "salon-region", shown).show_ui(ui, |ui| {
         ui.selectable_value(&mut d.region, None, auto);
         for r in regions.unwrap_or_default() {
             ui.selectable_value(&mut d.region, Some(r.id.clone()), r.name.as_str());

@@ -66,7 +66,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
             egui::Grid::new(("bienvenue-salon-page", i)).num_columns(2).show(ui, |ui| {
                 ui.label(tx::CHANNEL.get(lang));
                 let current = channels.iter().find(|x| x.0 == c.channel_id).map(|x| format!("#{}", x.1)).unwrap_or_default();
-                egui::ComboBox::from_id_salt(("bienvenue-salon-choix", i)).selected_text(current).show_ui(ui, |ui| {
+                crate::ui::widgets::combo(ui, ("bienvenue-salon-choix", i), current).show_ui(ui, |ui| {
                     for (id, name) in &channels {
                         ui.selectable_value(&mut c.channel_id, *id, format!("#{name}"));
                     }

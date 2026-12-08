@@ -475,6 +475,26 @@ pub(crate) fn tab(ui: &mut Ui, t: &Tokens, text: &str, active: bool) -> Response
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Liste déroulante des réglages : le champ de sélection du client (la hauteur,
+/// le fond et le filet viennent du fournisseur de style du thème) avec un
+/// chevron discret, retourné quand la liste est ouverte. Dans les préréglages
+/// calqués, les options de la liste ont la hauteur d'un champ et une marge de 4.
+pub(crate) fn combo<'a>(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, selected: impl egui::IntoAtoms<'a>) -> egui::ComboBox<'a> {
+    let calque = super::settings::shell::detail_ink(ui.ctx()).is_some();
+    let combo = egui::ComboBox::from_id_salt(id).selected_text(selected).icon(|ui, rect, visuals, open| {
+        let ink = super::settings::shell::chevron_ink(ui.ctx()).unwrap_or(visuals.fg_stroke.color);
+        let side = rect.width().min(16.0);
+        icons::paint(if open { Icon::ChevronUp } else { Icon::ChevronDown }, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), ink);
+    });
+    if !calque {
+        return combo;
+    }
+    combo.popup_style(egui::style::StyleModifier::new(|style| {
+        style.spacing.interact_size.y = 40.0;
+        style.spacing.menu_margin = Margin::same(4);
+    }))
+}
+
 /// Ancre d'un texte centré dans un rectangle (raccourci des pastilles et étiquettes).
 pub(crate) fn centered(p: &egui::Painter, rect: Rect, text: &str, font: egui::FontId, color: Color32) {
     p.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
@@ -488,6 +508,36 @@ mod tests {
     fn pass(ctx: &egui::Context, f: impl FnMut(&mut Ui)) {
         let mut out = ctx.run_ui(egui::RawInput::default(), f);
         out.textures_delta.clear();
+    }
+
+    /// Hauteur d'une liste déroulante fermée sous ce préréglage.
+    fn combo_height(p: Preset) -> f32 {
+        let ctx = egui::Context::default();
+        let t = p.tokens();
+        t.apply(&ctx);
+        crate::ui::settings::shell::remember(&ctx, &t);
+        let mut height = 0.0;
+        pass(&ctx, |ui| {
+            height = combo(ui, "liste", "Français").show_ui(ui, |_| {}).response.rect.height();
+        });
+        // Deuxième image : les styles du thème sont lus.
+        pass(&ctx, |ui| {
+            height = combo(ui, "liste", "Français").show_ui(ui, |_| {}).response.rect.height();
+        });
+        height
+    }
+
+    /// Dans les préréglages calqués, la liste déroulante a la hauteur d'un champ (40) ;
+    /// les autres préréglages gardent celle d'egui.
+    #[test]
+    fn combo_has_the_field_height_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(combo_height(p), p.tokens().field_height(), "{p:?}");
+            assert_eq!(combo_height(p), 40.0, "{p:?}");
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert!(combo_height(p) < 40.0, "{p:?} : inchangée");
+        }
     }
 
     /// Chaque bouton plein porte un texte lisible, au repos comme survolé, dans tous les préréglages.

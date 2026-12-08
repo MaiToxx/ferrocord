@@ -49,8 +49,6 @@ pub(super) const MAX_PRONOUNS: usize = 40;
 pub(super) const MAX_BIO: usize = 190;
 /// Couleurs proposées quand le thème du profil est activé.
 pub(super) const DEFAULT_THEME: [u32; 2] = [0x5865f2, 0x2b2d31];
-/// Durée du tremblement de la barre d'enregistrement (secondes).
-const SHAKE: f64 = 0.4;
 
 /// Image d'un profil dans le brouillon (absente : celle du profil est gardée).
 pub(super) enum ImageEdit {
@@ -495,8 +493,7 @@ impl Editor {
 
     /// Décalage de la barre d'enregistrement pendant son tremblement.
     fn shake_offset(&self, now: f64) -> Option<f32> {
-        let k = ((now - self.shake?) / SHAKE) as f32;
-        (0.0..1.0).contains(&k).then(|| (k * std::f32::consts::TAU * 3.0).sin() * 10.0 * (1.0 - k))
+        super::settings::shell::shake_offset(self.shake, now)
     }
 }
 

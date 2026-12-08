@@ -26,6 +26,56 @@ const CLOSE_GAP: f32 = 40.0;
 /// Interrupteur : largeur, hauteur.
 const SWITCH: egui::Vec2 = egui::vec2(48.0, 24.0);
 
+/// Durée du tremblement de la barre d'enregistrement (secondes).
+pub(in crate::ui) const SHAKE: f64 = 0.4;
+
+/// Décalage de la barre d'enregistrement pendant son tremblement (`shake` : l'instant du refus).
+pub(in crate::ui) fn shake_offset(shake: Option<f64>, now: f64) -> Option<f32> {
+    let k = ((now - shake?) / SHAKE) as f32;
+    (0.0..1.0).contains(&k).then(|| (k * std::f32::consts::TAU * 3.0).sin() * 10.0 * (1.0 - k))
+}
+
+/// Refus de fermer ou de quitter une page qui porte un brouillon : la barre
+/// « modifications non enregistrées » rougit et tremble.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::ui) struct Guard {
+    pub warned: bool,
+    shake: Option<f64>,
+}
+
+impl Guard {
+    /// Un brouillon a retenu la fenêtre : la barre tremble.
+    pub fn refuse(&mut self, ctx: &egui::Context) {
+        self.warned = true;
+        self.shake = Some(ctx.input(|i| i.time));
+        ctx.request_repaint();
+    }
+
+    /// Le brouillon est enregistré ou remis à zéro.
+    pub fn clear(&mut self) {
+        *self = Guard::default();
+    }
+
+    /// Décalage de la barre à cet instant ; une image est redemandée tant que la barre tremble.
+    pub fn offset(&self, ctx: &egui::Context) -> f32 {
+        let shift = shake_offset(self.shake, ctx.input(|i| i.time));
+        if shift.is_some() {
+            ctx.request_repaint();
+        }
+        shift.unwrap_or(0.0)
+    }
+
+    /// Encre du texte de la barre : rouge tant que la fermeture a été refusée.
+    pub fn ink(&self, t: &Tokens) -> Color32 {
+        if self.warned { t.colors.danger } else { t.colors.text_strong }
+    }
+
+    /// Marge extérieure qui décale la barre de `shift` (positif : vers la droite).
+    pub fn margin(shift: f32) -> egui::Margin {
+        egui::Margin { left: shift.max(0.0).round() as i8, right: (-shift).max(0.0).round() as i8, ..Default::default() }
+    }
+}
+
 /// Zones du gabarit, dans la fenêtre.
 pub(in crate::ui) struct Shell {
     /// Fond sombre de gauche, jusqu'au bord de la fenêtre.
@@ -83,15 +133,41 @@ pub(in crate::ui) fn close_button(ui: &mut egui::Ui, t: &Tokens, lang: Lang, rec
     let hot = resp.hovered() || resp.has_focus();
     let color = if hot { t.colors.text_strong } else { t.colors.muted };
     let p = ui.painter();
+    // Préréglages calqués : disque gris translucide au survol puis à l'appui, dessin enfoncé de 1,
+    // nom de la touche à 6 et de la couleur du trait (valeurs relevées sur le client).
+    let calque = t.calque();
+    let down = calque && resp.is_pointer_button_down_on();
+    let (disk, shift, key_ink, key_gap) = if calque {
+        let alpha = match (down, t.base == crate::theme::Preset::Onyx) {
+            (false, _) => 31,
+            (true, false) => 41,
+            (true, true) => 51,
+        };
+        (Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, alpha), if down { 1.0 } else { 0.0 }, color, 6.0)
+    } else {
+        (t.colors.row_hover, 0.0, t.colors.muted, t.spacing.item_y)
+    };
+    let center = rect.center() + egui::vec2(0.0, shift);
     if hot {
-        p.circle_filled(rect.center(), rect.width() / 2.0, t.colors.row_hover);
+        p.circle_filled(center, rect.width() / 2.0, disk);
     }
-    p.circle_stroke(rect.center(), rect.width() / 2.0 - 1.0, Stroke::new(2.0, color));
-    icons::paint(Icon::Close, p, rect.shrink(rect.width() * 0.3), color);
-    p.text(egui::pos2(rect.center().x, rect.bottom() + t.spacing.item_y), egui::Align2::CENTER_TOP, st::ESC_KEY.get(lang), crate::ui::fonts::demi_font(t.typography.small), t.colors.muted);
+    p.circle_stroke(center, rect.width() / 2.0 - 1.0, Stroke::new(2.0, color));
+    icons::paint(Icon::Close, p, rect.shrink(rect.width() * 0.3).translate(egui::vec2(0.0, shift)), color);
+    p.text(egui::pos2(rect.center().x, rect.bottom() + key_gap), egui::Align2::CENTER_TOP, st::ESC_KEY.get(lang), crate::ui::fonts::demi_font(t.typography.small), key_ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     crate::ui::keys::focus_ring(ui, t, &resp);
     resp.on_hover_text(tip).clicked()
+}
+
+/// Espace sous le dernier réglage d'une page : 64 dans une fenêtre de 1080 de large ou plus,
+/// 80 en dessous (valeurs relevées sur le client), moins l'écart que le contenu laisse déjà.
+/// Préréglages calqués seulement.
+pub(in crate::ui) fn page_end(ui: &mut egui::Ui) {
+    if detail_ink(ui.ctx()).is_none() {
+        return;
+    }
+    let bottom = if ui.ctx().content_rect().width() >= 1080.0 { 64.0 } else { 80.0 };
+    ui.add_space(bottom - ui.spacing().item_spacing.y);
 }
 
 /// Style des pages en deux colonnes : une ligne a d'emblée la hauteur d'un
@@ -225,10 +301,22 @@ struct SwitchColors {
     /// Contour de l'interrupteur éteint, au repos et survolé (aucun : transparent).
     edge: Color32,
     edge_hover: Color32,
+    /// Contour de l'interrupteur allumé (aucun : transparent).
+    edge_on: Color32,
+    /// Bouton de l'interrupteur éteint.
+    knob_off: Color32,
+    /// Fond de l'interrupteur allumé pendant l'appui.
+    pressed: Color32,
+    /// Anneau du clavier (`None` : le trait de sélection d'egui).
+    focus: Option<Color32>,
     /// Coche et croix dans le bouton, quand l'interrupteur est éteint.
     off_ink: Color32,
     /// Libellés en graisse moyenne et descriptions de cette taille (`None` : petit texte).
     detail: Option<f32>,
+    /// Encre des descriptions et des notes (`None` : le texte discret d'egui).
+    detail_ink: Option<Color32>,
+    /// Chevron des listes déroulantes.
+    chevron: Color32,
 }
 
 /// Teinte d'accent des interrupteurs survolés : un cran plus sombre (valeur relevée sur le client).
@@ -239,13 +327,36 @@ fn accent_hover(a: Color32) -> Color32 {
 
 fn switch_colors(t: &Tokens) -> SwitchColors {
     let detail = t.calque().then(|| (t.typography.body - 2.0).max(1.0));
+    let detail_ink = t.calque().then_some(t.colors.muted);
+    let chevron = t.colors.muted;
     if t.exact() {
-        let grey = Color32::from_rgb(0x97, 0x97, 0x9f);
-        let edge = |a: u8| Color32::from_rgba_unmultiplied(grey.r(), grey.g(), grey.b(), a);
-        SwitchColors { on: t.colors.accent, on_hover: accent_hover(t.colors.accent), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: edge(51), edge_hover: edge(102), off_ink: grey, detail }
+        let grey = |a: u8| Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, a);
+        let on = t.colors.accent;
+        // Fond du bouton pendant l'appui (valeur relevée sur le client).
+        let pressed = Color32::from_rgb(0x3a, 0x48, 0xa3);
+        let focus = Some(t.colors.focus);
+        if t.base == crate::theme::Preset::Clair {
+            // Éteint presque transparent sur une page claire : le bouton gris foncé et le contour noir le montrent.
+            let black = Color32::from_black_alpha;
+            SwitchColors { on, on_hover: accent_hover(on), off: black(5), knob: Color32::WHITE, edge: black(41), edge_hover: black(112), edge_on: grey(71), knob_off: Color32::from_rgb(0x62, 0x63, 0x6d), pressed, focus, off_ink: Color32::WHITE, detail, detail_ink, chevron }
+        } else {
+            let edge_on = if t.base == crate::theme::Preset::Onyx { 51 } else { 31 };
+            SwitchColors { on, on_hover: accent_hover(on), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: grey(51), edge_hover: grey(102), edge_on: grey(edge_on), knob_off: Color32::WHITE, pressed, focus, off_ink: Color32::from_rgb(0x2f, 0x30, 0x35), detail, detail_ink, chevron }
+        }
     } else {
-        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, off_ink: t.colors.offline, detail }
+        // Cendre et préréglages non calqués : leurs couleurs d'avant le relevé.
+        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, edge_on: Color32::TRANSPARENT, knob_off: Color32::WHITE, pressed: t.colors.online, focus: None, off_ink: t.colors.offline, detail, detail_ink, chevron }
     }
+}
+
+/// Chevron des listes déroulantes de l'interface (le texte discret du thème).
+pub(in crate::ui) fn chevron_ink(ctx: &egui::Context) -> Option<Color32> {
+    ctx.data(|d| d.get_temp::<SwitchColors>(switch_id())).map(|c| c.chevron)
+}
+
+/// Encre des descriptions et des notes des pages de réglages (`None` : le texte discret d'egui).
+pub(in crate::ui) fn detail_ink(ctx: &egui::Context) -> Option<Color32> {
+    ctx.data(|d| d.get_temp::<SwitchColors>(switch_id())).and_then(|c| c.detail_ink)
 }
 
 fn switch_id() -> egui::Id {
@@ -270,27 +381,45 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, ""));
     if ui.is_rect_visible(rect) {
         let v = ui.visuals();
-        let c = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).unwrap_or(SwitchColors { on: v.selection.bg_fill, on_hover: v.selection.bg_fill, off: v.widgets.inactive.bg_fill, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, off_ink: v.widgets.inactive.bg_fill, detail: None });
+        let c = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).unwrap_or(SwitchColors {
+            on: v.selection.bg_fill,
+            on_hover: v.selection.bg_fill,
+            off: v.widgets.inactive.bg_fill,
+            knob: Color32::WHITE,
+            edge: Color32::TRANSPARENT,
+            edge_hover: Color32::TRANSPARENT,
+            edge_on: Color32::TRANSPARENT,
+            knob_off: Color32::WHITE,
+            pressed: v.selection.bg_fill,
+            focus: None,
+            off_ink: v.widgets.inactive.bg_fill,
+            detail: None,
+            detail_ink: None,
+            chevron: v.weak_text_color(),
+        });
         let how = crate::ui::motion::toward(ui.ctx(), resp.id, checked, crate::ui::motion::dur::MORPH);
         let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
         let mix = |a: Color32, b: Color32| Color32::from_rgb(egui::lerp(f32::from(a.r())..=f32::from(b.r()), how) as u8, egui::lerp(f32::from(a.g())..=f32::from(b.g()), how) as u8, egui::lerp(f32::from(a.b())..=f32::from(b.b()), how) as u8);
         let r = rect.height() / 2.0;
         let hot = resp.hovered() && ui.is_enabled();
-        let on = if hot { c.on_hover } else { c.on };
+        let down = hot && resp.is_pointer_button_down_on();
+        let on = if down { c.pressed } else if hot { c.on_hover } else { c.on };
         let edge = if hot { c.edge_hover } else { c.edge };
         // Éteint : fond translucide (il laisse voir la page) et contour ; allumé : aplat d'accent.
-        let body = |a: Color32, b: Color32| Color32::from_rgba_unmultiplied(
-            egui::lerp(f32::from(a.r())..=f32::from(b.r()), how) as u8,
-            egui::lerp(f32::from(a.g())..=f32::from(b.g()), how) as u8,
-            egui::lerp(f32::from(a.b())..=f32::from(b.b()), how) as u8,
-            egui::lerp(f32::from(a.a())..=f32::from(b.a()), how) as u8,
-        );
+        // Les couleurs translucides se mélangent en non prémultiplié.
+        let body = |a: Color32, b: Color32| {
+            let (a, b) = (a.to_srgba_unmultiplied(), b.to_srgba_unmultiplied());
+            let k = |i: usize| egui::lerp(f32::from(a[i])..=f32::from(b[i]), how) as u8;
+            Color32::from_rgba_unmultiplied(k(0), k(1), k(2), k(3))
+        };
         ui.painter().rect_filled(rect, r, body(c.off, on).gamma_multiply(fade));
+        // Le contour passe de celui de l'interrupteur éteint à celui de l'allumé (aucun, ailleurs que dans les calqués).
+        let edge = body(edge, c.edge_on);
         if edge.a() > 0 {
-            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, edge.gamma_multiply(fade * (1.0 - how))), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, edge.gamma_multiply(fade)), egui::StrokeKind::Inside);
         }
         let x = egui::lerp((rect.left() + r)..=(rect.right() - r), how);
-        ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 3.0, c.knob.gamma_multiply(fade));
+        ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 3.0, mix(c.knob_off, c.knob).gamma_multiply(fade));
         // Dans le bouton : coche (activé) ou croix (désactivé), de la couleur du fond (lot V1).
         let (k, o, ink) = (r - 3.0, egui::pos2(x, rect.center().y), Stroke::new(1.6, mix(c.off_ink, on).gamma_multiply(fade)));
         if how > 0.5 {
@@ -301,7 +430,7 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
             ui.painter().line_segment([o + egui::vec2(-d, d), o + egui::vec2(d, -d)], ink);
         }
         if resp.has_focus() {
-            ui.painter().rect_stroke(rect.expand(2.0), r + 2.0, Stroke::new(2.0, v.selection.stroke.color), egui::StrokeKind::Outside);
+            ui.painter().rect_stroke(rect.expand(2.0), r + 2.0, Stroke::new(2.0, c.focus.unwrap_or(v.selection.stroke.color)), egui::StrokeKind::Outside);
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -344,13 +473,16 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
     let text_w = (full - control_w - gap).max(1.0);
     let control_h = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button).max(ui.text_style_height(&egui::TextStyle::Body)) + 2.0 * ui.spacing().button_padding.y);
     // Préréglages calqués : libellé en graisse moyenne, description en 14.
-    let detail_size = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id())).and_then(|c| c.detail);
+    let colors = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id()));
+    let detail_size = colors.and_then(|c| c.detail);
+    // Description : l'encre discrète du client dans les calqués, le texte faible d'egui ailleurs.
+    let detail_ink = colors.and_then(|c| c.detail_ink).unwrap_or_else(|| ui.visuals().weak_text_color());
     let label_text = RichText::new(label).color(ui.visuals().strong_text_color());
     let label_text = if detail_size.is_some() { label_text.family(crate::ui::fonts::medium()) } else { label_text };
     let name = egui::WidgetText::from(label_text).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Body);
     let shown = !detail.is_empty() && detail != label;
     let more = shown.then(|| {
-        let text = RichText::new(detail).color(ui.visuals().weak_text_color());
+        let text = RichText::new(detail).color(detail_ink);
         let text = match detail_size { Some(size) => text.size(size), None => text.small() };
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Small)
     });
@@ -363,7 +495,7 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
         let below = at + egui::vec2(0.0, name.size().y + 2.0);
         ui.painter().galley(at, name, ui.visuals().strong_text_color());
         if let Some(m) = more {
-            ui.painter().galley(below, m, ui.visuals().weak_text_color());
+            ui.painter().galley(below, m, detail_ink);
         }
     }
     let rest = Rect::from_min_max(egui::pos2(rect.right() - control_w, rect.top()), rect.max);
@@ -440,5 +572,52 @@ mod tests {
         assert_eq!((c.on, c.off, c.detail), (r.colors.online, r.colors.offline, None));
         assert_eq!(page_fill(&crate::theme::Preset::Rouille.tokens()), r.colors.bg2);
         assert_eq!(page_fill(&t), if t.colors.panel_bg.a() > 0 { t.colors.panel_bg } else { t.colors.bg2 });
+    }
+
+    /// Composite `top` (translucide) sur `under`.
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let [r, g, b, a] = top.to_srgba_unmultiplied();
+        let k = f32::from(a) / 255.0;
+        let m = |t: u8, u: u8| (f32::from(t) * k + f32::from(u) * (1.0 - k)).round() as u8;
+        Color32::from_rgb(m(r, under.r()), m(g, under.g()), m(b, under.b()))
+    }
+
+    /// Interrupteur éteint lisible dans les trois préréglages relevés : le bouton se détache de la
+    /// piste (3:1 en Clair) et la croix du bouton se lit ; contour allumé, appui et anneau relevés.
+    #[test]
+    fn switch_is_readable_off_in_every_exact_preset() {
+        use crate::theme::{contrast_ratio, Preset};
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let c = switch_colors(&t);
+            let track = over(c.off, t.colors.bg2);
+            assert!(contrast_ratio(c.knob_off, track) >= 3.0, "{p:?} : bouton sur piste");
+            assert!(contrast_ratio(c.off_ink, c.knob_off) >= 3.0, "{p:?} : croix sur bouton");
+            assert!(c.edge_on.a() > 0, "{p:?} : contour allumé");
+            assert_eq!((c.pressed, c.focus), (Color32::from_rgb(0x3a, 0x48, 0xa3), Some(t.colors.focus)), "{p:?}");
+        }
+        let (sombre, onyx) = (switch_colors(&Preset::Sombre.tokens()), switch_colors(&Preset::Onyx.tokens()));
+        assert_eq!((sombre.off_ink, onyx.off_ink), (Color32::from_rgb(0x2f, 0x30, 0x35), Color32::from_rgb(0x2f, 0x30, 0x35)));
+        assert_eq!((sombre.edge_on.a(), onyx.edge_on.a()), (31, 51));
+        let clair = switch_colors(&Preset::Clair.tokens());
+        assert_eq!((clair.off.a(), clair.edge.a(), clair.edge_hover.a(), clair.knob_off), (5, 41, 112, Color32::from_rgb(0x62, 0x63, 0x6d)));
+        // Cendre et préréglages non calqués : comme avant.
+        let cendre = switch_colors(&Preset::Cendre.tokens());
+        assert_eq!((cendre.edge_on, cendre.focus, cendre.knob_off), (Color32::TRANSPARENT, None, Color32::WHITE));
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!(switch_colors(&rouille).detail_ink, None);
+    }
+
+    /// Les descriptions suivent l'encre discrète du client dans les calqués, avec 4,5:1 sur la page.
+    #[test]
+    fn details_use_the_muted_ink_in_calque_presets() {
+        use crate::theme::{contrast_ratio, Preset, MIN_TEXT};
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            let ink = switch_colors(&t).detail_ink.expect("calqué");
+            assert_eq!(ink, t.colors.muted);
+            assert!(contrast_ratio(ink, page_fill(&t)) >= MIN_TEXT, "{p:?}");
+        }
+        assert_eq!(switch_colors(&Preset::Minuit.tokens()).detail_ink, None);
     }
 }

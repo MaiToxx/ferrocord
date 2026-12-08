@@ -42,7 +42,7 @@ fn choice(ui: &mut egui::Ui, id: &str, lang: crate::i18n::Lang, options: &[Text]
     let shown = current.and_then(|c| options.get(usize::from(c))).map_or("—", |t| t.get(lang));
     let mut picked = None;
     ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
                 let v = u8::try_from(i).unwrap_or(0);
                 if ui.selectable_label(current == Some(v), o.get(lang)).clicked() && current != Some(v) {
@@ -114,7 +114,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     let mut resume = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(tx::FOR.get(lang)).small().color(t.colors.muted));
-        egui::ComboBox::from_id_salt("securite-pause").selected_text(span(lang, PAUSES[st.pause.min(PAUSES.len() - 1)])).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "securite-pause", span(lang, PAUSES[st.pause.min(PAUSES.len() - 1)])).show_ui(ui, |ui| {
             for (i, s) in PAUSES.iter().enumerate() {
                 ui.selectable_value(&mut st.pause, i, span(lang, *s));
             }

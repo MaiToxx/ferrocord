@@ -793,7 +793,7 @@ fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, tip: &str, v:
 fn theme_combo(ui: &mut egui::Ui, lang: Lang, id: &str, label: Text, saved: &[String], value: &mut String) {
     row(ui, label.get(lang), pt::DAY_NIGHT_TIP.get(lang), |ui| {
         let shown = Preset::from_name(value).map_or(value.as_str(), |p| p.label(lang)).to_string();
-        egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
             for p in Preset::ALL {
                 if ui.selectable_label(value == p.key(), p.label(lang)).clicked() {
                     *value = p.key().to_string();
@@ -814,7 +814,7 @@ fn font_combo<'a>(ui: &mut egui::Ui, lang: Lang, id: &str, (label, tip, default)
     let mut opened = false;
     row(ui, label.get(lang), tip.get(lang), |ui| {
         let shown = if value.is_empty() { default.get(lang) } else { value.as_str() }.to_string();
-        egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, id, shown).width(ui.available_width()).truncate().show_ui(ui, |ui| {
             opened = true;
             if ui.selectable_label(value.is_empty(), default.get(lang)).clicked() {
                 value.clear();

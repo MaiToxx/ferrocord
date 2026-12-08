@@ -149,7 +149,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     let (mut toggle, mut edit, mut create, mut refresh) = (None, None, None, false);
     let st = &mut app.moderation.automod;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("automod-nouvelle").selected_text(tx::NEW_RULE.get(lang)).show_ui(ui, |ui| {
+        crate::ui::widgets::combo(ui, "automod-nouvelle", tx::NEW_RULE.get(lang)).show_ui(ui, |ui| {
             for c in NEW_TYPES {
                 if ui.selectable_label(false, trigger_label(c).get(lang)).clicked() {
                     create = Some(c);
@@ -355,7 +355,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                 }
                 if let Some(c) = d.alert.as_mut() {
                     let shown = channels.iter().find(|(id, _)| id == c).map_or_else(|| tx::PICK_CHANNEL.get(lang).to_string(), |(_, n)| n.clone());
-                    egui::ComboBox::from_id_salt("automod-alerte").selected_text(shown).show_ui(ui, |ui| {
+                    crate::ui::widgets::combo(ui, "automod-alerte", shown).show_ui(ui, |ui| {
                         for (id, name) in &channels {
                             ui.selectable_value(c, *id, name);
                         }
@@ -370,7 +370,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                     d.timeout = on.then_some(0);
                 }
                 if let Some(i) = d.timeout.as_mut() {
-                    egui::ComboBox::from_id_salt("automod-exclusion").selected_text(span(lang, TIMEOUTS[(*i).min(TIMEOUTS.len() - 1)])).show_ui(ui, |ui| {
+                    crate::ui::widgets::combo(ui, "automod-exclusion", span(lang, TIMEOUTS[(*i).min(TIMEOUTS.len() - 1)])).show_ui(ui, |ui| {
                         for (n, s) in TIMEOUTS.iter().enumerate() {
                             ui.selectable_value(i, n, span(lang, *s));
                         }
