@@ -11,7 +11,7 @@ license = "MIT"
 # ici ne concernent que ferrocord ; tools/signer reste un outil à part.
 [workspace]
 members = ["android"]
-# vendor/glutin-winit : copie modifiée, branchée par [patch.crates-io] plus bas.
+# vendor/glutin-winit et vendor/egui-winit : copies modifiées, branchée par [patch.crates-io] plus bas.
 exclude = ["vendor"]
 
 [dependencies]
@@ -216,6 +216,8 @@ opt-level = 3
 # impose WGL sous Windows. Une seule différence avec l'original : vendor/glutin-winit/LISEZMOI.md.
 [patch.crates-io]
 glutin-winit = { path = "vendor/glutin-winit" }
+# Ctrl+Alt (AltGr) tape son caractère : vendor/egui-winit/LISEZMOI.md.
+egui-winit = { path = "vendor/egui-winit" }
 
 [profile.release]
 opt-level = 3

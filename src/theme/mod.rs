@@ -32,6 +32,10 @@ pub use contrast::{contrast_ratio, MIN_MUTED, MIN_TEXT};
 /// de noir, un texte clair garde plus de 4,5:1 même sur une image blanche.
 const MEDIA_VEIL_ALPHA: u8 = 178;
 
+/// Gamma du texte des thèmes clairs (`alpha = couverture^gamma`) : estimation de Ferrocord, à
+/// recaler par la mesure d'encre décrite dans `docs/mesures.md`.
+pub const TEXT_GAMMA_LIGHT: f32 = 0.85;
+
 /// Contraste minimal entre une case non cochée et la page qui la porte.
 pub const BOX_CONTRAST: f64 = 2.0;
 pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse_skipping, ThemeError};
@@ -625,11 +629,21 @@ impl Tokens {
         contrast::luminance(self.colors.bg2) > 0.4
     }
 
+    /// Fonction de transfert du texte dans l'atlas, par famille de thème : texte clair sur fond
+    /// sombre garde celle d'egui (`2c - c²`) ; texte sombre sur fond clair, qui paraissait
+    /// maigre, est épaissi par un gamma inférieur à 1 (`alpha = couverture^gamma`). Réglage de
+    /// Ferrocord, voir `docs/mesures.md`.
+    pub fn text_transfer(&self) -> egui::epaint::FontColorTransferFunction {
+        use egui::epaint::FontColorTransferFunction as F;
+        if self.is_light() { F::Gamma(TEXT_GAMMA_LIGHT) } else { F::TwoCoverageMinusCoverageSq }
+    }
+
     /// Couleurs des widgets egui standard (champs, boutons, sélection, liens).
     pub fn visuals(&self) -> egui::Visuals {
         let c = &self.colors;
         let mut v = if self.is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.panel_fill = c.bg2;
+        v.text_options.color_transfer_function = self.text_transfer();
         // Menus, listes déroulantes et infobulles (les fenêtres posent leur propre cadre).
         v.window_fill = c.menu_bg;
         v.window_stroke = self.border();
@@ -1515,6 +1529,19 @@ fn status_scale(side: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gamma du texte par famille : sombre = fonction d'egui (images inchangées), clair = gamma
+    /// de Ferrocord ; seul Clair est clair parmi les préréglages.
+    #[test]
+    fn text_transfer_follows_the_theme_family() {
+        use egui::epaint::FontColorTransferFunction as F;
+        for p in Preset::ALL {
+            let t = p.tokens();
+            let expected = if p == Preset::Clair { F::Gamma(TEXT_GAMMA_LIGHT) } else { F::TwoCoverageMinusCoverageSq };
+            assert_eq!(t.visuals().text_options.color_transfer_function, expected, "{p:?}");
+        }
+        const { assert!(TEXT_GAMMA_LIGHT < 1.0 && TEXT_GAMMA_LIGHT > 0.5) };
+    }
 
     /// Fige la correspondance identifiant -> couleur : un auteur ne doit pas
     /// changer de teinte d'une version à l'autre.

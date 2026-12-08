@@ -1729,6 +1729,23 @@ d'équivalent : ces lignes ne se comparent pas.
 Code : `src/perf.rs`, branché dans `src/lib.rs` (`run`). Tests :
 `perf::tests` (désactivé : aucun fichier ; activé : seulement des durées).
 
+### Rendu du texte : gamma et hinting
+
+Deux réglages d'epaint, sans coût par image (ils règlent l'atlas de glyphes) :
+`TEXT_GAMMA_LIGHT` (`src/theme/mod.rs`) pour les thèmes clairs, et
+`fonts::instructed` (`src/ui/fonts.rs`) pour les polices du système.
+
+Méthode de calibration (encre) : même phrase, même couleur, même taille, rendue
+dans l'aperçu hors ligne puis dans un navigateur ; somme des alphas par ligne de
+pixels ; recherche du gamma par dichotomie jusqu'à égaler l'encre du navigateur.
+Même mesure pour choisir entre l'auto-hinter et `hinting: Some(false)` sur Figtree.
+
+État : le gamma clair (0,85) et le maintien de l'auto-hinter pour Figtree sont des
+estimations prudentes ; la mesure d'encre contre un navigateur reste à faire à la
+main. Les thèmes sombres gardent leur fonction d'origine (images inchangées). Les
+avances d'une phrase de référence sont identiques avec et sans le hinting lissé
+(essai `light_hinting_does_not_move_advances`).
+
 ## 3. Limites
 
 - **Pas le même travail.** Discord embarque un navigateur complet

@@ -334,6 +334,9 @@ impl App {
             self.nav.capturing = None;
         }
         let typing = ui.ctx().text_edit_focused();
+        // Ctrl+Alt (AltGr de beaucoup de claviers) qui produit un caractère : dans un champ,
+        // le texte l'emporte sur le raccourci (`@`, `€`, `[` en AZERTY).
+        let types_text = typing && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
         let b = &self.nav.bindings;
         let ringing = !self.ringing_calls().is_empty();
         let mut out = Vec::new();
@@ -355,7 +358,7 @@ impl App {
                 if a.on_message() {
                     return true;
                 }
-                if (typing && chord.disturbs_typing()) || (*repeat && !repeats(a)) {
+                if (typing && chord.disturbs_typing()) || (types_text && chord.ctrl && chord.alt) || (*repeat && !repeats(a)) {
                     return true;
                 }
                 // Touche maintenue sur une action qui change de salon : répétition ralentie.
@@ -1007,6 +1010,24 @@ pub(super) mod tests {
         assert!(app.ctx.text_edit_focused(), "la saisie a le clavier");
         frame(&mut app, vec![key(Key::N, egui::Modifiers::NONE)]);
         assert_eq!(app.store.channel, Some(11));
+    }
+
+    /// Ctrl+Alt qui tape un caractère (AltGr) : dans la saisie, le texte l'emporte sur
+    /// un raccourci Ctrl+Alt+touche ; sans texte, le raccourci joue.
+    #[test]
+    fn ctrl_alt_text_in_the_composer_types_instead_of_firing_a_shortcut() {
+        let mut app = app();
+        frame(&mut app, Vec::new());
+        app.set_shortcut(Action::NextChannel, Chord::parse("Ctrl+Alt+A"));
+        let ctrl_alt = egui::Modifiers { ctrl: true, command: true, ..ALT };
+        app.ctx.memory_mut(|m| m.request_focus(Id::unique("composer")));
+        frame(&mut app, Vec::new());
+        assert!(app.ctx.text_edit_focused());
+        frame(&mut app, vec![key(Key::A, ctrl_alt), egui::Event::Text("@".into())]);
+        assert_eq!(app.store.channel, Some(10), "le caractère l'emporte : pas de navigation");
+        frame(&mut app, vec![egui::Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: ctrl_alt }]);
+        frame(&mut app, vec![key(Key::A, ctrl_alt)]);
+        assert_eq!(app.store.channel, Some(11), "sans texte, le raccourci joue");
     }
 
     /// Touche maintenue (lot « fiable ») : la répétition du système ne fait

@@ -107,6 +107,17 @@ le jeton `typographie.family = "systeme"` (Paramètres › Apparence › Police 
 couleur `text_strong`. Code : Consolas, redescendue d'une fraction de sa taille
 (`ui/fonts.rs`) pour rester sur la ligne de base du texte.
 
+**Rendu du texte.** Le texte clair sur fond sombre garde la fonction de transfert
+d'egui (`2c - c²`) ; le texte sombre des thèmes clairs reçoit un gamma
+(`alpha = couverture^gamma`, `Tokens::text_transfer`) qui l'épaissit un peu. Les
+polices du système, qui ont des instructions (Segoe UI, Consolas, polices de
+repli), sont hintées en cible lisse, verticale seulement, sans rendu symétrique,
+avances de la police gardées : la mise en page ne dépend pas du hinting.
+Figtree, sans instructions, garde l'auto-hinter d'egui. Réglages et méthode de
+mesure : `docs/mesures.md`. Dans un champ de texte, Ctrl+Alt (AltGr de beaucoup
+de claviers) tape son caractère (`@`, `€`, `[`) au lieu de déclencher un raccourci
+(`vendor/egui-winit/LISEZMOI.md`).
+
 **Polices de nom.** Un nom au style de nom de Discord
 (`display_name_styles.font_id`) est dessiné dans la police que Discord
 utilise, quand elle est libre : quatorze polices sous SIL Open Font License 1.1
