@@ -306,3 +306,48 @@ fn display_at_half_or_less_publishes_the_averaged_half_size() {
     assert_eq!((p.width, p.height, p.pixels.len()), (2, 1, 2));
     h.close();
 }
+
+/// Une seule image 4 × 2 d'un rouge BT.709 (Y 63, U 102, V 240), et ses couleurs.
+struct Red(convert::Color, bool);
+
+impl Source for Red {
+    fn info(&self) -> Info {
+        Info { duration_us: 1_000_000, video: Some((4, 2)), rotation: 0, audio: false }
+    }
+
+    fn video(&mut self) -> Result<Option<Frame>, String> {
+        if std::mem::replace(&mut self.1, true) {
+            return Ok(None);
+        }
+        Ok(Some(Frame { width: 4, height: 2, pts_us: 0, data: FrameData::I420 { y: vec![63; 8], u: vec![102; 2], v: vec![240; 2] } }))
+    }
+
+    fn audio(&mut self) -> Result<Option<Chunk>, String> {
+        Ok(None)
+    }
+
+    fn seek(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn color(&self) -> convert::Color {
+        self.0
+    }
+}
+
+#[test]
+fn the_picture_follows_the_colors_of_the_source() {
+    let shown = |color: convert::Color| {
+        let h = Handle::loading(Arc::new(|| {}));
+        h.set_shown(4, 2);
+        h.start(move || Ok(Box::new(Red(color, false))));
+        wait_for(&h, "première image", |s| s.generation > 0);
+        let (_, p) = h.take_picture(0).unwrap_or_else(|| panic!("image absente"));
+        h.close();
+        [p.bytes()[0], p.bytes()[1], p.bytes()[2]]
+    };
+    let hd = shown(convert::Color { matrix: convert::Matrix::Bt709, full_range: false });
+    assert!(hd[0] >= 254 && hd[1] <= 1 && hd[2] <= 1, "BT.709 : {hd:?}");
+    let sd = shown(convert::Color::default());
+    assert!(sd[0] < 250, "BT.601 : {sd:?}");
+}

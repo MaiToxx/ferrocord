@@ -2116,3 +2116,35 @@ d'appel, `voice::call::run`) :
 
 Sans gain mesuré sur la gigue, on laisse le module non branché (ou on le
 retire). Résultat de la mesure : à noter ici.
+
+## Lecteur des vidéos jointes : couleurs BT.709 et lecture par plages
+
+Couleurs : le lecteur lisait tout en BT.601 à plage limitée ; or les MP4 de 720
+lignes et plus sont presque toujours en BT.709 (rouges et verts légèrement
+faux). Il lit maintenant les étiquettes de la matrice (`MF_MT_YUV_MATRIX`) et
+de la plage (`MF_MT_VIDEO_NOMINAL_RANGE`) du type de sortie ; sans étiquette,
+BT.709 à partir de 720 lignes et BT.601 en dessous, plage limitée. Les
+coefficients (virgule fixe ×64) sont recalculés depuis les définitions de la
+norme et passés à la boucle de conversion avec l'image : les directs et les
+tuiles d'appel gardent BT.601. La boucle est la même (seuls les coefficients
+changent, lus dans une structure au lieu de constantes).
+
+Gros fichiers : au-delà de 64 Mio, et jusqu'à 1 Gio, un MP4, MOV ou M4A n'est
+plus refusé : un flux d'octets de Media Foundation (`video::codec::byte_stream`)
+tire des blocs d'1 Mio par requêtes `Range` (`net::cdn::fetch_range`, même
+client, mêmes hôtes, aucune redirection), garde 8 blocs au plus en mémoire et
+lit un bloc en avant tant que la lecture avance sans saut. Une recherche dans
+la vidéo demande le bloc voulu. Un serveur qui répond 200 au lieu de 206 donne
+l'échec « fichier trop gros pour le lecteur intégré » ; WebM, MP3 et Ogg, qui
+veulent le fichier en mémoire, restent limités à 64 Mio.
+
+Essais : `video::convert::tests` (rouge pur BT.709, plage pleine, BT.601
+inchangé), `video::codec::mf::reader::tests` (étiquettes, lecture par plages
+identique à la lecture en mémoire, saut), `video::play::ranges::tests` (blocs,
+saut, fin de fichier, mémoire bornée, lecture en avant), `net::cdn::tests`
+(plages sur un faux serveur local) et `voice::player::tests` (fichier de 65 Mio).
+
+À relever sur un vrai appel (non mesuré ici) : mémoire privée (`perf::memory`)
+et délai jusqu'à la première image pour une vidéo de 200 Mio ; pour une vidéo de
+50 Mio, comparer le chemin en mémoire et le chemin par plages ; cycles du fil de
+conversion avant et après (`QueryThreadCycleTime`), qui ne doivent pas bouger.

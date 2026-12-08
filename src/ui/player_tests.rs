@@ -20,7 +20,12 @@ fn only_known_formats_under_the_size_limit_play_here() {
     assert!(playable(&file(1, "clip.webm", Some("video/webm"), 1000, (640, 360))), "WebM : démultiplexeur maison");
     assert!(playable(&file(1, "clip.WEBM", None, 1000, (640, 360))));
     assert!(!playable(&file(1, "film.mkv", Some("video/x-matroska"), 1000, (640, 360))));
-    assert!(!playable(&file(1, "clip.mp4", Some("video/mp4"), MAX_BYTES as u64 + 1, (640, 360))), "trop gros");
+    // Au-delà de 64 Mio : lecture par plages (Media Foundation), jusqu'à 1 Gio.
+    assert_eq!(playable(&file(1, "film.mp4", Some("video/mp4"), 200 << 20, (1920, 1080))), cfg!(windows), "200 Mio : lecteur proposé");
+    assert_eq!(playable(&file(1, "film.mov", None, MAX_BYTES as u64 + 1, (640, 360))), cfg!(windows));
+    assert!(!playable(&file(1, "film.mp4", Some("video/mp4"), 2 << 30, (1920, 1080))), "2 Gio : lien");
+    assert!(!playable(&file(1, "film.webm", Some("video/webm"), 200 << 20, (1920, 1080))), "WebM : fichier entier en mémoire seulement");
+    assert!(!playable(&file(1, "air.mp3", Some("audio/mpeg"), 100 << 20, (0, 0))));
     assert!(!playable(&file(1, "notes.txt", Some("text/plain"), 10, (0, 0))));
     assert!(!playable(&file(1, "photo.png", Some("image/png"), 10, (10, 10))));
     assert_eq!(mime_of(&file(1, "a.m4a", None, 1, (0, 0))), Some("audio/mp4"));

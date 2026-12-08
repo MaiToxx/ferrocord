@@ -467,8 +467,98 @@ impl Cdn {
     }
 }
 
+/// Un morceau d'un fichier servi par plage (`Range`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangePart {
+    pub data: Vec<u8>,
+    /// Taille du fichier entier, d'après `Content-Range`.
+    pub total: u64,
+}
+
+/// `Content-Range: bytes début-fin/total` → (début, fin comprise, total).
+pub fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (span, total) = rest.split_once('/')?;
+    let (a, b) = span.split_once('-')?;
+    let (a, b, total) = (a.trim().parse().ok()?, b.trim().parse().ok()?, total.trim().parse().ok()?);
+    (a <= b && b < total).then_some((a, b, total))
+}
+
+/// Tire `len` octets de `url` à partir de `start` (requête `Range`), avec
+/// le client des téléchargements de fichiers joints : même identité, aucune
+/// redirection, délais du client. L'appelant a vérifié l'adresse. Un serveur
+/// qui ne sert pas les plages (200 au lieu de 206) est refusé, sans lire son
+/// corps : `Refused`. Ne rend jamais plus de `len` octets.
+pub async fn fetch_range(client: &reqwest::Client, url: &str, start: u64, len: usize) -> Result<RangePart, FetchError> {
+    let last = start.saturating_add(len.max(1) as u64 - 1);
+    let mut resp = client.get(url).header(reqwest::header::RANGE, format!("bytes={start}-{last}")).send().await.map_err(|e| FetchError::Network(e.without_url().to_string()))?;
+    let status = resp.status().as_u16();
+    match status {
+        206 => {}
+        200 => return Err(FetchError::Refused("serveur sans plages".into())),
+        403 | 404 | 410 => return Err(FetchError::NotFound),
+        429 => {
+            let value = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+            return Err(FetchError::RateLimited(retry_after(value, std::time::SystemTime::now())));
+        }
+        408 | 500..=599 => return Err(FetchError::Network(format!("HTTP {status}"))),
+        _ => return Err(FetchError::Refused(format!("HTTP {status}"))),
+    }
+    let range = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(content_range);
+    let Some((a, b, total)) = range.filter(|&(a, b, _)| a == start && b - a < len as u64) else { return Err(FetchError::Refused("plage inattendue".into())) };
+    let want = (b - a + 1) as usize;
+    let mut data = Vec::with_capacity(want);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::Network(e.without_url().to_string()))? {
+        if data.len() + chunk.len() > want {
+            return Err(FetchError::Refused("plage trop longue".into()));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.len() != want {
+        return Err(FetchError::Network("plage tronquée".into()));
+    }
+    Ok(RangePart { data, total })
+}
+
+/// Un fichier distant lu par plages depuis un fil qui n'est pas asynchrone
+/// (le lecteur de fichiers de Windows) : chaque morceau est tiré par une tâche
+/// du runtime, que le fil attend.
+pub struct HttpRanges {
+    client: reqwest::Client,
+    url: String,
+    rt: tokio::runtime::Handle,
+}
+
+/// Attente d'un morceau au plus (connexion et réponse comprises).
+const RANGE_WAIT: Duration = Duration::from_secs(45);
+
+impl HttpRanges {
+    pub fn new(client: reqwest::Client, url: String, rt: tokio::runtime::Handle) -> Self {
+        HttpRanges { client, url, rt }
+    }
+
+    /// [`fetch_range`], bloquant ; une erreur réseau est retentée une fois.
+    pub fn fetch_blocking(&self, start: u64, len: usize) -> Result<RangePart, FetchError> {
+        let mut last = FetchError::Network("délai dépassé".into());
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (client, url) = (self.client.clone(), self.url.clone());
+            self.rt.spawn(async move {
+                let _ = tx.send(fetch_range(&client, &url, start, len).await);
+            });
+            match rx.recv_timeout(RANGE_WAIT) {
+                Ok(Ok(part)) => return Ok(part),
+                Ok(Err(e)) if e.is_permanent() => return Err(e),
+                Ok(Err(e)) => last = e,
+                Err(_) => {}
+            }
+        }
+        Err(last)
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::CdnHosts::{self, *};
     use super::*;
     use crate::state::model::ImageHash;
@@ -817,5 +907,75 @@ mod tests {
         for bad in [None, Some(""), Some("-3"), Some("NaN"), Some("inf"), Some("bientôt"), Some("Sun, 06 Nov 1994 08:49:37 CET"), Some("Sun, 6 Nov 1994 08:49:37 GMT"), Some("Sun, 06 Foo 1994 08:49:37 GMT"), Some("Sun, 06 Nov 1994 25:00:00 GMT")] {
             assert_eq!(ra(bad), RETRY_AFTER_DEFAULT, "{bad:?}");
         }
+    }
+
+    /// Faux serveur de fichier : sert `data` par plages (ou entier, si `ranges` est faux).
+    pub(crate) async fn serve_file(data: Vec<u8>, ranges: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let span = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string)).and_then(|v| {
+                        let (a, b) = v.trim().split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let (head, body) = match span.filter(|_| ranges) {
+                        Some((a, b)) => {
+                            let b = b.min(data.len() - 1);
+                            (format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len(), b - a + 1), data[a..=b].to_vec())
+                        }
+                        None => (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()), data.clone()),
+                    };
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/f.mp4")
+    }
+
+    #[test]
+    fn content_range_header() {
+        assert_eq!(content_range("bytes 0-0/10"), Some((0, 0, 10)));
+        assert_eq!(content_range("bytes 100-199/1000"), Some((100, 199, 1000)));
+        assert_eq!(content_range("bytes */1000"), None);
+        assert_eq!(content_range("bytes 5-3/10"), None);
+        assert_eq!(content_range("bytes 0-10/10"), None, "la fin dépasse le fichier");
+        assert_eq!(content_range("items 0-1/2"), None);
+    }
+
+    #[tokio::test]
+    async fn range_fetch_returns_the_asked_part_and_the_total() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+        let url = serve_file(data.clone(), true).await;
+        let client = reqwest::Client::new();
+        let part = fetch_range(&client, &url, 1000, 700).await.unwrap();
+        assert_eq!(part.total, 5000);
+        assert_eq!(part.data, data[1000..1700]);
+        // Dernier bloc, plus court que demandé.
+        let tail = fetch_range(&client, &url, 4800, 1000).await.unwrap();
+        assert_eq!(tail.data, data[4800..]);
+    }
+
+    #[tokio::test]
+    async fn range_fetch_refuses_a_server_without_ranges() {
+        let url = serve_file(vec![7u8; 3000], false).await;
+        let got = fetch_range(&reqwest::Client::new(), &url, 0, 1000).await;
+        assert!(matches!(got, Err(FetchError::Refused(_))), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_range_fetch_from_a_plain_thread() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+        let url = serve_file(data.clone(), true).await;
+        let ranges = HttpRanges::new(reqwest::Client::new(), url, tokio::runtime::Handle::current());
+        let got = std::thread::spawn(move || ranges.fetch_blocking(2000, 1000)).join().unwrap().unwrap();
+        assert_eq!((got.total, got.data), (5000, data[2000..3000].to_vec()));
     }
 }

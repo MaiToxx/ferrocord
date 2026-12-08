@@ -17,6 +17,7 @@
 //! puiser : la suite reprend à l'échantillon près.
 
 mod webm;
+pub mod ranges;
 
 use crate::audio::io::resample::Resampler;
 use crate::video::{convert, Frame};
@@ -24,8 +25,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Fichier joué, au plus (il est tenu en mémoire le temps de la lecture).
+/// Fichier joué, au plus (il est tenu en mémoire le temps de la lecture) ;
+/// au-delà, jusqu'à [`MAX_RANGED`], la lecture se fait par plages (`ranges`).
 pub const MAX_BYTES: usize = 64 << 20;
+pub use ranges::MAX_RANGED;
+
+/// Types que la lecture par plages sait ouvrir : ceux que Media Foundation
+/// lit sans tenir le fichier entier (les autres démultiplexeurs, WebM, MP3 et
+/// Ogg, veulent le fichier en mémoire).
+pub fn ranged_mime(mime: &str) -> bool {
+    cfg!(windows) && ["video/mp4", "video/quicktime", "audio/mp4", "audio/x-m4a", "audio/m4a"].iter().any(|m| m.eq_ignore_ascii_case(mime))
+}
 /// Fréquence de la sortie audio.
 pub const RATE: u32 = 48_000;
 /// Une seconde de son stéréo en attente, au plus.
@@ -74,6 +84,10 @@ pub trait Source {
     fn audio(&mut self) -> Result<Option<Chunk>, String>;
     /// Reprend à cette position (ou à l'image clé qui la précède).
     fn seek(&mut self, us: u64) -> Result<(), String>;
+    /// Couleurs des images rendues (BT.601 à plage limitée sans précision).
+    fn color(&self) -> convert::Color {
+        convert::Color::default()
+    }
     /// Rend une image montrée : la source peut en reprendre les plans pour la suivante.
     fn recycle(&mut self, _frame: Frame) {}
 }
@@ -523,6 +537,8 @@ struct Player<'a> {
     mixes: (u64, Option<Instant>),
     /// Plans réduits de moitié (moyenne 2 × 2), gardés d'une image à l'autre.
     halved: convert::Halved,
+    /// Matrice et plage des images de la source.
+    color: convert::Color,
 }
 
 impl Player<'_> {
@@ -570,14 +586,14 @@ impl Player<'_> {
             // tient dans la moitié de l'image réduite, puis conversion (les traits
             // fins survivent, et la carte réduit de moins de 2 : 1).
             let (hw, hh) = convert::halved_size(sw, sh, n);
-            if convert::frame_to_rgba_halved_into(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh)).is_err() {
+            if convert::frame_to_rgba_halved_into_color(f, n, &mut self.halved, convert::pixel_bytes(&mut pixels, hw * hh), self.color).is_err() {
                 return;
             }
             (hw as u32, hh as u32)
         } else {
             // Sinon, à la taille de la source : la texture est en filtrage
             // linéaire, la carte graphique réduit seule.
-            if convert::frame_to_rgba_into(f, convert::pixel_bytes(&mut pixels, sw * sh)).is_err() {
+            if convert::frame_to_rgba_into_color(f, convert::pixel_bytes(&mut pixels, sw * sh), self.color).is_err() {
                 return;
             }
             (f.width, f.height)
@@ -739,6 +755,7 @@ fn run(src: Box<dyn Source>, shared: &Shared, rx: &mpsc::Receiver<Cmd>) {
         info.audio = false;
     }
     shared.lock().info = info;
+    let color = src.color();
     let mut p = Player {
         src,
         shared,
@@ -752,6 +769,7 @@ fn run(src: Box<dyn Source>, shared: &Shared, rx: &mpsc::Receiver<Cmd>) {
         to_output: ToOutput { rs: None },
         mixes: (0, None),
         halved: convert::Halved::default(),
+        color,
     };
     // Le son part avec la sortie : on l'attend un instant (elle s'ouvre
     // pendant le téléchargement ; sans elle, la lecture se fait en silence).
@@ -904,11 +922,28 @@ pub enum OpenError {
 
 #[cfg(windows)]
 fn system_open(data: &[u8], mime: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
-    match crate::video::codec::FileReader::open(data, mime) {
+    reader_result(crate::video::codec::FileReader::open(data, mime))
+}
+
+#[cfg(windows)]
+fn reader_result(r: Result<crate::video::codec::FileReader, crate::video::codec::CodecError>) -> Result<Box<dyn Source>, OpenError> {
+    match r {
         Ok(r) => Ok(Box::new(r)),
         Err(crate::video::codec::CodecError::Internal(_)) if !crate::video::codec::FileReader::available() => Err(OpenError::NoDecoder),
         Err(_) => Err(OpenError::Unsupported),
     }
+}
+
+/// Ouvre un gros fichier lu par plages : il n'est jamais tenu en entier en
+/// mémoire. Seul le lecteur de Windows s'en sert.
+#[cfg(windows)]
+pub fn open_ranged(file: ranges::Ranged, mime: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
+    reader_result(crate::video::codec::FileReader::open_ranged(file, mime))
+}
+
+#[cfg(not(windows))]
+pub fn open_ranged(_: ranges::Ranged, _: Option<&str>) -> Result<Box<dyn Source>, OpenError> {
+    Err(OpenError::NoDecoder)
 }
 
 #[cfg(not(windows))]

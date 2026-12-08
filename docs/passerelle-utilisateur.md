@@ -1196,7 +1196,7 @@ Endpoints » (`soundboard-sounds/{sound_id}`).
 | `POST /channels/{id}/messages` multipart : `payload_json` avec `flags: 8192`, sans `content`, `attachments: [{ id: 0, filename: "voice-message.ogg", duration_secs, waveform }]`, puis `files[0]` en `audio/ogg` | bouton « Envoyer » d'un message vocal enregistré (geste) ; même file, même limiteur, même nonce que les autres envois de fichiers | non (docs.discord.food) |
 | `GET https://cdn.discordapp.com/soundboard-sounds/{id}` (sans jeton) | son du tableau joué dans le salon où l'on est (SOUNDBOARD/VOICE_CHANNEL_EFFECT_SEND reçu) ; décodé une fois, gardé en cache borné | oui (CDN) |
 | `GET` de l'adresse de la pièce jointe (cdn.discordapp.com ou media.discordapp.net, sans jeton) | clic sur « Écouter » d'un message vocal | oui (CDN) |
-| `GET` de l'adresse de la pièce jointe (mêmes hôtes seulement, sans jeton, 64 Mio au plus, tenue en mémoire le temps de la lecture) | clic sur « Lecture » d'une vidéo (MP4, MOV) ou d'un son (MP3, Ogg/Opus, WAV, M4A, AAC, FLAC) joint à un message : lecteur du fil (lot M, `voice/player.rs`) ; jamais avant le clic, un seul fichier à la fois | oui (CDN) |
+| `GET` de l'adresse de la pièce jointe (mêmes hôtes seulement, sans jeton, 64 Mio au plus tenus en mémoire le temps de la lecture ; au-delà, jusqu’à 1 Gio, MP4, MOV et M4A seulement : blocs d’1 Mio par requêtes `Range`, 8 au plus en mémoire) | clic sur « Lecture » d'une vidéo (MP4, MOV) ou d'un son (MP3, Ogg/Opus, WAV, M4A, AAC, FLAC) joint à un message : lecteur du fil (lot M, `voice/player.rs`) ; jamais avant le clic, un seul fichier à la fois | oui (CDN) |
 
 Jeux d'essai : `tests/fixtures/message_create_voice.json`
 (`net::media::tests::voice_message_fixture`), corps envoyé :

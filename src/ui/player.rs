@@ -23,7 +23,7 @@ use crate::images::{Image, Images};
 use crate::state::model::{Attachment, MediaKind};
 use crate::state::voice_link::VoiceLink;
 use crate::theme::{icons, icons::Icon, Tokens};
-use crate::video::play::{Handle, Phase, Snapshot, MAX_BYTES};
+use crate::video::play::{ranged_mime, Handle, Phase, Snapshot, MAX_BYTES, MAX_RANGED};
 use eframe::egui::{self, pos2, Color32, Id, Rect, Sense, Shape, Stroke, Vec2};
 use std::time::Duration;
 
@@ -59,8 +59,12 @@ pub(super) fn mime_of(a: &Attachment) -> Option<&str> {
 }
 
 /// Vidéo ou son que le lecteur intégré sait jouer (sinon : carte « Ouvrir »).
+/// Jusqu'à 64 Mio le fichier est téléchargé ; au-delà, jusqu'à 1 Gio, il est lu
+/// par plages (MP4, MOV et M4A seulement) ; plus gros : lien vers le fichier.
 pub(super) fn playable(a: &Attachment) -> bool {
-    matches!(a.kind, MediaKind::Video | MediaKind::Audio) && a.voice.is_none() && a.size <= MAX_BYTES as u64 && mime_of(a).is_some_and(|m| PLAYABLE.iter().any(|p| p.eq_ignore_ascii_case(m)))
+    let Some(mime) = mime_of(a) else { return false };
+    let size_ok = a.size <= MAX_BYTES as u64 || (a.size <= MAX_RANGED && ranged_mime(mime));
+    matches!(a.kind, MediaKind::Video | MediaKind::Audio) && a.voice.is_none() && size_ok && PLAYABLE.iter().any(|p| p.eq_ignore_ascii_case(mime))
 }
 
 /// Ce que le lecteur joue : une pièce jointe, ou la vidéo d'un embed.
