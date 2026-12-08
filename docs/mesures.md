@@ -2030,6 +2030,11 @@ avance de 48 Ko part tout de suite, le reste suit au débit d'étalement
 (`Link::pace_rate`), à chaque échéance de la file ; entre deux échéances la
 boucle lit l'UDP (NACK, son reçu) et le WebSocket (battement). Un réveil
 tardif rattrape au plus 100 ms de débit.
+Le temps passé au repos rend du crédit au débit d'étalement, jusqu'à ces 48 Ko :
+deux images courantes se suivent donc sans attente. Une file qui n'avance plus depuis
+500 ms est vidée avant la mise en file de l'image suivante : une image clé repart
+d'une file neuve sans nouvelle demande, une image delta est jetée et l'image clé
+est demandée ; jeter seulement des renvois ne coupe pas le flux.
 
 Les paquets redemandés (plafonnés à 256 par demande) passent par la même
 file, sur une part réservée de 20 % du débit : ils ne partent plus d'un trait.

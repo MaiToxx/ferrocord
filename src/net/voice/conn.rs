@@ -905,12 +905,12 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                 cx.st.video_tick = Some(Instant::now());
                 cx.video_tick(&mut ws).await
             }
-            // La trame de silence n'est jamais chiffrée de bout en bout.
             // Suite d'une image étalée ou de renvois : l'UDP et le WebSocket restent lus entre-temps.
             _ = sleep_opt(pace_at) => {
                 debut = Some(Instant::now());
                 cx.pace_video()
             }
+            // La trame de silence n'est jamais chiffrée de bout en bout.
             _ = sleep_opt(keep_at) => {
                 debut = Some(Instant::now());
                 cx.send_rtp(&rtp::SILENCE);
@@ -1530,6 +1530,14 @@ impl Ctx<'_> {
                 }
             };
         }
+        // File bloquée : vidée avant la mise en file de la nouvelle image. Une
+        // image clé repart d'une file neuve sans demande ; une delta, qui ne se
+        // décode pas sans ce qui est jeté, est jetée aussi.
+        if self.drop_stalled(Instant::now()) && !f.keyframe {
+            self.st.video_gap = true;
+            self.st.key_asked = false;
+            return Ok(());
+        }
         // DAVE pas encore prêt : l'image ne part pas (jamais en clair).
         // H.264 : mis en forme avant le chiffrement, que les clients
         // officiels n'aient pas à réécrire le SPS (ce qui casserait DAVE).
@@ -1582,17 +1590,29 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Vide la file d'envoi si elle n'avance plus depuis une demi-seconde.
+    /// Rend `true` si des paquets d'image ont été jetés : le flux est alors
+    /// coupé (l'appelant décide de la reprise) ; jeter seulement des renvois
+    /// n'y change rien.
+    fn drop_stalled(&mut self, now: Instant) -> bool {
+        if !self.st.pacer.stalled(now) {
+            return false;
+        }
+        crate::sharelog::line(format_args!("vidéo : file d'envoi bloquée plus de 500 ms, abandonnée"));
+        crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.st.pacer.clear()
+    }
+
     /// Envoie ce que le crédit de l'étalement permet, et abandonne la file si
     /// elle n'avance plus depuis une demi-seconde (l'image clé qui suit est
     /// demandée par le chemin des images jetées).
     fn pace_video(&mut self) -> Step {
         let now = Instant::now();
         if self.st.pacer.stalled(now) {
-            crate::sharelog::line(format_args!("vidéo : file d'envoi bloquée plus de 500 ms, abandonnée"));
-            crate::sharelog::GAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.st.pacer.clear();
-            self.st.video_gap = true;
-            self.st.key_asked = false;
+            if self.drop_stalled(now) {
+                self.st.video_gap = true;
+                self.st.key_asked = false;
+            }
             return Ok(());
         }
         let rate = self.st.video.pace_rate();
@@ -1628,12 +1648,13 @@ impl Ctx<'_> {
         // Plafond par demande : sous de fortes pertes, tout renvoyer d'un
         // trait (des milliers de paquets) ne fait qu'aggraver l'engorgement.
         // Les renvois partent étalés, sur la part de débit qui leur est réservée.
-        let n = fb.retransmit.len().min(MAX_RTX);
-        self.st.pacer.queue_repairs(&fb.retransmit[..n], now);
+        let lost = fb.retransmit.len();
+        let rate = self.st.video.pace_rate();
+        self.st.pacer.queue_repairs(fb.retransmit.into_iter().take(MAX_RTX), now, rate);
         self.pace_video()?;
         // Pertes dites à l'encodeur, qui baisse son débit (événement perdable).
-        if !fb.retransmit.is_empty() {
-            let _ = self.ev.try_send(VoiceEvent::VideoLoss(fb.retransmit.len() as u32));
+        if lost > 0 {
+            let _ = self.ev.try_send(VoiceEvent::VideoLoss(lost as u32));
         }
         if fb.keyframe {
             crate::sharelog::PLI.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

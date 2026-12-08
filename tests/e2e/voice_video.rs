@@ -486,9 +486,17 @@ async fn nack_servi_pendant_l_etalement_d_une_image() {
     server.send_rtcp_sealed(&h, &rtcp::nack(1, video_ssrc, &[first]), 1).await;
     // La perte arrive à l'encodeur avant que l'image soit finie d'envoyer.
     assert_eq!(next(&mut rx).await, VoiceEvent::VideoLoss(1));
-    let (mut repaired_before_end, mut count) = (false, 1);
+    // Battements courts : le WebSocket doit aussi être lu pendant l'étalement.
+    c.hello(20.0).await;
+    let (mut repaired_before_end, mut beat_before_end, mut count) = (false, false, 1);
     loop {
-        let (pt, marker, _, _, _, _) = next_rtp(&server, &h).await;
+        let (pt, marker, _, _, _, _) = tokio::select! {
+            r = next_rtp(&server, &h) => r,
+            _ = c.wait_heartbeat(), if !beat_before_end => {
+                beat_before_end = true;
+                continue;
+            }
+        };
         count += 1;
         if pt == 104 {
             repaired_before_end = true;
@@ -499,6 +507,7 @@ async fn nack_servi_pendant_l_etalement_d_une_image() {
     }
     assert!(count > 800, "image d'un mégaoctet : {count} paquets");
     assert!(repaired_before_end, "le renvoi est parti après la fin de l'image : la boucle n'a pas lu le NACK pendant l'étalement");
+    assert!(beat_before_end, "aucun battement traité avant la fin de l'image : la boucle n'a pas lu le WebSocket pendant l'étalement");
     ctl(&tx, VoiceCtl::Disconnect).await;
 }
 

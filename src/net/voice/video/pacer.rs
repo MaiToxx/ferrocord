@@ -49,6 +49,8 @@ fn cost(p: &RtpOut) -> f64 {
 /// File d'envoi étalée des paquets vidéo d'une connexion.
 pub struct Pacer {
     media: VecDeque<RtpOut>,
+    /// Coût total des paquets d'image en attente (tenu à jour avec `media`).
+    media_cost: f64,
     repairs: VecDeque<RtpOut>,
     credit: f64,
     repair_credit: f64,
@@ -65,7 +67,7 @@ impl Default for Pacer {
 
 impl Pacer {
     pub fn new(now: Instant) -> Self {
-        Pacer { media: VecDeque::new(), repairs: VecDeque::new(), credit: INITIAL_BURST, repair_credit: 0.0, updated: now, progress: now, deadline: now }
+        Pacer { media: VecDeque::new(), media_cost: 0.0, repairs: VecDeque::new(), credit: INITIAL_BURST, repair_credit: 0.0, updated: now, progress: now, deadline: now }
     }
 
     /// Rien à envoyer.
@@ -83,15 +85,28 @@ impl Pacer {
         !self.is_empty() && now.saturating_duration_since(self.progress) >= STALL
     }
 
-    /// Jette tout ce qui attend.
-    pub fn clear(&mut self) {
+    /// Jette tout ce qui attend. Rend `true` si des paquets d'image sont jetés
+    /// (le flux est coupé) ; jeter seulement des renvois ne coupe rien.
+    pub fn clear(&mut self) -> bool {
+        let media = !self.media.is_empty();
         self.media.clear();
+        self.media_cost = 0.0;
         self.repairs.clear();
+        media
     }
 
     /// Octets d'image en attente.
     fn backlog(&self) -> f64 {
-        self.media.iter().map(cost).sum()
+        self.media_cost
+    }
+
+    /// Fin d'un repos : le temps passé sans rien à envoyer rend du crédit au
+    /// débit d'étalement, jusqu'à l'avance d'une image neuve (voir `INITIAL_BURST`).
+    fn wake(&mut self, now: Instant, rate: f64) {
+        let idle = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.credit = (self.credit + idle * rate).min(INITIAL_BURST);
+        self.updated = now;
+        self.progress = now;
     }
 
     /// Met en file les paquets d'une image, après ceux de la précédente si elle
@@ -108,17 +123,17 @@ impl Pacer {
         let abandoned = !idle && self.backlog() > rate;
         if abandoned {
             self.media.clear();
+            self.media_cost = 0.0;
         }
         if abandoned && !keyframe {
             return true;
         }
         if self.is_empty() {
-            // Le temps au repos ne se met pas en réserve : seule la petite
-            // avance d'une image neuve reste (voir `INITIAL_BURST`).
-            self.credit = self.credit.min(INITIAL_BURST);
-            self.updated = now;
-            self.progress = now;
+            // Le temps au repos ne se met pas en réserve au-delà de l'avance
+            // d'une image neuve.
+            self.wake(now, rate);
         }
+        self.media_cost += packets.iter().map(cost).sum::<f64>();
         self.media.extend(packets);
         self.deadline = now;
         abandoned
@@ -126,17 +141,15 @@ impl Pacer {
 
     /// Met en file des retransmissions (déjà plafonnées par demande). Rend le
     /// nombre de paquets réellement gardés.
-    pub fn queue_repairs(&mut self, packets: &[RtpOut], now: Instant) -> usize {
+    pub fn queue_repairs(&mut self, packets: impl IntoIterator<Item = RtpOut>, now: Instant, rate: u64) -> usize {
         if self.is_empty() {
-            self.credit = self.credit.min(INITIAL_BURST);
-            self.updated = now;
-            self.progress = now;
+            self.wake(now, rate.max(1) as f64);
         }
         let room = MAX_REPAIRS.saturating_sub(self.repairs.len());
-        let kept = packets.len().min(room);
-        self.repairs.extend(packets[..kept].iter().cloned());
+        let before = self.repairs.len();
+        self.repairs.extend(packets.into_iter().take(room));
         self.deadline = now;
-        kept
+        self.repairs.len() - before
     }
 
     fn refill(&mut self, now: Instant, rate: f64) {
@@ -171,7 +184,11 @@ impl Pacer {
                 break;
             }
             self.credit -= c;
+            self.media_cost -= c;
             out.extend(self.media.pop_front());
+        }
+        if self.media.is_empty() {
+            self.media_cost = 0.0;
         }
         if !out.is_empty() {
             self.progress = now;
@@ -231,6 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn deux_images_courantes_partent_chacune_entiere() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // 40 paquets de 1 000 octets : 41,6 Ko, sous l'avance de 48 Ko.
+        p.queue(frame(40, 1_000), t0, RATE, true);
+        assert_eq!(p.next_batch(t0, RATE).len(), 40);
+        // 100 ms de repos à 1 Mo/s rendent l'avance : la suivante part d'un trait aussi.
+        let t1 = t0 + Duration::from_millis(100);
+        p.queue(frame(40, 1_000), t1, RATE, false);
+        assert_eq!(p.next_batch(t1, RATE).len(), 40, "l'avance est rendue après le repos");
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn clear_dit_si_des_images_sont_jetees() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        p.queue_repairs(frame(3, 100), t0, RATE);
+        assert!(!p.clear(), "seulement des renvois");
+        p.queue(frame(3, 100), t0, RATE, true);
+        assert!(p.clear());
+        assert!(p.is_empty());
+    }
+
+    #[test]
     fn grosse_image_videe_au_debit_prevu() {
         let t0 = Instant::now();
         let mut p = Pacer::new(t0);
@@ -273,7 +315,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pacer::new(t0);
         // 300 renvois demandés d'un coup : jamais plus que le crédit de réparation par intervalle.
-        assert_eq!(p.queue_repairs(&frame(300, 1_000), t0), 300);
+        assert_eq!(p.queue_repairs(frame(300, 1_000), t0, RATE), 300);
         let mut now = t0;
         let mut sent = 0usize;
         let mut worst = 0usize;
@@ -294,9 +336,9 @@ mod tests {
     fn reparations_bornees_en_attente() {
         let t0 = Instant::now();
         let mut p = Pacer::new(t0);
-        assert_eq!(p.queue_repairs(&frame(400, 100), t0), 400);
-        assert_eq!(p.queue_repairs(&frame(400, 100), t0), MAX_REPAIRS - 400);
-        assert_eq!(p.queue_repairs(&frame(1, 100), t0), 0);
+        assert_eq!(p.queue_repairs(frame(400, 100), t0, RATE), 400);
+        assert_eq!(p.queue_repairs(frame(400, 100), t0, RATE), MAX_REPAIRS - 400);
+        assert_eq!(p.queue_repairs(frame(1, 100), t0, RATE), 0);
     }
 
     #[test]
@@ -304,7 +346,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pacer::new(t0);
         p.queue(frame(1_000, 1_000), t0, RATE, true);
-        p.queue_repairs(&frame(200, 1_000), t0);
+        p.queue_repairs(frame(200, 1_000), t0, RATE);
         let (sent, took) = drain(&mut p, t0, RATE);
         assert_eq!(sent, 1_200);
         // 1,25 Mo à 1 Mo/s moins l'avance : l'image n'attend pas la fin des renvois.
