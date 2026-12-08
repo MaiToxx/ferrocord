@@ -11,3 +11,9 @@ Ctrl seul garde le comportement d'origine (Ctrl+C, Ctrl+V inchangés).
 `Cargo.toml` (racine) la branche par `[patch.crates-io]`. À une montée de
 version d'egui : recopier la nouvelle version d'egui-winit et refaire ce seul
 changement (repérer `altgr_types_text`).
+
+Limite connue : Copier, Couper et Coller (`is_copy_command` et voisins) passent
+avant le texte et ignorent Alt. Avec Ctrl+Alt gauche, une disposition qui range
+un caractère sur Ctrl+Alt+C, X ou V (polonais : ć, ź) donne la commande au lieu
+du caractère. Le vrai AltGr n'est pas touché. Un `!modifiers.alt` dans ces trois
+tests la lèverait.

@@ -164,6 +164,12 @@ pub(super) fn with_chord(lang: Lang, b: &Bindings, a: Action, label: &str) -> St
 }
 
 /// Combinaison d'une touche pressée (Ctrl et Commande confondues).
+/// Alt tenu, ou une touche appuyée avec Alt dans cette image : Ctrl+Alt (faux
+/// Ctrl d'AltGr) n'est pas Ctrl, la touche morte `~` ou `` ` `` n'a pas de texte.
+pub(super) fn ctrl_alt_held(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.alt || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.alt)))
+}
+
 pub(super) fn chord_of(key: Key, m: egui::Modifiers) -> Chord {
     Chord { ctrl: m.ctrl || m.command, alt: m.alt, shift: m.shift, key: key.name().to_string() }
 }
@@ -444,7 +450,7 @@ impl App {
     /// Ctrl+1 à 9 : messages privés, puis les serveurs dans l'ordre du rail.
     fn guild_number_keys(&mut self, ui: &egui::Ui) {
         // Ctrl+Alt+chiffre (touche morte d'AltGr : `~`, `` ` ``) n'est pas Ctrl+chiffre.
-        if ui.input(|i| i.modifiers.alt || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.alt))) {
+        if ctrl_alt_held(ui) {
             return;
         }
         const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
