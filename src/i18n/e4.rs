@@ -21,8 +21,8 @@ pub mod t {
         DFN_ABOUT = "Nettoie votre micro sur cet ordinateur, avant l'envoi, avec le réseau de neurones DeepFilterNet3\u{a0}: clavier, ventilateur et bruits de rue sont retirés avec moins de voix métallique que RNNoise, mais le calcul est plus lourd et le son a 50\u{a0}ms de retard (le relâchement de l'appui-pour-parler est allongé d'autant). Actif, il remplace RNNoise, même activé\u{a0}; RNNoise ne reprend la place que si l'ordinateur ne suit pas et que le repli automatique est coché. Sans effet sur le son reçu.", "Cleans your microphone on this computer, before sending, with the DeepFilterNet3 neural network: keyboard, fan and street noise are removed with less metallic voice than RNNoise, but it costs more processing and the sound is delayed by 50 ms (push-to-talk release is extended by as much). While on, it replaces RNNoise, even if that is on too; RNNoise takes over only if the computer cannot keep up and automatic fallback is ticked. Has no effect on received sound.";
         DFN_LEVEL = "Intensité de DeepFilterNet", "DeepFilterNet strength";
         DFN_LEVEL_TIP = "Faible et moyen gardent un peu du bruit de la pièce (retrait limité à 12 ou 24\u{a0}dB)\u{a0}; fort laisse le modèle faire tout\u{a0}; très fort ajoute un filtre qui retire encore du bruit entre les mots.", "Low and medium keep some of the room sound (reduction limited to 12 or 24 dB); high lets the model do everything; very high adds a filter that removes more noise between words.";
-        DFN_LOW = "Faible (12 dB au plus)", "Low (12 dB at most)";
-        DFN_MEDIUM = "Moyen (24 dB au plus)", "Medium (24 dB at most)";
+        DFN_LOW = "Faible (12\u{a0}dB au plus)", "Low (12 dB at most)";
+        DFN_MEDIUM = "Moyen (24\u{a0}dB au plus)", "Medium (24 dB at most)";
         DFN_HIGH = "Fort", "High";
         DFN_VERY_HIGH = "Très fort", "Very high";
         DFN_AUTO = "Repli automatique sur RNNoise si le processeur ne suit pas", "Fall back to RNNoise automatically if the processor cannot keep up";

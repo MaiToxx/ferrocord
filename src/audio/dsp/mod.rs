@@ -188,6 +188,17 @@ impl VoiceChain {
         }
     }
 
+    /// Micro ou étage coupé, en repli : ce que RNNoise tenait en attente (les deux trames de
+    /// `backlog` et sa dernière demi-trame) est périmé et se remet à zéro, sans allocation.
+    fn forget_backlog(&mut self) {
+        if let Some(queue) = &mut self.backlog {
+            queue.fill([0.0; dfn::stage::CHAIN_FRAME]);
+            if let Some(rnn) = &mut self.rnn {
+                rnn.forget();
+            }
+        }
+    }
+
     /// Suppression de bruit de la trame : DeepFilterNet, ou RNNoise (plugin ou repli).
     fn suppress_noise(&mut self, mono: &mut [f32]) {
         if self.dfn.as_ref().is_some_and(|d| d.overloaded()) {
@@ -231,9 +242,12 @@ impl Processor for VoiceChain {
             let t = crate::voice::sante::chronometre();
             self.suppress_noise(mono);
             crate::voice::sante::noter(crate::voice::sante::Etage::Bruit, t);
-        } else if let Some(dfn) = &mut self.dfn {
+        } else {
             // Étage coupé : son historique serait périmé à la reprise.
-            dfn.idle();
+            if let Some(dfn) = &mut self.dfn {
+                dfn.idle();
+            }
+            self.forget_backlog();
         }
         let level = level::rms_db(mono);
         if s.auto_gain {
@@ -252,6 +266,7 @@ impl Processor for VoiceChain {
         if let Some(dfn) = &mut self.dfn {
             dfn.idle();
         }
+        self.forget_backlog();
     }
 }
 
@@ -546,6 +561,35 @@ mod tests {
         assert!(!chain.has_fallen_back() && chain.has_dfn() && !chain.has_rnn());
         assert!(!dfn::stage::fell_back());
         chain.dfn.as_ref().unwrap().wait_ready();
+    }
+
+    /// Repli en cours, puis micro coupé : au retour du micro, rien d'avant la coupure ne ressort
+    /// (ni les trames en attente, ni la dernière demi-trame de RNNoise).
+    #[test]
+    fn idle_in_fallback_forgets_what_was_pending() {
+        let _guard = dfn::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        for muted_by_setting in [false, true] {
+            let mut chain = VoiceChain::new(only_noise_with(1, 3, true));
+            chain.dfn.as_ref().unwrap().force_overload();
+            let far = [0.0f32; 960];
+            for frame in rnn::tests::noise(31, 0.2, 960 * 6).chunks(960) {
+                let mut x = frame.to_vec();
+                chain.process(&mut x, &far);
+            }
+            assert!(chain.has_fallen_back());
+            if muted_by_setting {
+                // Suppression coupée le temps d'une trame, puis rallumée.
+                chain.set_settings(DspSettings { noise_suppression: false, ..only_noise_with(1, 3, true) });
+                chain.process(&mut [0.2f32; 960], &far);
+                chain.set_settings(only_noise_with(1, 3, true));
+            } else {
+                chain.idle(&far);
+            }
+            let mut silence = [0.0f32; 960];
+            chain.process(&mut silence, &far);
+            let peak = silence.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(peak < 0.01, "du son d'avant la coupure ressort : {peak}");
+        }
     }
 
     /// Sans repli automatique, un étage surchargé ne cède jamais la place.

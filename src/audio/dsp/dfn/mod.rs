@@ -14,7 +14,6 @@ pub mod weights;
 use dsp::{BANDS, FILTERED, Features, Spectrum, Stft, apply_band_gains, post_filter};
 use net::{COEFFICIENTS, Network, TAPS};
 use realfft::num_complex::Complex32;
-use std::sync::Arc;
 
 /// Échantillons par trame : 10 ms à 48 kHz.
 pub const FRAME: usize = dsp::HOP;
@@ -22,19 +21,19 @@ pub const FRAME: usize = dsp::HOP;
 /// l'entrée de 30 ms.
 const LOOKAHEAD: usize = 2;
 
-pub struct DeepFilterNet {
+pub struct DeepFilterNet<'w> {
     stft: Stft,
     features: Features,
-    network: Network,
+    network: Network<'w>,
     /// Spectres bruités des `TAPS` dernières trames, le plus ancien d'abord.
     spectra: Box<[Spectrum; TAPS]>,
     /// Part du signal bruité remise dans la sortie, qui plafonne l'atténuation.
     noisy_share: f32,
     post_filter: f32,
 }
-impl DeepFilterNet {
+impl<'w> DeepFilterNet<'w> {
     /// Filtre sur ces poids (ceux de [`weights::load`]).
-    pub fn new(weights: Arc<[f32]>) -> Self {
+    pub fn new(weights: &'w [f32]) -> Self {
         Self {
             stft: Stft::new(),
             features: Features::new(),
@@ -156,7 +155,8 @@ pub(crate) mod tests {
         let golden = include_bytes!("../../../../tests/fixtures/dfn_reference.f32").as_chunks::<4>().0;
         let mut golden = golden.iter().map(|bytes| f32::from_le_bytes(*bytes));
         let mut voice = Voice::new();
-        let mut filter = DeepFilterNet::new(weights::load());
+        let weights = weights::load();
+        let mut filter = DeepFilterNet::new(&weights);
         let (mut error, mut power) = (0.0, 0.0);
         for tick in 0..170 {
             let mut frame = voice.frame(tick >= 50);
@@ -186,7 +186,8 @@ pub(crate) mod tests {
                 0.1 * ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0)
             })
             .collect();
-        let mut filter = DeepFilterNet::new(weights::load());
+        let weights = weights::load();
+        let mut filter = DeepFilterNet::new(&weights);
         filter.set_attenuation_limit(0.0);
         let mut out = Vec::new();
         for step in input.chunks(FRAME) {
@@ -208,7 +209,8 @@ pub(crate) mod tests {
         let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let run = |limit: f32| {
             let mut voice = Voice::new();
-            let mut filter = DeepFilterNet::new(weights::load());
+            let weights = weights::load();
+            let mut filter = DeepFilterNet::new(&weights);
             filter.set_attenuation_limit(limit);
             let mut energy = 0.0f64;
             for tick in 0..200 {
@@ -233,12 +235,12 @@ pub(crate) mod tests {
         let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let weights = weights::load();
         let mut voice = Voice::new();
-        let mut used = DeepFilterNet::new(weights.clone());
+        let mut used = DeepFilterNet::new(&weights);
         for _ in 0..30 {
             used.process(&mut voice.frame(true));
         }
         used.reset();
-        let mut fresh = DeepFilterNet::new(weights);
+        let mut fresh = DeepFilterNet::new(&weights);
         for _ in 0..10 {
             let [mut first, mut second] = [voice.frame(true); 2];
             used.process(&mut first);
@@ -258,7 +260,8 @@ pub(crate) mod tests {
     fn measure_the_cost_of_a_step() {
         let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let mut voice = Voice::new();
-        let mut filter = DeepFilterNet::new(weights::load());
+        let weights = weights::load();
+        let mut filter = DeepFilterNet::new(&weights);
         let (limit, post) = crate::audio::dsp::dfn::stage::limits(4);
         filter.set_attenuation_limit(limit);
         filter.set_post_filter(post);

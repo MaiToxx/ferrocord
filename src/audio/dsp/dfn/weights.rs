@@ -5,7 +5,6 @@
 //! plugin passe à « actif » ([`load`]). Plugin coupé, rien n'est converti ni alloué ; les
 //! poids convertis (8,5 Mio) sont rendus avec le réseau qui les lit.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Les poids en demi-précision, petit-boutiens, dans l'ordre que lit [`super::net`].
@@ -48,11 +47,11 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// Convertit les poids en `f32`. Appelé depuis le fil de traitement, jamais depuis un rappel audio.
-pub fn load() -> Arc<[f32]> {
+pub fn load() -> Box<[f32]> {
     CONVERSIONS.fetch_add(1, Ordering::Relaxed);
     debug_assert_eq!(F16.len(), COUNT * 2);
     let weights: Vec<f32> = F16.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect();
-    weights.into()
+    weights.into_boxed_slice()
 }
 
 #[cfg(test)]

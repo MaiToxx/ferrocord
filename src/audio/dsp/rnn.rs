@@ -53,6 +53,12 @@ impl Rnn {
         rnn
     }
 
+    /// Oublie la dernière demi-trame d'entrée : après une coupure, elle ne doit pas ressortir hors
+    /// de son contexte (le micro rouvert, parfois des minutes plus tard).
+    pub fn forget(&mut self) {
+        self.dry = [0.0; RNN_FRAME];
+    }
+
     /// Débruite `mono` sur place, par trames entières de 10 ms (un reste plus
     /// court, qui n'arrive pas dans la chaîne, passe tel quel). `strength` :
     /// 1 à 100.

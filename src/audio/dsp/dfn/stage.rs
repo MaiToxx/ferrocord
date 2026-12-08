@@ -6,8 +6,8 @@
 //! Le rappel de capture ne calcule rien : il confie la trame de 20 ms au fil « ferrocord-dfn »
 //! par une petite file bornée (aucune allocation, aucun verrou) et reprend la trame traitée
 //! *précédente*, ce qui ajoute 20 ms de retard fixe (50 ms en tout avec les 30 ms du modèle). Si
-//! le fil n'a pas rendu sa trame à temps, la trame d'avant passe telle quelle et un manque est
-//! compté. Le fil, lui, mesure ce que coûte chaque pas de 10 ms ([`Budget`]).
+//! le fil n'a pas rendu sa trame à temps, le son brut passe, retardé de ces mêmes 50 ms (sans saut
+//! ni répétition), et un manque est compté. Le fil, lui, mesure ce que coûte chaque pas de 10 ms ([`Budget`]).
 //!
 //! Trop de manques, ou un budget dépassé : [`DfnStage::overloaded`] devient vrai et la chaîne
 //! passe à RNNoise (voir `VoiceChain`), jusqu'au prochain changement de réglage ou d'appel.
@@ -28,6 +28,10 @@ pub const DELAY_MS: u32 = 50;
 /// Intensités : faible (plafond de 12 dB), moyen (24 dB), fort (modèle entier), très fort (+ post-filtre).
 pub const LEVELS: u8 = 4;
 
+/// Essais : intensité fictive dont le plafond d'atténuation est de 0 dB.
+#[cfg(test)]
+const TEST_NO_GAIN: u8 = 200;
+
 /// Plafond d'atténuation en dB (100 : aucun) et force du post-filtre d'une intensité (1 à 4),
 /// comme Serein.
 pub fn limits(level: u8) -> (f32, f32) {
@@ -35,6 +39,9 @@ pub fn limits(level: u8) -> (f32, f32) {
         0 | 1 => (12.0, 0.0),
         2 => (24.0, 0.0),
         3 => (100.0, 0.0),
+        // Essais : plafond nul, la sortie du filtre est l'entrée retardée de 30 ms.
+        #[cfg(test)]
+        TEST_NO_GAIN => (0.0, 0.0),
         _ => (100.0, 0.02),
     }
 }
@@ -140,9 +147,8 @@ pub struct DfnStage {
     seq: u64,
     /// Résultat arrivé en avance, pour la prochaine trame.
     pending: Option<Block>,
-    /// La trame d'entrée précédente : ce qui passe quand le fil est en retard.
-    dry: [f32; CHAIN_FRAME],
-    /// Les trois dernières trames d'entrée, la plus ancienne d'abord : RNNoise les reprend au repli.
+    /// Les trois dernières trames d'entrée, la plus ancienne d'abord : RNNoise les reprend au repli,
+    /// et un manque rend le son brut retardé de [`DELAY_MS`] tiré d'elles.
     history: [[f32; CHAIN_FRAME]; 3],
     misses: [bool; MISS_WINDOW],
     missed: usize,
@@ -175,7 +181,6 @@ impl DfnStage {
             generation: 0,
             seq: 0,
             pending: None,
-            dry: [0.0; CHAIN_FRAME],
             history: [[0.0; CHAIN_FRAME]; 3],
             misses: [false; MISS_WINDOW],
             missed: 0,
@@ -225,7 +230,6 @@ impl DfnStage {
                 self.generation = self.generation.wrapping_add(1);
                 self.seq = 0;
                 self.pending = None;
-                self.dry = [0.0; CHAIN_FRAME];
                 self.history = [[0.0; CHAIN_FRAME]; 3];
                 while self.done.try_recv().is_ok() {}
             }
@@ -246,7 +250,11 @@ impl DfnStage {
                     self.pending = Some(block);
                 }
             }
-            let before = std::mem::replace(&mut self.dry, *frame);
+            // Le son brut retardé comme les trames traitées (50 ms) : la fin de l'avant-avant-dernière
+            // trame, puis le début de l'avant-dernière. Il se lit avant le décalage de `history`.
+            let mut raw = [0.0; CHAIN_FRAME];
+            raw[..FRAME].copy_from_slice(&self.history[0][FRAME..]);
+            raw[FRAME..].copy_from_slice(&self.history[1][..FRAME]);
             self.history = [self.history[1], self.history[2], *frame];
             match found {
                 Some(block) => {
@@ -254,9 +262,9 @@ impl DfnStage {
                     self.note(false);
                 }
                 None => {
-                    // La trame précédente passe telle quelle. Ni au premier appel (rien avant) ni
-                    // tant que le fil charge ses poids, ce n'est un manque.
-                    *frame = before;
+                    // Le son brut passe, au même retard que le son traité : aucun saut. Ni au
+                    // premier appel (rien avant) ni tant que le fil charge ses poids, ce n'est un manque.
+                    *frame = raw;
                     let miss = want > 0 && self.ready();
                     self.note(miss);
                 }
@@ -292,7 +300,8 @@ impl DfnStage {
 
 /// Le fil de traitement : possède le réseau, rend chaque trame traitée.
 fn run(work: Receiver<Block>, give: SyncSender<Block>, shared: Arc<Shared>, watched: bool) {
-    let mut filter = DeepFilterNet::new(weights::load());
+    let weights = weights::load();
+    let mut filter = DeepFilterNet::new(&weights);
     shared.ready.store(true, Relaxed);
     let mut budget = Budget::new();
     let mut level = 0;
@@ -330,6 +339,9 @@ fn run(work: Receiver<Block>, give: SyncSender<Block>, shared: Arc<Shared>, watc
 mod tests {
     use super::*;
     use crate::audio::dsp::dfn::tests::SERIAL;
+
+    /// Retard de l'étage en échantillons (50 ms à 48 kHz).
+    const DELAYED: usize = 2_400;
 
     fn noise(seed: u32, amp: f32, n: usize) -> Vec<f32> {
         let mut s = seed;
@@ -376,7 +388,8 @@ mod tests {
     fn the_stage_returns_the_direct_output_one_frame_later() {
         let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let input = noise(3, 0.1, CHAIN_FRAME * 40);
-        let mut direct = DeepFilterNet::new(weights::load());
+        let weights = weights::load();
+        let mut direct = DeepFilterNet::new(&weights);
         let (limit, post) = limits(3);
         direct.set_attenuation_limit(limit);
         direct.set_post_filter(post);
@@ -404,7 +417,7 @@ mod tests {
         assert!(!stage.overloaded());
     }
 
-    /// Un fil qui ne rend rien : les trames passent telles quelles (retardées d'une trame) et le
+    /// Un fil qui ne rend rien : le son passe brut, retardé de 50 ms comme le son traité, et le
     /// repli est demandé après trop de manques, seulement si le repli automatique est permis.
     #[test]
     fn a_stalled_worker_leaves_the_audio_through_and_asks_for_the_fallback() {
@@ -423,8 +436,32 @@ mod tests {
             }
             stage.shared.hold.store(false, Relaxed);
             assert_eq!(stage.overloaded(), asks);
-            assert!(out[..CHAIN_FRAME].iter().all(|v| *v == 0.0));
-            assert_eq!(out[CHAIN_FRAME..], input[..input.len() - CHAIN_FRAME], "chaque trame est la précédente, telle quelle");
+            assert!(out[..DELAYED].iter().all(|v| *v == 0.0));
+            assert_eq!(out[DELAYED..], input[..input.len() - DELAYED], "le son brut, retardé comme le son traité");
+        }
+    }
+
+    /// Le fil est bloqué une seule trame au milieu d'un flux traité : sans plafond de gain, la sortie
+    /// reste l'entrée retardée de 50 ms partout, le manque compris (ni saut ni répétition).
+    #[test]
+    fn a_single_miss_leaves_the_delayed_stream_continuous() {
+        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let input = noise(9, 0.1, CHAIN_FRAME * 30);
+        let mut stage = DfnStage::build(TEST_NO_GAIN, false, false);
+        stage.wait_ready();
+        let mut out = Vec::new();
+        for (n, frame) in input.chunks(CHAIN_FRAME).enumerate() {
+            let mut x = frame.to_vec();
+            stage.shared.hold.store(n == 15, Relaxed);
+            stage.process(&mut x);
+            if n == 15 {
+                stage.shared.hold.store(false, Relaxed);
+            }
+            stage.settle();
+            out.extend_from_slice(&x);
+        }
+        for (i, (got, want)) in out[DELAYED..].iter().zip(&input).enumerate() {
+            assert!((got - want).abs() < 1e-4, "échantillon {i} : {got} au lieu de {want}");
         }
     }
 

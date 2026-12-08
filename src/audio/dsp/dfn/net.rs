@@ -5,7 +5,6 @@
 //! chaque boucle interne lit une mémoire contiguë.
 use super::dsp::{BANDS, FILTERED};
 use std::ops::Range;
-use std::sync::Arc;
 
 const CHANNELS: usize = 64;
 const HIDDEN: usize = 256;
@@ -19,41 +18,30 @@ pub const COEFFICIENTS: usize = 2 * TAPS;
 type Row = [f32; CHANNELS];
 
 /// Lecteur des poids, dans l'ordre où le fichier les range.
-struct Weights(&'static [f32]);
-impl Weights {
-    /// Lecteur sur les poids d'un réseau.
-    ///
-    /// # Sûreté
-    ///
-    /// Les tranches rendues vivent aussi longtemps que `owner`, que [`Network`] garde dans sa
-    /// dernière case : le tas d'un `Arc<[f32]>` ne bouge pas quand l'`Arc` est déplacé, personne
-    /// ne l'écrit, et `Network` ne laisse sortir aucune de ces tranches.
-    fn over(owner: &[f32]) -> Weights {
-        // SAFETY : voir ci-dessus ; la durée `'static` n'est jamais montrée hors de `Network`.
-        Weights(unsafe { std::mem::transmute::<&[f32], &'static [f32]>(owner) })
-    }
-    fn take(&mut self, len: usize) -> &'static [f32] {
+struct Weights<'w>(&'w [f32]);
+impl<'w> Weights<'w> {
+    fn take(&mut self, len: usize) -> &'w [f32] {
         let (head, rest) = self.0.split_at(len);
         self.0 = rest;
         head
     }
-    fn rows<const N: usize>(&mut self, count: usize) -> &'static [[f32; N]] {
+    fn rows<const N: usize>(&mut self, count: usize) -> &'w [[f32; N]] {
         self.take(count * N).as_chunks().0
     }
-    fn separable(&mut self) -> Separable {
+    fn separable(&mut self) -> Separable<'w> {
         Separable {
             taps: self.rows(3),
             mix: self.take(CHANNELS * CHANNELS),
             bias: self.take(CHANNELS),
         }
     }
-    fn skip(&mut self) -> Skip {
+    fn skip(&mut self) -> Skip<'w> {
         Skip {
             scale: self.take(CHANNELS),
             bias: self.take(CHANNELS),
         }
     }
-    fn gru(&mut self) -> Gru {
+    fn gru(&mut self) -> Gru<'w> {
         Gru {
             input: self.rows(HIDDEN),
             recurrent: self.rows(HIDDEN),
@@ -63,10 +51,10 @@ impl Weights {
 }
 
 /// Convolution séparée à trois points le long de la fréquence, puis mélange des canaux avec biais et ReLU.
-struct Separable {
-    taps: &'static [Row],
-    mix: &'static [f32],
-    bias: &'static [f32],
+struct Separable<'w> {
+    taps: &'w [Row],
+    mix: &'w [f32],
+    bias: &'w [f32],
 }
 #[derive(Clone, Copy)]
 enum Resample {
@@ -89,7 +77,7 @@ impl Resample {
         }
     }
 }
-impl Separable {
+impl Separable<'_> {
     fn run(&self, out: &mut [Row], input: &[Row], resample: Resample) {
         for (position, out) in out.iter_mut().enumerate() {
             let mut depthwise = [0.0; CHANNELS];
@@ -107,11 +95,11 @@ impl Separable {
 }
 
 /// Échelle, biais et ReLU par canal sur une carte de l'encodeur, ajoutés au chemin du décodeur.
-struct Skip {
-    scale: &'static [f32],
-    bias: &'static [f32],
+struct Skip<'w> {
+    scale: &'w [f32],
+    bias: &'w [f32],
 }
-impl Skip {
+impl Skip<'_> {
     fn add(&self, out: &mut [Row], input: &[Row]) {
         for (out, input) in out.iter_mut().zip(input) {
             let weights = self.scale.iter().zip(self.bias);
@@ -122,13 +110,13 @@ impl Skip {
     }
 }
 
-struct Gru {
-    input: &'static [[f32; GATES]],
-    recurrent: &'static [[f32; GATES]],
+struct Gru<'w> {
+    input: &'w [[f32; GATES]],
+    recurrent: &'w [[f32; GATES]],
     /// Biais d'entrée, puis biais récurrent.
-    bias: &'static [[f32; GATES]],
+    bias: &'w [[f32; GATES]],
 }
-impl Gru {
+impl Gru<'_> {
     fn step(&self, input: &[f32; HIDDEN], hidden: &mut [f32; HIDDEN]) {
         let (mut from_input, mut from_hidden) = (self.bias[0], self.bias[1]);
         for (&x, weights) in input.iter().zip(self.input) {
@@ -161,41 +149,39 @@ struct State {
     hidden: [[f32; HIDDEN]; 5],
 }
 
-pub struct Network {
-    band_input: &'static [[Row; 3]],
-    band_input_bias: &'static [f32],
-    band_down: [Separable; 3],
-    bin_input: &'static [[Row; 3]],
-    bin_input_mix: &'static [f32],
-    bin_input_bias: &'static [f32],
-    bin_down: Separable,
-    bin_embedding: &'static [f32],
-    encoder_in: &'static [f32],
-    encoder: Gru,
-    encoder_out: &'static [f32],
-    mask_in: &'static [f32],
-    mask: [Gru; 2],
-    mask_out: &'static [f32],
-    mask_skips: [Skip; 4],
-    mask_up: [Separable; 3],
-    mask_taps: &'static [Row],
+pub struct Network<'w> {
+    band_input: &'w [[Row; 3]],
+    band_input_bias: &'w [f32],
+    band_down: [Separable<'w>; 3],
+    bin_input: &'w [[Row; 3]],
+    bin_input_mix: &'w [f32],
+    bin_input_bias: &'w [f32],
+    bin_down: Separable<'w>,
+    bin_embedding: &'w [f32],
+    encoder_in: &'w [f32],
+    encoder: Gru<'w>,
+    encoder_out: &'w [f32],
+    mask_in: &'w [f32],
+    mask: [Gru<'w>; 2],
+    mask_out: &'w [f32],
+    mask_skips: [Skip<'w>; 4],
+    mask_up: [Separable<'w>; 3],
+    mask_taps: &'w [Row],
     mask_bias: f32,
-    filter_in: &'static [f32],
-    filter: [Gru; 2],
-    filter_skip: &'static [f32],
-    filter_pathway: &'static [[[f32; CHANNELS / 2]; TAPS]],
-    filter_pathway_mix: &'static [f32],
-    filter_pathway_bias: &'static [f32],
-    filter_out: &'static [f32],
+    filter_in: &'w [f32],
+    filter: [Gru<'w>; 2],
+    filter_skip: &'w [f32],
+    filter_pathway: &'w [[[f32; CHANNELS / 2]; TAPS]],
+    filter_pathway_mix: &'w [f32],
+    filter_pathway_bias: &'w [f32],
+    filter_out: &'w [f32],
     state: State,
-    /// Propriétaire des poids que lisent toutes les tranches ci-dessus : toujours la dernière case.
-    _weights: Arc<[f32]>,
 }
-impl Network {
+impl<'w> Network<'w> {
     /// Réseau sur ces poids (ceux de `weights::load`) ; panique si leur nombre est faux.
-    pub fn new(owner: Arc<[f32]>) -> Self {
+    pub fn new(owner: &'w [f32]) -> Self {
         assert_eq!(owner.len(), super::weights::COUNT, "poids de DeepFilterNet incomplets");
-        let mut weights = Weights::over(&owner);
+        let mut weights = Weights(owner);
         let band_input = weights.rows(9).as_chunks().0;
         let band_input_bias = weights.take(CHANNELS);
         let band_down = [
@@ -260,7 +246,6 @@ impl Network {
                 maps: vec![[0.0; CHANNELS]; TAPS * FILTERED],
                 hidden: [[0.0; HIDDEN]; 5],
             },
-            _weights: owner,
         }
     }
 
