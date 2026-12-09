@@ -197,6 +197,9 @@ impl Shared {
 /// Vers le fil de lecture.
 pub(super) enum PlayMsg {
     Packet { user_id: u64, seq: u16, opus: Vec<u8> },
+    /// Paquet du son d'un direct regardé : son horodatage RTP, et l'horloge
+    /// que la lecture publie (heure de sortie du son, `voice::sync`).
+    Synced { user_id: u64, seq: u16, ts: u32, opus: Vec<u8>, clock: Arc<super::sync::Clock> },
     Volume(u64, f32),
     Muted(u64, bool),
     /// Son court mixé à la sortie (phase 6) à partir de la trame `pos` ;
@@ -357,6 +360,8 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
     let mut rec_seen = 0u32;
     let mut far_plein = false;
     let mut last_call: Option<std::time::Instant> = None;
+    // Un direct regardé est joué : le rappel donne l'heure de sortie du son (aucun surcoût sinon).
+    let mut watching = false;
     let s = shared;
     Box::new(move |out: &mut [f32]| {
         let started = std::time::Instant::now();
@@ -381,6 +386,11 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
         while let Ok(m) = rx.try_recv() {
             match m {
                 PlayMsg::Packet { user_id, seq, opus } => eng.receive(user_id, seq, 0, &opus),
+                PlayMsg::Synced { user_id, seq, ts, opus, clock } => {
+                    eng.receive(user_id, seq, ts, &opus);
+                    eng.watch(user_id, &clock);
+                    watching = true;
+                }
                 PlayMsg::Volume(u, v) => eng.set_user_volume(u, v),
                 PlayMsg::Muted(u, b) => eng.set_user_muted(u, b),
                 PlayMsg::Clip { id, pcm, pos, volume, deafen } => {
@@ -394,6 +404,10 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
         }
         let deafened = s.deafened.load(Relaxed);
         eng.set_deafened(deafened);
+        if watching {
+            // Le premier échantillon rendu sort du périphérique après sa latence annoncée.
+            eng.set_output_time(super::sync::us_of(started) + u64::from(crate::audio::io::output_latency_us()));
+        }
         // Voix, sons courts, fichier joué, puis le volume de sortie et le limiteur
         // unique : plus aucun écrêtage dur après lui.
         eng.pull_playback(out);

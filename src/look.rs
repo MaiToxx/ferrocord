@@ -295,11 +295,15 @@ fn font_dirs() -> Vec<PathBuf> {
         if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
             dirs.push(PathBuf::from(root).join("Fonts"));
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
-        }
+        dirs.extend(user_font_dir());
     }
     dirs
+}
+
+/// Dossier des polices installées « pour moi seulement » (cas par défaut de Windows 10 et 11).
+pub(crate) fn user_font_dir() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"))
 }
 
 /// Familles des fichiers TrueType et OpenType de `dirs`, triées par nom ;
@@ -401,6 +405,134 @@ pub fn parse_names(t: &[u8]) -> Option<(String, String)> {
     }
     let [family, sub, pref_family, pref_sub] = best.map(|b| b.map(|(_, s)| s));
     Some((pref_family.or(family)?, pref_sub.or(sub).unwrap_or_default()))
+}
+
+/// Ce que les tables d'un fichier de police disent de sa famille, de sa graisse,
+/// de sa pente et de ses métriques de ligne (voir `ui::gg_sans`). Lu sur le
+/// contenu en mémoire : aucune table de glyphes n'est touchée.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SfntFacts {
+    /// Famille typographique (table `name`, identifiant 16, sinon 1).
+    pub family: String,
+    /// `OS/2.usWeightClass`.
+    pub weight: u16,
+    /// Bit 0 de `OS/2.fsSelection`.
+    pub italic: bool,
+    /// Le fichier a une table `fvar` (axes de variation).
+    pub variable: bool,
+    pub lines: LineMetrics,
+}
+
+/// Métriques de ligne d'un fichier, en unités de la police.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineMetrics {
+    pub units_per_em: u16,
+    /// `hhea` : ascendante, descendante (négative), interligne.
+    pub hhea: [i16; 3],
+    /// `OS/2` : ascendante, descendante (négative), interligne typographiques.
+    pub typo: [i16; 3],
+    /// `OS/2` : ascendante et descendante (positive) de Windows.
+    pub win: [u16; 2],
+    /// Bit 7 de `fsSelection` : les métriques typographiques font foi.
+    pub use_typo: bool,
+}
+
+/// Table `tag` d'un fichier sfnt (une police seule, pas une collection) ; `None`
+/// si elle manque ou sort du fichier.
+fn sfnt_table<'a>(font: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    if !matches!(font.get(..4)?, [0, 1, 0, 0] | b"true" | b"OTTO") {
+        return None;
+    }
+    let count = be16(font, 4)?.min(256);
+    for i in 0..count {
+        let rec = font.get(12 + i * 16..12 + i * 16 + 16)?;
+        if &rec[..4] == tag {
+            let (offset, len) = (be32(rec, 8)? as usize, be32(rec, 12)? as usize);
+            return font.get(offset..offset.checked_add(len)?);
+        }
+    }
+    None
+}
+
+fn be_i16(b: &[u8], at: usize) -> Option<i16> {
+    Some(be16(b, at)? as u16 as i16)
+}
+
+/// Faits d'une police lue en mémoire ; `None` pour une collection, un fichier
+/// tronqué ou sans une des tables `name`, `OS/2`, `head`, `hhea`.
+pub fn sfnt_facts(font: &[u8]) -> Option<SfntFacts> {
+    let (family, _) = parse_names(sfnt_table(font, b"name")?)?;
+    let os2 = sfnt_table(font, b"OS/2")?;
+    let head = sfnt_table(font, b"head")?;
+    let hhea = sfnt_table(font, b"hhea")?;
+    let selection = be16(os2, 62)?;
+    let lines = LineMetrics {
+        units_per_em: u16::try_from(be16(head, 18)?).ok().filter(|u| *u > 0)?,
+        hhea: [be_i16(hhea, 4)?, be_i16(hhea, 6)?, be_i16(hhea, 8)?],
+        typo: [be_i16(os2, 68)?, be_i16(os2, 70)?, be_i16(os2, 72)?],
+        win: [be16(os2, 74)? as u16, be16(os2, 76)? as u16],
+        use_typo: selection & 0x80 != 0,
+    };
+    Some(SfntFacts { family, weight: be16(os2, 4)? as u16, italic: selection & 1 != 0, variable: sfnt_table(font, b"fvar").is_some(), lines })
+}
+
+/// Police synthétique des essais : en-tête sfnt et quatre petites tables
+/// (`name`, `OS/2`, `head`, `hhea`), aucun dessin de glyphe.
+#[cfg(test)]
+pub(crate) struct TestFont<'a> {
+    pub family: &'a str,
+    /// Famille sous l'identifiant 16 (sinon 1).
+    pub preferred: bool,
+    pub weight: u16,
+    pub italic: bool,
+    pub variable: bool,
+    pub lines: LineMetrics,
+}
+
+#[cfg(test)]
+pub(crate) fn test_font(f: &TestFont<'_>) -> Vec<u8> {
+    let text: Vec<u8> = f.family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let id = if f.preferred { 16u16 } else { 1 };
+    let mut name = vec![0, 0, 0, 1, 0, 18];
+    for v in [3u16, 1, 0x409, id, text.len() as u16, 0] {
+        name.extend(v.to_be_bytes());
+    }
+    name.extend(&text);
+    let mut os2 = vec![0u8; 78];
+    os2[4..6].copy_from_slice(&f.weight.to_be_bytes());
+    let selection = u16::from(f.italic) | if f.lines.use_typo { 0x80 } else { 0 };
+    os2[62..64].copy_from_slice(&selection.to_be_bytes());
+    for (i, v) in f.lines.typo.iter().enumerate() {
+        os2[68 + 2 * i..70 + 2 * i].copy_from_slice(&v.to_be_bytes());
+    }
+    for (i, v) in f.lines.win.iter().enumerate() {
+        os2[74 + 2 * i..76 + 2 * i].copy_from_slice(&v.to_be_bytes());
+    }
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&f.lines.units_per_em.to_be_bytes());
+    let mut hhea = vec![0u8; 36];
+    for (i, v) in f.lines.hhea.iter().enumerate() {
+        hhea[4 + 2 * i..6 + 2 * i].copy_from_slice(&v.to_be_bytes());
+    }
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"OS/2", os2), (b"head", head), (b"hhea", hhea), (b"name", name)];
+    if f.variable {
+        tables.push((b"fvar", vec![0; 16]));
+    }
+    let mut out = vec![0, 1, 0, 0];
+    out.extend((tables.len() as u16).to_be_bytes());
+    out.extend([0u8; 6]);
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        out.extend(*tag);
+        out.extend([0u8; 4]);
+        out.extend((offset as u32).to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        offset += data.len();
+    }
+    for (_, data) in &tables {
+        out.extend(data);
+    }
+    out
 }
 
 // ---- Thèmes partageables (lot E5) : fichiers `.ferrotheme` ----

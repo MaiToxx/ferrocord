@@ -379,7 +379,11 @@ impl Render<'_> {
         if let Some(e) = self.embed.filter(|e| e.size == size) {
             return Some(e.line);
         }
-        self.t.line_height().filter(|_| size == self.t.typography.body)
+        if size != self.t.typography.body {
+            return None;
+        }
+        // Sans interligne du thème, celui de gg sans (si l'utilisateur l'a installée).
+        super::fonts::body_leading(self.t.line_height(), size)
     }
 
     /// Fonds arrondis sous les passages : préréglages calqués, texte courant (pas un extrait).

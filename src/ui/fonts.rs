@@ -28,6 +28,8 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId}
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod gg_sans;
+
 const BOLD: &str = "ferrocord-gras";
 const ITALIC: &str = "ferrocord-italique";
 const BOLD_ITALIC: &str = "ferrocord-gras-italique";
@@ -162,9 +164,51 @@ pub fn weight_of(family: &FontFamily) -> u16 {
 pub fn family_name(family: &FontFamily) -> &'static str {
     match family {
         FontFamily::Monospace => "consolas",
-        _ if FIGTREE_ON.load(std::sync::atomic::Ordering::Relaxed) => "figtree",
-        _ => "segoe",
+        _ => interface_name(FIGTREE_ON.load(std::sync::atomic::Ordering::Relaxed), gg_sans_found()),
     }
+}
+
+/// Nom de la police d'interface : gg sans quand le thème demande Figtree et que
+/// l'utilisateur l'a installée.
+fn interface_name(figtree: bool, gg: bool) -> &'static str {
+    match (figtree, gg) {
+        (true, true) => "gg sans",
+        (true, false) => "figtree",
+        (false, _) => "segoe",
+    }
+}
+
+/// gg sans, lue parmi les polices installées de Windows (jamais fournie par Ferrocord) :
+/// posée une fois par le fil « polices » (`install`), prise en compte au lancement suivant
+/// si elle est installée pendant que Ferrocord tourne.
+static GG: std::sync::OnceLock<Arc<gg_sans::GgSans>> = std::sync::OnceLock::new();
+
+/// L'utilisateur a gg sans sur ce PC (affichée à l'écran Apparence).
+pub(crate) fn gg_sans_found() -> bool {
+    GG.get().is_some()
+}
+
+/// Interligne « normal » d'une page pour `size` points, calculé sur les tables de gg sans ;
+/// `None` sans elle, quand le thème a la police du système, ou quand il ne diffère pas de la
+/// hauteur de ligne d'egui. Lecture sans verrou.
+pub(crate) fn natural_leading(size: f32) -> Option<f32> {
+    use std::sync::atomic::Ordering::Relaxed;
+    leading_of(FIGTREE_ON.load(Relaxed), CUSTOM_UI.load(Relaxed), GG.get().map(|g| &**g), size)
+}
+
+/// `natural_leading` sur des états donnés. Police d'interface choisie par l'utilisateur : elle
+/// garde la tête, gg sans n'est pas affichée, donc ses tables ne servent pas.
+fn leading_of(figtree: bool, custom_ui: bool, gg: Option<&gg_sans::GgSans>, size: f32) -> Option<f32> {
+    if !figtree || custom_ui {
+        return None;
+    }
+    gg?.natural_leading(size)
+}
+
+/// Interligne du texte courant : celui du thème quand il en impose un (toujours prioritaire),
+/// sinon celui de gg sans si elle est active et qu'il diffère de la hauteur de ligne d'egui.
+pub(crate) fn body_leading(theme: Option<f32>, size: f32) -> Option<f32> {
+    theme.or_else(|| natural_leading(size))
 }
 
 /// Jeu d'essai des glyphes (scène `glyphes` de l'aperçu et test de
@@ -244,7 +288,14 @@ fn instructed() -> egui::FontTweak {
 /// Définitions d'egui avec, en tête de chaque famille, les fichiers lus
 /// (`data[i]` pour `FILES[i]`, absents : police intégrée) ; `figtree` : Figtree
 /// devant, les fichiers du système en repli pour les glyphes qu'elle n'a pas.
+#[cfg(test)]
 fn definitions(data: [Option<Bytes>; N], figtree: bool) -> (FontDefinitions, Real) {
+    definitions_with(data, figtree, None)
+}
+
+/// [`definitions`] avec gg sans en tête de la famille d'interface quand `gg` la donne
+/// (Figtree seulement : la police du système et le choix de l'utilisateur gardent la tête).
+fn definitions_with(data: [Option<Bytes>; N], figtree: bool, gg: Option<&gg_sans::GgSans>) -> (FontDefinitions, Real) {
     let mut defs = FontDefinitions::default();
     let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut heads: [Option<String>; N] = Default::default();
@@ -261,7 +312,12 @@ fn definitions(data: [Option<Bytes>; N], figtree: bool) -> (FontDefinitions, Rea
                 // Consolas garde son interligne sous la ligne de base : dans une ligne de texte,
                 // le code montait de 3 points. Décalage qui pose sa ligne de base sur celle de la
                 // police d'interface (ascendantes et hauteurs de ligne lues dans les fichiers).
-                tweak.y_offset_factor = if figtree { 0.19 } else { 0.25 };
+                // Avec gg sans, il se cale sur ses tables (`gg_sans::code_offset`), pas sur une constante.
+                tweak.y_offset_factor = match (figtree, gg.and_then(|g| g.code_y)) {
+                    (true, Some(y)) => y,
+                    (true, None) => 0.19,
+                    (false, _) => 0.25,
+                };
             }
             let font = FontData::from_blob(bytes, 0).tweak(tweak);
             defs.font_data.insert(name.clone(), Arc::new(font));
@@ -317,15 +373,62 @@ fn definitions(data: [Option<Bytes>; N], figtree: bool) -> (FontDefinitions, Rea
     // Figtree en tête de chaque famille ; l'italique est la normale, penchée par egui.
     let lead = [(FontFamily::Proportional, 0), (FontFamily::Name(MEDIUM.into()), 1), (FontFamily::Name(DEMI.into()), 2), (FontFamily::Name(BOLD.into()), 3), (FontFamily::Name(ITALIC.into()), 0), (FontFamily::Name(BOLD_ITALIC.into()), 3)];
     // Polices de nom : la demi-grasse derrière elles est celle de Figtree aussi.
+    let named_gg: Vec<(FontFamily, gg_sans::Slot)> = match gg {
+        Some(g) => named.iter().map(|f| (f.clone(), g.demi)).collect(),
+        None => Vec::new(),
+    };
     for (family, i) in lead.into_iter().chain(named.into_iter().map(|f| (f, 2))) {
         if let Some(chain) = defs.families.get_mut(&family) {
             chain.insert(0, FIGTREE_WEIGHTS[i].0.to_owned());
         }
     }
-    (defs, Real { bold: true, italic: false })
+    let Some(gg) = gg else { return (defs, Real { bold: true, italic: false }) };
+    // gg sans devant Figtree, qui reste derrière pour les caractères qu'elle n'a pas. Une graisse
+    // ou une pente qu'elle n'a pas prend la plus proche (`gg_sans::assemble`) ; sans italiques,
+    // la normale, penchée par egui comme celle de Figtree.
+    let mut names: Vec<(gg_sans::Slot, String)> = Vec::new();
+    let italic = gg.italic;
+    let lead = [
+        (FontFamily::Proportional, gg.regular),
+        (FontFamily::Name(MEDIUM.into()), gg.medium),
+        (FontFamily::Name(DEMI.into()), gg.demi),
+        (FontFamily::Name(BOLD.into()), gg.bold),
+        (FontFamily::Name(ITALIC.into()), italic.unwrap_or(gg.regular)),
+        (FontFamily::Name(BOLD_ITALIC.into()), gg.bold_italic.or(italic).unwrap_or(gg.bold)),
+        (solo(), gg.regular),
+    ];
+    for (family, slot) in lead.into_iter().chain(named_gg) {
+        let name = match names.iter().find(|(s, _)| *s == slot) {
+            Some((_, n)) => n.clone(),
+            None => {
+                let file = &gg.files[slot.file];
+                let name = format!("gg-sans-{}", names.len());
+                // Ligne de base posée sur celle d'une page, d'après les tables du fichier.
+                let mut tweak = egui::FontTweak { y_offset_factor: gg_sans::baseline_offset(&file.lines), ..Default::default() };
+                if let Some(w) = slot.wght {
+                    tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", w)]);
+                }
+                defs.font_data.insert(name.clone(), Arc::new(FontData::from_blob(file.bytes.clone(), 0).tweak(tweak)));
+                names.push((slot, name.clone()));
+                name
+            }
+        };
+        if let Some(chain) = defs.families.get_mut(&family) {
+            if family == solo() {
+                // Sonde de `route_marks` : gg sans seule, sans Figtree derrière.
+                *chain = vec![name];
+            } else {
+                chain.insert(0, name);
+            }
+        }
+    }
+    // Avec une seule italique (400), le gras italique prend l'italique normale (`real.italic`
+    // vrai) : il perd sa graisse, egui n'appliquant ni gras ni pente synthétiques. Compromis voulu.
+    (defs, Real { bold: true, italic: italic.is_some() })
 }
 
-/// Famille de Figtree seule : dit si un diacritique est dans la police d'interface.
+/// Famille de la police d'interface seule (gg sans quand elle est là, sinon Figtree) : dit si un
+/// diacritique est dans la police qui dessine la lettre de base.
 const SOLO: &str = "ferrocord-interface-seule";
 /// Suffixe des familles jumelles, où la police du système passe devant.
 const TWIN: &str = "+systeme";
@@ -724,7 +827,7 @@ fn fonts_dir() -> Option<PathBuf> {
 // fichier ici, elle prend la police de Windows la plus proche, ou le fichier
 // que l'utilisateur a posé lui-même (`<réglages>/ferrocord/polices/7.otf` ou
 // `7.ttf`, voir [`read_names`]). gg sans, propriétaire, est rendue par la
-// demi-grasse de l'interface.
+// demi-grasse de l'interface : gg sans si l'utilisateur l'a installée, Figtree sinon.
 //
 // Une police embarquée ne coûte rien tant que personne ne la porte : ses
 // octets restent dans l'image de l'exécutable (pages jamais lues) et egui ne
@@ -985,10 +1088,18 @@ pub(super) struct Custom {
 }
 
 static CUSTOM: std::sync::Mutex<Option<Custom>> = std::sync::Mutex::new(None);
+/// Une police d'interface est choisie (copie de `CUSTOM.ui`, lisible sans verrou).
+static CUSTOM_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// L'utilisateur a choisi sa propre police d'interface (gg sans n'est alors pas affichée).
+pub(crate) fn custom_ui_active() -> bool {
+    CUSTOM_UI.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Change les polices choisies ; les familles sont refaites à l'image suivante.
 pub(super) fn set_custom(ctx: &egui::Context, custom: Custom) {
     use std::sync::atomic::Ordering::Relaxed;
+    CUSTOM_UI.store(matches!(&custom.ui, Some([Some(_), ..])), Relaxed);
     if let Ok(mut c) = CUSTOM.lock() {
         *c = Some(custom);
     }
@@ -1023,7 +1134,7 @@ fn lead_custom(defs: &mut FontDefinitions, real: &mut Real) {
 
 /// Familles d'egui pour ce qui est installé.
 fn build(a: &Applied) -> (FontDefinitions, Real) {
-    let (mut defs, mut real) = definitions(a.data.clone(), a.figtree);
+    let (mut defs, mut real) = definitions_with(a.data.clone(), a.figtree, GG.get().map(|g| &**g));
     with_fallbacks(&mut defs, &a.extra);
     // La police choisie passe devant tout, replis compris.
     lead_custom(&mut defs, &mut real);
@@ -1138,7 +1249,11 @@ pub fn install(ctx: &egui::Context) {
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new().name("polices".into()).spawn(move || {
         let data = FILES.map(|f| read(&dir, f, MAX_FONT_BYTES));
-        if data[0].is_some() {
+        // gg sans, si l'utilisateur l'a installée (lue en place, jamais copiée) : avant l'installation des familles.
+        if let Some(gg) = gg_sans::detect(Some(&dir)) {
+            let _ = GG.set(Arc::new(gg.with_code(data[CODE].as_deref().map(|b| b.as_ref()))));
+        }
+        if data[0].is_some() || gg_sans_found() {
             // Repli projeté ici aussi, puis une seule installation : une seule remise en page.
             let extra = read_fallbacks(&dir);
             read_names(&dir, crate::platform::config_dir().map(|d| d.join("ferrocord").join("polices")).as_deref());

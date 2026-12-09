@@ -166,7 +166,9 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
     let mut sound_src: Option<String> = None;
     // Qualité demandée pas encore partie.
     let mut wants: Option<Vec<(u64, u8)>> = None;
-    let mut receiving = Receiving::new(s.opts.video.clone(), s.sink.clone(), net.clone(), s.report.clone());
+    // Direct regardé : son et image synchronisés par les rapports d'émetteur (`FERROCORD_SYNC=0` : image montrée à son arrivée).
+    let presence = if matches!(s.role, Role::Watch { .. }) { super::sync::Presence::new() } else { None };
+    let mut receiving = Receiving::new(s.opts.video.clone(), s.sink.clone(), net.clone(), s.report.clone()).with_presence(presence.clone());
     // Dernière arrivée sur mon partage et rang de la prochaine image clé de
     // rattrapage ([`CATCH_UP_KEYS`]) ; rien hors de ces arrivées.
     let mut catch_up: Option<(tokio::time::Instant, usize)> = None;
@@ -257,11 +259,22 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         receiving.frame(user_id, tile.clone(), frame);
                     }
                 }
-                Some(NetEvent::Audio { user_id, seq, opus, .. }) => {
+                Some(NetEvent::Audio { user_id, seq, timestamp, opus }) => {
                     if s.role == (Role::Watch { owner: user_id })
                         && let Some(p) = s.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
                     {
-                        let _ = p.send(PlayMsg::Packet { user_id: user_id | STREAM_AUDIO, seq, opus });
+                        let user_id = user_id | STREAM_AUDIO;
+                        let _ = p.send(match &presence {
+                            Some(pr) => PlayMsg::Synced { user_id, seq, ts: timestamp, opus, clock: pr.clock.clone() },
+                            None => PlayMsg::Packet { user_id, seq, opus },
+                        });
+                    }
+                }
+                Some(NetEvent::SenderReport { user_id, video, ntp, rtp, valid }) => {
+                    if s.role == (Role::Watch { owner: user_id })
+                        && let Some(p) = &presence
+                    {
+                        p.report(video, ntp, rtp, valid, std::time::Instant::now());
                     }
                 }
                 Some(NetEvent::VideoState { user_id, active: false }) | Some(NetEvent::UserLeft(user_id)) => receiving.stop(user_id),
@@ -276,8 +289,19 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                 // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
                 Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
                 // Le direct garde son état « connecté » pendant une reprise ; le journal seul le dit.
-                Some(NetEvent::Reconnecting) => crate::sharelog::line(format_args!("direct : coupure, reprise en cours")),
-                Some(NetEvent::Resumed) => crate::sharelog::line(format_args!("direct : reprise réussie")),
+                Some(NetEvent::Reconnecting) => {
+                    crate::sharelog::line(format_args!("direct : coupure, reprise en cours"));
+                    // Les repères de synchronisation repartent à la reprise.
+                    if let Some(p) = &presence {
+                        p.restart();
+                    }
+                }
+                Some(NetEvent::Resumed) => {
+                    crate::sharelog::line(format_args!("direct : reprise réussie"));
+                    if let Some(p) = &presence {
+                        p.restart();
+                    }
+                }
                 Some(NetEvent::Closed(r)) => {
                     crate::sharelog::line(format_args!("direct : connexion fermée ({r:?})"));
                     match r {

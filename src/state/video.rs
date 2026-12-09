@@ -367,6 +367,93 @@ impl Rgba {
     }
 }
 
+/// Image YUV recopiée telle quelle, pour la conversion par la carte graphique
+/// (`ui::video::gpu`) : 1,5 octet par pixel à téléverser au lieu de 4, et
+/// aucun calcul de couleur sur le processeur.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Planes {
+    /// Taille de la source.
+    pub width: u32,
+    pub height: u32,
+    /// Taille de l'image rendue (la source, réduite pour tenir dans la tuile).
+    pub out: (u32, u32),
+    pub color: crate::video::convert::Color,
+    /// Chrominance entrelacée (NV12) plutôt qu'en deux plans (I420).
+    pub nv12: bool,
+    /// Plan Y, `width * height`.
+    pub y: Vec<u8>,
+    /// NV12 : le plan UV entrelacé ; I420 : le plan U puis le plan V.
+    pub c: Vec<u8>,
+}
+
+impl Planes {
+    /// Recopie les plans de `f` dans les tampons déjà là (aucune allocation à
+    /// une image de même taille que la précédente). `false` si `f` est en BGRA
+    /// ou incohérente.
+    pub fn fill(&mut self, f: &Frame, out: (u32, u32)) -> bool {
+        if !f.is_consistent() || f.width == 0 || f.height == 0 {
+            return false;
+        }
+        self.c.clear();
+        let (y, nv12) = match &f.data {
+            FrameData::I420 { y, u, v } => {
+                self.c.extend_from_slice(u);
+                self.c.extend_from_slice(v);
+                (y, false)
+            }
+            FrameData::Nv12 { y, uv } => {
+                self.c.extend_from_slice(uv);
+                (y, true)
+            }
+            FrameData::Bgra(_) => return false,
+        };
+        self.y.clear();
+        self.y.extend_from_slice(y);
+        (self.width, self.height, self.out, self.nv12) = (f.width, f.height, out, nv12);
+        // BT.601 à plage limitée, comme `to_rgba` : le même rendu sur les deux chemins.
+        self.color = crate::video::convert::Color::default();
+        true
+    }
+}
+
+/// Ce qu'une tuile reçoit : une image RGBA prête, ou les plans YUV à convertir.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Image {
+    Rgba(Rgba),
+    Planes(Planes),
+}
+
+/// Part de la source en dessous de laquelle la conversion reste sur le
+/// processeur : la réduction y envoie moins d'octets que les plans entiers.
+const GPU_MIN_SHARE_PERCENT: u32 = 70;
+
+/// Chemin d'une image : vrai pour la conversion par la carte graphique. Il faut
+/// que la carte soit disponible (rendu glow, programme créé), que l'image soit
+/// YUV, qu'aucune moyenne 2 × 2 ne soit faite et que la taille rendue vaille au
+/// moins 70 % de la source sur chaque axe. Grilles et petites tuiles restent sur
+/// le processeur, qui y est meilleur.
+pub fn gpu_route(src: (u32, u32), shown: (u32, u32), yuv: bool, gpu: bool) -> bool {
+    if !gpu || !yuv || src.0 == 0 || src.1 == 0 {
+        return false;
+    }
+    let (w, h) = fit(src, shown);
+    crate::video::convert::halvings(src.0, src.1, w, h) == 0 && w * 100 >= src.0 * GPU_MIN_SHARE_PERCENT && h * 100 >= src.1 * GPU_MIN_SHARE_PERCENT
+}
+
+/// Le chemin carte est-il permis d'après l'environnement ? `FERROCORD_VIDEO_GPU` :
+/// `1` l'impose, `0` l'interdit ; sans valeur, [`GPU_BY_DEFAULT`]. Pur : reçoit la valeur.
+pub fn gpu_allowed(var: Option<&str>) -> bool {
+    match var.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => GPU_BY_DEFAULT,
+    }
+}
+
+/// Le chemin carte n'est pas actif par défaut : sa bascule dépend d'une mesure
+/// (`docs/mesures.md`) qui reste à faire sur un direct de 1080p et de 1440p.
+pub const GPU_BY_DEFAULT: bool = false;
+
 #[derive(Default)]
 struct Slot {
     /// Dessinée à la dernière image de l'interface.
@@ -374,9 +461,14 @@ struct Slot {
     /// Taille affichée, en pixels physiques.
     shown: (u32, u32),
     generation: u64,
-    image: Option<Rgba>,
+    image: Option<Image>,
     /// Tampon rendu par l'interface, réutilisé pour l'image suivante.
     spare: Vec<u32>,
+    /// Plans rendus par l'interface, réutilisés pour l'image suivante.
+    spare_planes: Planes,
+    /// La carte n'a pas de case libre pour cette tuile : elle reste sur le
+    /// processeur jusqu'à ce qu'une case se libère ou qu'elle quitte l'écran.
+    no_gpu: bool,
     /// Arrivée de la dernière image, et intervalle moyen entre deux images
     /// (`None` tant que la cadence de la source n'est pas connue).
     last_push: Option<Instant>,
@@ -448,6 +540,8 @@ struct SinkInner {
     wake: Option<Wake>,
     wake_after: Option<WakeAfter>,
     pacer: Pacer,
+    /// La carte graphique sait convertir (programme créé par l'interface).
+    gpu: bool,
 }
 
 impl SinkInner {
@@ -501,12 +595,28 @@ impl VideoSink {
     }
 
     fn push_at(&self, tile: Tile, frame: &Frame, now: Instant) {
-        let (shown, mut buf) = {
+        let (shown, mut buf, gpu) = {
             let mut g = self.lock();
+            let gpu = g.gpu;
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
-            (slot.shown, std::mem::take(&mut slot.spare))
+            (slot.shown, std::mem::take(&mut slot.spare), gpu && !slot.no_gpu)
         };
         let (w, h) = fit((frame.width, frame.height), shown);
+        let yuv = !matches!(frame.data, FrameData::Bgra(_));
+        if gpu_route((frame.width, frame.height), shown, yuv, gpu) {
+            // Grande tuile : les plans partent tels quels, la carte fait la conversion.
+            let mut planes = {
+                let mut g = self.lock();
+                let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
+                slot.spare = buf;
+                std::mem::take(&mut slot.spare_planes)
+            };
+            if !planes.fill(frame, (w, h)) {
+                return;
+            }
+            self.deliver(&tile, Image::Planes(planes), now);
+            return;
+        }
         // Rapport ≤ ½ (grilles) : moyenne 2 × 2 des plans, répétée tant que la
         // taille affichée tient dans la moitié de l'image réduite ; cela garde les
         // traits fins (le texte d'un partage). Sinon la taille affichée, au plus
@@ -521,11 +631,19 @@ impl VideoSink {
         if !to_rgba(frame, w, h, halved, &mut buf) {
             return;
         }
+        self.deliver(&tile, Image::Rgba(Rgba { width: w, height: h, pixels: buf }), now);
+    }
+
+    /// Met l'image prête dans la case de la tuile (l'ancienne rend ses tampons) et réveille l'interface.
+    fn deliver(&self, tile: &Tile, image: Image, now: Instant) {
+        let tile = tile.clone();
         let (wake, after, plan) = {
             let mut g = self.lock();
             let Some(slot) = g.slots.get_mut(&tile).filter(|s| s.visible) else { return };
-            if let Some(old) = slot.image.replace(Rgba { width: w, height: h, pixels: buf }) {
-                slot.spare = old.pixels;
+            match slot.image.replace(image) {
+                Some(Image::Rgba(old)) => slot.spare = old.pixels,
+                Some(Image::Planes(old)) => slot.spare_planes = old,
+                None => {}
             }
             // Première image de la tuile : l'écran n'attend pas la fin d'une fenêtre.
             let first = slot.generation == 0;
@@ -549,6 +667,20 @@ impl VideoSink {
 
     /// Image plus récente que `seen` (génération), sortie de la file.
     pub fn take(&self, tile: &Tile, seen: u64) -> Option<(u64, Rgba)> {
+        match self.take_image(tile, seen)? {
+            (generation, Image::Rgba(img)) => Some((generation, img)),
+            // Des plans ne passent pas par ici : ils restent en file.
+            (_, planes) => {
+                if let Some(slot) = self.lock().slots.get_mut(tile) {
+                    slot.image = Some(planes);
+                }
+                None
+            }
+        }
+    }
+
+    /// Comme [`Self::take`], mais rend aussi les plans YUV de la conversion par la carte.
+    pub fn take_image(&self, tile: &Tile, seen: u64) -> Option<(u64, Image)> {
         let mut g = self.lock();
         let slot = g.slots.get_mut(tile)?;
         if slot.generation <= seen {
@@ -562,6 +694,33 @@ impl VideoSink {
         if let Some(slot) = self.lock().slots.get_mut(tile).filter(|s| s.visible) {
             slot.spare = pixels;
         }
+    }
+
+    /// Plans d'une image passée à la carte, réutilisés pour la suivante.
+    pub fn give_back_planes(&self, tile: &Tile, planes: Planes) {
+        if let Some(slot) = self.lock().slots.get_mut(tile).filter(|s| s.visible) {
+            slot.spare_planes = planes;
+        }
+    }
+
+    /// La réserve de la carte est pleine pour cette tuile : ses images repassent
+    /// par le processeur jusqu'à [`Self::allow_gpu_again`] ou sa sortie de l'écran.
+    pub fn deny_gpu(&self, tile: &Tile) {
+        if let Some(slot) = self.lock().slots.get_mut(tile) {
+            slot.no_gpu = true;
+        }
+    }
+
+    /// Une case de la carte s'est libérée : les tuiles refusées peuvent réessayer.
+    pub fn allow_gpu_again(&self) {
+        for slot in self.lock().slots.values_mut() {
+            slot.no_gpu = false;
+        }
+    }
+
+    /// La carte graphique sait convertir : les grandes tuiles YUV envoient leurs plans.
+    pub fn set_gpu(&self, on: bool) {
+        self.lock().gpu = on;
     }
 
     /// Pixels du tampon en réserve pour la prochaine conversion de cette tuile.
@@ -1029,6 +1188,135 @@ mod tests {
         assert_eq!(n.load(Ordering::Relaxed), 4);
     }
 
+
+    fn i420_4x4(seed: u8) -> Frame {
+        Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: (0..16).map(|i| i + seed).collect(), u: (0..4).map(|i| 100 + i + seed).collect(), v: (0..4).map(|i| 200 + i + seed).collect() } }
+    }
+
+    fn nv12_4x4(seed: u8) -> Frame {
+        Frame { width: 4, height: 4, pts_us: 0, data: FrameData::Nv12 { y: (0..16).map(|i| i + seed).collect(), uv: (0..8).map(|i| 50 + i + seed).collect() } }
+    }
+
+    #[test]
+    fn gpu_route_only_for_large_yuv_tiles() {
+        // 1080p affiché en 1080p : la carte.
+        assert!(gpu_route((1920, 1080), (1920, 1080), true, true));
+        // Affiché plus grand que la source : jamais agrandie, donc la source entière.
+        assert!(gpu_route((1920, 1080), (3840, 2160), true, true));
+        // Affiché en 640 × 360 : réduit, le processeur est meilleur.
+        assert!(!gpu_route((1920, 1080), (640, 360), true, true));
+        // Juste au-dessus et au-dessous de 70 % de la source.
+        assert!(gpu_route((1920, 1080), (1400, 788), true, true));
+        assert!(!gpu_route((1920, 1080), (1300, 731), true, true));
+        // BGRA : le processeur ; carte absente (`rendu-wgpu`, programme refusé) : le processeur.
+        assert!(!gpu_route((1920, 1080), (1920, 1080), false, true));
+        assert!(!gpu_route((1920, 1080), (1920, 1080), true, false));
+        assert!(!gpu_route((0, 0), (1920, 1080), true, true));
+    }
+
+    #[test]
+    fn gpu_switch_follows_the_environment() {
+        assert!(gpu_allowed(Some("1")));
+        assert!(!gpu_allowed(Some("0")));
+        assert_eq!(gpu_allowed(None), GPU_BY_DEFAULT);
+        assert_eq!(gpu_allowed(Some("peut-être")), GPU_BY_DEFAULT);
+    }
+
+    #[test]
+    fn planes_copy_i420_and_nv12_without_loss_and_reuse_their_buffers() {
+        let mut p = Planes::default();
+        let f = i420_4x4(0);
+        assert!(p.fill(&f, (4, 4)));
+        let FrameData::I420 { y, u, v } = &f.data else { unreachable!() };
+        assert!(!p.nv12);
+        assert_eq!((&p.y, &p.c[..4], &p.c[4..]), (y, &u[..], &v[..]));
+        assert_eq!((p.width, p.height, p.out), (4, 4, (4, 4)));
+        // Deuxième image de même taille : mêmes tampons, rien d'alloué.
+        let (py, pc) = (p.y.as_ptr(), p.c.as_ptr());
+        assert!(p.fill(&i420_4x4(7), (4, 4)));
+        assert_eq!((p.y.as_ptr(), p.c.as_ptr()), (py, pc));
+        assert_eq!(p.y[0], 7);
+        // NV12 : le plan UV entrelacé est gardé tel quel.
+        let f = nv12_4x4(3);
+        assert!(p.fill(&f, (4, 4)));
+        let FrameData::Nv12 { y, uv } = &f.data else { unreachable!() };
+        assert!(p.nv12);
+        assert_eq!((&p.y, &p.c), (y, uv));
+        // BGRA ou plans trop courts : refusés, rien ne part à la carte.
+        assert!(!p.fill(&Frame { width: 1, height: 1, pts_us: 0, data: FrameData::Bgra(vec![0; 4]) }, (1, 1)));
+        assert!(!p.fill(&Frame { width: 4, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 4], u: vec![], v: vec![] } }, (4, 4)));
+    }
+
+    #[test]
+    fn sink_sends_planes_to_the_card_only_where_it_wins() {
+        let sink = VideoSink::default();
+        let tile = Tile::Camera(BOB);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        // Carte pas prête : le processeur convertit.
+        sink.push(tile.clone(), &i420_4x4(0));
+        assert!(matches!(sink.take_image(&tile, 0), Some((1, Image::Rgba(_)))));
+        // Carte prête, grande tuile YUV : les plans partent tels quels.
+        sink.set_gpu(true);
+        sink.push(tile.clone(), &nv12_4x4(1));
+        let Some((2, Image::Planes(p))) = sink.take_image(&tile, 1) else { panic!("des plans étaient attendus") };
+        assert!(p.nv12 && p.out == (4, 4));
+        // `take` (images RGBA) ne vole pas des plans en attente.
+        sink.give_back_planes(&tile, p);
+        sink.push(tile.clone(), &i420_4x4(2));
+        assert!(sink.take(&tile, 2).is_none());
+        assert!(matches!(sink.take_image(&tile, 2), Some((3, Image::Planes(_)))));
+        // Tuile réduite : retour au processeur, même carte prête.
+        sink.show(&[(tile.clone(), (1, 1))]);
+        sink.push(tile.clone(), &i420_4x4(3));
+        assert!(matches!(sink.take_image(&tile, 3), Some((4, Image::Rgba(_)))));
+        // BGRA : le processeur.
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &Frame { width: 4, height: 4, pts_us: 0, data: FrameData::Bgra(vec![9; 64]) });
+        assert!(matches!(sink.take_image(&tile, 4), Some((5, Image::Rgba(_)))));
+        // Carte coupée (échec du shader ou du rendu) : le processeur.
+        sink.set_gpu(false);
+        sink.push(tile.clone(), &nv12_4x4(4));
+        assert!(matches!(sink.take_image(&tile, 5), Some((6, Image::Rgba(_)))));
+    }
+
+    #[test]
+    fn tile_denied_a_card_slot_falls_back_to_the_cpu() {
+        let sink = VideoSink::default();
+        sink.set_gpu(true);
+        let tile = Tile::Camera(BOB);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &i420_4x4(0));
+        let Some((1, Image::Planes(p))) = sink.take_image(&tile, 0) else { panic!("des plans étaient attendus") };
+        sink.give_back_planes(&tile, p);
+        sink.deny_gpu(&tile);
+        sink.push(tile.clone(), &i420_4x4(1));
+        assert!(matches!(sink.take_image(&tile, 1), Some((2, Image::Rgba(_)))));
+        // Une case se libère : la tuile réessaie la carte.
+        sink.allow_gpu_again();
+        sink.push(tile.clone(), &i420_4x4(2));
+        assert!(matches!(sink.take_image(&tile, 2), Some((3, Image::Planes(_)))));
+        // Refusée puis sortie de l'écran : le refus est oublié.
+        sink.deny_gpu(&tile);
+        sink.show(&[]);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &i420_4x4(3));
+        assert!(matches!(sink.take_image(&tile, 0), Some((_, Image::Planes(_)))));
+    }
+
+    #[test]
+    fn planes_returned_by_the_card_serve_the_next_image() {
+        let sink = VideoSink::default();
+        sink.set_gpu(true);
+        let tile = Tile::Camera(BOB);
+        sink.show(&[(tile.clone(), (4, 4))]);
+        sink.push(tile.clone(), &i420_4x4(0));
+        let Some((_, Image::Planes(p))) = sink.take_image(&tile, 0) else { panic!() };
+        let ptr = p.y.as_ptr();
+        sink.give_back_planes(&tile, p);
+        sink.push(tile.clone(), &i420_4x4(1));
+        let Some((_, Image::Planes(p))) = sink.take_image(&tile, 1) else { panic!() };
+        assert_eq!(p.y.as_ptr(), ptr, "les mêmes tampons : aucune allocation par image");
+    }
     #[test]
     fn conversions_are_correct_and_reject_short_planes() {
         let mut out = Vec::new();

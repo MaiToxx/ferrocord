@@ -635,6 +635,38 @@ fn le_rattrapage_jette_le_presque_muet_et_garde_la_parole() {
     assert_eq!(burst(&voice), 0, "la parole en retard est gardée");
 }
 
+/// Le son d'un direct regardé publie son horloge : l'horodatage RTP du paquet joué et son heure de sortie
+/// (instant du tirage plus la position du paquet dans la sortie), sans que la voix d'un appel en publie.
+#[test]
+fn le_son_d_un_direct_publie_l_heure_de_sortie_de_ses_paquets() {
+    use crate::voice::sync::Clock;
+    let pk = packets(300.0, 0.3, 40);
+    let clock = Arc::new(Clock::new());
+    let mut e = Engine::new();
+    let base = 5_000_000u64;
+    for (i, p) in pk.iter().enumerate() {
+        e.receive(1, i as u16, 1_000_000 + (i * FRAME) as u32, p);
+        e.watch(1, &clock);
+        // Une voix d'appel qui n'a pas d'horloge n'en publie pas.
+        e.receive(2, i as u16, 0, p);
+        // Tirages de 10 ms, comme le périphérique : l'heure du premier échantillon de chacun.
+        for half in 0..2u64 {
+            e.set_output_time(base + (i as u64 * 2 + half) * 10_000);
+            e.pull_playback(&mut vec![0.0; FRAME]);
+        }
+    }
+    // Le tampon de gigue retient les premiers paquets : le son joué sort après son horodatage,
+    // à raison de 20 ms par trame, et l'horloge relie les deux sans écart d'une trame à l'autre.
+    let rtp = 1_000_000 + 30 * FRAME as u32;
+    let a = clock.out_time_us(rtp, base + 1_000_000).expect("horloge publiée");
+    let b = clock.out_time_us(rtp + FRAME as u32, base + 1_000_000).unwrap();
+    assert_eq!(b - a, 20_000, "une trame de 20 ms de plus");
+    // Le paquet 30 sort en retard sur son arrivée de la longueur de la mémoire de gigue, pas avant.
+    let arrival = base as i64 + 30 * 20_000;
+    assert!(a >= arrival, "sortie {a} avant l'arrivée {arrival}");
+    assert!(a <= arrival + 220_000, "sortie {a} trop tard ({arrival})");
+}
+
 /// Un appel simulé fait travailler les étages du mixage, du décodage et de l'encodage.
 #[cfg(windows)]
 #[test]

@@ -167,6 +167,94 @@ pub fn blocks(p: &[u8]) -> impl Iterator<Item = Block> + '_ {
     })
 }
 
+/// Rapport d'émetteur lu dans un RTCP déchiffré : sa SSRC, l'heure NTP de
+/// l'émetteur (32.32) et l'horodatage RTP du même instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderInfo {
+    pub ssrc: u32,
+    pub ntp: u64,
+    pub rtp: u32,
+}
+
+/// Rapports d'émetteur d'un paquet RTCP composé (en clair). Un paquet
+/// tronqué ou mal formé arrête la lecture ; les autres types sont ignorés.
+pub fn sender_infos(mut b: &[u8]) -> Vec<SenderInfo> {
+    let mut out = Vec::new();
+    while b.len() >= 4 {
+        let len = 4 * (usize::from(u16::from_be_bytes([b[2], b[3]])) + 1);
+        if b[0] >> 6 != 2 || len > b.len() {
+            break;
+        }
+        let (p, rest) = b.split_at(len);
+        b = rest;
+        if p[1] == SR && p.len() >= 28 {
+            let ntp = u64::from_be_bytes([p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]]);
+            out.push(SenderInfo { ssrc: be32(p, 4), ntp, rtp: be32(p, 16) });
+        }
+    }
+    out
+}
+
+/// Flux suivis au plus par [`SrFilter`] (le son et l'image d'un direct, avec de la marge).
+const SR_STREAMS: usize = 8;
+/// Écart RTP toléré entre un rapport et le dernier paquet reçu de la même SSRC : 10 s.
+const SR_MAX_GAP_SECS: u64 = 10;
+
+/// Validation des rapports d'émetteur d'un direct regardé : la SSRC doit être
+/// connue (un paquet en est arrivé), l'heure NTP non nulle et croissante, et
+/// l'horodatage RTP à moins de 10 s du dernier paquet reçu.
+#[derive(Default)]
+pub struct SrFilter {
+    streams: [SrStream; SR_STREAMS],
+    /// Emplacement repris quand tous sont pris (flux disparus, SSRC changées).
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SrStream {
+    ssrc: u32,
+    /// Dernier horodatage RTP reçu (`None` : emplacement libre).
+    rtp: Option<u32>,
+    /// Cadence du flux, en Hz (son 48 kHz, image 90 kHz).
+    hz: u32,
+    ntp: u64,
+}
+
+impl SrFilter {
+    /// Un paquet RTP de la SSRC est arrivé (`hz` : 48 000 pour le son, 90 000 pour l'image).
+    pub fn note_rtp(&mut self, ssrc: u32, rtp: u32, hz: u32) {
+        let known = self.streams.iter().position(|s| s.rtp.is_some() && s.ssrc == ssrc);
+        let at = known.or_else(|| self.streams.iter().position(|s| s.rtp.is_none())).unwrap_or_else(|| {
+            // Tous pris : le plus ancien cède sa place.
+            self.cursor = (self.cursor + 1) % SR_STREAMS;
+            self.cursor
+        });
+        let s = &mut self.streams[at];
+        if known.is_none() {
+            *s = SrStream { ssrc, rtp: None, hz, ntp: 0 };
+        }
+        s.rtp = Some(rtp);
+    }
+
+    /// Le rapport est-il à retenir ? Refusé : SSRC inconnue, NTP nul ou qui
+    /// ne croît pas, saut RTP de plus de 10 s.
+    pub fn accept(&mut self, ssrc: u32, ntp: u64, rtp: u32) -> bool {
+        let Some(s) = self.streams.iter_mut().find(|s| s.rtp.is_some() && s.ssrc == ssrc) else { return false };
+        let Some(last) = s.rtp else { return false };
+        let gap = i64::from(rtp.wrapping_sub(last) as i32).unsigned_abs();
+        if ntp == 0 || ntp <= s.ntp || gap > u64::from(s.hz) * SR_MAX_GAP_SECS {
+            return false;
+        }
+        s.ntp = ntp;
+        true
+    }
+
+    /// Oublie tout (changement de session de transport).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// SSRC de mes flux (0 : ne désigne rien).
 #[derive(Clone, Copy, Default)]
 pub struct Mine {
@@ -438,6 +526,51 @@ mod tests {
         compound.extend([0x81, 201, 0, 1, 0, 0, 0, 5]);
         assert_eq!(parse(&compound), vec![Feedback::Pli { media: 7 }, Feedback::Fir { ssrcs: vec![8] }]);
         assert!(parse(&[0x81, 205, 0, 50, 0]).is_empty(), "longueur mensongère");
+    }
+
+    #[test]
+    fn les_rapports_d_emetteur_se_lisent_dans_un_paquet_compose() {
+        let mut compound = sender_report(9, 5 << 32 | 77, 90_000, 10, 1000);
+        compound.extend(pli(1, 7));
+        compound.extend(sender_report(10, 6 << 32, 48_000, 1, 1));
+        assert_eq!(
+            sender_infos(&compound),
+            vec![SenderInfo { ssrc: 9, ntp: 5 << 32 | 77, rtp: 90_000 }, SenderInfo { ssrc: 10, ntp: 6 << 32, rtp: 48_000 }]
+        );
+        assert!(sender_infos(&compound[..20]).is_empty(), "paquet tronqué");
+        assert!(sender_infos(&pli(1, 7)).is_empty());
+    }
+
+    #[test]
+    fn un_rapport_d_emetteur_est_refuse_sans_paquet_vu_ni_ntp_croissant_ni_saut_rtp() {
+        let mut f = SrFilter::default();
+        // SSRC jamais vue : refusé.
+        assert!(!f.accept(5, 1 << 32, 1000));
+        f.note_rtp(5, 1000, 48_000);
+        assert!(f.accept(5, 1 << 32, 1200));
+        // NTP égal ou en arrière : refusé ; NTP nul : refusé.
+        assert!(!f.accept(5, 1 << 32, 1200));
+        assert!(!f.accept(5, (1 << 32) - 1, 1200));
+        assert!(!f.accept(5, 0, 1200));
+        // Saut RTP de 20 s : refusé (son à 48 kHz) ; 9 s : accepté.
+        assert!(!f.accept(5, 3 << 32, 1000 + 20 * 48_000));
+        assert!(f.accept(5, 3 << 32, 1000 + 9 * 48_000));
+        // L'image à 90 kHz : 20 s refusées, bouclage à 32 bits sans saut.
+        f.note_rtp(6, u32::MAX - 100, 90_000);
+        assert!(f.accept(6, 4 << 32, 200));
+        assert!(!f.accept(6, 5 << 32, 20 * 90_000));
+        // Une autre SSRC n'est pas confondue.
+        assert!(!f.accept(7, 9 << 32, 0));
+    }
+
+    #[test]
+    fn le_filtre_des_rapports_reprend_la_place_du_plus_ancien_quand_il_est_plein() {
+        let mut f = SrFilter::default();
+        for s in 0..20u32 {
+            f.note_rtp(s, 0, 48_000);
+        }
+        // Les dernières SSRC vues sont suivies ; la toute dernière l'est sûrement.
+        assert!(f.accept(19, 1 << 32, 0));
     }
 
     #[test]

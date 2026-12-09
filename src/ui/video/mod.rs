@@ -13,6 +13,7 @@
 //! tests). Rien ne se redessine au repos : seules les images reçues pour une
 //! tuile affichée réveillent l'interface.
 
+mod gpu;
 mod icons;
 mod tiles;
 
@@ -63,6 +64,22 @@ impl VideoUi {
     /// non dessinées sont gardées pour le retour.
     pub(super) fn keep_textures(&mut self, keep: bool) {
         self.screens.keep = keep;
+    }
+
+    /// Conversion YUV → RGB par la carte graphique pour les grandes tuiles
+    /// (`FERROCORD_VIDEO_GPU`) : programmes créés au lancement, contexte courant.
+    pub(super) fn attach_gpu(&mut self, gl: Option<&std::sync::Arc<eframe::glow::Context>>) {
+        self.screens.attach_gpu(gl);
+    }
+
+    /// À chaque image : réserve inscrite dans egui, chemin carte ouvert ou fermé.
+    pub(super) fn gpu_frame(&mut self, frame: &mut eframe::Frame, sink: &VideoSink) {
+        self.screens.gpu_frame(frame, sink);
+    }
+
+    /// Fermeture de l'application.
+    pub(super) fn gpu_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.screens.gpu_exit(gl);
     }
 }
 

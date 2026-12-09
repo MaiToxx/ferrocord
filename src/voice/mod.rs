@@ -36,6 +36,7 @@ pub(crate) fn vk_char(vk: u32) -> Option<char> {
 mod recorder;
 pub mod sante;
 mod stream;
+pub mod sync;
 pub mod teardown;
 pub mod video;
 

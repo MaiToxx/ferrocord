@@ -133,8 +133,8 @@ token_texts! {
                ["Logo", "Login screen logo"];
         line_height = ["Interligne", "Hauteur d'une ligne de message\u{a0}; 0\u{a0}: celle de la police"],
                       ["Line height", "Height of a line of message text; 0: the font's own"];
-        family = ["Police", "Police de l'interface\u{a0}: Figtree, fournie avec Ferrocord, ou Segoe UI du système\u{a0}; le code reste en Consolas"],
-                 ["Font", "Interface font: Figtree, shipped with Ferrocord, or the system's Segoe UI; code stays in Consolas"];
+        family = ["Police", "Police de l'interface\u{a0}: Figtree, fournie avec Ferrocord (ou gg sans, si vous l'avez installée), ou Segoe UI du système\u{a0}; le code reste en Consolas"],
+                 ["Font", "Interface font: Figtree, shipped with Ferrocord (or gg sans, if you have installed it), or the system's Segoe UI; code stays in Consolas"];
     }
     shapes {
         roundness = ["Arrondi des coins", "Multiplie tous les rayons ci-dessous (0 = coins carrés)"],

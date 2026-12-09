@@ -633,7 +633,12 @@ fn build_output(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<
         device
             .build_output_stream::<T, _, _>(
                 config,
-                move |data: &mut [T], _| playback_data(&s, data),
+                move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    // Latence annoncée du pilote, pour dater le son d'un direct regardé.
+                    let ts = info.timestamp();
+                    super::set_output_latency(ts.playback.saturating_duration_since(ts.callback));
+                    playback_data(&s, data);
+                },
                 on_error(false, numero, ctl.clone()),
                 None,
             )

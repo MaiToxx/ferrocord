@@ -2223,3 +2223,128 @@ d'egui sur le texte coupé) et une fois par pseudo (même cache). Le texte latin
 `latin_text_is_untouched` vérifie que la galley est identique à celle d'egui. À relever sur une
 vraie conversation : temps d'image d'un fil de 50 messages mixtes, avant et après, au premier
 affichage puis au défilement.
+
+### Lot L110 : décodage H.264 par la carte graphique (8 décembre 2026)
+
+Le décodeur H.264 de Windows reçoit un gestionnaire de périphériques Direct3D 11 (`codec/dxva.rs`, créé une
+fois par processus et gardé, quelques Mio) ; une transformée qui le refuse, ou une machine sans carte,
+décode sur le processeur. `FERROCORD_DXVA=0` force le processeur (diagnostic). Les images sont relues
+par une texture de relecture gardée par décodeur (`Readback`) : le `Lock` d'un tampon de la carte en
+refait une à chaque image. Le lecteur des vidéos jointes reçoit le même gestionnaire et se rouvre sans
+lui si l'ouverture échoue. Un décodeur de la carte qui échoue sur une image clé est remplacé par le
+décodeur logiciel pour ce participant, jusqu'à la fin de sa vidéo (une ligne dans `partage.log`).
+VP8, VP9 et AV1 restent sur le processeur. Relevé (essai `#[ignore]` `survey_hardware_decoders_and_memory`,
+`MFTEnumEx` avec `MFT_ENUM_FLAG_HARDWARE`, Radeon RX 5600M) : aucune transformée matérielle de décodage
+pour VP8, VP9 ni AV1, et aucune non plus pour H.264, qui passe pourtant par la carte : le décodeur H.264
+de Windows prend le périphérique Direct3D lui-même, il n'est pas inscrit comme transformée matérielle. Ce
+relevé ne dit donc rien d'un éventuel VP9 ou AV1 par la carte ; ils restent sur le processeur.
+Les images des vidéos jointes passent par la même relecture que celle du décodeur (`hardware_or_lock_frame`).
+
+Mesure faite en version de débogage (aucune compilation de release dans ce lot), essai `#[ignore]`
+`measure_the_h264_decoding_cost` : 55 images 1080p (encodeur logiciel), cycles du **processus** par
+image (la transformée décode sur ses propres fils : les cycles du fil appelant sous-estimeraient le
+logiciel), Radeon RX 5600M :
+
+| | logiciel | carte graphique |
+|---|---|---|
+| décodage sans copie (`decode_skip`) | 18,5 à 24 millions de cycles | 2,4 à 3,0 millions |
+| décodage avec mise en plans I420 | 20 à 22 millions | 21 à 25 millions |
+
+Le second rang est faussé par le débogage : la mise en plans NV12 → I420 (boucle par point, non
+optimisée ici) coûte 14,5 millions de cycles par image, mesurés à part, contre une simple copie pour le
+logiciel (sortie déjà en I420). Retranchée, la carte graphique revient à environ 6,5 millions (décodage
+et relecture), soit environ 3 fois moins que le logiciel : le gain attendu est confirmé, au prix d'un
+reste à relever en version optimisée (`cargo test --release --lib measure_the_h264_decoding_cost
+-- --ignored --nocapture --test-threads=1`, sur un PC au repos). Si le gain y tombait sous 30 %, il
+faudrait remettre le processeur par défaut. Le décodage par la carte graphique garde le temps mural
+par image sous les 16,7 ms d'un direct à 60 images/s ; sur un direct réel, vérifier dans le
+Gestionnaire des tâches que « Video Decode » est actif et que le processeur de Ferrocord baisse.
+Mémoire du processus d'essai (débogage) avant et après la création du gestionnaire : ensemble de travail
+de 18,8 à 45,6 Mio, mémoire privée de 4,2 à 58 Mio. Ce coût comprend le chargement des bibliothèques
+Direct3D et du pilote graphique, payé une fois par processus à la première vidéo décodée.
+
+## gg sans installée par l'utilisateur (audit 2, lot L105)
+
+Détection sur le fil « polices » (jamais sur celui de l'interface) : lecture des valeurs
+« gg sans » des deux clés du registre des polices, puis, à défaut, des fichiers du dossier des
+polices de l'utilisateur ; chaque fichier est projeté en mémoire (jamais copié), vérifié par ses
+tables `name`, `OS/2`, `head` et `hhea` (collections ignorées, fichiers tronqués refusés). Rien
+n'est écrit, envoyé ni consigné, hors la ligne « gg sans : trouvée, N faces » ou « absente ».
+
+Le décalage de ligne de base se déduit des tables : une page place la ligne de base d'une ligne
+de hauteur L à `(L - (A + D)) / 2 + A` (métriques Win, ou typographiques si le bit 7 de
+`fsSelection` est posé), egui à `a + (L - (a + d + g)) / 2` (métriques d'epaint) ; la hauteur L
+s'élimine et l'écart vaut `((A - D) - (a - d - g)) / 2`, divisé par le corps de la police. Le même
+calcul, appliqué à Figtree, Segoe UI et Consolas, redonne les constantes du code en ligne
+(0,19 et 0,25) à une fraction de millième près : 0,193 et 0,257 sur les fichiers de ce PC.
+
+Cas « absente » (celui que paient tous les utilisateurs ; mesuré sur ce PC, build de test non
+optimisé, `QueryThreadCycleTime` sur le fil qui lance la détection, 15 passes, deux séries) :
+lecture des deux clés du registre, aucune valeur « gg sans », puis repli qui lit et analyse chaque
+`.ttf` ou `.otf` du dossier des polices de l'utilisateur. Médiane 12,5 et 13,6 millions de cycles
+(minimum 9,5 millions, maximum 17,8 millions), soit 3 à 4 ms à 3,5-4 GHz. Ce temps retarde
+d'autant l'installation de Segoe UI et des replis au lancement, car la détection se fait sur le fil
+« polices » avant `apply()` ; il est payé une fois par lancement, jamais par image. La mesure se
+relance par `cargo test --lib -- --ignored --nocapture detection_cycles`.
+
+À relever sur un PC qui a gg sans : le même temps dans le cas « trouvée » (quelques en-têtes de plus,
+fichiers projetés), mémoire privée avant et après (pas de hausse notable attendue), et, à l'écran,
+texte courant, code en ligne, mention et emoji dans une même ligne, avec et sans gg sans.
+
+## Conversion YUV → RGB par la carte graphique, pour les directs vus en grand
+
+Chemin facultatif, éteint par défaut : `FERROCORD_VIDEO_GPU=1` l'allume, `0` l'éteint (sans valeur, le
+défaut est celui de `state::video::GPU_BY_DEFAULT`, éteint tant que la mesure ci-dessous n'est pas faite).
+
+Quand il sert : un rendu OpenGL (pas `rendu-wgpu`), une image NV12 ou I420, aucune moyenne 2 × 2 et une
+taille rendue d'au moins 70 % de la source sur chaque axe (`state::video::gpu_route`). Les grilles et
+les petites tuiles gardent la conversion du processeur, qui y envoie moins d'octets. Pour ces grandes
+tuiles, les plans partent tels quels (1,5 octet par pixel au lieu de 4), une passe de rendu les convertit
+dans une texture cible (`ui::video::gpu`), et la tuile dessine cette texture comme les autres. Un échec de
+shader ou de rendu coupe le chemin pour la session, avec une ligne au journal, et la conversion revient
+au processeur.
+
+À mesurer avant de l'allumer par défaut (PC au repos, direct de 1080p et de 1440p à 60 images/s lu depuis
+un fichier, tuile en plein écran, 60 s, avec puis sans `FERROCORD_VIDEO_GPU=1`) : cycles du fil du
+décodeur (conversion) et du fil d'interface (téléversement et passe) ; temps de trame de l'interface
+(moyenne et 99e centile). Il ne devient le défaut que si la somme baisse d'au moins 25 % et que le temps
+de trame ne monte pas.
+
+Relevés : à faire.
+
+
+## Directs regardés : son et image synchronisés (audit 2, lot L112)
+
+Dans un direct regardé, l'image est montrée à l'heure où sort du périphérique le son de même instant
+(le son mène, il n'est jamais retardé). Les rapports d'émetteur (SR) du son (48 kHz) et de l'image
+(90 kHz) relient leurs horodatages RTP à une même heure NTP ; le rappel de lecture publie, pour chaque
+paquet joué, l'heure où son premier échantillon sort (instant du rappel plus la latence annoncée par le
+pilote, sans verrou ni allocation, seulement pour le son d'un direct regardé). Le fil de décodage tient
+les images décodées dans une file de 8 au plus et les montre à leur échéance : en retard de plus de
+250 ms elle est montrée tout de suite (`sync_late`), en avance de plus de 500 ms aussi, avec remise à
+zéro des repères (`sync_reset`). Sans rapport, ou sans son joué depuis 2 s, une enveloppe de gigue
+(cible de 60 à 240 ms, +100 ms/s au plus, -2 ms/s) lisse l'arrivée des images. La caméra d'un appel garde
+l'affichage immédiat. Une image perdue ou redemandée vide la file.
+
+Contrôles : un rapport est refusé sans paquet déjà reçu de sa SSRC, avec une heure NTP nulle ou qui ne
+croît pas, ou avec un horodatage RTP à plus de 10 s du dernier reçu ; un rapport de plus de 30 s est
+ignoré ; la phase d'un rapport au suivant ne bouge que de 100 ms. `FERROCORD_SYNC=0` rend le
+comportement d'avant (image montrée à son arrivée).
+
+Journal : une ligne toutes les 10 s pendant un direct regardé dans `partage.log` (écart moyen entre
+l'échéance et le moment où l'image est montrée, images en retard, remises à zéro, rapports acceptés et
+refusés).
+
+Essais sans matériel : une heure de dérive de l'horloge de l'émetteur (50 ppm sur le son) donne un écart
+inférieur à 20 ms sans remise à zéro (`voice::sync`) ; la file, les bornes, l'enveloppe, la validation des
+rapports (`rtcp`) et le fil de décodage réel (`voice::video`) ont leurs essais.
+
+À mesurer (nécessite un vrai direct, non fait dans ce lot) :
+
+- Écart son-image d'un direct local (fichier avec bips et éclairs synchronisés, boucle locale) sur
+  5 minutes, avant (`FERROCORD_SYNC=0`) et après : attendu, moins de 45 ms en moyenne après.
+- Latence ajoutée à l'image d'un direct, moyenne et 99e centile, avant et après.
+- Cycles du rappel de sortie audio avec un direct regardé : surcoût attendu inférieur à 1 %.
+- Casque filaire et casque Bluetooth (latence annoncée par le pilote, écart constant à attendre avec le second).
+
+Relevés : à faire.

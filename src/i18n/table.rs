@@ -226,6 +226,7 @@ pub mod t {
         EXPORT = "Exporter", "Export";
         EXPORT_TIP = "Écrire le thème actuel dans ce fichier", "Write the current theme to this file";
         PREVIEW_NOTHING_SAVED = "Aperçu\u{a0}: rien n'est enregistré.", "Preview: nothing is saved.";
+        GG_SANS_USED = "gg sans installée sur ce PC\u{a0}: utilisée à la place de Figtree", "gg sans is installed on this PC: used instead of Figtree";
         CONTRAST_TEXT = "texte", "text";
         CONTRAST_MUTED = "texte atténué", "muted text";
         CONTRAST_FAINT = "texte discret", "faint text";

@@ -250,3 +250,52 @@ fn ranged_reading_gives_the_same_samples_as_memory() {
     let c = b.audio().ok().flatten().unwrap_or_else(|| panic!("rien après le saut"));
     assert!((400_000..=500_000).contains(&c.pts_us), "{}", c.pts_us);
 }
+
+/// Le même MP4 ouvert avec et sans gestionnaire Direct3D : mêmes métadonnées, mêmes images.
+#[test]
+fn the_file_reader_opens_the_same_with_and_without_the_gpu_manager() {
+    if !FileReader::available() {
+        return;
+    }
+    let Some(manager) = super::super::super::dxva::manager() else {
+        eprintln!("pas de gestionnaire Direct3D sur cette machine : sauté");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("ferrocord-essai-dxva-{}.mp4", std::process::id()));
+    if let Err(e) = mp4(&path, 320, 240, 20) {
+        eprintln!("MP4 d'essai non écrit : {e}");
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let data = std::fs::read(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    let open = |m: Option<&IMFDXGIDeviceManager>| {
+        let stream = memory_stream(&data).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: objet neuf et possédé.
+        let bytes = unsafe { MFCreateMFByteStreamOnStream(&stream) }.unwrap_or_else(|e| panic!("{e}"));
+        FileReader::open_with(&bytes, Some("video/mp4"), m).unwrap_or_else(|e| panic!("ouverture : {e}"))
+    };
+    let (mut soft, mut hard) = (open(None), open(Some(&manager)));
+    assert_eq!(soft.info(), hard.info());
+    assert_eq!(soft.color(), hard.color());
+    let luma_mean = |f: &crate::video::Frame| {
+        let y = crate::video::codec::tests::luma(f);
+        y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64
+    };
+    let mut n = 0;
+    loop {
+        let (a, b) = (soft.video().unwrap_or_else(|e| panic!("{e}")), hard.video().unwrap_or_else(|e| panic!("{e}")));
+        let (Some(a), Some(b)) = (a, b) else {
+            break;
+        };
+        n += 1;
+        assert!((b.width, b.height) == (320, 240) && b.is_consistent());
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert!((luma_mean(&a) - luma_mean(&b)).abs() <= 2.0, "luminance moyenne : {} contre {}", luma_mean(&a), luma_mean(&b));
+        let q = crate::video::codec::tests::psnr(&a, &b);
+        assert!(q > 35.0, "image {n} différente : {q:.1} dB");
+    }
+    // Les deux lectures rendent les 20 images, ni plus ni moins.
+    assert_eq!(n, 20);
+    assert!(soft.video().ok().flatten().is_none() && hard.video().ok().flatten().is_none());
+}
