@@ -7,12 +7,19 @@
 //! seulement ceux qui manquent ou dont l'empreinte SHA-256 est fausse, et les
 //! range dans `sons-discord/`, à côté du cache d'images.
 //!
-//! Sûreté : hôte exactement `discord.com` et chemin `/assets/…mp3` (vérifiés par
-//! [`crate::net::cdn::CdnHosts`]), réponse bornée à [`TAILLE_MAX`], SHA-256
-//! vérifié AVANT d'écrire, écriture par fichier temporaire puis renommage,
-//! une seule passe par lancement, jamais de nouvelle tentative en boucle. En
-//! cas d'échec (hors ligne, 404, empreinte changée), le son de Ferrocord
-//! reste : rien ne casse.
+//! Sûreté : hôte exactement `discord.com` et chemin `/assets/…mp3` (règle des
+//! sons de [`crate::net::cdn::CdnHosts::check_sound`], jamais celle des
+//! images), réponse bornée à [`TAILLE_MAX`], SHA-256 vérifié AVANT d'écrire
+//! (et à chaque lecture par [`lire_verifie`]), écriture par fichier temporaire
+//! puis renommage, une seule passe par lancement, jamais de nouvelle
+//! tentative en boucle. En cas d'échec (hors ligne, 404, empreinte changée),
+//! le son de Ferrocord reste : rien ne casse.
+//!
+//! Cadence réseau : la passe est SÉQUENTIELLE (une requête à la fois, une
+//! seule passe par lancement) et s'arrête à la première erreur de réseau ou au
+//! premier « trop de requêtes » (429). Elle ne partage aucun budget avec le
+//! limiteur de l'ordonnanceur d'images : seize petits fichiers, une fois, ne le
+//! justifient pas.
 //!
 //! Table et empreintes : notice de Serein (`assets/sounds/README.md`, © 2026
 //! Serein contributors, MIT OR Apache-2.0) ; seuls les noms, adresses et
@@ -24,6 +31,7 @@ use crate::state::notify::Kind;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// Hôte des ressources de Discord.
 pub const HOTE: &str = "https://discord.com";
@@ -89,27 +97,47 @@ pub fn dossier() -> Option<PathBuf> {
     Some(crate::images::default_dir()?.parent()?.join(DOSSIER))
 }
 
-/// Fichier de Discord de `kind` dans `dossier`, s'il y en a un (et pas plus gros que [`TAILLE_MAX`]).
-pub fn chercher(dossier: &Path, kind: Kind) -> Option<Empreinte> {
-    let chemin = dossier.join(entree(kind)?.fichier);
+/// Fichier de Discord de `kind` dans `dossier` d'après `table`, s'il y en a un
+/// (et pas plus gros que [`TAILLE_MAX`]). Seul le disque est regardé : l'empreinte
+/// du contenu est vérifiée à la lecture ([`lire_verifie`]).
+pub fn chercher(dossier: &Path, table: &[Entree], kind: Kind) -> Option<Empreinte> {
+    let chemin = dossier.join(table.iter().find(|e| e.kind == kind)?.fichier);
     perso::empreinte(chemin).filter(|e| e.taille <= TAILLE_MAX as u64)
 }
 
-/// Sons dont le fichier est présent et juste (bits de [`Kind::bit`]), connu de
-/// l'interface sans toucher au disque.
-static DISPONIBLES: AtomicU32 = AtomicU32::new(0);
-
-/// Le fichier de Discord de `kind` est-il présent et juste ?
-pub fn disponible(kind: Kind) -> bool {
-    DISPONIBLES.load(Relaxed) & kind.bit() != 0
+/// Lit et décode le fichier de Discord `chemin`, SEULEMENT si son SHA-256 est
+/// `sha256_attendu` : un fichier abîmé ou remplacé n'est jamais joué.
+pub fn lire_verifie(chemin: &Path, sha256_attendu: &str) -> Result<Vec<i16>, perso::Refus> {
+    use std::io::Read;
+    let f = std::fs::File::open(chemin).map_err(|_| perso::Refus::Lecture)?;
+    let mut octets = Vec::new();
+    f.take(TAILLE_MAX as u64 + 1).read_to_end(&mut octets).map_err(|_| perso::Refus::Lecture)?;
+    if octets.len() > TAILLE_MAX {
+        return Err(perso::Refus::TropGros);
+    }
+    if sha256(&octets) != sha256_attendu {
+        return Err(perso::Refus::Format);
+    }
+    perso::decoder(octets, "mp3")
 }
 
-fn marquer(kind: Kind, present: bool) {
-    if present {
-        DISPONIBLES.fetch_or(kind.bit(), Relaxed);
+/// Sons dont la lecture la plus récente est venue d'un fichier de Discord
+/// (bits de [`Kind::bit`]). Posé par le fil du bureau qui joue le son, lu par
+/// l'interface pour la cadence des sonneries : aucun accès au disque côté interface.
+static JOUE_DISCORD: AtomicU32 = AtomicU32::new(0);
+
+/// Le fil du bureau publie l'origine du son qu'il vient de jouer pour `kind`.
+pub fn publier_origine(kind: Kind, discord: bool) {
+    if discord {
+        JOUE_DISCORD.fetch_or(kind.bit(), Relaxed);
     } else {
-        DISPONIBLES.fetch_and(!kind.bit(), Relaxed);
+        JOUE_DISCORD.fetch_and(!kind.bit(), Relaxed);
     }
+}
+
+/// Le dernier son joué pour `kind` venait-il d'un fichier de Discord ?
+pub fn joue_discord(kind: Kind) -> bool {
+    JOUE_DISCORD.load(Relaxed) & kind.bit() != 0
 }
 
 /// SHA-256 de `octets`, en hexadécimal minuscule.
@@ -160,45 +188,59 @@ pub struct Bilan {
 }
 
 /// Une passe : télécharge dans `dossier` les fichiers de `table` qui manquent ou
-/// dont l'empreinte est fausse. `fetch(url)` rend la réponse, déjà bornée par
-/// l'appelant à [`TAILLE_MAX`] ; `hote` : `https://discord.com`, ou le faux
-/// serveur des essais. Les requêtes se font une par une ; la passe s'arrête à la
-/// première erreur de réseau ou au premier « trop de requêtes » (jamais de
-/// nouvelle tentative : la suivante aura lieu au prochain lancement).
+/// dont l'empreinte est fausse (un fichier présent mais faux est SUPPRIMÉ avant
+/// d'être redemandé, pour qu'aucun fichier abîmé ne reste). `fetch(url)` rend la
+/// réponse, déjà bornée par l'appelant à [`TAILLE_MAX`] ; `hote` :
+/// `https://discord.com`, ou le faux serveur des essais. Les requêtes se font
+/// une par une ; la passe s'arrête à la première erreur de réseau ou au premier
+/// « trop de requêtes » (jamais de nouvelle tentative : la suivante aura lieu au
+/// prochain lancement). Lectures, hachages et écritures se font hors du fil
+/// asynchrone (`spawn_blocking`).
 pub async fn telecharger<F, Fut>(fetch: F, dossier: &Path, table: &[Entree], hote: &str) -> Bilan
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, FetchError>>,
 {
     let mut bilan = Bilan::default();
-    // Les fichiers déjà bons sont reconnus avant toute requête.
-    let a_chercher: Vec<&Entree> = table
-        .iter()
-        .filter(|e| {
-            let bon = juste(&dossier.join(e.fichier), e.sha256);
-            marquer(e.kind, bon);
-            bilan.deja += usize::from(bon);
-            !bon
-        })
-        .collect();
-    if a_chercher.is_empty() {
+    // Les fichiers déjà bons sont reconnus avant toute requête ; un fichier faux est retiré.
+    let (dir, entrees) = (dossier.to_path_buf(), table.to_vec());
+    let manquants: Vec<Entree> = tokio::task::spawn_blocking(move || {
+        entrees
+            .into_iter()
+            .filter(|e| {
+                let chemin = dir.join(e.fichier);
+                if juste(&chemin, e.sha256) {
+                    return false;
+                }
+                if chemin.exists() {
+                    let _ = std::fs::remove_file(&chemin);
+                }
+                true
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    bilan.deja = table.len().saturating_sub(manquants.len());
+    if manquants.is_empty() {
         return bilan;
     }
     if std::fs::create_dir_all(dossier).is_err() {
         bilan.interrompue = true;
         return bilan;
     }
-    for e in a_chercher {
+    for e in manquants {
         match fetch(e.url(hote)).await {
-            Ok(octets) if sha256(&octets) == e.sha256 => match ecrire(&dossier.join(e.fichier), &octets) {
-                Ok(()) => {
+            Ok(octets) => {
+                let chemin = dossier.join(e.fichier);
+                // Empreinte changée : ce n'est plus le son attendu, rien n'est écrit.
+                let ecrit = tokio::task::spawn_blocking(move || sha256(&octets) == e.sha256 && ecrire(&chemin, &octets).is_ok()).await.unwrap_or(false);
+                if ecrit {
                     bilan.ecrits += 1;
-                    marquer(e.kind, true);
+                } else {
+                    bilan.refuses += 1;
                 }
-                Err(_) => bilan.refuses += 1,
-            },
-            // Empreinte changée : ce n'est plus le son attendu, rien n'est écrit.
-            Ok(_) => bilan.refuses += 1,
+            }
             Err(FetchError::NotFound | FetchError::Refused(_)) => bilan.refuses += 1,
             Err(FetchError::Network(_) | FetchError::RateLimited(_)) => {
                 bilan.interrompue = true;
@@ -211,9 +253,9 @@ where
     bilan
 }
 
-/// Passe de production : le client du CDN (hôtes vérifiés, sans jeton),
+/// Passe de production : le client du CDN (règle des sons, sans jeton),
 /// réponses bornées à [`TAILLE_MAX`], dans [`dossier`].
-pub async fn passe(source: std::sync::Arc<dyn crate::images::Source>) -> Bilan {
+pub async fn passe(source: Arc<dyn crate::images::Source>) -> Bilan {
     let Some(dossier) = dossier() else { return Bilan::default() };
-    telecharger(|url| source.fetch_within(url, TAILLE_MAX), &dossier, &TABLE, HOTE).await
+    telecharger(|url| source.fetch_sound(url, TAILLE_MAX), &dossier, &TABLE, HOTE).await
 }

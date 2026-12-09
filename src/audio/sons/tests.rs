@@ -367,9 +367,12 @@ fn le_decodeur_lit_le_mp3_d_essai() {
 fn la_banque_suit_l_ordre_personnel_discord_synthetise() {
     let perso_dir = Dossier::new("ordre-perso");
     let discord_dir = Dossier::new("ordre-discord");
-    let fichier = discord::entree(Kind::VoiceMute).unwrap().fichier;
+    // Table d'essai : l'empreinte est celle du faux MP3 de silence, jamais d'un vrai son.
+    let sha: &'static str = Box::leak(discord::sha256(&mp3_silencieux(12)).into_boxed_str());
+    let table: &'static [discord::Entree] = Box::leak(Box::new([discord::Entree { kind: Kind::VoiceMute, symbole: "essai", fichier: "mute.mp3", id: "aaaa", sha256: sha }]));
+    let fichier = "mute.mp3";
     let integre = super::integre(Kind::VoiceMute);
-    let mut b = Banque::new(Some(perso_dir.0.clone())).avec_discord(Some(discord_dir.0.clone()), true);
+    let mut b = Banque::new(Some(perso_dir.0.clone())).avec_discord(Some(discord_dir.0.clone()), true).avec_table(table);
 
     // Rien de téléchargé : le son de Ferrocord.
     let s = b.son(Kind::VoiceMute);
@@ -410,6 +413,14 @@ fn la_banque_suit_l_ordre_personnel_discord_synthetise() {
     assert!(!abime.discord && !abime.perso);
     assert_eq!(&*abime.pcm, &integre[..]);
 
+    // Un MP3 qui se décode mais dont l'empreinte n'est pas celle de la table (fichier remplacé) : jamais joué.
+    std::fs::write(discord_dir.0.join(fichier), mp3_silencieux(13)).unwrap();
+    let remplace = b.son(Kind::VoiceMute);
+    assert!(!remplace.discord && !remplace.perso, "empreinte fausse : le son de Ferrocord");
+    assert_eq!(&*remplace.pcm, &integre[..]);
+    std::fs::write(discord_dir.0.join(fichier), mp3_silencieux(12)).unwrap();
+    assert!(b.son(Kind::VoiceMute).discord, "le bon fichier est repris");
+
     // Sans dossier de Discord ni réglage : jamais de son de Discord.
     assert!(!Banque::new(None).son(Kind::VoiceMute).discord);
     assert!(!Banque::new(Some(perso_dir.0.clone())).son(Kind::VoiceMute).discord);
@@ -430,7 +441,9 @@ fn la_table_des_sons_de_discord_est_complete_et_bien_formee() {
         assert!(kinds.insert(e.kind) && fichiers.insert(e.fichier) && ids.insert(e.id), "{} en double", e.fichier);
         // Adresse acceptée par la règle de l'hôte, et seulement elle : discord.com exactement, /assets/…mp3.
         let url = e.url(discord::HOTE);
-        assert_eq!(CdnHosts::Discord.check(&url).as_deref(), Some(url.as_str()), "{url}");
+        assert_eq!(CdnHosts::Discord.check_sound(&url).as_deref(), Some(url.as_str()), "{url}");
+        // La règle des images, elle, n'a pas bougé : discord.com n'y est pas.
+        assert!(CdnHosts::Discord.check(&url).is_none(), "{url}");
         assert!(url.starts_with("https://discord.com/assets/") && url.ends_with(".mp3"), "{url}");
         assert_eq!(e.sha256.len(), 64, "{}", e.fichier);
         assert!(e.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", e.fichier);
@@ -458,10 +471,23 @@ fn la_table_des_sons_de_discord_est_complete_et_bien_formee() {
         "https://discord.com/assets/zz.mp3",
         "https://user@discord.com/assets/3ed22d14f3c30bc4.mp3",
     ] {
+        assert!(CdnHosts::Discord.check_sound(mauvais).is_none(), "{mauvais}");
         assert!(CdnHosts::Discord.check(mauvais).is_none(), "{mauvais}");
     }
     // Chaque événement de la table a bien un nom de fichier personnel, et la table n'invente pas d'événement.
     assert!(discord::TABLE.iter().all(|e| Kind::ALL.contains(&e.kind)));
+}
+
+/// Lot L115 : lire un fichier de Discord exige la bonne empreinte.
+#[test]
+fn un_fichier_de_discord_n_est_lu_qu_avec_la_bonne_empreinte() {
+    let d = Dossier::new("lecture-verifiee");
+    let octets = mp3_silencieux(12);
+    let chemin = d.0.join("x.mp3");
+    std::fs::write(&chemin, &octets).unwrap();
+    assert!(discord::lire_verifie(&chemin, &discord::sha256(&octets)).is_ok());
+    assert_eq!(discord::lire_verifie(&chemin, &discord::sha256(b"autre")), Err(Refus::Format));
+    assert_eq!(discord::lire_verifie(&d.0.join("absent.mp3"), "00"), Err(Refus::Lecture));
 }
 
 /// Lot L115 : les sonneries de Discord se répètent à leur rythme (6 s, 3 s), celles de Ferrocord au leur.
@@ -475,7 +501,7 @@ fn les_sonneries_gardent_leur_cadence_selon_l_origine() {
     // Le son de Ferrocord tient dans son rythme : quatre secondes, trois secondes.
     assert_eq!(recette(Kind::Ring).duree_totale(), 4.0);
     assert_eq!(recette(Kind::CallOut).duree_totale(), 3.0);
-    // Aucun fichier téléchargé dans cette séance d'essai : jamais le rythme de Discord.
+    // Réglage coupé : jamais le rythme de Discord (la décision complète est essayée dans `ui::sounds`).
     assert!(!sonnerie_de_discord(Kind::CallOut, false));
 }
 

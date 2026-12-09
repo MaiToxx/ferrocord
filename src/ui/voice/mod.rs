@@ -359,9 +359,17 @@ impl App {
             self.voice.ptt = down;
             self.store.voice_set_ptt(down);
         }
-        // Un son à l'appui, un au relâchement : rien quand l'appel finit ou que le mode change pendant l'appui.
+        self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
+    }
+
+    /// Un son à l'appui, un au relâchement : rien quand l'appel finit ou que le
+    /// mode change pendant l'appui. `hook` : le crochet clavier global (ou un
+    /// bouton de souris sondé) dit que la touche est tenue ; il compte même
+    /// fenêtre sans focus (en jeu), où `self.voice.ptt` reste faux.
+    pub(super) fn ptt_cue(&mut self, ptt_mode: bool, hook: bool) {
         let in_call = self.store.voice.me.is_some();
-        if let Some(cue) = self.voice.ptt_cues.update(ptt_mode, in_call, self.voice.ptt) {
+        let held = self.voice.ptt || (ptt_mode && in_call && hook);
+        if let Some(cue) = self.voice.ptt_cues.update(ptt_mode, in_call, held) {
             self.voice_sound(cue);
         }
     }
@@ -509,6 +517,33 @@ mod ptt_tests {
         let cmds = app.store.take_commands();
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    /// Lot L115 : en jeu, la fenêtre n'a pas le focus (`voice.ptt` reste faux) ;
+    /// le crochet global tient la touche, et les sons d'appui partent quand même.
+    #[test]
+    fn ptt_cues_follow_the_global_hook_when_the_window_has_no_focus() {
+        use crate::desk::{Call, Recorder};
+        use crate::state::notify::Kind;
+        let mut app = crate::ui::keys::tests::app();
+        let desk = Recorder::default();
+        app.attach_desktop(Box::new(desk.clone()));
+        let sounds = |d: &Recorder| d.calls().into_iter().filter_map(|c| if let Call::Sound(k, _) = c { Some(k) } else { None }).collect::<Vec<_>>();
+        app.store.voice.me = Some(crate::state::voice::MyVoice { guild_id: None, channel_id: 5 });
+        assert!(!app.voice.ptt, "fenêtre sans focus : la touche n'est pas lue par l'interface");
+        app.ptt_cue(true, false);
+        assert!(sounds(&desk).is_empty());
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk), [Kind::PttStart]);
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk), [Kind::PttStart], "appui tenu : pas de répétition");
+        app.ptt_cue(true, false);
+        assert_eq!(sounds(&desk), [Kind::PttStart, Kind::PttStop]);
+        // Hors du mode appuyer-pour-parler, ou hors appel : le crochet ne compte pas.
+        app.ptt_cue(false, true);
+        app.store.voice.me = None;
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk).len(), 2);
     }
 
     fn side_button(pressed: bool) -> egui::Event {

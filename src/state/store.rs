@@ -2093,6 +2093,24 @@ mod tests {
         assert_eq!(s.take_commands(), vec![Cmd::History { channel_id: CHAN, before: None }]);
     }
 
+    /// Lot L115 : « le bas du salon est à l'écran » (son du salon ouvert).
+    #[test]
+    fn at_latest_needs_the_bottom_on_screen() {
+        let mut cs = ChanState::default();
+        assert!(!cs.at_latest(), "salon pas encore chargé");
+        cs.loaded = true;
+        assert!(cs.at_latest(), "salon chargé et vide : son premier message arrive sous les yeux");
+        cs.msgs.extend([msg(10, CHAN, 2, "a"), msg(11, CHAN, 2, "b"), msg(12, CHAN, 2, "c")]);
+        assert!(!cs.at_latest(), "rien d'affiché");
+        cs.viewing = Some((10, 12));
+        assert!(cs.at_latest(), "le dernier message est affiché");
+        cs.viewing = Some((10, 11));
+        assert!(!cs.at_latest(), "on lit plus haut");
+        cs.viewing = Some((10, 12));
+        cs.newer = true;
+        assert!(!cs.at_latest(), "des messages plus récents ne sont plus en mémoire");
+    }
+
     fn msg(id: u64, channel_id: u64, author_id: u64, content: &str) -> Message {
         Message {
             id,

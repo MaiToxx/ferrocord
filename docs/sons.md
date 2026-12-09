@@ -34,10 +34,15 @@ sur ton PC, à l'usage.
   événement, réaction, rappel) gardent le son de Ferrocord.
 - **Garde-fous** : hôte exactement `discord.com`, chemin `/assets/…mp3`, https
   seulement, sans redirection, sans jeton ni témoin ; réponse bornée à 256 Kio ;
-  SHA-256 vérifié avant d'écrire ; écriture par un fichier voisin puis
-  renommage ; les requêtes se font une par une, et la passe s'arrête à la
-  première erreur de réseau ou au premier « trop de requêtes » (jamais de
-  nouvelle tentative avant le lancement suivant). Une ligne de journal dit
+  SHA-256 vérifié avant d'écrire, et revérifié à chaque lecture (un fichier
+  remplacé ou abîmé n'est jamais joué) ; un fichier présent mais faux est
+  supprimé avant d'être redemandé ; écriture par un fichier voisin puis
+  renommage. La passe est **séquentielle** (une requête à la fois), arrêtée au
+  premier « trop de requêtes » (429) ou à la première erreur de réseau, sans
+  nouvelle tentative avant le lancement suivant ; elle ne partage aucun budget
+  avec le limiteur des images (seize petits fichiers, une fois). Les règles
+  d'adresse des sons (`CdnHosts::check_sound`) sont à part de celles des
+  images, qui n'acceptent toujours pas `discord.com`. Une ligne de journal dit
   combien de fichiers ont été écrits, déjà là ou refusés, sans adresse.
 - **Échec** (hors ligne, 404, empreinte changée, réponse trop grosse) : le son
   de Ferrocord reste, rien ne casse.
@@ -62,7 +67,9 @@ personnel (`salon-ouvert` / `current-channel`, `camera-allumee` / `camera-on`,
 ## Sonneries
 
 Un son de Discord se répète comme chez Serein : l'appel entrant toutes les
-6 s, l'appel sortant toutes les 3 s. Le son de Ferrocord garde son rythme
+6 s, l'appel sortant toutes les 3 s. Le fil du bureau publie l'origine du son
+qu'il vient de jouer ; l'interface lit cette information (aucun accès au
+disque à l'image). Le son de Ferrocord garde son rythme
 (4 s et 3 s : la durée de chaque son bouclé). Un fichier personnel suit lui
 aussi ce rythme de 4 s et 3 s : vise ces durées (la notice du dossier les rappelle).
 

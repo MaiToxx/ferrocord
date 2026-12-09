@@ -96,10 +96,10 @@ pub trait Source: Send + Sync + 'static {
         self.media_url(url, width, height)
     }
     fn fetch(&self, url: String) -> FetchFuture;
-    /// Comme [`Source::fetch`], mais une réponse de plus de `max` octets est
-    /// refusée (sons de Discord, lot L115). Par défaut, la borne est vérifiée
-    /// après coup ; le CDN la fait respecter pendant la lecture.
-    fn fetch_within(&self, url: String, max: usize) -> FetchFuture {
+    /// Télécharge un son de l'application (lot L115) : adresse vérifiée par
+    /// la règle des sons, réponse de plus de `max` octets refusée. Par défaut,
+    /// la borne est vérifiée après coup ; le CDN la fait respecter pendant la lecture.
+    fn fetch_sound(&self, url: String, max: usize) -> FetchFuture {
         let job = self.fetch(url);
         Box::pin(async move {
             let body = job.await?;
@@ -131,9 +131,9 @@ impl Source for Cdn {
         Box::pin(async move { cdn.fetch(&url).await })
     }
 
-    fn fetch_within(&self, url: String, max: usize) -> FetchFuture {
+    fn fetch_sound(&self, url: String, max: usize) -> FetchFuture {
         let cdn = self.clone();
-        Box::pin(async move { cdn.fetch_within(&url, max).await })
+        Box::pin(async move { cdn.fetch_sound(&url, max).await })
     }
 }
 

@@ -24,6 +24,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Touches choisies enfoncées (une case par raccourci ; lu par le fil de capture de l'appel).
 static PRESSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
+/// Réveil de l'interface, appelé à chaque front (appui, relâchement) vu par le
+/// crochet ou par le sondage des boutons de souris : le son d'appui part tout
+/// de suite, même fenêtre sans focus (en jeu), sans attendre une image.
+static WAKE: std::sync::Mutex<Option<super::Wake>> = std::sync::Mutex::new(None);
+
+/// Branche le réveil de l'interface (remplace le précédent).
+pub fn set_wake(wake: super::Wake) {
+    if let Ok(mut w) = WAKE.lock() {
+        *w = Some(wake);
+    }
+}
+
+/// Réveille l'interface. Jamais bloquant : appelé depuis le crochet clavier de Windows.
+fn wake() {
+    if let Ok(w) = WAKE.try_lock()
+        && let Some(f) = w.as_ref()
+    {
+        f();
+    }
+}
+
 /// Une touche ou un bouton de l'appui-pour-parler est tenu, où que soit le focus.
 pub fn pressed() -> bool {
     PRESSED.iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_pressed()
@@ -98,8 +119,12 @@ mod imp {
                 held.store(false, Ordering::Relaxed);
                 continue;
             };
-            let now = mouse_step(&t, held.load(Ordering::Relaxed), down(t.vk as u16), mods);
+            let was = held.load(Ordering::Relaxed);
+            let now = mouse_step(&t, was, down(t.vk as u16), mods);
             held.store(now, Ordering::Relaxed);
+            if now != was {
+                super::wake();
+            }
             any |= now;
         }
         any
@@ -147,6 +172,9 @@ mod imp {
                         at.store(now_ms(), Ordering::Relaxed);
                     }
                     pressed.store(p, Ordering::Relaxed);
+                    if p != was {
+                        super::wake();
+                    }
                 }
             }
         }
@@ -164,6 +192,7 @@ mod imp {
                 && stale(true, down(t.vk as u16), now_ms().saturating_sub(at.load(Ordering::Relaxed)))
             {
                 pressed.store(false, Ordering::Relaxed);
+                super::wake();
             }
         }
     }

@@ -282,13 +282,15 @@ pub struct Banque {
     /// Dossier des sons de Discord téléchargés, et réglage « Sons de Discord ».
     discord: Option<PathBuf>,
     discord_actif: bool,
+    /// Sons de Discord connus, avec leur empreinte : seul un fichier dont le SHA-256 y est inscrit est joué.
+    table: &'static [super::discord::Entree],
     sons: HashMap<Kind, Entree>,
 }
 
 impl Banque {
     /// `dossier` : celui des sons personnels (`None` : sons intégrés seulement).
     pub fn new(dossier: Option<PathBuf>) -> Banque {
-        Banque { dossier, discord: None, discord_actif: false, sons: HashMap::new() }
+        Banque { dossier, discord: None, discord_actif: false, table: &super::discord::TABLE, sons: HashMap::new() }
     }
 
     /// Branche les sons de Discord : `dossier` est celui où ils sont téléchargés
@@ -296,6 +298,12 @@ impl Banque {
     pub fn avec_discord(mut self, dossier: Option<PathBuf>, actif: bool) -> Banque {
         self.discord = dossier;
         self.discord_actif = actif;
+        self
+    }
+
+    /// Comme [`Banque::avec_discord`], avec une autre table d'empreintes (essais).
+    pub fn avec_table(mut self, table: &'static [super::discord::Entree]) -> Banque {
+        self.table = table;
         self
     }
 
@@ -308,7 +316,7 @@ impl Banque {
     /// Discord téléchargé (réglage actif), sinon son intégré.
     pub fn son(&mut self, kind: Kind) -> Son {
         let vu = self.dossier.as_deref().and_then(|d| chercher(d, kind));
-        let disc = if self.discord_actif { self.discord.as_deref().and_then(|d| super::discord::chercher(d, kind)) } else { None };
+        let disc = if self.discord_actif { self.discord.as_deref().and_then(|d| super::discord::chercher(d, self.table, kind)) } else { None };
         if let Some(e) = self.sons.get(&kind)
             && e.vu == vu
             && e.discord == disc
@@ -327,7 +335,8 @@ impl Banque {
         let de_discord = if perso.is_some() {
             None
         } else {
-            disc.as_ref().and_then(|e| match lire(&e.chemin) {
+            let sha = self.table.iter().find(|t| t.kind == kind).map_or("", |t| t.sha256);
+            disc.as_ref().and_then(|e| match super::discord::lire_verifie(&e.chemin, sha) {
                 Ok(pcm) => Some(pcm),
                 Err(refus) => {
                     eprintln!("[sons] son de Discord ignoré ({}) : son intégré joué à la place", refus.mots());

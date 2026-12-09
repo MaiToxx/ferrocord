@@ -2,6 +2,9 @@
 //! l'empreinte est juste, réponse bornée, rien redemandé quand le fichier est
 //! déjà bon, hors ligne sans plantage.
 //!
+//! Aucun état global partagé entre ces essais : chacun a son faux serveur, son
+//! dossier temporaire et ses propres faux octets.
+//!
 //! Aucun vrai son de Discord ici : le faux serveur sert de faux octets dont
 //! l'essai calcule lui-même l'empreinte.
 
@@ -39,7 +42,7 @@ async fn passe(http: &FakeHttp, dossier: &std::path::Path, table: &[Entree]) -> 
     let hote = http.cdn();
     discord::telecharger(|url| {
         let cdn = cdn.clone();
-        async move { cdn.fetch_within(&url, TAILLE_MAX).await }
+        async move { cdn.fetch_sound(&url, TAILLE_MAX).await }
     }, dossier, table, &hote)
     .await
 }
@@ -56,7 +59,6 @@ async fn une_empreinte_juste_est_ecrite() {
     assert_eq!(bilan, Bilan { ecrits: 1, deja: 0, refuses: 0, interrompue: false });
     assert_eq!(std::fs::read(dir.join("mute.mp3")).unwrap(), octets);
     assert!(!dir.join("mute.mp3.tmp").exists(), "aucun fichier temporaire ne reste");
-    assert!(discord::disponible(Kind::VoiceMute));
     // Aucune donnée d'identification, une seule requête.
     let reqs = http.requests();
     assert_eq!(reqs.len(), 1, "{reqs:#?}");
@@ -79,14 +81,14 @@ async fn une_empreinte_fausse_n_ecrit_rien() {
     assert_eq!(bilan, Bilan { ecrits: 0, deja: 0, refuses: 1, interrompue: false });
     assert!(!dir.join("unmute.mp3").exists());
     assert!(!dir.join("unmute.mp3.tmp").exists());
-    assert!(!discord::disponible(Kind::VoiceUnmute));
-    // Un fichier présent mais faux est refait, pas gardé : ici le serveur donne encore le mauvais, l'ancien reste faux et non utilisé.
+    // Un fichier présent mais faux est SUPPRIMÉ avant d'être redemandé : ici le serveur donne encore le mauvais, il ne reste rien.
+    assert!(!dir.join("unmute.mp3").exists());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("unmute.mp3"), b"corrompu").unwrap();
     let bilan = passe(&http, &dir, &table).await;
     assert_eq!((bilan.ecrits, bilan.refuses), (0, 1));
     assert_eq!(http.requests().len(), 2, "le fichier faux est redemandé");
-    assert!(!discord::disponible(Kind::VoiceUnmute));
+    assert!(!dir.join("unmute.mp3").exists(), "le fichier corrompu a disparu, rien de faux ne reste");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -96,11 +98,13 @@ async fn une_reponse_trop_grosse_est_refusee() {
     let dir = temp_dir("grosse");
     // L'empreinte serait juste : c'est la taille qui refuse.
     let gros = faux(3, TAILLE_MAX + 1);
-    let flot = faux(4, 1_000);
+    // Sans longueur annoncée, le serveur envoie des zéros : l'empreinte de ce flux est juste,
+    // seule la borne, tenue pendant la lecture, peut le refuser.
+    let flot = vec![0u8; TAILLE_MAX + 1];
     let table = [entree(Kind::VoiceDeafen, "deafen.mp3", "aaaa000000000003", &gros), entree(Kind::VoiceUndeafen, "undeafen.mp3", "aaaa000000000004", &flot)];
     http.on("GET", &chemin("aaaa000000000003"), [Response::bytes(200, gros, "audio/mpeg")]);
-    // Sans longueur annoncée : la lecture s'arrête au plafond.
-    http.on("GET", &chemin("aaaa000000000004"), [Response::streamed(50 << 20)]);
+    // Sans longueur annoncée : la lecture s'arrête au plafond, même si l'empreinte du flux est juste.
+    http.on("GET", &chemin("aaaa000000000004"), [Response::streamed(TAILLE_MAX + 1)]);
 
     let bilan = passe(&http, &dir, &table).await;
     assert_eq!((bilan.ecrits, bilan.refuses, bilan.interrompue), (0, 2, false));
@@ -120,7 +124,6 @@ async fn un_fichier_deja_juste_ne_demande_rien() {
     let bilan = passe(&http, &dir, &table).await;
     assert_eq!(bilan, Bilan { ecrits: 0, deja: 1, refuses: 0, interrompue: false });
     assert!(http.requests().is_empty(), "aucune requête : {:#?}", http.requests());
-    assert!(discord::disponible(Kind::CameraOn), "présent et juste : connu comme disponible");
     assert_eq!(std::fs::read(dir.join("camera-on.mp3")).unwrap(), octets, "intact");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -139,13 +142,12 @@ async fn hors_ligne_rien_ne_plante_et_rien_n_est_ecrit() {
     let hote = format!("http://127.0.0.1:{port}/cdn");
     let bilan = discord::telecharger(|url| {
         let cdn = cdn.clone();
-        async move { cdn.fetch_within(&url, TAILLE_MAX).await }
+        async move { cdn.fetch_sound(&url, TAILLE_MAX).await }
     }, &dir, &table, &hote)
     .await;
     assert!(bilan.interrompue, "{bilan:?}");
     assert_eq!((bilan.ecrits, bilan.deja), (0, 0));
     assert!(!dir.join("viewer-join.mp3").exists() && !dir.join("ptt-start.mp3").exists());
-    assert!(!discord::disponible(Kind::ViewerJoin));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

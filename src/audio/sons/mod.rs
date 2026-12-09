@@ -162,7 +162,7 @@ pub fn rendre(r: &Recette) -> Vec<f32> {
 /// entrant toutes les 6 s, le sortant toutes les 3 s ; le son de Ferrocord garde
 /// son rythme (4 s, la durée de ses deux cycles, et 3 s). `discord` : le
 /// réglage « Sons de Discord » est actif et le fichier est téléchargé (voir
-/// [`discord::disponible`]) sans qu'un fichier personnel ne le remplace.
+/// [`sonnerie_de_discord`]).
 pub fn cadence_sonnerie(kind: Kind, discord: bool) -> std::time::Duration {
     let secondes = match (kind, discord) {
         (Kind::Ring, true) => 6,
@@ -172,10 +172,12 @@ pub fn cadence_sonnerie(kind: Kind, discord: bool) -> std::time::Duration {
     std::time::Duration::from_secs(secondes)
 }
 
-/// La sonnerie `kind` vient-elle du fichier de Discord ? Vrai si le réglage
-/// est actif, le fichier est présent et aucun fichier personnel ne passe avant.
+/// La sonnerie `kind` joue-t-elle depuis le fichier de Discord ? Vrai si le
+/// réglage est actif et que le dernier son joué pour `kind` en venait (origine
+/// publiée par le fil du bureau : [`discord::publier_origine`]). Aucun accès au
+/// disque : l'interface l'appelle quand une sonnerie est en cours.
 pub fn sonnerie_de_discord(kind: Kind, actif: bool) -> bool {
-    actif && discord::disponible(kind) && perso::dossier().is_none_or(|d| perso::chercher(&d, kind).is_none())
+    actif && discord::joue_discord(kind)
 }
 
 /// Son intégré de `kind`, en 16 bits (48 kHz, stéréo entrelacée).

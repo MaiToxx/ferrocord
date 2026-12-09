@@ -311,3 +311,28 @@ fn open_sounds_folder() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::sons::discord::publier_origine;
+
+    /// Lot L115 : la cadence des sonneries suit l'origine du son réellement joué
+    /// (publiée par le fil du bureau), sans toucher au disque. Seul essai à poser
+    /// l'origine des sonneries : cet état est global.
+    #[test]
+    fn ring_cadence_follows_the_origin_of_the_sound_played() {
+        let mut app = crate::ui::keys::tests::app();
+        app.desk.prefs.discord_sounds = true;
+        publier_origine(Kind::Ring, false);
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(4), "son de Ferrocord");
+        publier_origine(Kind::Ring, true);
+        publier_origine(Kind::CallOut, true);
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(6), "fichier de Discord");
+        assert_eq!(app.ring_every(Kind::CallOut), Duration::from_secs(3));
+        app.desk.prefs.discord_sounds = false;
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(4), "réglage coupé");
+        publier_origine(Kind::Ring, false);
+        publier_origine(Kind::CallOut, false);
+    }
+}

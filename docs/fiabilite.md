@@ -15,7 +15,9 @@ n'a besoin de l'être.
 Limites tenues : aucune imitation d'empreinte TLS ou HTTP/2, aucun
 contournement de captcha (seule la personne en résout un, dans la fenêtre de
 Ferrocord, lot L106), aucun achat, aucune automatisation, aucune fausse
-télémétrie, aucune requête nouvelle vers Discord. Aucun test ne contacte autre
+télémétrie, aucune requête nouvelle vers Discord (valable pour ce lot-là : le
+lot L115 y ajoute le téléchargement des sons de Discord, depuis
+`discord.com/assets/…mp3`, voir `docs/sons.md`). Aucun test ne contacte autre
 chose que `127.0.0.1`. Rien de ce qui suit n'a été essayé sur un vrai compte.
 
 Forme sur le fil et sources : `docs/passerelle-utilisateur.md`, section

@@ -148,7 +148,6 @@ impl App {
     /// À chaque image : sonnerie des appels entrants, messages d'échec du lot.
     pub(super) fn calls_tick(&mut self) {
         let now = Instant::now();
-        let every = self.ring_every(Kind::Ring);
         let rings = self.store.incoming_calls();
         let fresh = rings.iter().copied().find(|c| !self.calls_ui.ringing.contains(c));
         if rings.is_empty() {
@@ -160,7 +159,7 @@ impl App {
             self.desk_ring(Some(&alert));
         } else if let (Some(start), Some(last)) = (self.calls_ui.ring_started, self.calls_ui.last_ring)
             && now.duration_since(start) < RING_MAX
-            && now.duration_since(last) >= every
+            && now.duration_since(last) >= self.ring_every(Kind::Ring)
         {
             self.calls_ui.last_ring = Some(now);
             self.desk_ring(None);
@@ -168,6 +167,7 @@ impl App {
         if let (Some(start), Some(last)) = (self.calls_ui.ring_started, self.calls_ui.last_ring)
             && now.duration_since(start) < RING_MAX
         {
+            let every = self.ring_every(Kind::Ring);
             self.ctx.request_repaint_after(every.saturating_sub(now.duration_since(last)));
         }
         self.calls_ui.ringing = rings;
