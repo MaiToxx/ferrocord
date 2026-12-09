@@ -39,6 +39,11 @@ lancé pour cet audit.
 |---|---|---|
 | Envoi, modification, suppression, historique, non envoyés | fait | `ui/chat.rs`, `ui/composer.rs` |
 | Mise en forme : gras, italique, souligné, barré, titres, listes, citations, spoilers, code coloré, sous-texte `-#`, liens masqués, dates `<t:…>` | fait | `state/markdown/`, `ui/markdown.rs` |
+| Soulignement et barré tracés à la ligne de base, d'après les tables de la police (dans les messages et l'aperçu de la saisie) | fait | `ui/line_metrics.rs`, `ui/markdown.rs` |
+| Coloration du code : 24 langages (HTML, XML, PHP, Ruby, YAML, Dart, Zig…), 13 classes de couleur déduites des jetons du thème | fait | `state/markdown/highlight.rs`, `state/markdown/syntax.rs`, `theme/chat.rs` |
+| Clic sur un emoji du fil : carte avec l'image, `:nom:` et la source (serveur rejoint, emoji par défaut ou serveur inconnu) ; Échap ou clic ailleurs la ferme | fait | `ui/emoji_card.rs` |
+| Recherche : calendrier sous `avant:`, `apres:` et `pendant:` (clic ou Entrée insère `AAAA-MM-JJ`, Haut et Bas d'une semaine, Alt+Gauche et Alt+Droite d'un jour, Page précédente et suivante d'un mois) | fait | `ui/search_dates.rs`, `ui/search.rs` |
+| Défilement au clic du milieu sur la liste des messages (repère rond, zone morte, vitesse croissante selon la courbe de Chromium, démarrage refusé sous une autre fenêtre ou sur un lien, arrêt par Échap, molette, clic ou perte du focus) ; inactif si le bouton du milieu sert d'appui-pour-parler | fait | `ui/scroll.rs`, `ui/chat.rs` |
 | Aperçu de la mise en forme pendant la frappe (la saisie colore `**gras**`, les mentions deviennent des pastilles) | partiel | emojis rendus en image dans la saisie (`ui/composer_emoji.rs`) ; pas de coloration du gras ni de pastilles de mention |
 | Barre de mise en forme qui apparaît sur une sélection (gras, italique, barré, citation, code, spoiler) | absent | Ctrl+B, Ctrl+I, Ctrl+U existent sur la sélection (`ui/composer.rs`) ; pas de barre flottante |
 | Correcteur orthographique | absent | pas d'équivalent dans egui ; coût élevé |
@@ -184,6 +189,7 @@ lancé pour cet audit.
 |---|---|---|
 | Rejoindre, quitter, muet, sourdine, volume par personne, muet local, modération vocale, déplacer, déconnecter | fait | `ui/voice/` |
 | Détection de voix, appui-pour-parler (global : touche, ponctuation par son code réel (² en AZERTY), modificateur seul, pavé numérique ou bouton de souris, deux raccourcis, choisis de la même façon depuis « Voix et vidéo » et « Raccourcis clavier » ; les modificateurs tenus en plus ne gênent pas), suppression de bruit (plugin RNNoise seulement depuis la 0.1.13), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
+| Parole en appel : appui-pour-parler exigé dans un salon sans « Utiliser la détection de la voix » (mention dans le panneau, lien vers les raccourcis si aucune touche), écoute seule sans droit de parler ou en auditeur de conférence (le micro n'est ni choisi ni ouvert), appui-pour-couper (raccourci « Appui pour couper le micro », sans combinaison par défaut, global comme l'appui-pour-parler : le crochet clavier n'avale aucune touche et reste posé pendant tout appel, sans regarder « touches globales »), débit de la voix réglé sur celui du salon (8 à 510 kb/s, 64 kb/s en appel privé) | fait | `src/state/voice.rs`, `src/voice/`, `src/audio/engine/codec.rs` |
 | Atténuation des autres applications, priorité de parole | absent | — |
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |

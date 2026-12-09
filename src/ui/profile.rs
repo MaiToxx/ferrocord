@@ -577,7 +577,7 @@ impl App {
         let play = cosmetics::profile_play(ui);
         let member_avatar = member.and_then(|(guild_id, m)| Some(ImageRef::MemberAvatar { guild_id, user_id, hash: m.avatar? }));
         let base = user.map(|u| u.avatar).unwrap_or(fallback);
-        // Sans bannière ni couleur d'accent : la couleur moyenne de l'avatar, comme le
+        // Sans bannière ni couleur d'accent : la couleur dominante de l'avatar, comme le
         // client (connue dès que l'avatar est décodé ; d'ici là, la bande unie).
         let tint = || member_avatar.or(base.image).and_then(|i| self.images.avatar_tint(i));
         ui.painter().rect_filled(band, band_r, accent.or_else(tint).unwrap_or(c.bg0));

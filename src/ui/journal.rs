@@ -184,7 +184,7 @@ impl App {
                 self.store.journal_mark_deleted(*channel_id, *id, now);
                 (true, None)
             }
-            Event::MessageUpdate { channel_id, id, content } => {
+            Event::MessageUpdate { channel_id, id, content, .. } => {
                 let Some((m, raw)) = self.store.message_in_memory(*channel_id, *id) else { return (false, None) };
                 if m.author_id == me || m.system.is_some() || m.meta.is_gone() || raw.unwrap_or(&m.content) == content {
                     return (false, None);
@@ -390,7 +390,7 @@ impl App {
             self.store.journal_push_version(c, edited, &v);
         }
         let text = self.store.message_in_memory(c, edited).map(|(m, _)| m.content.clone()).unwrap_or_default();
-        self.store.apply(Event::MessageUpdate { channel_id: c, id: edited, content: text });
+        self.store.apply(Event::MessageUpdate { channel_id: c, id: edited, content: text, edited: Some(crate::state::store::now_ms()) });
         self.store.journal_toggle(c, edited);
         if let Some((m, raw)) = self.store.message_in_memory(c, deleted) {
             self.journal.data.record_delete(m, raw, now - 120_000, true);
@@ -505,7 +505,7 @@ mod tests {
         let net = Net::default();
         let mut app = app(net.clone());
         assert!(!plugins::on(Plugin::MessageLog), "coupé par défaut");
-        push(&net, &mut app, Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into() });
+        push(&net, &mut app, Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into(), edited: Some(1) });
         push(&net, &mut app, Event::MessageDelete { channel_id: C, id: 11 });
         assert_eq!(ids(&app), vec![(10, false), (12, false)]);
         assert!(app.store.chans[&C].msgs.iter().all(|m| m.meta.trace.is_none()));
@@ -519,7 +519,7 @@ mod tests {
         let mut app = app(net.clone());
         app.set_plugin(Plugin::MessageLog, true);
         app.logic_pass();
-        push(&net, &mut app, Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into() });
+        push(&net, &mut app, Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into(), edited: Some(1) });
         push(&net, &mut app, Event::MessageDelete { channel_id: C, id: 11 });
         assert_eq!(ids(&app), vec![(10, false), (11, true), (12, false)], "le message supprimé reste, marqué");
         assert_eq!(app.journal_counts(), (1, 1));

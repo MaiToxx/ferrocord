@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn friends_of_one_voice_channel_share_a_card() {
         let mut s = store(&[(2, "Alice"), (3, "Bob"), (4, "Chloé")]);
-        let chan = |id: u64| VoiceChannel { id, guild_id: 10, name: format!("Vocal {id}"), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0 };
+        let chan = |id: u64| VoiceChannel { id, guild_id: 10, name: format!("Vocal {id}"), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0, bitrate: 0 };
         let st = |user: u64, guild: Option<u64>, channel: u64| VoiceState { user_id: user, guild_id: guild, channel_id: channel, ..Default::default() };
         s.apply(Event::Voice(VoiceEvent::Guild { guild_id: 10, channels: vec![chan(20), chan(21)], states: vec![st(3, Some(10), 20), st(2, Some(10), 20), st(9, Some(10), 20)] }));
         s.apply(Event::Voice(VoiceEvent::States(vec![st(4, None, 99)])));

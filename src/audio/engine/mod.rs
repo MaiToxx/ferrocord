@@ -17,11 +17,11 @@ mod mix;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use codec::{FRAME, MAX_PACKET, SAMPLE_RATE, SILENCE};
+pub use codec::{DEFAULT_BITRATE, FRAME, MAX_PACKET, SAMPLE_RATE, SILENCE};
 /// Décodeur Opus des sons courts (`audio::clip`).
 pub use codec::{MAX_DECODED, VoiceDecoder};
 
-use crate::audio::dsp::level::{rms_db, VoiceGate, FLOOR_DB};
+use crate::audio::dsp::level::{self, rms_db, VoiceGate, FLOOR_DB};
 use codec::VoiceEncoder;
 use jitter::{Jitter, Next};
 use crate::voice::sante::{self, Etage, SANTE};
@@ -383,18 +383,27 @@ impl Capture {
             Gate::Voice { .. } => self.vad.update(self.level_db),
             Gate::PushToTalk { pressed } => pressed,
         };
+        // Fondu de 5 ms à l'ouverture de la porte ; à la fermeture, une dernière
+        // trame qui s'éteint avant le silence : pas de marche, donc pas de clic.
+        let closing = !want && self.open;
+        if want && !self.open {
+            level::fade_in(&mut self.cap);
+        } else if closing {
+            level::fade_out(&mut self.cap);
+        }
         if let Some(tap) = &mut self.tap {
             // Enregistrement local : ce qui est émis, sinon un silence.
-            if want { tap(&self.cap) } else { tap(&[]) }
+            if want || closing { tap(&self.cap) } else { tap(&[]) }
         }
-        if want {
+        if want || closing {
             // libopus : un paquet de 2 octets ou moins est une trame DTX à ne pas envoyer.
             if let Some(f) = self.encode()
                 && f.len() > 2
             {
                 out.push(f);
             }
-        } else if self.open {
+        }
+        if closing {
             out.extend((0..TRAILING_SILENCE).map(|_| SILENCE.to_vec()));
         }
         self.open = want;
@@ -424,6 +433,34 @@ impl Capture {
 
     pub fn set_muted(&mut self, b: bool) {
         self.muted = b;
+    }
+
+    /// Périphérique rouvert : le traitement et la porte repartent de zéro.
+    pub fn reset(&mut self) {
+        self.reset_processing();
+        self.vad.reset();
+    }
+
+    /// Référence d'écho rompue (son joué jeté en bloc) : seul le traitement
+    /// repart de zéro, la porte garde son bruit de fond appris.
+    pub fn reset_processing(&mut self) {
+        if let Some(p) = &mut self.processor {
+            p.reset();
+        }
+    }
+
+    /// Débit voulu de l'encodeur, en bits par seconde ; relu à chaque rappel,
+    /// il ne touche à libopus que s'il change (jamais d'encodeur recréé).
+    pub fn set_bitrate(&mut self, bps: u32) {
+        if let Some(e) = &mut self.enc {
+            e.set_bitrate(bps);
+        }
+    }
+
+    /// Débit réglé dans libopus (pour les essais).
+    #[cfg(test)]
+    pub fn bitrate_in_codec(&mut self) -> Option<i32> {
+        self.enc.as_mut()?.bitrate_in_codec()
     }
 
     /// Niveau de la dernière trame capturée (après traitement, avant le gain

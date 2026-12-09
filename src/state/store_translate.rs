@@ -21,6 +21,7 @@ impl Store {
         }
         m.meta.translated = next;
         cs.rev.bump();
+        cs.recount();
         true
     }
 
@@ -34,6 +35,7 @@ impl Store {
             }
             if changed {
                 cs.rev.bump();
+                cs.recount();
             }
         }
     }

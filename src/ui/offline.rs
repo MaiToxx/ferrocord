@@ -22,6 +22,15 @@ use std::time::{Duration, Instant};
 
 /// Écart minimal entre deux enregistrements.
 pub const SAVE_EVERY: Duration = Duration::from_secs(180);
+/// Premier instantané d'une session : quinze secondes après READY, pour qu'une
+/// session tuée ou plantée tôt laisse quand même quelque chose à relire.
+pub const FIRST_SAVE: Duration = Duration::from_secs(15);
+
+/// Repère de dernier enregistrement posé au premier passage d'une session :
+/// l'échéance (`SAVE_EVERY` plus tard) tombe `FIRST_SAVE` après `now`.
+fn first_save_mark(now: Instant) -> Instant {
+    now.checked_sub(SAVE_EVERY - FIRST_SAVE).unwrap_or(now)
+}
 /// Attente au plus, à la fermeture, de l'écriture du dernier instantané.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
@@ -69,6 +78,8 @@ fn signature(store: &crate::state::Store) -> u64 {
     let mut chans: Vec<_> = store.chans.iter().map(|(id, cs)| (*id, cs.rev, cs.msgs.len())).collect();
     chans.sort_unstable();
     chans.hash(&mut h);
+    // Non-lus, dossiers et derniers salons : gardés aussi dans l'instantané (lot L81).
+    store.startup_signature().hash(&mut h);
     h.finish()
 }
 
@@ -151,7 +162,7 @@ impl App {
         if loaded && enabled && self.session_ready() {
             match self.offline.last_save {
                 // Début de la session : le premier instantané attend un peu d'usage.
-                None => self.offline.last_save = Some(Instant::now()),
+                None => self.offline.last_save = Some(first_save_mark(Instant::now())),
                 Some(at) if at.elapsed() >= SAVE_EVERY => self.offline_save(),
                 Some(_) => {}
             }
@@ -469,6 +480,11 @@ mod tests {
     #[test]
     fn successive_saves_share_the_lists_that_did_not_change() {
         assert!(SAVE_EVERY >= Duration::from_secs(120), "écritures espacées");
+        // Premier enregistrement à 15 s, les suivants à SAVE_EVERY.
+        let now = Instant::now() + Duration::from_secs(1000);
+        let mark = first_save_mark(now);
+        assert_eq!(mark + SAVE_EVERY, now + FIRST_SAVE);
+        assert!(FIRST_SAVE < SAVE_EVERY);
         let (net, disk) = (Net::default(), Disk::default());
         let mut app = app(net.clone(), disk.clone());
         until_session(&mut app);

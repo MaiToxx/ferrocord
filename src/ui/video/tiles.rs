@@ -139,6 +139,8 @@ pub(super) struct Screens {
     /// Tuiles des fenêtres détachées à la dernière image : les seules qui
     /// restent affichées quand la fenêtre principale n'est plus vue.
     detached: Vec<(Tile, (u32, u32))>,
+    /// Des tuiles ont été dessinées dans la fenêtre principale à la dernière image.
+    root_shown: bool,
     /// Fenêtre principale réduite ou cachée : ses tuiles ne sont plus dessinées.
     hidden: bool,
     /// Une page opaque couvre la fenêtre principale : les tuiles n'y sont plus
@@ -255,6 +257,7 @@ impl Screens {
     /// Fin d'image : seules les tuiles dessinées gardent une texture et reçoivent des images.
     pub(super) fn end_frame(&mut self, sink: &VideoSink) {
         let Self { textures, drawn, in_root, detached, keep, hidden, .. } = self;
+        self.root_shown = in_root.iter().any(|r| *r);
         detached.clear();
         detached.extend(drawn.iter().zip(in_root.iter()).filter(|(_, root)| !**root).map(|(d, _)| d.clone()));
         if *keep || *hidden {
@@ -280,6 +283,16 @@ impl Screens {
             rewind_unshown(&mut self.textures, &self.detached);
             sink.show(&self.detached);
         }
+    }
+
+    /// Une tuile est montrée dans une fenêtre détachée.
+    pub(super) fn detached_shown(&self) -> bool {
+        !self.detached.is_empty()
+    }
+
+    /// Une tuile est regardée : dans la fenêtre principale vue, ou détachée.
+    pub(super) fn watching(&self) -> bool {
+        (self.root_shown && !self.hidden && !self.keep) || self.detached_shown()
     }
 
     #[cfg(test)]

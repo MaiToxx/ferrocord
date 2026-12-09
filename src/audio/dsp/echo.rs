@@ -1,4 +1,6 @@
 //! Annulation d'écho, version légère : ce que le micro reprend du son joué.
+//! C'est le repli de l'AEC3 de WebRTC (`webrtc.rs`, la chaîne par défaut) : il
+//! sert quand celui-ci ne peut pas être créé, ou tombe en panne en cours d'appel.
 //!
 //! 1. Estimation du retard entre la trame lue et son écho (jusqu'à 250 ms),
 //!    par corrélation des enveloppes par blocs de 1 ms : peu coûteux, et

@@ -294,11 +294,11 @@ mod tests {
         i.set_quiet([20].into());
         // Salon ouvert : tout réveille.
         assert_eq!(i.verdict(&Event::TypingStart { channel_id: 10, user_id: 2, name: None }), Verdict::Wake);
-        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 10, id: 1, content: "x".into() }), Verdict::Wake);
+        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 10, id: 1, content: "x".into(), edited: Some(1) }), Verdict::Wake);
         assert_eq!(i.verdict(&Event::MessageCreate(msg(10, 2))), Verdict::Wake);
         // Ailleurs.
         assert_eq!(i.verdict(&Event::TypingStart { channel_id: 30, user_id: 2, name: None }), Verdict::Drop);
-        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into() }), Verdict::Defer);
+        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into(), edited: Some(1) }), Verdict::Defer);
         assert_eq!(i.verdict(&Event::MessageCreate(msg(20, 2))), Verdict::Defer, "salon calme");
         assert_eq!(i.verdict(&Event::MessageCreate(msg(30, 2))), Verdict::Wake, "pas encore non lu");
         assert_eq!(i.verdict(&Event::MessageCreate(msg(20, 1))), Verdict::Wake, "mon message");
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(i.verdict(&Event::MessageDelete { channel_id: 30, id: 1 }), Verdict::Defer, "suppression ailleurs");
         assert_eq!(i.verdict(&Event::MessageDelete { channel_id: 10, id: 1 }), Verdict::Wake, "suppression dans le salon ouvert");
         i.reset();
-        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into() }), Verdict::Wake);
+        assert_eq!(i.verdict(&Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into(), edited: Some(1) }), Verdict::Wake);
     }
 
     /// Lot C9 : un MESSAGE_UPDATE du salon ouvert hors de l'écran ne demande pas d'image.
@@ -319,7 +319,7 @@ mod tests {
     fn open_channel_updates_wake_only_when_shown() {
         let i = Interest::default();
         i.show(Some(10), Some(1));
-        let update = |id| Event::MessageUpdate { channel_id: 10, id, content: "x".into() };
+        let update = |id| Event::MessageUpdate { channel_id: 10, id, content: "x".into(), edited: Some(1) };
         let media = |id| Event::MessageMedia { channel_id: 10, id, attachments: None, embeds: Some(Vec::new()) };
         let react = |message_id| Event::Social(SocialEvent::ReactionRemoveAll { channel_id: 10, message_id });
         // Partie affichée inconnue : tout réveille.
@@ -344,7 +344,7 @@ mod tests {
     /// épinglage, drapeaux, composants), et un vote de sondage.
     fn update_events(channel_id: u64, id: u64) -> Vec<Event> {
         vec![
-            Event::MessageUpdate { channel_id, id, content: "x".into() },
+            Event::MessageUpdate { channel_id, id, content: "x".into(), edited: Some(1) },
             Event::MessageMedia { channel_id, id, attachments: None, embeds: Some(Vec::new()) },
             Event::Social(SocialEvent::Pinned { channel_id, message_id: id, pinned: false }),
             Event::Announce(AnnounceEvent::Flags { channel_id, message_id: id, crossposted: false }),
@@ -488,7 +488,7 @@ mod tests {
     fn waiting_queue_is_flushed() {
         let i = Interest::default();
         i.show(Some(10), Some(1));
-        let e = Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into() };
+        let e = Event::MessageUpdate { channel_id: 30, id: 1, content: "x".into(), edited: Some(1) };
         let woken = (0..DEFER_FLUSH * 3).filter(|_| i.verdict(&e) == Verdict::Wake).count();
         assert_eq!(woken, 3);
         // Une image lit la file : le compte repart de zéro.

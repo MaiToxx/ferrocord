@@ -49,6 +49,8 @@ pub(super) struct VoiceUi {
     ptt: bool,
     /// Sons de début et de fin d'appui (lot L115).
     ptt_cues: crate::state::notify::PttCues,
+    /// Appui-pour-couper enfoncé à l'image précédente.
+    ptm: bool,
     /// Boutons de souris tenus d'après les événements (milieu, latéral 1, latéral 2) : jamais lus
     /// dans l'état du pointeur d'egui, que la perte du focus ne vide pas.
     mouse_held: [bool; 3],
@@ -81,6 +83,7 @@ impl Default for VoiceUi {
             confirm: None,
             ptt: false,
             ptt_cues: Default::default(),
+            ptm: false,
             mouse_held: [false; 3],
             heard: None,
             touched: false,
@@ -338,7 +341,8 @@ impl App {
         self.voice_ptt_key();
         let held = self.voice.ptt;
         // Les touches lues par leur code (GetAsyncKeyState) ne le sont qu'en mode appui-pour-parler.
-        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        // Un salon sans « détection de la voix » exige l'appui-pour-parler, quel que soit le réglage.
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk || self.voice_force_ptt();
         // Les boutons de souris se suivent par leurs événements : egui ne
         // vide pas l'état du pointeur quand la fenêtre perd le focus, et un
         // bouton relâché dans le jeu resterait « tenu ».
@@ -359,6 +363,17 @@ impl App {
             self.voice.ptt = down;
             self.store.voice_set_ptt(down);
         }
+        // Appui-pour-couper : lu dans tous les modes ; sans touche réglée, jamais tenu.
+        let cut = self.nav.bindings.get(Action::PushToMute).is_some_and(|c| {
+            ui.input(|i| {
+                let pressed = key_or_button_held(&c.key, mouse, i.focused, crate::voice::key_down, |k| i.key_down(k));
+                chord_held(c, pressed, self.voice.ptm, i.modifiers)
+            })
+        });
+        if cut != self.voice.ptm {
+            self.voice.ptm = cut;
+            self.store.voice_set_ptm(cut);
+        }
         self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
     }
 
@@ -367,7 +382,7 @@ impl App {
     /// L'état est celui de [`PttCues`] : si le dessin passe aussi, le second
     /// appel ne voit aucun changement, donc pas de doublon.
     pub(super) fn ptt_cue_tick(&mut self) {
-        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk || self.voice_force_ptt();
         self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
     }
 
@@ -381,6 +396,11 @@ impl App {
         if let Some(cue) = self.voice.ptt_cues.update(ptt_mode, in_call, held) {
             self.voice_sound(cue);
         }
+    }
+
+    /// Le salon de mon appel refuse la détection de la voix.
+    pub(in crate::ui) fn voice_force_ptt(&self) -> bool {
+        self.store.me.is_some() && self.store.voice.me.is_some() && !self.store.voice.vad_allowed()
     }
 
     /// Arrivée dans un salon ou déplacement : le moteur reçoit les réglages
@@ -593,6 +613,37 @@ mod ptt_tests {
         // Les passes suivantes ne le rouvrent pas.
         frame(&mut app, Vec::new());
         assert!(!app.voice.ptt);
+    }
+
+    /// Appui-pour-couper : tenu, la commande part ; relâché, elle repart ; hors
+    /// du mode appui-pour-parler (ici le mode voix), sans réglage rien ne bouge.
+    #[test]
+    fn push_to_mute_is_read_in_every_mode_and_only_when_bound() {
+        use crate::state::keys::{Action, Chord};
+        use crate::state::voice::VoiceCmd;
+        use crate::state::Cmd;
+        use crate::ui::keys::tests::{app, frame};
+        let mut app = app();
+        assert_eq!(app.local.prefs.audio.mode, crate::state::audio_prefs::InputMode::Voice);
+        frame(&mut app, vec![side_button(true)]);
+        assert!(!app.voice.ptm, "aucune touche réglée : jamais tenu");
+        frame(&mut app, vec![side_button(false)]);
+        app.set_shortcut(Action::PushToMute, Chord::parse("Mouse4"));
+        frame(&mut app, Vec::new());
+        let _ = app.store.take_commands();
+        // Une seule passe du suivi, pour lire la file avant que l'image ne la vide.
+        let ctx = app.ctx.clone();
+        let pass = |app: &mut crate::ui::App, e: egui::Event| {
+            let raw = egui::RawInput { events: vec![e], ..Default::default() };
+            let _ = ctx.clone().run_ui(raw, |ui| app.voice_ptt(ui));
+        };
+        pass(&mut app, side_button(true));
+        assert!(app.voice.ptm);
+        assert!(!app.voice.ptt, "ce n'est pas l'appui-pour-parler");
+        assert!(app.store.take_commands().contains(&Cmd::Voice(VoiceCmd::SetPtm(true))));
+        pass(&mut app, side_button(false));
+        assert!(!app.voice.ptm);
+        assert!(app.store.take_commands().contains(&Cmd::Voice(VoiceCmd::SetPtm(false))));
     }
 
     /// « Pavé 2 » n'est pas tenu quand seule la rangée du haut (ou « é » en

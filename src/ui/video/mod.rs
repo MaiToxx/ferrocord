@@ -60,6 +60,16 @@ impl VideoUi {
         self.screens.set_main_hidden(hidden, sink);
     }
 
+    /// Une tuile vidéo est affichée dans une fenêtre détachée.
+    pub(super) fn detached_shown(&self) -> bool {
+        self.screens.detached_shown()
+    }
+
+    /// Une vidéo de tuile est regardée (fenêtre principale vue, ou détachée).
+    pub(super) fn watching(&self) -> bool {
+        self.screens.watching()
+    }
+
     /// Une page opaque couvre la fenêtre principale : les textures des tuiles
     /// non dessinées sont gardées pour le retour.
     pub(super) fn keep_textures(&mut self, keep: bool) {

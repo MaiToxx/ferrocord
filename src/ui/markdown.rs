@@ -7,7 +7,7 @@
 //! cliquables après avoir posé sa propre zone de clic (ils passent devant).
 
 use crate::i18n::{t as tx, Lang};
-use crate::state::markdown::{Block, BlockKind, Class, Doc, Marker, Mention, Span, SpanKind};
+use crate::state::markdown::{Block, BlockKind, Doc, Marker, Mention, Span, SpanKind};
 use crate::theme::Tokens;
 use eframe::egui::{self, text::LayoutJob, Color32, FontFamily, FontId, Id};
 use std::ops::Range;
@@ -31,6 +31,8 @@ pub(super) enum Hot {
     Role { id: u64, name: String },
     /// Bouton « copier » d'un bloc de code (V9) : son texte.
     Copy(String),
+    /// Emoji du fil : sa carte s'ouvre au clic. `id` : emoji personnalisé, sinon standard.
+    Emoji { id: Option<u64>, unicode: Option<crate::state::emoji::Unicode>, animated: bool, name: String },
 }
 
 /// Marge autour de l'icône du bouton « copier » d'un bloc de code.
@@ -204,6 +206,8 @@ pub(super) fn line_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: 
     let (pos, galley, resp) = egui::Label::new(line.job).truncate().selectable(false).layout_in_ui(ui);
     if ui.is_rect_visible(resp.rect) {
         ui.painter().galley(pos, galley.clone(), color);
+        // Après le texte : le fond d'une section recouvrirait le trait.
+        paint_rules(ui, pos, &galley, &line.rules);
         super::emoji::paint_spots(ui, pos, &galley, &line.spots);
     }
     resp
@@ -214,6 +218,8 @@ pub(super) fn line_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: 
 ///
 /// `seen` : où ce texte est affiché, pour la carte et le menu d'une mention.
 pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::profile::Seen, zones: Zones) {
+    // Le défilement au clic du milieu ne démarre jamais sur un passage cliquable.
+    super::scroll::note_zones(ui.ctx(), zones.iter().map(|(r, _)| *r));
     for (i, (rect, hot)) in zones.into_iter().enumerate() {
         let resp = ui.interact(rect, Id::unique(("zone", msg, i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         match hot {
@@ -268,6 +274,11 @@ pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::pro
             Hot::Role { id, name } => {
                 if resp.clicked() {
                     super::mentions::open_role(ui.ctx(), id, &name, rect);
+                }
+            }
+            Hot::Emoji { id, unicode, animated, name } => {
+                if resp.clicked() {
+                    super::emoji_card::open(ui.ctx(), super::emoji_card::Info { id, unicode, animated, name }, rect);
                 }
             }
             Hot::Copy(text) => {
@@ -539,7 +550,15 @@ impl Render<'_> {
                     }
                     line.hot.push((spot.chars.clone(), Hot::Spoiler(n)));
                 }
-                None => line.spots.push(spot),
+                None => {
+                    let hot = match &s.kind {
+                        SpanKind::Emoji { id, name, animated } => Hot::Emoji { id: Some(*id), unicode: None, animated: *animated, name: name.clone() },
+                        SpanKind::Unicode(u) => Hot::Emoji { id: None, unicode: Some(*u), animated: false, name: u.name() },
+                        _ => unreachable!("seuls les emojis ont une image ici"),
+                    };
+                    line.hot.push((spot.chars.clone(), hot));
+                    line.spots.push(spot);
+                }
             }
             return;
         }
@@ -615,14 +634,7 @@ impl Render<'_> {
                     f.font_id = FontId::new(size, FontFamily::Monospace);
                     f.line_height = Some(leading);
                 }
-                f.color = match class {
-                    Class::Plain => t.colors.text,
-                    Class::Keyword => t.markdown.keyword,
-                    Class::String | Class::Added => t.markdown.string,
-                    Class::Number => t.markdown.number,
-                    Class::Comment => t.markdown.comment,
-                    Class::Removed => t.colors.danger,
-                };
+                f.color = t.code_color(*class);
             }
         }
         if st.code {
@@ -744,6 +756,104 @@ struct Line {
     pending: f32,
     /// Heure et auteur du mode compact, peints dans la marge à gauche de la première ligne.
     hang: Option<Hanging>,
+    /// Soulignements et barrés, peints par Ferrocord d'après les tables de la police (egui les poserait
+    /// au bas et au centre de la boîte de ligne).
+    rules: Vec<Rule>,
+}
+
+/// Un trait de soulignement ou de barré sur des caractères.
+pub(super) struct Rule {
+    pub(super) chars: Range<usize>,
+    pub(super) strike: bool,
+    color: Color32,
+    family: FontFamily,
+    size: f32,
+}
+
+/// Retire de `job` les traits de soulignement et de barré (egui ne les poserait ni à la bonne hauteur ni
+/// à la ligne de base) et les rend, en glyphes, pour [`paint_rules`] : la mise en page du champ de saisie.
+pub(super) fn take_rules(job: &mut LayoutJob) -> Vec<Rule> {
+    let mut out = Vec::new();
+    let (mut byte, mut chars) = (0, 0);
+    for sec in &mut job.sections {
+        let (a, b) = (sec.byte_range.start.0, sec.byte_range.end.0);
+        let (underline, strikethrough) = (std::mem::take(&mut sec.format.underline), std::mem::take(&mut sec.format.strikethrough));
+        if underline == egui::Stroke::NONE && strikethrough == egui::Stroke::NONE {
+            continue;
+        }
+        if a < byte {
+            continue;
+        }
+        chars += job.text[byte..a].chars().count();
+        byte = a;
+        let n = job.text[a..b].chars().count();
+        for (stroke, strike) in [(underline, false), (strikethrough, true)] {
+            if stroke != egui::Stroke::NONE {
+                out.push(Rule { chars: chars..chars + n, strike, color: stroke.color, family: sec.format.font_id.family.clone(), size: sec.format.font_id.size });
+            }
+        }
+    }
+    out
+}
+
+/// Peint les traits de `rules` : pour chaque suite de glyphes d'un passage, une bande de la longueur
+/// de la suite, à la hauteur donnée par la police (voir [`super::line_metrics`]).
+///
+/// Le soulignement s'interrompt autour des jambages qui le traversent (g, j, p, q, y, virgule…), comme
+/// `text-decoration-skip-ink: auto` des navigateurs : pour un glyphe dont l'encre descend jusqu'à la
+/// bande, le trait s'arrête une épaisseur avant son encre et reprend une épaisseur après. L'encre est
+/// la boîte du glyphe dans l'atlas (`uv_rect`, déjà calculée par egui), donc aucune lecture de police
+/// ni allocation : deux comparaisons de plus par glyphe d'un passage souligné. Le barré ne s'interrompt
+/// pas. Limite assumée : la coupure suit la boîte de l'encre (toute la largeur du glyphe), pas son
+/// contour, donc un peu plus large que celle d'un navigateur sous un « y » ou un « j ».
+pub(super) fn paint_rules(ui: &egui::Ui, pos: egui::Pos2, galley: &egui::Galley, rules: &[Rule]) {
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    for rule in rules.iter().filter(|r| r.color.a() > 0) {
+        let rel = super::line_metrics::of(ui.ctx(), &rule.family);
+        let band = if rule.strike { super::line_metrics::strike(rel, rule.size, ppp) } else { super::line_metrics::under(rel, rule.size, ppp) };
+        // Tronçon en cours : (début du tronçon, fin des glyphes vus, ligne de base).
+        let paint = |x0: f32, x1: f32, base: f32| {
+            if x1 > x0 {
+                // Au pixel près : un trait d'un pixel ne bave pas sur deux rangées de l'écran.
+                let top = snap(base + band.top);
+                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(snap(x0), top), egui::pos2(snap(x1), top + band.thick)), 0.0, rule.color);
+            }
+        };
+        let mut c = 0;
+        for row in &galley.rows {
+            let mut run: Option<(f32, f32, f32)> = None;
+            for g in &row.glyphs {
+                if rule.chars.contains(&c) {
+                    let (x0, x1) = (pos.x + row.pos.x + g.pos.x, pos.x + row.pos.x + g.pos.x + g.advance_width);
+                    let base = pos.y + row.pos.y + g.pos.y;
+                    if let Some((a, e, b)) = run
+                        && (b - base).abs() >= 0.5
+                    {
+                        paint(a, e, b);
+                        run = None;
+                    }
+                    let (a, _, b) = run.unwrap_or((x0, x1, base));
+                    run = Some((a, x1, b));
+                    // Jambage : l'encre du glyphe descend jusqu'à la bande du soulignement.
+                    if !rule.strike && !g.is_color && !g.uv_rect.is_nothing() && g.uv_rect.offset.y + g.uv_rect.size.y > band.top {
+                        let (ink0, ink1) = (x0 + g.uv_rect.offset.x, x0 + g.uv_rect.offset.x + g.uv_rect.size.x);
+                        paint(a, ink0 - band.thick, b);
+                        run = Some((ink1 + band.thick, x1.max(ink1 + band.thick), b));
+                    }
+                } else if let Some((a, e, b)) = run.take() {
+                    paint(a, e, b);
+                }
+                c += 1;
+            }
+            if let Some((a, e, b)) = run {
+                paint(a, e, b);
+            }
+            if row.ends_with_newline {
+                c += 1;
+            }
+        }
+    }
 }
 
 /// Rectangle de chaque morceau de ligne des passages `ranges` (caractères, dans l'ordre et sans
@@ -862,6 +972,13 @@ impl Line {
             return;
         }
         let start = self.chars;
+        let mut format = format;
+        let count = text.chars().count();
+        for (stroke, strike) in [(std::mem::take(&mut format.underline), false), (std::mem::take(&mut format.strikethrough), true)] {
+            if stroke != egui::Stroke::NONE {
+                self.rules.push(Rule { chars: start..start + count, strike, color: stroke.color, family: format.font_id.family.clone(), size: format.font_id.size });
+            }
+        }
         let pad = mark.as_ref().map_or(0.0, |(ink, _)| ink.pad());
         let lead = std::mem::take(&mut self.pending) + pad;
         self.job.append(text, lead, format);
@@ -895,6 +1012,11 @@ impl Line {
             zones.extend(spans_rects(&galley, pos, &ranges, false).into_iter().map(|(k, r)| (r, self.hot[k].1.clone())));
         }
         egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos, galley.clone(), t.colors.text, egui::Stroke::NONE);
+        // Les traits après le texte : epaint peint le fond d'une section sur toute la boîte du glyphe,
+        // donc par-dessus un trait posé avant (code en ligne, mot trouvé, mention).
+        if !self.rules.is_empty() && ui.is_rect_visible(resp.rect) {
+            paint_rules(ui, pos, &galley, &self.rules);
+        }
         galley
     }
 }
@@ -1011,6 +1133,66 @@ mod tests {
             starts.extend(rows.iter().skip(1).map(|(p, _)| p.x));
         }
         assert!(starts.iter().all(|x| *x == starts[0]), "{starts:?}");
+    }
+
+    /// Un emoji du fil est une zone cliquable (sa carte), standard ou personnalisé ; sous un spoiler
+    /// fermé, la zone est celle du spoiler.
+    #[test]
+    fn emojis_are_clickable_zones() {
+        let mut zones = Zones::new();
+        render(400.0, "a \u{1F525} b <:chat:42> ||<:cache:43>||", &[], &mut zones);
+        let emojis: Vec<&Hot> = zones.iter().map(|(_, h)| h).filter(|h| matches!(h, Hot::Emoji { .. })).collect();
+        assert_eq!(emojis.len(), 2, "{zones:?}");
+        assert!(matches!(emojis[0], Hot::Emoji { id: None, unicode: Some(_), .. }));
+        assert!(matches!(emojis[1], Hot::Emoji { id: Some(42), name, .. } if name == "chat"));
+        assert!(zones.iter().any(|(_, h)| matches!(h, Hot::Spoiler(_))));
+    }
+
+    /// Souligné et barré : egui ne les trace plus (au bas et au centre de la boîte de ligne) ; Ferrocord
+    /// peint une bande fine à la hauteur donnée par la police, sous la ligne de base pour le souligné,
+    /// au-dessus pour le barré, et rien sur un passage sans trait.
+    #[test]
+    fn underline_and_strike_follow_the_baseline() {
+        let t = Tokens::default();
+        let d = parse("a __bas__ ~~fin~~ z", &Fake);
+        let mut zones = Zones::new();
+        let shapes = pass(400.0, Vec::new(), |ui| {
+            zones.clear();
+            doc_ui(ui, &t, Lang::Fr, 5, &d, &[], false, &mut zones);
+        });
+        let mut base = None;
+        let mut bands = Vec::new();
+        for s in &shapes {
+            match &s.shape {
+                egui::Shape::Text(x) => {
+                    assert!(x.galley.job.sections.iter().all(|s| s.format.underline == egui::Stroke::NONE && s.format.strikethrough == egui::Stroke::NONE), "egui ne doit rien tracer");
+                    if let Some(r) = x.galley.rows.first() {
+                        base = Some(x.pos.y + r.pos.y + r.glyphs[0].pos.y);
+                    }
+                }
+                egui::Shape::Rect(r) if r.rect.height() < 3.0 && r.rect.width() > 4.0 && r.fill != Color32::TRANSPARENT => bands.push(r.rect),
+                _ => {}
+            }
+        }
+        let base = base.expect("une rangée");
+        assert_eq!(bands.len(), 2, "{bands:?}");
+        let (under, strike) = (bands.iter().find(|r| r.top() >= base).expect("souligné sous la ligne de base"), bands.iter().find(|r| r.bottom() <= base).expect("barré au-dessus"));
+        // Le souligné est proche de la ligne de base (pas au bas de la boîte de ligne, ≈ 0,25 corps plus bas).
+        assert!(under.top() - base < 3.0 && under.top() - base >= 0.0, "{under:?} base {base}");
+        assert!(base - strike.top() > 2.0 && strike.bottom() <= base, "{strike:?} base {base}");
+        assert!(under.width() > 10.0 && strike.width() > 10.0);
+        // Dans un préréglage non calqué, le code en ligne a un fond de section : epaint le peint sur toute
+        // la boîte du glyphe, donc la bande doit venir après le texte pour rester visible.
+        let old = crate::theme::Preset::Rouille.tokens();
+        let d = parse("~~`code`~~ et __`bas`__", &Fake);
+        let shapes = pass(400.0, Vec::new(), |ui| {
+            zones.clear();
+            doc_ui(ui, &old, Lang::Fr, 5, &d, &[], false, &mut zones);
+        });
+        let text_at = shapes.iter().rposition(|s| matches!(&s.shape, egui::Shape::Text(x) if x.galley.job.sections.iter().any(|s| s.format.background != Color32::TRANSPARENT))).expect("texte avec fond de section");
+        let bands: Vec<usize> = shapes.iter().enumerate().filter(|(_, s)| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.height() < 3.0 && r.rect.width() > 4.0 && r.fill != Color32::TRANSPARENT)).map(|(i, _)| i).collect();
+        assert_eq!(bands.len(), 2, "{bands:?}");
+        assert!(bands.iter().all(|&i| i > text_at), "bandes {bands:?} après le texte {text_at}");
     }
 
     /// Spoiler masqué : texte invisible sous un aplat arrondi de la couleur du jeton, cliquable ;
@@ -1292,5 +1474,36 @@ mod tests {
         // Texte latin : un rectangle, comme avant.
         let g = galley_of("hello world");
         assert_eq!(spans_rects(&g, egui::Pos2::ZERO, std::slice::from_ref(&(2..9)), false).len(), 1);
+    }
+
+    /// Le soulignement s'interrompt autour des jambages (g, y…) et reste d'un seul tenant sur des
+    /// lettres sans jambage ; le barré ne s'interrompt jamais.
+    #[test]
+    fn underline_skips_descenders() {
+        let bars_in = |text: &str, strike: bool, family: FontFamily, size: f32| -> Vec<egui::Rect> {
+            let shapes = pass(400.0, Vec::new(), |ui| {
+                let mut job = LayoutJob::default();
+                job.append(text, 0.0, egui::TextFormat { font_id: FontId::new(size, family.clone()), ..Default::default() });
+                let galley = ui.painter().layout_job(job);
+                let n = text.chars().count();
+                let rules = [Rule { chars: 0..n, strike, color: Color32::WHITE, family: family.clone(), size }];
+                paint_rules(ui, egui::pos2(10.0, 10.0), &galley, &rules);
+            });
+            shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = &s.shape { Some(r.rect) } else { None }).collect()
+        };
+        let bars = |text: &str, strike: bool| bars_in(text, strike, FontFamily::Proportional, 14.0);
+        // Lettres sans jambage : le trait n'est jamais coupé, même en petit corps et en chasse fixe
+        // (la boîte du glyphe dans l'atlas déborde d'un pixel sous la ligne de base).
+        for (family, size) in [(FontFamily::Monospace, 12.0), (FontFamily::Monospace, 9.0), (FontFamily::Proportional, 10.0)] {
+            assert_eq!(bars_in("nouveau", false, family.clone(), size).len(), 1, "{family:?} {size}");
+        }
+        let plain = bars("aaaa", false);
+        assert_eq!(plain.len(), 1, "sans jambage : un seul trait, {plain:?}");
+        let cut = bars("aagaa", false);
+        assert_eq!(cut.len(), 2, "un jambage coupe le trait en deux, {cut:?}");
+        assert!(cut[1].left() - cut[0].right() > 3.0, "écart sous le g, {cut:?}");
+        assert_eq!(bars("aagaa", true).len(), 1, "le barré ne s'interrompt pas");
+        // Les deux tronçons gardent la même hauteur : le trait reste droit.
+        assert!((cut[0].top() - cut[1].top()).abs() < 1e-3);
     }
 }

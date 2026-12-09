@@ -26,6 +26,9 @@ pub mod t {
         OPEN_PICKER = "Emojis et autocollants", "Emoji and stickers";
         PICK_TIP = "Maj+clic\u{a0}: en choisir plusieurs", "Shift+click: pick several";
         ANIMATED_STICKER = "Autocollant animé (aperçu non pris en charge)", "Animated sticker (no preview)";
+        CARD_DEFAULT = "Emoji par défaut", "Default emoji";
+        CARD_FROM = "Emoji du serveur", "Emoji from the server";
+        CARD_UNKNOWN = "Serveur inconnu", "Unknown server";
         ATTRIBUTION = "Emojis", "Emoji";
         ATTRIBUTION_TIP = "Images des emojis\u{a0}: Twemoji (jdecked/twemoji), © Twitter, Inc. et contributeurs, licence CC-BY 4.0. Téléchargées à la demande depuis cdn.jsdelivr.net et gardées dans le cache d'images. Noms des emojis\u{a0}: paquet discord-emoji (licence MIT).", "Emoji images: Twemoji (jdecked/twemoji), © Twitter, Inc. and contributors, licensed under CC-BY 4.0. Downloaded on demand from cdn.jsdelivr.net and kept in the image cache. Emoji names: discord-emoji package (MIT license).";
     }

@@ -151,7 +151,7 @@ fn code_blocks() {
     assert_eq!(d.blocks.len(), 3, "{d:#?}");
     assert_eq!(notes(&d, &d.blocks[0]), v(&["avant"]));
     assert_eq!(d.blocks[1].kind, BlockKind::Code { lang: Some("rust".into()), spoiler: None });
-    assert_eq!(notes(&d, &d.blocks[1]), v(&["fn[Keyword]", " main() {}[Plain]"]));
+    assert_eq!(notes(&d, &d.blocks[1]), v(&["fn[Keyword]", " [Plain]", "main[Function]", "()[Punctuation]", " [Plain]", "{}[Punctuation]"]));
     assert_eq!(notes(&d, &d.blocks[2]), v(&["après"]));
     // Sur une ligne, sans langage ; la suite de la ligne est un paragraphe.
     let d = doc("voici ```x = 1``` fin");
@@ -182,7 +182,7 @@ fn syntax_classes() {
     assert!(classes.contains(&("42".into(), Class::Number)), "{classes:?}");
     let spans = syntax::highlight(Some("diff"), "+ajout\n-retrait\n contexte");
     let classes: Vec<Class> = spans.iter().filter_map(|s| if let SpanKind::Code(c) = s.kind { Some(c) } else { None }).collect();
-    assert_eq!(classes, vec![Class::Added, Class::Removed, Class::Plain]);
+    assert_eq!(classes, vec![Class::Added, Class::Plain, Class::Removed, Class::Plain]);
     // Langage inconnu : un seul morceau ; le texte est toujours intact.
     assert_eq!(syntax::highlight(Some("brainfuck"), "+-<>").len(), 1);
     for lang in ["rs", "js", "ts", "json", "sql", "sh", "lua", "css", "cpp", "go", "toml"] {

@@ -351,7 +351,7 @@ mod tests {
         a.switcher_type("!");
         assert!(a.nav.switcher.rows().is_empty());
         // Un salon vocal du serveur : « ! » le trouve, et la recherche sans préfixe aussi.
-        let room = crate::state::voice::VoiceChannel { id: 30, guild_id: 9, name: "Salon vocal".into(), stage: false, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0 };
+        let room = crate::state::voice::VoiceChannel { id: 30, guild_id: 9, name: "Salon vocal".into(), stage: false, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0, bitrate: 0 };
         a.store.apply(crate::state::Event::Voice(crate::state::voice::VoiceEvent::Guild { guild_id: 9, channels: vec![room], states: Vec::new() }));
         a.open_switcher();
         a.switcher_type("!");

@@ -527,7 +527,7 @@ mod tests {
         use crate::state::Event;
         const MUTE: &str = "Rendre muet (pour moi)";
         let mut app = crate::ui::keys::tests::app();
-        let room = VoiceChannel { id: 30, guild_id: 9, name: "Vocal".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0 };
+        let room = VoiceChannel { id: 30, guild_id: 9, name: "Vocal".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0, bitrate: 0 };
         let st = |user_id: u64, name: &str| VoiceState { user_id, guild_id: Some(9), channel_id: 30, name: Some(name.into()), ..Default::default() };
         app.store.apply(Event::Voice(VoiceEvent::Guild { guild_id: 9, channels: vec![room], states: vec![st(77, "Zoé")] }));
 

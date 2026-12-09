@@ -92,6 +92,25 @@ impl Tokens {
         self.chat().then_some((14.0, 18.0))
     }
 
+    /// Couleur d'une classe de coloration syntaxique. Les classes riches (types, fonctions, constantes,
+    /// attributs, balises, ponctuation) se déduisent des quatre jetons existants et du texte : aucun
+    /// jeton de plus dans les fichiers de thème, et le contraste reste borné par ceux de départ.
+    pub fn code_color(&self, class: crate::state::markdown::Class) -> Color32 {
+        use crate::state::markdown::Class;
+        let (c, m) = (&self.colors, &self.markdown);
+        match class {
+            Class::Plain => c.text,
+            Class::Keyword | Class::Tag => m.keyword,
+            Class::String | Class::Added => m.string,
+            Class::Number | Class::Type | Class::Constant => m.number,
+            Class::Comment => m.comment,
+            Class::Removed => c.danger,
+            Class::Function => lerp_color(m.keyword, c.text, 0.4),
+            Class::Attribute => lerp_color(m.string, c.text, 0.4),
+            Class::Punctuation => lerp_color(c.text, m.comment, 0.5),
+        }
+    }
+
     /// Corps et interligne du sous-texte (`-#`) : 14 et 19 dans le client ; `None` ailleurs (le petit corps d'avant).
     pub fn subtext_text(&self) -> Option<(f32, f32)> {
         self.chat().then_some((14.0, 19.0))
@@ -786,3 +805,7 @@ mod tests {
         assert_eq!((t.action_button(36.0), t.action_separator(), t.action_icon_grow(), t.file_card()), ((36.0, None, t.r_row()), None, 1.0, None));
     }
 }
+
+#[cfg(test)]
+#[path = "code_color_tests.rs"]
+mod code_color_tests;

@@ -11,13 +11,14 @@
 
 use super::model::{Attachment, Avatar, Channel, ChannelKind, Dm, Guild, ImageHash, ImageRef, Message, User};
 use super::store::{ChanState, Rev, Store};
+use super::usersettings::schema::Folder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Version du format : un autre numéro est ignoré (rien n'est affiché).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Salons gardés au plus, les plus récemment ouverts d'abord : autant que
 /// le magasin en garde en mémoire.
 pub const MAX_CHANNELS: usize = super::store::MAX_CACHED_CHANNELS;
@@ -25,6 +26,11 @@ pub const MAX_CHANNELS: usize = super::store::MAX_CACHED_CHANNELS;
 pub const MAX_PER_CHANNEL: usize = super::HISTORY_PAGE;
 /// Taille du texte au plus : au-delà, les salons les moins récents partent.
 pub const MAX_BYTES: usize = 4 << 20;
+/// Salons non lus gardés au plus (ceux qui ont une mention d'abord).
+pub const MAX_UNREAD: usize = 2048;
+
+/// Non-lus (salon, mentions), dossiers et derniers salons d'un instantané.
+pub type Startup = (Vec<(u64, u32)>, Vec<SFolder>, Vec<(u64, u64)>);
 
 /// Instantané gardé pour un compte.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +47,13 @@ pub struct Snapshot {
     /// Serveur et salon affichés à l'enregistrement.
     pub guild: Option<u64>,
     pub channel: Option<u64>,
+    /// Salons non lus avec leur nombre de mentions (0 : sans mention) : les
+    /// pastilles du rail dès le démarrage, remplacées à READY.
+    pub unread: Vec<(u64, u32)>,
+    /// Dossiers du rail, tels que les réglages les avaient.
+    pub folders: Vec<SFolder>,
+    /// Dernier salon consulté de chaque serveur, du moins récent au plus récent.
+    pub last_in_guild: Vec<(u64, u64)>,
     /// Du plus récemment ouvert au moins récent ; un salon dont les messages
     /// n'ont pas changé est le même (`Arc`) qu'à l'instantané précédent.
     #[serde(with = "shared_each")]
@@ -112,6 +125,16 @@ pub struct SChannel {
     pub kind: u8,
     pub position: i32,
     pub parent: Option<u64>,
+}
+
+/// Dossier de serveurs du rail ; un serveur hors dossier est un dossier anonyme d'un seul serveur.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SFolder {
+    pub id: Option<i64>,
+    pub name: Option<String>,
+    pub color: Option<u64>,
+    pub guilds: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -384,7 +407,8 @@ impl Capture {
                 c
             })
             .collect();
-        Some(Snapshot { version: VERSION, me: SUser { id: me.id, name: me.name.clone(), avatar: SAvatar::of(&me.avatar) }, guilds, dms, guild: store.guild, channel: store.channel, chans })
+        let (unread, folders, last_in_guild) = store.startup_state();
+        Some(Snapshot { version: VERSION, me: SUser { id: me.id, name: me.name.clone(), avatar: SAvatar::of(&me.avatar) }, guilds, dms, guild: store.guild, channel: store.channel, unread, folders, last_in_guild, chans })
     }
 }
 
@@ -455,6 +479,9 @@ pub struct Prepared {
     pub dms: Vec<Dm>,
     pub guild: Option<u64>,
     pub channel: Option<u64>,
+    pub unread: Vec<(u64, u32)>,
+    pub folders: Vec<Folder>,
+    pub last_in_guild: Vec<(u64, u64)>,
     /// Salon, reste-t-il plus ancien, messages triés sans doublon ; du plus
     /// récemment ouvert au moins récent.
     pub chans: Vec<(u64, bool, Vec<Message>)>,
@@ -472,7 +499,17 @@ impl Snapshot {
                 (c.id, c.more, msgs)
             })
             .collect();
-        Prepared { me: self.user(), guilds: self.guild_models(), dms: self.dm_models(), guild: self.guild, channel: self.channel, chans }
+        Prepared {
+            me: self.user(),
+            guilds: self.guild_models(),
+            dms: self.dm_models(),
+            guild: self.guild,
+            channel: self.channel,
+            unread: self.unread.iter().take(MAX_UNREAD).copied().collect(),
+            folders: self.folders.iter().map(|f| Folder { id: f.id, name: f.name.clone(), color: f.color, guilds: f.guilds.clone() }).collect(),
+            last_in_guild: self.last_in_guild.iter().take(super::store::MAX_LAST_IN_GUILD).copied().collect(),
+            chans,
+        }
     }
 }
 

@@ -222,6 +222,9 @@ impl App {
             None => self.store.dms.iter().find(|d| d.id == my.channel_id).map(|d| crate::ui::words::dm_name(lang, &d.name).to_string()).unwrap_or_default(),
         };
         let mute_forced = !self.store.me.as_ref().is_some_and(|m| v.can_speak(m.id));
+        // Salon sans détection de la voix : appui-pour-parler exigé (et lien vers les raccourcis si aucune touche).
+        let need_ptt = !mute_forced && self.voice_force_ptt();
+        let no_ptt_key = need_ptt && self.nav.bindings.get(crate::state::keys::Action::PushToTalk).is_none() && self.nav.bindings.get(crate::state::keys::Action::PushToTalk2).is_none();
         let audio_problem = v.audio_problem.clone();
         let noise = self.local.prefs.audio.noise_suppression;
         let (camera, sharing) = (self.store.video.camera, self.store.video.share.is_some());
@@ -237,6 +240,7 @@ impl App {
             Camera,
             Share,
             Sounds,
+            Keys,
         }
         let mut act = None;
         let gap = t.spacing.item_x;
@@ -276,9 +280,9 @@ impl App {
                         if button(ui, &t, VIcon::Hangup, vt::LEAVE.get(lang), false).clicked() {
                             act = Some(Act::Leave);
                         }
-                        // Suppression de bruit : seulement avec un plugin RNNoise ou DeepFilterNet (0.1.13).
+                        // Suppression de bruit : WebRTC agit toujours ; en repli, seulement avec un plugin RNNoise ou DeepFilterNet (0.1.13).
                         let tip = if noise { lt::NOISE_ON } else { lt::NOISE_OFF }.get(lang);
-                        if crate::plugins::noise_on() && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
+                        if crate::audio::dsp::noise_suppression_works() && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
                             act = Some(Act::Noise);
                         }
                         if rec_shown {
@@ -300,6 +304,12 @@ impl App {
                             }
                             if mute_forced {
                                 ui.add(egui::Label::new(RichText::new(vt::CANT_SPEAK.get(lang)).small().color(t.colors.danger)).truncate().selectable(false));
+                            }
+                            if need_ptt {
+                                ui.add(egui::Label::new(RichText::new(vt::PTT_REQUIRED.get(lang)).small().color(t.colors.muted)).truncate().selectable(false));
+                                if no_ptt_key && place_link(ui, &t, vt::PTT_SET_KEY.get(lang)).clicked() {
+                                    act = Some(Act::Keys);
+                                }
                             }
                             if let Some(p) = &audio_problem {
                                 ui.add(egui::Label::new(RichText::new(p).small().color(t.colors.danger)).truncate().selectable(false));
@@ -341,6 +351,7 @@ impl App {
         match act {
             Some(Act::Leave) => self.store.voice_leave(),
             Some(Act::Place) => self.voice_open_place(my),
+            Some(Act::Keys) => self.show_settings(crate::ui::settings::Page::Keybinds),
             Some(Act::Record) => self.voice_rec_request(),
             Some(Act::Noise) => {
                 let mut p = self.local.prefs.clone();

@@ -39,6 +39,17 @@ aussi montré dans Paramètres > À propos.
 | `src/voice/video.rs` (`Sending::switch`) | Serein, `crates/discord-voice/src/screen.rs` (`prepare_live_change`) | Idée seule : la nouvelle capture est prête avant la bascule, même horloge, image clé, repli sur l'ancienne source en cas d'échec ; réécrit sur le chemin de réouverture de Ferrocord. |
 | `src/video/codec/dxva.rs`, `src/video/codec/mf.rs` (`MfDecoder::h264`), `src/video/codec/mf_reader.rs`, `src/voice/video.rs` (`fall_back_to_software`) | Serein, `crates/platform/src/video/media_foundation.rs` (`dxgi_manager`), `crates/platform/src/video/live_windows.rs` (`hardware`), `crates/discord-voice/src/video_receive.rs` | Décodage H.264 par la carte graphique (DXVA) : périphérique Direct3D 11 matériel rendu multifil et enveloppé dans un gestionnaire DXGI, repris et adapté aux types de `windows` 0.62.2 ; transformée qui refuse le gestionnaire : décodage sur le processeur ; lecteur des fichiers joints rouvert sans gestionnaire si l'ouverture échoue. Repli par participant sur une image clé en échec : idée seule, réécrite. |
 | `src/voice/sync.rs`, `src/net/voice/video/rtcp.rs` (`SrFilter`) | Serein, `crates/discord-voice/src/stream_sync.rs`, `presentation.rs` et `video_playout.rs` | Idée seule : le son mène, les rapports d'émetteur relient les horodatages du son (48 kHz) et de l'image (90 kHz) à une même heure NTP ; validation des rapports (SSRC vue, NTP croissant, écart RTP de 10 s, âge de 30 s), bornes de présentation (500 ms d'avance, 250 ms de retard, phase de 100 ms par rapport), enveloppe de gigue de 60 à 240 ms (+100 ms/s, -2 ms/s). Code écrit à neuf sur les types de Ferrocord, aucune fonction reprise. |
+| `src/audio/io/mic.rs` (`Downmix`, `Resampler`) | RustCord, `crates/voice/src/mic.rs` | Mono des canaux qui portent la voix (décision toutes les 100 ms, canal 30 dB plus bas ou en opposition de phase écarté) et rééchantillonneur polyphasé en sinus cardinal fenêtré de Kaiser, pour la capture seulement (aucun à 48 kHz) : commentaires en français, tampon de sortie dimensionné par `max_output`, traitement d'un bloc (`process_block`), essais adaptés (images à 55 dB au moins sous la voix). |
+| `src/net/raw.rs` (`Patch`) | Serein, `crates/model/src/lib.rs` | Désérialisation propre à `edited_timestamp`, où une forme inattendue vaut « absent », au lieu de l'impl Deserialize générique. |
+| `src/audio/engine/codec.rs` (`VoiceEncoder::set_bitrate`) | Serein, `crates/discord-voice/src/microphone.rs` | Idée et réglages : débit de l'encodeur changé entre deux trames sans le recréer, débit variable contraint, bornes du débit du salon ; réécrit pour `opus` 0.4 et le moteur de Ferrocord, essais réécrits. |
+| `src/audio/dsp/webrtc.rs` (écho) | RustCord, `crates/voice/src/echo.rs` | Enveloppe de l'annulation d'écho AEC3 de WebRTC par la crate `sonora` (mono 48 kHz, blocs de 10 ms, tampon de travail préalloué) et appel d'essai ; ajouts propres à Ferrocord : appels contenus (panique ou erreur rendue en panne), repli sur la chaîne maison, micro à zéro gardé à zéro, mesures pour la ligne de santé, essais refaits sur l'anneau de référence. |
+| `src/audio/dsp/webrtc.rs` (bruit, gain) | Serein, `crates/discord-voice/src/audio/echo.rs` | Suppression de bruit de WebRTC dans l'instance de l'AEC3 et gain automatique AGC2 (plafonné à 20 dB, gain initial 0 dB) dans une seconde instance, valeurs non finies ramenées à zéro et signal borné ; ni DeepFilterNet ni sélection automatique, niveau de bruit fixe, instance de gain créée à la demande. |
+| `src/images/thumbhash.rs` | Serein, `crates/ui/src/thumbhash.rs` (format et algorithme : ThumbHash d'Evan Wallace) | Décodeur d'empreinte ThumbHash en image floue d'au plus 32 × 32 pixels, adapté à `egui::ColorImage` : longueur bornée à 64 octets, commentaires et essais en français. |
+| `src/images/palette.rs` | RustCord (idée seule, aucun code repris) | Couleur dominante d'un avatar par coupe médiane (algorithme public, MMCQ), code écrit pour Ferrocord. |
+| `src/state/markdown/highlight.rs` | Serein, `crates/ui/src/highlight.rs` | Coloration syntaxique bornée (24 langages, 13 classes, un seul balayage, sans expressions rationnelles) ; indentation en espaces, en-tête et une partie des commentaires en français (le reste est resté en anglais), jonction avec les morceaux du document dans `syntax.rs`, couleurs déduites des jetons de thème existants ; `ps1`, `powershell`, `ps` et `conf` ajoutés aux alias. |
+| `src/ui/search_dates.rs` | Serein, `crates/ui/src/search_date_picker.rs` | Grille mensuelle (jours de la semaine, mois précédent et suivant) ; réécrite avec `chrono` et les jetons de Ferrocord, navigation au clavier et insertion du jour dans le champ de recherche. |
+| `src/ui/scroll.rs` (défilement au clic du milieu) | Serein, `crates/ui/src/scroll.rs` | Zone morte de 15 points qui ne fait que bloquer, vitesse `0,11 · d^2,2` plafonnée à 48 000 points par seconde, machine de session (clic simple continu, appui glissé arrêté au relâchement, arrêt sur Échap, molette, autre clic ou perte du focus) ; démarrage refusé sous une autre couche et sur un passage cliquable, aucune image demandée au repos, poussée de la liste comme une molette. |
+| `src/ui/emoji_card.rs` | Serein, `crates/ui/src/emoji_details.rs` | Idée seule : nom court `:nom:` et source de l'emoji cherchée dans les serveurs rejoints déjà chargés ; carte, textes et dessin propres à Ferrocord. |
 
 Ces projets sont sous licence MIT OR Apache-2.0 pour les parties reprises ;
 elles le sont ici sous la licence MIT, dont le texte suit.
@@ -99,6 +110,30 @@ texte Apache-2.0 de la double licence est dans le dépôt de DeepFilterNet, au m
 
 Copyright (c) 2026 Serein contributors
 Copyright (c) 2026 VRonGitHub (RustCord)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## ThumbHash
+
+Format et algorithme d'empreinte d'image ThumbHash (licence MIT), dont le décodeur de `src/images/thumbhash.rs` est une adaptation :
+
+Copyright (c) 2023 Evan Wallace
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

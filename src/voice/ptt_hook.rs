@@ -22,7 +22,7 @@ use super::ptt_keys::{Target, Targets};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Touches choisies enfoncées (une case par raccourci ; lu par le fil de capture de l'appel).
-static PRESSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static PRESSED: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 
 /// Réveil de l'interface à chaque front (appui, relâchement) vu par le crochet
 /// ou par le sondage des boutons de souris : le son d'appui part tout de suite,
@@ -102,13 +102,19 @@ fn wake() {
 /// focus. Lecture sans effet, pour l'interface : seule la capture fait avancer
 /// l'état des boutons de souris (voir [`poll`]).
 pub fn pressed() -> bool {
-    PRESSED.iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_held()
+    PRESSED[..2].iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_held(0..2)
 }
 
 /// Comme [`pressed`], mais interroge aussi l'état asynchrone des boutons de
 /// souris et le retient : appelée par le seul fil de capture de l'appel.
 pub fn poll() -> bool {
-    PRESSED.iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_pressed()
+    PRESSED[..2].iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_pressed(0..2)
+}
+
+/// La touche ou le bouton de l'appui-pour-couper est tenu, où que soit le focus ;
+/// interroge aussi les boutons de souris : appelée par le seul fil de capture de l'appel.
+pub fn mute_pressed() -> bool {
+    PRESSED[2].load(Ordering::Relaxed) || imp::mouse_pressed(2..3)
 }
 
 /// Cible empaquetée dans un entier atomique (le rappel ne peut rien
@@ -144,14 +150,14 @@ mod imp {
     };
 
     /// Touches surveillées par le crochet, lues par le rappel.
-    static TARGETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static TARGETS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     /// Boutons de souris surveillés, lus par la capture.
-    static MOUSE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static MOUSE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     /// Bouton de souris retenu comme enfoncé (un par case) : les modificateurs
     /// ne sont exigés qu'au passage de relâché à enfoncé.
-    static MOUSE_HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    static MOUSE_HELD: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
     /// Instant (ms depuis le premier appui lu) où chaque touche a été vue enfoncée.
-    static PRESS_AT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static PRESS_AT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     /// Délai de la minuterie anti-blocage (ms) : un relâchement manqué est
     /// repris moins de 100 + 150 ms après (jamais en dessous de l'âge minimal).
@@ -173,9 +179,9 @@ mod imp {
 
     /// Un bouton de souris choisi est tenu. Les modificateurs voulus ne sont
     /// lus qu'au passage de relâché à enfoncé ; ensuite seul le bouton compte.
-    pub fn mouse_pressed() -> bool {
+    pub fn mouse_pressed(slots: std::ops::Range<usize>) -> bool {
         let mut any = false;
-        for (slot, held) in MOUSE.iter().zip(&MOUSE_HELD) {
+        for (slot, held) in MOUSE[slots.clone()].iter().zip(&MOUSE_HELD[slots]) {
             let Some(t) = unpack(slot.load(Ordering::Relaxed)) else {
                 held.store(false, Ordering::Relaxed);
                 continue;
@@ -192,8 +198,8 @@ mod imp {
     }
 
     /// Un bouton de souris choisi est retenu comme tenu (lecture sans effet).
-    pub fn mouse_held() -> bool {
-        MOUSE_HELD.iter().any(|h| h.load(Ordering::Relaxed))
+    pub fn mouse_held(slots: std::ops::Range<usize>) -> bool {
+        MOUSE_HELD[slots].iter().any(|h| h.load(Ordering::Relaxed))
     }
 
     /// Boutons de souris à surveiller (le reste des cases est vidé) ; un
@@ -358,11 +364,11 @@ mod imp {
         }
     }
 
-    pub fn mouse_pressed() -> bool {
+    pub fn mouse_pressed(_slots: std::ops::Range<usize>) -> bool {
         false
     }
 
-    pub fn mouse_held() -> bool {
+    pub fn mouse_held(_slots: std::ops::Range<usize>) -> bool {
         false
     }
 
@@ -384,7 +390,7 @@ pub use imp::{key_down, vk_char, Hook};
 fn split(want: Targets) -> (Targets, Targets) {
     let mut kb = want;
     let mut mouse = want;
-    for i in 0..2 {
+    for i in 0..3 {
         if want[i].is_some_and(|t| super::ptt_keys::is_mouse(t.vk)) {
             kb[i] = None;
         } else {
@@ -400,7 +406,7 @@ fn split(want: Targets) -> (Targets, Targets) {
 pub(super) fn sync(hook: &mut Option<(Targets, Option<Hook>)>, want: Targets) {
     let (kb, mouse) = split(want);
     imp::set_mouse(&mouse);
-    if hook.as_ref().map_or([None, None], |h| h.0) == kb {
+    if hook.as_ref().map_or([None; 3], |h| h.0) == kb {
         return;
     }
     *hook = None;
@@ -447,11 +453,11 @@ mod tests {
     fn mouse_targets_never_get_a_keyboard_hook() {
         let key = Some(Target { vk: 0x56, ctrl: false, alt: false, shift: false });
         let mouse = Some(Target { vk: 0x05, ctrl: false, alt: false, shift: false });
-        assert_eq!(split([key, mouse]), ([key, None], [None, mouse]));
+        assert_eq!(split([key, mouse, None]), ([key, None, None], [None, mouse, None]));
         let mut h = None;
-        sync(&mut h, [mouse, None]);
+        sync(&mut h, [mouse, None, None]);
         assert!(h.is_none());
         // Les statiques globales ne restent pas posées pour les autres essais.
-        sync(&mut h, [None, None]);
+        sync(&mut h, [None; 3]);
     }
 }

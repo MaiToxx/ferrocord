@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo run --example preview -- [--theme <préréglage|fichier.toml>] [--view <vue>]
-//!                                [--panel] [--hover-none] [--pointer x,y [--right-click]] [--notice]
+//!                                [--panel] [--hover-none] [--pointer x,y [--right-click|--left-click|--middle-hold]] [--notice]
 //!                                [--lang fr|en] [--screenshot <capture.png>] [--audit [--only section.clé,…]]
 //!                                [--releve <fichier.json> [--zone <nom>]] [--echelle <pixels par point>]
 //! ```
@@ -40,6 +40,10 @@
 //! - `--pointer x,y` : pointeur immobile à cette position (en points), pour un survol ;
 //! - `--right-click` : avec `--pointer`, un clic droit à cette position une fois
 //!   l'interface posée (menu contextuel d'une ligne, à capturer) ;
+//! - `--left-click` : avec `--pointer`, un clic gauche à cette position (appui puis relâchement)
+//!   une fois l'interface posée (carte d'un emoji, flèche du calendrier de la recherche) ;
+//! - `--middle-hold` : avec `--pointer`, appui du bouton du milieu à cette position, maintenu
+//!   jusqu'à la capture (repère rond du défilement au clic du milieu, lot L96) ;
 //! - `--notice` : une notification (sur l'écran de connexion : une erreur) au départ ;
 //! - `--profile` : carte de profil d'Alice ouverte (vues `guild` et `dm`) ;
 //! - `--profile-full` : profil complet d'Alice ouvert (onglet « À propos ») ;
@@ -79,7 +83,7 @@
 //!   non confirmé dedans), `envoi` (deux envois en cours dans le fil, estompés,
 //!   le second avec un fichier en cours d'envoi), `mosaique` (messages de
 //!   2, 3 et 4 images ; `--size 1400,1440`), `mosaique-grande` (10, 8 et 5 images, de haut en bas ;
-//!   essayer `--size 1400,2800`), `saisie` (zone de saisie :
+//!   essayer `--size 1400,2800`), `images-attente` (comme `mosaique`, mais les images n'arrivent jamais et portent une empreinte ThumbHash : aperçu flou), `images-attente-discret` (idem sous le voile du mode discret), `images-attente-marquees` (idem, avec des images en spoiler et sensibles : aplats sans flou), `saisie` (zone de saisie :
 //!   « X et Y écrivent… », mode lent, autocomplétion de « @al », brouillon
 //!   dans #hors-sujet), `saisie-longue` (même chose, avec un long texte :
 //!   compteur de caractères et hauteur bornée), `saisie-forme` (brouillon mis en forme :
@@ -88,7 +92,13 @@
 //!   échec dans le fil), `fichier-details`
 //!   (fenêtre des détails d'une pièce jointe), `parcourir` (fenêtre
 //!   « Parcourir les salons »), `recherche`
-//!   (champ de recherche et panneau des résultats, mots surlignés), `emojis` (vrai gras, emojis
+//!   (champ de recherche et panneau des résultats, mots surlignés), `recherche-calendrier`
+//!   (champ de recherche tapé jusqu'à `avant:` : calendrier du mois courant sous le jeton ; avec
+//!   `--pointer` sur ‹ et `--left-click`, le mois précédent ; lot L96), `lecture` (lot L96 : message
+//!   avec `~~`code`~~` et `__`bas`__`, souligné et barré, blocs de code HTML, Rust et YAML,
+//!   textes inventés ; avec `--pointer` et `--middle-hold` sur le fil : repère de défilement),
+//!   `emojis-carte` (comme `emojis` sans le sélecteur : avec `--pointer` sur un emoji du premier message et
+//!   `--left-click`, la carte de l'emoji, standard ou du serveur ; lot L96), `saisie-traits` (brouillon avec `__souligné__` et `~~barré~~` dans la saisie ; lot L96), `emojis` (vrai gras, emojis
 //!   en image dans le texte, en grand, en réaction et dans un statut, emoji
 //!   du serveur, autocollants, sélecteur d'emojis de la saisie ouvert ; les
 //!   images des emojis sont générées : l'aperçu ne contacte aucun réseau),
@@ -296,7 +306,13 @@ impl Source for Generated {
     }
 
     fn fetch(&self, url: String) -> FetchFuture {
-        Box::pin(async move { generate(&url).ok_or(FetchError::NotFound) })
+        Box::pin(async move {
+            // Scène `images-attente` : les images jointes ne répondent jamais.
+            if url.starts_with("apercu://media/") && IMAGES_EN_ATTENTE.load(std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            generate(&url).ok_or(FetchError::NotFound)
+        })
     }
 }
 
@@ -585,6 +601,12 @@ fn vocal_amis_events() -> Vec<Event> {
 /// Scènes `profil-edition*` (lot « profil rapide ») : le compte fictif a
 /// Nitro (bannière, couleurs de thème et profil de serveur modifiables).
 static NITRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Scène `images-attente` : les images jointes ne répondent jamais (elles restent en attente).
+static IMAGES_EN_ATTENTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Empreinte ThumbHash d'exemple (coucher de soleil en portrait), en base64.
+const EMPREINTE: &str = "1QcSHQRnh493V4dIh4eXh1h4kJUI";
 
 /// Couleurs de thème de mon profil fictif : 0 = foncées (violet et bleu-vert),
 /// 1 = aucune (scène `mon-compte-sobre`), 2 = claires (`mon-compte-clair`).
@@ -1819,6 +1841,13 @@ enum Scene {
     Mosaique,
     /// Messages portant 10, 8 et 5 images (de haut en bas ; les trois ne tiennent pas dans une capture de 1440 : le haut du 10 est rogné) : les grands gabarits.
     MosaiqueGrande,
+    /// Les messages de `mosaique`, dont les images n'arrivent jamais et portent une empreinte ThumbHash :
+    /// l'aperçu flou à la place des images en attente (lot images).
+    ImagesAttente,
+    /// `images-attente` sous le voile du mode discret (lot images) : l'aperçu flou doit rester recadré comme l'image, en mosaïque voilée.
+    ImagesAttenteDiscret,
+    /// `images-attente` dont une image sur trois est en spoiler (non dévoilé : aplat et pastille) et une sur trois marquée sensible (ouverte, en attente : aplat `card_fill`, jamais de flou).
+    ImagesAttenteMarquees,
     /// Zone de saisie : « Alice et Bob écrivent… », mode lent en cours, texte
     /// « Salut @al » et ses propositions, brouillon dans #hors-sujet.
     Saisie,
@@ -1830,6 +1859,12 @@ enum Scene {
     /// caractères, hauteur bornée) au lieu de la liste de propositions.
     SaisieLongue,
     SaisieForme,
+    /// Brouillon avec `__souligné__` et `~~barré~~` (traits de la saisie, lot L96).
+    SaisieTraits,
+    /// Messages inventés du lot L96 : traits sur du code en ligne, blocs HTML, Rust et YAML.
+    Lecture,
+    /// Recherche tapée jusqu'au jeton `avant:` : calendrier sous le jeton (lot L96).
+    RechercheCalendrier,
     /// Comme `Saisie`, avec une réponse en préparation (bande collée à la carte, lot V3).
     Reponse,
     /// Envoi de fichiers (lot T8) : trois pièces jointes dans le plateau (image,
@@ -1975,6 +2010,10 @@ enum Scene {
     /// Lot « vocal » : salon vocal occupé (haut-parleur vert, boutons de survol), membres
     /// rangés comme dans le client, étiquette EN DIRECT et carte d'aperçu d'un direct.
     VocalSalon,
+    /// Lot « parole en appel » : la scène `vocal`, où je ne suis pas propriétaire et où le
+    /// salon n'offre pas la détection de la voix : mention « appui-pour-parler » et lien vers
+    /// les raccourcis dans le panneau vocal, sans touche réglée.
+    VocalPtt,
     /// Lot « mp-rail » : MP non lus en haut du rail (avatar rond, pastille du nombre de messages,
     /// marque de gauche) : Alice avec 2 messages et le groupe avec 2 (en tête), le serveur ouvert.
     MpRail,
@@ -2030,6 +2069,8 @@ enum Scene {
     /// Recherche (lot T12) : « rendez-vous » tapé, panneau des résultats (jeu
     /// `rest_search_messages` passé par le vrai décodeur), mots surlignés.
     Recherche,
+    /// Messages d'emojis sans le sélecteur ouvert : clic sur un emoji, carte de l'emoji (lot L96).
+    EmojisCarte,
     /// Paramètres du serveur (lot A6) : page Emojis d'Alpha (niveau 1, un emoji animé).
     ParametresEmojis,
     /// Page Autocollants, formulaire d'envoi rempli.
@@ -2242,6 +2283,25 @@ fn sample_vault() -> MemoryVault {
         (AccountKey::of_user(SECOND), Token::from("faux.jeton.apercu-2")),
         (AccountKey::imported(), Token::from("faux.jeton.apercu-3")),
     ])
+}
+
+/// Magasin de la scène `hors-ligne` : la session de la vue serveur, avec des
+/// non-lus d'une session précédente (trois mentions dans #annonces, un salon
+/// non lu sans mention ailleurs) et un dossier du rail, que l'instantané de
+/// démarrage garde pour le premier affichage avant READY.
+fn offline_scene_store() -> Store {
+    let (mut s, _) = filled_store(View::Guild, None);
+    for k in 0..3u64 {
+        let mut v = fixture("message_create_mention");
+        v["d"]["id"] = (5_000_000_000_000_000_950 + k).to_string().into();
+        v["d"]["channel_id"] = ANNONCES.to_string().into();
+        v["d"]["guild_id"] = ALPHA.to_string().into();
+        for e in packet(&v) {
+            s.apply(e);
+        }
+    }
+    s.account.show_startup_folders(vec![ferrocord::state::usersettings::schema::Folder { id: Some(7), name: Some("Amis".into()), color: Some(0x0058_65f2), guilds: vec![ALPHA, 2_000_000_000_000_000_002] }]);
+    s
 }
 
 /// Magasin dans l'état d'une session ouverte (sur #général, ou sur la
@@ -2492,13 +2552,13 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         // Les commandes ne partent pas : les envois restent « en cours ».
         s.take_commands();
     }
-    if matches!(scene, Some(Scene::Mosaique | Scene::MosaiqueGrande)) {
+    if matches!(scene, Some(Scene::Mosaique | Scene::MosaiqueGrande | Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)) {
         use serde_json::json;
         let last = s.chans.get(&GENERAL).and_then(|c| c.msgs.back()).map_or(0, |m| m.id);
         // (largeur, hauteur) des images, de la plus large à la plus haute.
         let shapes = [(1600, 900), (400, 1600), (1200, 800), (1600, 400), (800, 800), (900, 1200), (1500, 1000), (600, 900), (1920, 1080), (1000, 1000)];
         let mut next = 9_100_000u64;
-        let counts: [usize; 3] = if scene == Some(Scene::Mosaique) { [2, 3, 4] } else { [10, 8, 5] };
+        let counts: [usize; 3] = if matches!(scene, Some(Scene::Mosaique | Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)) { [2, 3, 4] } else { [10, 8, 5] };
         for (k, n) in counts.into_iter().enumerate() {
             let mut v = fixture("message_create_voice");
             v["d"]["flags"] = json!(0);
@@ -2508,9 +2568,11 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
                 .map(|i| {
                     next += 1;
                     let (w, h) = shapes[(i + k) % shapes.len()];
-                    let name = format!("image-{next}.png");
+                    // `images-attente-marquees` : une image sur trois en spoiler (nom `SPOILER_`), une sur trois sensible.
+                    let (spoiler, sensible) = (scene == Some(Scene::ImagesAttenteMarquees) && i % 3 == 1, scene == Some(Scene::ImagesAttenteMarquees) && i % 3 == 2);
+                    let name = format!("{}image-{next}.png", if spoiler { "SPOILER_" } else { "" });
                     let path = format!("attachments/{GENERAL}/{next}/{name}?ex=00000000&is=00000000&hm=00");
-                    json!({ "id": next.to_string(), "filename": name, "size": 120_000, "url": format!("https://cdn.discordapp.com/{path}"), "proxy_url": format!("https://media.discordapp.net/{path}"), "content_type": "image/png", "width": w, "height": h, "description": format!("Image {} sur {n}", i + 1) })
+                    json!({ "id": next.to_string(), "filename": name, "size": 120_000, "url": format!("https://cdn.discordapp.com/{path}"), "proxy_url": format!("https://media.discordapp.net/{path}"), "content_type": "image/png", "width": w, "height": h, "description": format!("Image {} sur {n}", i + 1), "flags": if spoiler { 1u64 << 3 } else if sensible { 1u64 << 4 } else { 0 }, "placeholder": matches!(scene, Some(Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)).then_some(EMPREINTE) })
                 })
                 .collect();
             v["d"]["attachments"] = json!(files);
@@ -2520,7 +2582,10 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             }
         }
     }
-    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::Reponse)) {
+    if scene == Some(Scene::Lecture) {
+        lecture_store(&mut s);
+    }
+    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::Reponse)) {
         saisie_store(&mut s);
     }
     if let Some(Scene::Ecriture(n)) = scene {
@@ -2548,7 +2613,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if matches!(scene, Some(Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons)) {
         expressions_store(&mut s);
     }
-    if matches!(scene, Some(Scene::Emojis | Scene::SuggestionsAutocollants | Scene::Gifs | Scene::GifsRecherche | Scene::GifsFavoris | Scene::SuperReaction)) {
+    if matches!(scene, Some(Scene::Emojis | Scene::EmojisCarte | Scene::SuggestionsAutocollants | Scene::Gifs | Scene::GifsRecherche | Scene::GifsFavoris | Scene::SuperReaction)) {
         emojis_store(&mut s);
         if scene == Some(Scene::SuperReaction) {
             // Profil chargé avec Nitro : la super réaction est proposée.
@@ -2557,8 +2622,9 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             s.apply(Event::Account(AccountEvent::Profile(Ok(profile))));
         }
     }
-    if matches!(scene, Some(Scene::Vocal | Scene::VocalCodes | Scene::VoixE4(_) | Scene::JeuDetecteAppel | Scene::VocalSalon)) {
-        voice_store(&mut s);
+    if matches!(scene, Some(Scene::Vocal | Scene::VocalCodes | Scene::VoixE4(_) | Scene::JeuDetecteAppel | Scene::VocalSalon | Scene::VocalPtt)) {
+        // Scène `vocal-ptt` : Alice est propriétaire, pas moi.
+        voice_store_owner(&mut s, (scene == Some(Scene::VocalPtt)).then_some("1000000000000000002"));
         if scene == Some(Scene::VocalSalon) {
             vocal_salon_store(&mut s);
         }
@@ -2646,7 +2712,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     let pages = if scene == Some(Scene::Present) {
         HashMap::from([(GENERAL, deep)])
-    } else if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes | Scene::Mosaique | Scene::MosaiqueGrande)) {
+    } else if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes | Scene::Mosaique | Scene::MosaiqueGrande | Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)) {
         // Les messages ajoutés à la main survivent à la lecture de l'historique par le faux réseau.
         HashMap::from([(GENERAL, s.chans.get(&GENERAL).map(|c| c.msgs.iter().cloned().collect()).unwrap_or_default())])
     } else {
@@ -3028,10 +3094,20 @@ fn salons_store(s: &mut Store) {
 /// le vrai décodeur, mon arrivée dans « Salon vocal », connexion établie
 /// (ping 38 ms), Alice et Dana qui parlent, micro coupé.
 fn voice_store(s: &mut Store) {
+    voice_store_owner(s, None);
+}
+
+/// Comme `voice_store`, avec un autre propriétaire du serveur (je n'ai alors que les
+/// permissions de @everyone, sans la détection de la voix).
+fn voice_store_owner(s: &mut Store, owner: Option<&str>) {
     use ferrocord::state::voice::VoiceEvent;
     const VOCAL: u64 = 2_000_000_000_000_000_004;
     for name in ["guild_create_voice", "voice_state_update"] {
-        for e in packet(&fixture(name)) {
+        let mut v = fixture(name);
+        if let (Some(o), "guild_create_voice") = (owner, name) {
+            v["d"]["owner_id"] = o.into();
+        }
+        for e in packet(&v) {
             s.apply(e);
         }
     }
@@ -3275,6 +3351,26 @@ fn gifs_reply(cmd: ferrocord::state::gifs::GifCmd) -> Vec<Event> {
         }
     };
     vec![Event::Gifs(ev)]
+}
+
+/// Scène `lecture` (lot L96) : messages inventés pour les traits (souligné, barré) posés sur du code
+/// en ligne, et des blocs de code HTML, Rust et YAML. Aucun contenu de Discord.
+fn lecture_store(s: &mut Store) {
+    let fence = "```";
+    let texts = [
+        ("5000000000000000960", "Trait sur le fond du code : ~~`ancien_nom()`~~ devient __`nouveau_nom()`__, puis ~~barré~~, __souligné__ et gjpqy.".to_string()),
+        ("5000000000000000961", format!("{fence}html\n<!DOCTYPE html>\n<a href=\"https://exemple.invalid\" class=\"lien\">Bonjour</a>\n<!-- un commentaire -->\n<p id=\"a\">42 &amp; plus</p>\n{fence}")),
+        ("5000000000000000962", format!("{fence}rust\nfn main() {{\n    // Bonjour\n    let n: u32 = 42;\n    println!(\"{{}}\", n);\n}}\n{fence}")),
+        ("5000000000000000963", format!("{fence}yaml\n# réglages\nnom: exemple\nactif: true\nports: [80, 443]\nliste:\n  - un\n  - \"deux\"\n{fence}")),
+    ];
+    for (id, content) in texts {
+        let mut m = fixture("message_create_simple");
+        m["d"]["id"] = id.into();
+        m["d"]["content"] = content.into();
+        for e in packet(&m) {
+            s.apply(e);
+        }
+    }
 }
 
 fn emojis_store(s: &mut Store) {
@@ -3830,7 +3926,7 @@ fn social_answer(cmd: SocialCmd, next_id: &mut u64) -> Vec<Event> {
             let users = vec![Reactor { id: 1_000_000_000_000_000_002, name: "Alice".into() }, Reactor { id: 1_000_000_000_000_000_004, name: "eve_fictive".into() }];
             ev(SocialEvent::Reactors { message_id, emoji, burst, users: Ok(users) })
         }
-        SocialCmd::Edit { channel_id, message_id, content } => vec![Event::MessageUpdate { channel_id, id: message_id, content }],
+        SocialCmd::Edit { channel_id, message_id, content } => vec![Event::MessageUpdate { channel_id, id: message_id, content, edited: Some(1) }],
         SocialCmd::Delete { channel_id, message_id } => vec![Event::MessageDelete { channel_id, id: message_id }],
         SocialCmd::Pin { channel_id, message_id, pin } => ev(SocialEvent::Pinned { channel_id, message_id, pinned: pin }),
         SocialCmd::SuppressEmbeds { channel_id, message_id, .. } => ev(SocialEvent::EmbedsSuppressed { channel_id, message_id }),
@@ -3947,6 +4043,10 @@ struct Args {
     pointer: Option<egui::Pos2>,
     /// Clic droit à la position du pointeur simulé (menu contextuel à capturer).
     right_click: bool,
+    /// Clic gauche à la position du pointeur simulé (carte d'un emoji, flèche du calendrier).
+    left_click: bool,
+    /// Bouton du milieu enfoncé à la position du pointeur simulé, maintenu (repère de défilement).
+    middle_hold: bool,
     /// Notification (ou erreur de connexion sur l'écran de connexion) affichée au départ.
     notice: bool,
     /// Jetons changés (`section.clé=valeur`).
@@ -4008,6 +4108,8 @@ fn args() -> Result<Args, String> {
         only: Vec::new(),
         pointer: None,
         right_click: false,
+        left_click: false,
+        middle_hold: false,
         notice: false,
         set: Vec::new(),
         no_images: false,
@@ -4094,6 +4196,8 @@ fn args() -> Result<Args, String> {
                 a.pointer = Some(egui::pos2(n(x)?, n(y)?));
             }
             "--right-click" => a.right_click = true,
+            "--left-click" => a.left_click = true,
+            "--middle-hold" => a.middle_hold = true,
             "--notice" => a.notice = true,
             "--compte-passes" => a.count_passes = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
@@ -4137,6 +4241,18 @@ fn args() -> Result<Args, String> {
                     Some("envoi") => Scene::Envoi,
                     Some("mosaique") => Scene::Mosaique,
                     Some("mosaique-grande") => Scene::MosaiqueGrande,
+                    Some("images-attente") => {
+                        IMAGES_EN_ATTENTE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Scene::ImagesAttente
+                    }
+                    Some("images-attente-discret") => {
+                        IMAGES_EN_ATTENTE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Scene::ImagesAttenteDiscret
+                    }
+                    Some("images-attente-marquees") => {
+                        IMAGES_EN_ATTENTE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Scene::ImagesAttenteMarquees
+                    }
                     Some("saisie") => Scene::Saisie,
                     Some("ecriture") => Scene::Ecriture(1),
                     Some("ecriture-deux") => Scene::Ecriture(2),
@@ -4144,6 +4260,9 @@ fn args() -> Result<Args, String> {
                     Some("transitions") => Scene::Transitions,
                     Some("saisie-longue") => Scene::SaisieLongue,
                     Some("saisie-forme") => Scene::SaisieForme,
+                    Some("saisie-traits") => Scene::SaisieTraits,
+                    Some("lecture") => Scene::Lecture,
+                    Some("recherche-calendrier") => Scene::RechercheCalendrier,
                     Some("reponse") => Scene::Reponse,
                     Some("fichiers") => Scene::Fichiers,
                     Some("fichier-details") => Scene::FichierDetails,
@@ -4179,6 +4298,7 @@ fn args() -> Result<Args, String> {
                     Some("vocal-amis") => Scene::VocalAmis,
                     Some("vocal-rail") => Scene::VocalRail,
                     Some("vocal-salon") => Scene::VocalSalon,
+                    Some("vocal-ptt") => Scene::VocalPtt,
                     Some("mp-rail") => Scene::MpRail,
                     Some("mp-chat") => Scene::MpChat,
                     Some("mp-systeme") => Scene::MpSysteme,
@@ -4198,6 +4318,7 @@ fn args() -> Result<Args, String> {
                     Some("forum") => Scene::Forum,
                     Some("galerie") => Scene::Galerie,
                     Some("emojis") => Scene::Emojis,
+                    Some("emojis-carte") => Scene::EmojisCarte,
                     Some("suggestions-autocollants") => Scene::SuggestionsAutocollants,
                     Some("gifs") => Scene::Gifs,
                     Some("gifs-recherche") => Scene::GifsRecherche,
@@ -4449,6 +4570,15 @@ struct Preview {
     pointer_sent: bool,
     /// `--right-click` : étape du clic droit simulé (0 : à appuyer, 1 : à relâcher, 2 : fait).
     right_click: Option<u8>,
+    /// `--left-click` : même suite que `right_click`, avec le bouton principal.
+    left_click: Option<u8>,
+    /// Instant de l'appui du clic gauche simulé, et dernière passe d'interface vue en le donnant.
+    left_pressed: Option<Instant>,
+    left_pass: Option<u64>,
+    /// Dernière passe vue en donnant l'appui du milieu.
+    middle_pass: Option<u64>,
+    /// `--middle-hold` : 0 à appuyer, 1 donné, 2 lu (le bouton reste enfoncé).
+    middle_hold: Option<u8>,
     audit: Option<Audit>,
     started: Instant,
     settle: Duration,
@@ -4686,7 +4816,9 @@ impl eframe::App for Preview {
             // La vraie souris est ignorée : hors de la fenêtre, ou immobile à
             // `pointer`. La position simulée n'est donnée qu'une fois (egui la
             // garde) : la répéter à chaque image en provoquerait une autre.
-            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseMoved(_)));
+            // Avec un pointeur simulé, le départ de la vraie souris (`PointerGone`) l'effacerait aussi : retiré.
+            let fixed = self.pointer.is_some();
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseMoved(_)) && !(fixed && matches!(e, egui::Event::PointerGone)));
             if !self.pointer_sent {
                 self.pointer_sent = true;
                 raw.events.push(self.pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved));
@@ -4697,6 +4829,53 @@ impl eframe::App for Preview {
             {
                 raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: step == 0, modifiers: egui::Modifiers::NONE });
                 self.right_click = Some(step + 1);
+                ctx.request_repaint();
+            }
+            // Clic gauche : le bouton reste enfoncé 150 ms (plusieurs images), comme un vrai clic. Le crochet
+            // peut passer plusieurs fois avant une image, et la purge ci-dessus efface alors l'événement
+            // donné : il est redonné tant qu'aucune passe d'interface ne l'a lu (compteur de passes d'egui).
+            // 0 : appui à donner ; 1 : appui donné ; 2 : appui lu, relâchement à donner après 150 ms ;
+            // 3 : relâchement donné ; 4 : lu, fini.
+            if let (Some(at), Some(step @ 0..=3)) = (self.pointer, self.left_click)
+                && self.started.elapsed() > SETTLE / 2
+            {
+                let pass = ctx.cumulative_pass_nr();
+                let read = self.left_pass.is_some_and(|p| pass > p);
+                let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                match step {
+                    0 | 1 if step == 1 && read => self.left_click = Some(2),
+                    0 | 1 => {
+                        raw.events.push(button(true));
+                        self.left_pass = Some(pass);
+                        self.left_pressed.get_or_insert_with(Instant::now);
+                        self.left_click = Some(1);
+                    }
+                    2 if self.left_pressed.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) => {
+                        raw.events.push(button(false));
+                        self.left_pass = Some(pass);
+                        self.left_click = Some(3);
+                    }
+                    3 if read => self.left_click = Some(4),
+                    3 => {
+                        raw.events.push(button(false));
+                        self.left_pass = Some(pass);
+                    }
+                    _ => {}
+                }
+                ctx.request_repaint();
+            }
+            // Bouton du milieu : enfoncé et maintenu, redonné tant qu'une passe ne l'a pas lu (voir plus haut).
+            if let (Some(at), Some(step @ 0..=1)) = (self.pointer, self.middle_hold)
+                && self.started.elapsed() > SETTLE / 2
+            {
+                let pass = ctx.cumulative_pass_nr();
+                if step == 1 && self.middle_pass.is_some_and(|p| pass > p) {
+                    self.middle_hold = Some(2);
+                } else {
+                    raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
+                    self.middle_pass = Some(pass);
+                    self.middle_hold = Some(1);
+                }
                 ctx.request_repaint();
             }
         }
@@ -5137,7 +5316,7 @@ fn main() -> eframe::Result {
             let mut app = App::new(cc, boot);
             // Historique hors ligne (lot H) : instantané d'une session précédente, en mémoire.
             if args.scene == Some(Scene::HorsLigne) {
-                app.attach_offline(Box::new(PreviewOffline(ferrocord::state::offline::Snapshot::capture(&filled_store(View::Guild, None).0), Vec::new())));
+                app.attach_offline(Box::new(PreviewOffline(ferrocord::state::offline::Snapshot::capture(&offline_scene_store()), Vec::new())));
             }
             if args.view == View::Removing {
                 app.ask_remove_account(AccountKey::of_user(SECOND));
@@ -5226,7 +5405,7 @@ fn main() -> eframe::Result {
             if args.panel {
                 app.open_appearance();
             }
-            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::Reponse)) {
+            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::Reponse)) {
                 app.open(Some(ALPHA), HORS_SUJET);
                 app.set_composer_text("Brouillon pour plus tard");
                 app.open(Some(ALPHA), GENERAL);
@@ -5236,6 +5415,8 @@ fn main() -> eframe::Result {
                     let line = "Compte rendu de la réunion, point par point, avec tous les détails utiles. ";
                     let text: Vec<String> = (0..26).map(|i| format!("{}. {line}", i + 1)).collect();
                     app.set_composer_text(&text.join("\n"));
+                } else if args.scene == Some(Scene::SaisieTraits) {
+                    app.set_composer_text("Du __souligné__ et ~~barré~~, puis __~~les deux~~__ : gjpqy");
                 } else if args.scene == Some(Scene::SaisieForme) {
                     app.set_composer_text("Salut **gras**, `du code` et @alice :fire: voilà");
                 } else {
@@ -5316,6 +5497,9 @@ fn main() -> eframe::Result {
             if args.scene == Some(Scene::SuggestionsAutocollants) {
                 app.open(Some(ALPHA), GENERAL);
                 app.set_composer_text("dan");
+            }
+            if args.scene == Some(Scene::EmojisCarte) {
+                app.open(Some(ALPHA), GENERAL);
             }
             if args.scene == Some(Scene::Emojis) {
                 app.open(Some(ALPHA), GENERAL);
@@ -5555,6 +5739,11 @@ fn main() -> eframe::Result {
                 app.open(Some(ALPHA), GENERAL);
                 app.search("rendez-vous");
             }
+            if args.scene == Some(Scene::RechercheCalendrier) {
+                app.open(Some(ALPHA), GENERAL);
+                // Jeton français ; avec `--lang en`, taper `before:` à la place ne change rien d'autre.
+                app.preview_search_typing("rendez-vous avant:");
+            }
             // Navigation (lot navigation) : sélecteur rapide, boîte de réception, raccourcis.
             match args.scene {
                 Some(Scene::Selecteur) => {
@@ -5679,6 +5868,10 @@ fn main() -> eframe::Result {
                         _ => app.translate_preview_settings(),
                     }
                 }
+                Some(Scene::ImagesAttenteDiscret) => {
+                    app.open(Some(ALPHA), GENERAL);
+                    app.stealth_preview();
+                }
                 Some(Scene::RechercheLocale) => {
                     app.open(Some(ALPHA), GENERAL);
                     app.local_search_preview("rendez");
@@ -5792,6 +5985,11 @@ fn main() -> eframe::Result {
                 pointer: args.pointer,
                 pointer_sent: false,
                 right_click: args.right_click.then_some(0),
+                left_click: args.left_click.then_some(0),
+                left_pressed: None,
+                left_pass: None,
+                middle_pass: None,
+                middle_hold: args.middle_hold.then_some(0),
                 audit,
                 started: Instant::now(),
                 // Appui long : le menu s'ouvre 0,8 s après l'appui (phase 7).

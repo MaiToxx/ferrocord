@@ -12,6 +12,8 @@ use super::perms::{base_permissions, with_base, Permissions, Verdict};
 pub mod social;
 /// Envoi de fichiers (lot T8).
 mod upload;
+/// Taille en mémoire d'un message (lot L81).
+mod bytes;
 /// MP du compte système de Discord : lecture seule (lot « messages »).
 pub mod official;
 use std::{
@@ -64,6 +66,14 @@ mod translate_glue;
 pub const MAX_CACHED_MESSAGES: usize = 500;
 /// Nombre de salons dont l'historique reste en mémoire.
 pub const MAX_CACHED_CHANNELS: usize = 20;
+/// Octets de messages gardés au plus par salon ([`Message::heap_bytes`]) : un
+/// salon de robots ou de longs messages ne tient pas des dizaines de Mo.
+pub const MAX_CHAN_BYTES: usize = 4 << 20;
+/// Octets de messages gardés au plus par tous les salons ensemble : les
+/// salons les moins récemment consultés partent d'abord.
+pub const MAX_CACHED_BYTES: usize = 24 << 20;
+/// Serveurs dont le dernier salon consulté est retenu, au plus.
+pub const MAX_LAST_IN_GUILD: usize = 1024;
 
 /// Écart d'horloge avec Discord jugé absurde au-delà (ms) : un jour.
 const CLOCK_OFFSET_MAX: u64 = 86_400_000;
@@ -166,6 +176,9 @@ pub struct ChanState {
     missed: HashSet<u64>,
     /// Les derniers de ces messages, rendus au retour au présent (au plus une page).
     live: VecDeque<Message>,
+    /// Octets tenus par `msgs` et `live` ([`Message::heap_bytes`]) : relevés
+    /// à l'entrée et à la sortie de chaque message, jamais à l'image.
+    bytes: usize,
     /// Premier message arrivé pendant l'absence, à l'ouverture du salon :
     /// la ligne « Nouveaux messages » le précède. Oublié quand on change de salon.
     pub new_marker: Option<u64>,
@@ -178,6 +191,120 @@ pub struct ChanState {
     /// Messages venus de l'historique hors ligne (ou d'avant READY) : affichés
     /// mais à recharger ; la dernière page les remplace (lot H).
     pub offline: bool,
+    /// Ce que le direct a fait au salon depuis la demande de la dernière page
+    /// (créations, suppressions, modifications) : la page, produite avant,
+    /// ne doit ni le défaire ni le ressusciter. Ouvert à la demande, fermé à
+    /// l'arrivée de la page.
+    since_ask: Option<Pending>,
+}
+
+/// Plus de notes que cela : le journal ne répond plus de rien, la page est
+/// gardée et redemandée une fois.
+const MAX_PENDING_NOTES: usize = 1024;
+/// Messages créés gardés dans le journal (les plus récents du direct).
+const MAX_PENDING_CREATED: usize = 16;
+
+/// Une modification notée pendant une demande.
+struct PendingEdit {
+    /// Texte rendu, et texte d'origine si le rendu en dépend (`stamped`).
+    content: String,
+    raw: Option<String>,
+    at: i64,
+}
+
+/// Journal des changements du direct pendant une demande de dernière page.
+/// Idée reprise de Serein (réconciliation d'une page avec les mutations
+/// arrivées pendant sa requête) ; le modèle est celui du magasin : une fenêtre
+/// triée, pas une table d'identifiants.
+#[derive(Default)]
+pub(super) struct Pending {
+    created: Vec<(Message, Option<String>)>,
+    deleted: HashSet<u64>,
+    edits: HashMap<u64, PendingEdit>,
+    notes: usize,
+    /// Une note a été refusée : la page ne peut pas être réconciliée sûrement.
+    overflow: bool,
+    /// Demande refaite après un dépassement : pas de troisième tour.
+    retry: bool,
+    /// Ouvert pour une page autour d'un message ou plus ancienne (pas pour la
+    /// dernière) : fermé à l'arrivée ou à l'échec de cette page.
+    own_page: bool,
+}
+
+impl Pending {
+    fn note(&mut self) -> bool {
+        self.notes += 1;
+        if self.notes > MAX_PENDING_NOTES {
+            self.overflow = true;
+        }
+        !self.overflow
+    }
+
+    fn created(&mut self, m: Message, raw: Option<String>) {
+        if self.created.iter().any(|(c, _)| c.id == m.id) || !self.note() {
+            return;
+        }
+        if self.created.len() >= MAX_PENDING_CREATED {
+            self.overflow = true;
+            return;
+        }
+        self.created.push((m, raw));
+    }
+
+    fn deleted(&mut self, id: u64) {
+        self.created.retain(|(m, _)| m.id != id);
+        self.edits.remove(&id);
+        if self.note() {
+            self.deleted.insert(id);
+        }
+    }
+
+    fn edited(&mut self, id: u64, e: PendingEdit) {
+        if self.edits.get(&id).is_some_and(|old| old.at > e.at) || !self.note() {
+            return;
+        }
+        if let Some((m, raw)) = self.created.iter_mut().find(|(m, _)| m.id == id) {
+            m.content.clone_from(&e.content);
+            m.edited = true;
+            m.meta.edited_at = e.at;
+            raw.clone_from(&e.raw);
+        }
+        self.edits.insert(id, e);
+    }
+
+    /// Met la page à jour de ce que le direct a fait pendant sa requête :
+    /// retire les messages supprimés, applique les modifications plus récentes
+    /// que celles de la page, et (`present`) ajoute les messages créés après
+    /// le dernier de la page.
+    fn reconcile(&self, page: &mut Vec<Message>, raws: &mut Vec<(u64, String)>, present: bool) {
+        page.retain(|m| !self.deleted.contains(&m.id));
+        raws.retain(|(id, _)| !self.deleted.contains(id));
+        for m in page.iter_mut() {
+            let Some(e) = self.edits.get(&m.id).filter(|e| e.at > m.meta.edited_at) else { continue };
+            // Texte brut sans message en mémoire : il ne remplace pas la phrase d'un message système.
+            if e.raw.is_none() && m.system.is_some() {
+                continue;
+            }
+            m.content.clone_from(&e.content);
+            m.edited = true;
+            m.meta.edited_at = e.at;
+            raws.retain(|(id, _)| *id != m.id);
+            if let Some(raw) = &e.raw {
+                raws.push((m.id, raw.clone()));
+            }
+        }
+        if present {
+            let last = page.last().map_or(0, |m| m.id);
+            let mut fresh: Vec<&(Message, Option<String>)> = self.created.iter().filter(|(m, _)| m.id > last).collect();
+            fresh.sort_by_key(|(m, _)| m.id);
+            for (m, raw) in fresh {
+                if let Some(raw) = raw {
+                    raws.push((m.id, raw.clone()));
+                }
+                page.push(m.clone());
+            }
+        }
+    }
 }
 
 /// Côté de la liste où une page d'historique manque.
@@ -190,6 +317,20 @@ enum Side {
 }
 
 impl ChanState {
+    /// Ouvre un journal pour une page autour d'un message ou plus ancienne,
+    /// sauf s'il y en a déjà un (celui d'une dernière page en route reste).
+    pub(super) fn open_own_journal(&mut self) {
+        if self.since_ask.is_none() {
+            self.since_ask = Some(Pending { own_page: true, ..Pending::default() });
+        }
+    }
+
+    /// Ferme le journal ouvert pour une page autour ou plus ancienne ; celui
+    /// d'une dernière page en route n'est pas touché.
+    pub(super) fn close_own_journal(&mut self) -> Option<Pending> {
+        self.since_ask.take_if(|p| p.own_page)
+    }
+
     /// Termine la demande `before` / `after` si c'est bien celle en cours
     /// (sinon : réponse périmée, rien ne change) ; renvoie son côté.
     fn finish(&mut self, before: Option<u64>, after: Option<u64>) -> Option<Side> {
@@ -200,10 +341,12 @@ impl ChanState {
             }),
             (Some(b), None) => (self.asked_older == Some(b)).then(|| {
                 self.asked_older = None;
+                self.close_own_journal();
                 Side::Top
             }),
             (None, None) => self.loading.then(|| {
                 self.loading = false;
+                self.since_ask = None;
                 if self.loaded { Side::Bottom } else { Side::Top }
             }),
         }
@@ -221,6 +364,24 @@ impl ChanState {
     /// Page plus récente demandée, pas encore reçue.
     pub fn loading_newer(&self) -> bool {
         self.asked_newer.is_some()
+    }
+
+    /// Octets tenus par les messages de ce salon (fenêtre et file `live`).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recompte les octets d'après les messages : après un remplacement de la
+    /// fenêtre, ou pour rattraper une modification sur place (réaction,
+    /// traduction) que le compteur n'a pas suivie.
+    pub(super) fn recount(&mut self) {
+        self.bytes = self.msgs.iter().chain(self.live.iter()).map(Message::heap_bytes).sum();
+    }
+
+    /// Remplace la fenêtre de messages (page fraîche, saut).
+    pub(super) fn set_window(&mut self, msgs: VecDeque<Message>) {
+        self.msgs = msgs;
+        self.recount();
     }
 
     /// Messages arrivés en direct hors de la fenêtre (compteur du bouton).
@@ -254,6 +415,7 @@ impl ChanState {
         if self.msgs.get(at).is_some_and(|x| x.id == m.id) {
             return;
         }
+        self.bytes += m.heap_bytes();
         self.msgs.insert(at, m);
         self.rev.bump();
     }
@@ -266,6 +428,7 @@ impl ChanState {
         for m in page {
             if m.id > back {
                 back = m.id;
+                self.bytes += m.heap_bytes();
                 self.msgs.push_back(m);
                 self.rev.bump();
             }
@@ -277,6 +440,8 @@ impl ChanState {
         self.newer = false;
         self.missed.clear();
         let live = std::mem::take(&mut self.live);
+        // Ils quittent la file : `append_newer` compte ceux qu'il garde dans la fenêtre.
+        self.bytes = self.bytes.saturating_sub(live.iter().map(Message::heap_bytes).sum());
         self.append_newer(live);
     }
 
@@ -291,7 +456,12 @@ impl ChanState {
         // Rien d'affiché : tout peut partir.
         let (lo, hi) = self.viewing.unwrap_or((u64::MAX, 0));
         let kept = |id: u64| keep.is_some_and(|(a, b)| (a..=b).contains(&id));
-        while self.msgs.len() > MAX_CACHED_MESSAGES {
+        if self.bytes > MAX_CHAN_BYTES {
+            // Rare : le compteur peut avoir pris du retard sur des modifications sur place.
+            self.recount();
+        }
+        self.shed_live();
+        while self.msgs.len() > MAX_CACHED_MESSAGES || self.bytes > MAX_CHAN_BYTES {
             let front = self.msgs.front().map_or(0, |m| m.id);
             let back = self.msgs.back().map_or(0, |m| m.id);
             let front_free = !kept(front) && (front < lo || self.history_denied);
@@ -308,9 +478,22 @@ impl ChanState {
                 break;
             };
             if let Some(m) = gone {
+                self.bytes = self.bytes.saturating_sub(m.heap_bytes());
                 self.stamped.remove(&m.id);
                 self.rev.bump();
             }
+        }
+    }
+
+    /// Rend des octets en jetant, du plus ancien au plus récent, les messages
+    /// gardés pour le retour au présent (`live`) : la page fraîche du retour les
+    /// contient déjà, ils ne sont qu'une avance.
+    fn shed_live(&mut self) {
+        while self.bytes > MAX_CHAN_BYTES
+            && let Some(gone) = self.live.pop_front()
+        {
+            self.bytes = self.bytes.saturating_sub(gone.heap_bytes());
+            self.stamped.remove(&gone.id);
         }
     }
 
@@ -326,12 +509,15 @@ impl ChanState {
             if let Some(raw) = raw {
                 self.stamped.insert(m.id, raw);
             }
+            self.bytes += m.heap_bytes();
             self.live.push_back(m);
             if self.live.len() > HISTORY_PAGE
                 && let Some(gone) = self.live.pop_front()
             {
+                self.bytes = self.bytes.saturating_sub(gone.heap_bytes());
                 self.stamped.remove(&gone.id);
             }
+            self.shed_live();
         }
     }
 }
@@ -538,8 +724,60 @@ pub struct Store {
     pub quests: super::quests::Quests,
     /// Défi de vérification en attente de la personne, un seul (lot L106).
     pub challenge: super::challenge::ChallengeSlot,
+    /// Dernier salon consulté de chaque serveur : le clic sur le serveur y revient (lot L81).
+    last_in_guild: LastInGuild,
     /// Historique hors ligne affiché avant READY (lot H, `state::offline`).
     offline: super::offline::Shown,
+}
+
+/// Dernier salon consulté de chaque serveur, au plus [`MAX_LAST_IN_GUILD`]
+/// serveurs : le moins récemment mis à jour est oublié le premier.
+#[derive(Default)]
+struct LastInGuild {
+    map: HashMap<u64, u64>,
+    /// Serveurs du moins récent au plus récent.
+    order: VecDeque<u64>,
+}
+
+impl LastInGuild {
+    fn get(&self, guild: u64) -> Option<u64> {
+        self.map.get(&guild).copied()
+    }
+
+    fn set(&mut self, guild: u64, channel: u64) {
+        if self.map.insert(guild, channel).is_some() {
+            if self.order.back() == Some(&guild) {
+                return;
+            }
+            self.order.retain(|g| *g != guild);
+        }
+        self.order.push_back(guild);
+        while self.order.len() > MAX_LAST_IN_GUILD {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    fn remove(&mut self, guild: u64) {
+        if self.map.remove(&guild).is_some() {
+            self.order.retain(|g| *g != guild);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Paires (serveur, salon), de la moins récente à la plus récente.
+    fn pairs(&self) -> Vec<(u64, u64)> {
+        self.order.iter().filter_map(|g| Some((*g, *self.map.get(g)?))).collect()
+    }
 }
 
 /// Envois en attente de confirmation montrés à la fois.
@@ -610,6 +848,7 @@ impl Store {
         self.unread.clear();
         self.mentioned.clear();
         self.mention_counts.clear();
+        self.last_in_guild.clear();
         self.guild = None;
         self.channel = None;
         self.outbox.clear();
@@ -715,6 +954,8 @@ impl Store {
             Event::Ready { me, guilds, dms } => {
                 self.activity.on_ready();
                 self.unread_rev.bump();
+                let previous = self.me.as_ref().map(|u| u.id);
+                let same_account = previous == Some(me.id);
                 self.me = Some(me);
                 self.guilds = guilds;
                 self.dms = dms;
@@ -724,7 +965,7 @@ impl Store {
                 // avant le calcul des permissions, qui sinon redemanderait
                 // l'historique des salons devenus lisibles. Historique hors
                 // ligne affiché : gardé à l'écran, à recharger (lot H).
-                self.offline_ready();
+                self.offline_ready(same_account);
                 self.social.reset();
                 // Les fils de la session arrivent juste après (`ThreadEvent::Sync`).
                 self.threads.clear();
@@ -811,6 +1052,7 @@ impl Store {
                 self.events.forget_guild(id);
                 self.community.forget_guild(id);
                 self.expressions.forget_guild(id);
+                self.last_in_guild.remove(id);
                 if self.guild == Some(id) {
                     self.guild = None;
                     self.channel = None;
@@ -925,6 +1167,9 @@ impl Store {
                     self.social.fresh_tts.push(format!("{} : {text}", m.author));
                 }
                 let raw = localized.then_some(raw);
+                if let Some(p) = self.chans.get_mut(&m.channel_id).and_then(|cs| cs.since_ask.as_mut()) {
+                    p.created(m.clone(), raw.clone());
+                }
                 let me =self.me.as_ref().map(|u| u.id).unwrap_or(0);
                 self.reads_on_message(m.channel_id, m.id, m.author_id == me);
                 // Mode discret : mon message vaut lecture (Discord accuse à l'envoi), pastilles comprises.
@@ -952,6 +1197,7 @@ impl Store {
                     }
                 }
                 let mine = m.author_id == me;
+                let cid = m.channel_id;
                 self.typing.stop(m.channel_id, m.author_id);
                 if let Some(cs) = self.chans.get_mut(&m.channel_id)
                     && cs.loaded
@@ -970,7 +1216,8 @@ impl Store {
                         let id = m.id;
                         // Fenêtre pleine dont le haut est affiché : c'est ce message
                         // (le plus récent) qui partira, et il sera compté comme manqué.
-                        let spare = (cs.msgs.len() >= MAX_CACHED_MESSAGES).then(|| m.clone());
+                        let size = m.heap_bytes();
+                        let spare = (cs.msgs.len() >= MAX_CACHED_MESSAGES || cs.bytes + size > MAX_CHAN_BYTES).then(|| m.clone());
                         cs.insert_sorted(m);
                         cs.trim(true, None);
                         if let Some(m) = spare
@@ -980,62 +1227,118 @@ impl Store {
                         }
                     }
                 }
+                self.evict_for_bytes(cid);
             }
-            Event::MessageUpdate { channel_id, id, content } => {
+            Event::MessageUpdate { channel_id, id, content, edited } => {
                 // Le message peut être dans la fenêtre ou dans la file des messages
                 // arrivés pendant qu'elle est remontée.
                 let found = self.chans.get(&channel_id).and_then(|cs| cs.msgs.iter().chain(cs.live.iter()).find(|m| m.id == id).cloned());
                 if let Some(mut m) = found {
+                    // Modification plus ancienne que celle déjà connue : ignorée.
+                    if edited.is_some_and(|at| at < m.meta.edited_at) {
+                        return None;
+                    }
                     m.content = content;
                     let (rendered, localized) = self.render(&m);
                     let raw = localized.then(|| m.content.clone());
                     if let Some(cs) = self.chans.get_mut(&channel_id) {
-                        match raw {
-                            Some(raw) => cs.stamped.insert(id, raw),
+                        match &raw {
+                            Some(raw) => cs.stamped.insert(id, raw.clone()),
                             None => cs.stamped.remove(&id),
                         };
+                        // Texte rendu inchangé et pas d'étiquette « modifié » à poser
+                        // (aperçu de lien ajouté par Discord) : rien à refaire à l'écran.
+                        let touch = |slot: &mut Message, bytes: &mut usize| {
+                            let changed = slot.content != rendered || (edited.is_some() && !slot.edited);
+                            let before = slot.heap_bytes();
+                            if slot.content != rendered {
+                                slot.content.clone_from(&rendered);
+                            }
+                            if let Some(at) = edited {
+                                slot.edited = true;
+                                slot.meta.edited_at = at;
+                            }
+                            *bytes = (*bytes + slot.heap_bytes()).saturating_sub(before);
+                            changed
+                        };
+                        let mut changed = false;
                         if let Some(slot) = cs.msgs.iter_mut().find(|m| m.id == id) {
-                            slot.content = rendered.clone();
-                            slot.edited = true;
-                            cs.rev.bump();
+                            changed = touch(slot, &mut cs.bytes);
                         }
                         if let Some(slot) = cs.live.iter_mut().find(|m| m.id == id) {
-                            slot.content = rendered;
-                            slot.edited = true;
+                            touch(slot, &mut cs.bytes);
+                        }
+                        if changed {
+                            cs.rev.bump();
+                        }
+                        if cs.bytes > MAX_CHAN_BYTES {
+                            cs.trim(true, None);
+                        }
+                        if let (Some(p), Some(at)) = (cs.since_ask.as_mut(), edited) {
+                            p.edited(id, PendingEdit { content: rendered, raw, at });
                         }
                     }
+                } else if let (Some(at), Some(p)) = (edited, self.chans.get_mut(&channel_id).and_then(|cs| cs.since_ask.as_mut())) {
+                    // Message pas encore en mémoire (page en route, absent de
+                    // l'instantané) : la modification est notée pour la page,
+                    // avec le texte brut (jamais un message système).
+                    p.edited(id, PendingEdit { content, raw: None, at });
                 }
             }
             Event::MessageDelete { channel_id, id } => {
                 self.social_deleted(id);
                 if let Some(cs) = self.chans.get_mut(&channel_id) {
-                    let before = cs.msgs.len();
-                    cs.msgs.retain(|m| m.id != id);
-                    if cs.msgs.len() != before {
+                    let mut freed = 0;
+                    let mut dropped = false;
+                    cs.msgs.retain(|m| {
+                        let keep = m.id != id;
+                        if !keep {
+                            freed += m.heap_bytes();
+                            dropped = true;
+                        }
+                        keep
+                    });
+                    cs.live.retain(|m| {
+                        if m.id == id {
+                            freed += m.heap_bytes();
+                        }
+                        m.id != id
+                    });
+                    cs.bytes = cs.bytes.saturating_sub(freed);
+                    if dropped {
                         cs.rev.bump();
                     }
-                    cs.live.retain(|m| m.id != id);
                     cs.missed.remove(&id);
                     cs.stamped.remove(&id);
+                    if let Some(p) = cs.since_ask.as_mut() {
+                        p.deleted(id);
+                    }
                 }
             }
             Event::MessageMedia { channel_id, id, attachments, embeds } => {
                 if let Some(cs) = self.chans.get_mut(&channel_id) {
                     let mut changed = false;
+                    let mut resized = 0isize;
                     for (window, slot) in cs.msgs.iter_mut().map(|m| (true, m)).chain(cs.live.iter_mut().map(|m| (false, m))) {
                         if slot.id != id {
                             continue;
                         }
+                        let before = slot.heap_bytes();
                         if let Some(a) = &attachments {
                             slot.attachments.clone_from(a);
                         }
                         if let Some(e) = &embeds {
                             slot.embeds.clone_from(e);
                         }
+                        resized = resized + slot.heap_bytes() as isize - before as isize;
                         changed |= window;
                     }
                     if changed {
                         cs.rev.bump();
+                    }
+                    cs.bytes = cs.bytes.saturating_add_signed(resized);
+                    if cs.bytes > MAX_CHAN_BYTES {
+                        cs.trim(true, None);
                     }
                 }
             }
@@ -1052,17 +1355,42 @@ impl Store {
                         cs.loading = false;
                         cs.error = None;
                         cs.error_newer = None;
+                        // Ce que le direct a fait pendant la requête s'ajoute à la page.
+                        let mut page = page;
+                        let mut raws = raws;
+                        let more = page.len() == HISTORY_PAGE;
+                        let pending = cs.since_ask.take();
+                        if let Some(p) = &pending {
+                            p.reconcile(&mut page, &mut raws, true);
+                        }
                         // Les textes d'origine des messages gardés pour le
                         // retour au présent restent : ils rejoignent la fenêtre.
                         let live = &cs.live;
                         cs.stamped.retain(|id, _| live.iter().any(|m| m.id == *id));
                         cs.stamped.extend(raws);
-                        cs.more = page.len() == HISTORY_PAGE;
-                        cs.msgs = page.into();
+                        cs.more = more;
+                        cs.set_window(page.into());
                         cs.loaded = true;
                         cs.offline = false;
                         cs.rev.bump();
                         cs.back_to_present();
+                        // Trop de changements pour les rejouer : la page est gardée,
+                        // et redemandée une fois.
+                        let overflow = pending.as_ref().is_some_and(|p| p.overflow);
+                        if pending.is_some_and(|p| p.overflow && !p.retry) {
+                            cs.loading = true;
+                            cs.since_ask = Some(Pending { retry: true, ..Pending::default() });
+                            self.outbox.push(Cmd::History { channel_id, before: None });
+                        } else if overflow {
+                            // Encore trop de changements au second tour : des
+                            // messages peuvent manquer après la page, `load_newer`
+                            // les comblera.
+                            cs.newer = true;
+                        }
+                        // La fenêtre vient d'être remplacée : l'ancien affichage ne protège plus rien.
+                        cs.viewing = None;
+                        cs.trim(true, None);
+                        self.evict_for_bytes(channel_id);
                         if self.channel == Some(channel_id) {
                             return Some(Effect::ScrollToBottom);
                         }
@@ -1075,6 +1403,7 @@ impl Store {
                             return None;
                         }
                         cs.asked_older = None;
+                        let own = cs.close_own_journal();
                         // La fenêtre a changé depuis la demande (retour au présent,
                         // suppression) : coller la page laisserait un trou invisible.
                         if cs.msgs.front().map(|m| m.id) != Some(b) {
@@ -1082,13 +1411,19 @@ impl Store {
                         }
                         cs.error = None;
                         cs.more = page.len() == HISTORY_PAGE;
+                        let (mut page, mut raws) = (page, raws);
+                        if let Some(p) = own.as_ref().or(cs.since_ask.as_ref()) {
+                            p.reconcile(&mut page, &mut raws, false);
+                        }
                         cs.stamped.extend(raws);
                         let keep = page.first().zip(page.last()).map(|(a, z)| (a.id, z.id));
                         for m in page.into_iter().rev().filter(|m| m.id < b) {
+                            cs.bytes += m.heap_bytes();
                             cs.msgs.push_front(m);
                         }
                         cs.rev.bump();
                         cs.trim(false, keep);
+                        self.evict_for_bytes(channel_id);
                     }
                 }
             }
@@ -1646,10 +1981,16 @@ impl Store {
             if let Ok(i) = cs.msgs.binary_search_by_key(&m.id, |x| x.id)
                 && let Some(slot) = cs.msgs.get_mut(i)
             {
+                let before = slot.heap_bytes();
                 slot.content = rendered;
+                let after = slot.heap_bytes();
+                cs.bytes = (cs.bytes + after).saturating_sub(before);
                 cs.rev.bump();
             } else if let Some(slot) = cs.live.iter_mut().find(|x| x.id == m.id) {
+                let before = slot.heap_bytes();
                 slot.content = rendered;
+                let after = slot.heap_bytes();
+                cs.bytes = (cs.bytes + after).saturating_sub(before);
             }
         }
     }
@@ -1668,6 +2009,12 @@ impl Store {
             self.chans.entry(id).or_default().new_marker = marker;
         }
         self.channel = Some(id);
+        // Le clic sur ce serveur y reviendra (salon de serveur seulement).
+        if let Some(g) = self.chan_guild.get(&id).copied() {
+            // Un fil retient son salon parent : seuls les salons du serveur sont rouverts.
+            let parent = self.threads.get(id).map_or(id, |t| t.parent_id);
+            self.last_in_guild.set(g, parent);
+        }
         // Mode discret : le salon ouvert reste non lu jusqu'au clic sur « Marquer comme lu ».
         if !self.reads.manual() {
             self.clear_unread(id);
@@ -1692,11 +2039,13 @@ impl Store {
         }
         self.guild = Some(id);
         self.channel = None;
-        let first = self
-            .guilds
-            .iter()
-            .find(|g| g.id == id)
-            .and_then(|g| g.channels.iter().find(|c| c.kind != ChannelKind::Category && !c.kind.is_forum() && !self.is_hidden(c.id)))
+        // Le dernier salon consulté dans ce serveur, s'il existe encore et
+        // s'ouvre (ni caché, ni catégorie, ni forum) ; sinon le premier visible.
+        let openable = |c: &&super::model::Channel| c.kind != ChannelKind::Category && !c.kind.is_forum() && !self.is_hidden(c.id);
+        let guild = self.guilds.iter().find(|g| g.id == id);
+        let first = guild
+            .and_then(|g| self.last_in_guild.get(id).and_then(|last| g.channels.iter().filter(openable).find(|c| c.id == last)))
+            .or_else(|| guild.and_then(|g| g.channels.iter().find(openable)))
             .map(|c| c.id);
         match first {
             Some(c) => {
@@ -1762,6 +2111,7 @@ impl Store {
         if denied {
             if std::mem::take(&mut cs.offline) {
                 cs.msgs.clear();
+                cs.recount();
                 cs.rev.bump();
             }
             cs.history_denied = true;
@@ -1771,6 +2121,7 @@ impl Store {
         }
         cs.loading = true;
         cs.error = None;
+        cs.since_ask = Some(Pending::default());
         self.outbox.push(Cmd::History { channel_id: id, before: None });
     }
 
@@ -1795,6 +2146,8 @@ impl Store {
         let Some(before) = cs.msgs.front().map(|m| m.id) else { return false };
         cs.asked_older = Some(before);
         cs.error = None;
+        // Les suppressions arrivées pendant la requête ne doivent pas revenir.
+        cs.open_own_journal();
         self.outbox.push(Cmd::History { channel_id, before: Some(before) });
         true
     }
@@ -1830,6 +2183,7 @@ impl Store {
         }
         cs.loading = true;
         cs.error_newer = None;
+        cs.since_ask = Some(Pending::default());
         self.outbox.push(Cmd::History { channel_id, before: None });
         true
     }
@@ -1843,20 +2197,96 @@ impl Store {
 
     /// Libère l'historique des salons consultés il y a longtemps.
     fn evict_old_channels(&mut self) {
-        if self.chans.len() <= MAX_CACHED_CHANNELS {
+        self.evict(0, true);
+    }
+
+    /// Une page vient d'arriver dans `fresh` : si tous les salons ensemble
+    /// dépassent [`MAX_CACHED_BYTES`], les moins récents partent (pas `fresh`).
+    /// Le nombre de salons n'est vérifié qu'à l'ouverture d'un salon.
+    fn evict_for_bytes(&mut self, fresh: u64) {
+        self.evict(fresh, false);
+    }
+
+    /// Les salons les moins récemment consultés partent tant qu'il y a trop
+    /// d'octets (ou, avec `by_count`, trop de salons) ; jamais le salon
+    /// affiché, ni un salon en chargement, ni `keep`.
+    fn evict(&mut self, keep: u64, by_count: bool) {
+        let mut total: usize = self.chans.values().map(|cs| cs.bytes).sum();
+        let over = |n: usize, total: usize| (by_count && n > MAX_CACHED_CHANNELS) || total > MAX_CACHED_BYTES;
+        if !over(self.chans.len(), total) {
             return;
         }
         let mut by_age: Vec<(u64, Option<Instant>)> = self
             .chans
             .iter()
-            .filter(|(id, cs)| Some(**id) != self.channel && !cs.loading)
+            .filter(|(id, cs)| Some(**id) != self.channel && **id != keep && !cs.loading)
             .map(|(id, cs)| (*id, cs.last_view))
             .collect();
         by_age.sort_by_key(|(_, t)| *t);
-        let excess = self.chans.len() - MAX_CACHED_CHANNELS;
-        for (id, _) in by_age.into_iter().take(excess) {
-            self.chans.remove(&id);
+        for (id, _) in by_age {
+            if !over(self.chans.len(), total) {
+                break;
+            }
+            if let Some(cs) = self.chans.remove(&id) {
+                total = total.saturating_sub(cs.bytes);
+            }
         }
+    }
+
+    /// Octets de messages tenus par tous les salons (compteurs du magasin).
+    pub fn cached_bytes(&self) -> usize {
+        self.chans.values().map(|cs| cs.bytes).sum()
+    }
+
+    /// Vérifie les bornes de la mémoire des messages (essais et banc, jamais
+    /// à l'image) : nombre de salons, messages et octets par salon, octets
+    /// de tous les salons, tailles de `live`, `stamped` et `missed`. Les
+    /// compteurs d'octets sont recalculés et comparés. Renvoie la première
+    /// borne non tenue.
+    pub fn check_bounds(&self) -> Result<(), String> {
+        let loading = self.chans.values().filter(|cs| cs.loading).count();
+        if self.chans.len() > MAX_CACHED_CHANNELS + loading {
+            return Err(format!("{} salons gardés (au plus {MAX_CACHED_CHANNELS} + {loading} en chargement)", self.chans.len()));
+        }
+        let mut total = 0;
+        for (id, cs) in &self.chans {
+            let real: usize = cs.msgs.iter().chain(cs.live.iter()).map(Message::heap_bytes).sum();
+            if real != cs.bytes {
+                return Err(format!("salon {id} : compteur de {} octets, messages de {real}", cs.bytes));
+            }
+            total += cs.bytes;
+            // Au-delà de la borne, seuls restent les messages affichés et la page
+            // qui vient d'arriver (au plus `HISTORY_PAGE`, d'un bout ou de l'autre).
+            let (lo, hi) = cs.viewing.unwrap_or((u64::MAX, 0));
+            let outside: Vec<usize> = cs.msgs.iter().filter(|m| !(lo..=hi).contains(&m.id)).map(Message::heap_bytes).collect();
+            if outside.len() > MAX_CACHED_MESSAGES + 2 * HISTORY_PAGE {
+                return Err(format!("salon {id} : {} messages hors de l'affichage", outside.len()));
+            }
+            let page = |it: &mut dyn Iterator<Item = &usize>| it.take(HISTORY_PAGE).sum::<usize>();
+            let slack = page(&mut outside.iter()).max(page(&mut outside.iter().rev()));
+            let live: usize = cs.live.iter().map(Message::heap_bytes).sum();
+            let counted = outside.iter().sum::<usize>() + live;
+            if counted > MAX_CHAN_BYTES + slack {
+                return Err(format!("salon {id} : {counted} octets hors de l'affichage (au plus {MAX_CHAN_BYTES} + {slack})"));
+            }
+            if cs.live.len() > HISTORY_PAGE {
+                return Err(format!("salon {id} : {} messages en file", cs.live.len()));
+            }
+            if cs.missed.len() > MAX_MISSED {
+                return Err(format!("salon {id} : {} messages manqués", cs.missed.len()));
+            }
+            if cs.stamped.len() > cs.msgs.len() + cs.live.len() {
+                return Err(format!("salon {id} : {} textes d'origine pour {} messages", cs.stamped.len(), cs.msgs.len() + cs.live.len()));
+            }
+        }
+        let shown = self.channel.and_then(|c| self.chans.get(&c)).map_or(0, |cs| cs.bytes);
+        if total - shown > MAX_CACHED_BYTES {
+            return Err(format!("{total} octets gardés (au plus {MAX_CACHED_BYTES} hors salon affiché)"));
+        }
+        if self.last_in_guild.len() > MAX_LAST_IN_GUILD {
+            return Err(format!("{} derniers salons retenus", self.last_in_guild.len()));
+        }
+        Ok(())
     }
 
     /// (non-lu, mention) d'un serveur, sans compter les salons masqués :
@@ -2707,7 +3137,7 @@ mod tests {
         assert_eq!(s.chans[&CHAN].missed(), 2);
         s.apply(Event::MessageDelete { channel_id: CHAN, id: c });
         assert_eq!(s.chans[&CHAN].missed(), 1);
-        s.apply(Event::MessageUpdate { channel_id: CHAN, id: a, content: "a modifié".into() });
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: a, content: "a modifié".into(), edited: Some(1) });
         // Retour au présent : la page rendue ne contient pas encore les messages en direct.
         assert!(s.return_to_present(CHAN));
         history(&mut s, None, top..top + page);
@@ -2768,7 +3198,7 @@ mod tests {
         assert_eq!(cs.msgs[0].content, "salut <@77> dans <#100>");
         let kept: Vec<u64> = cs.stamped.keys().copied().collect();
         assert_eq!(kept, vec![16]);
-        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 14, content: "<#100>".into() });
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 14, content: "<#100>".into(), edited: Some(1) });
         assert_eq!(s.chans[&CHAN].stamped.len(), 1);
     }
 
@@ -2843,7 +3273,7 @@ mod tests {
             last = r;
         };
         step(&mut s, Event::MessageCreate(msg(5, CHAN, 2, "x")));
-        step(&mut s, Event::MessageUpdate { channel_id: CHAN, id: 2, content: "y".into() });
+        step(&mut s, Event::MessageUpdate { channel_id: CHAN, id: 2, content: "y".into(), edited: Some(1) });
         step(&mut s, Event::MessageDelete { channel_id: CHAN, id: 2 });
         // Arrivée légèrement désordonnée : insérée à sa place.
         step(&mut s, Event::MessageCreate(msg(4, CHAN, 2, "x")));
@@ -2931,7 +3361,7 @@ mod tests {
     fn message_update_rerenders_and_marks_edited() {
         let mut s = store();
         history(&mut s, None, 1..3);
-        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 2, content: "<:ok:1>".into() });
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 2, content: "<:ok:1>".into(), edited: Some(1) });
         let m = &s.chans[&CHAN].msgs[1];
         assert_eq!(m.content, "<:ok:1>");
         assert!(m.edited);
@@ -2980,10 +3410,157 @@ mod tests {
         s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds, dms: Vec::new() });
         assert_eq!(s.channel, Some(CHAN));
         assert_eq!(s.take_commands(), vec![Cmd::History { channel_id: CHAN, before: None }]);
+        // Même compte : les messages restent à l'écran (à recharger), sans écran vide.
+        assert_eq!(ids(&s, CHAN), vec![1, 2]);
+        assert!(s.chans[&CHAN].offline);
 
         s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds: Vec::new(), dms: Vec::new() });
         assert_eq!(s.channel, None);
         assert_eq!(s.guild, None);
+    }
+
+    /// Nouveau READY du même compte : tous les salons gardés restent, une seule
+    /// demande de dernière page part (celle du salon ouvert), et la page
+    /// fraîche remplace la vue. Un autre compte vide tout.
+    #[test]
+    fn a_second_ready_keeps_the_channels_of_the_same_account() {
+        let mut s = store();
+        s.guilds[0].channels.push(Channel { id: CHAN + 1, name: "autre".into(), kind: ChannelKind::Text, position: 1, parent: None, overwrites: Some(Vec::new()), slowmode: 0 });
+        s.guild = Some(9);
+        s.select_channel(CHAN + 1);
+        s.apply(Event::History { channel_id: CHAN + 1, before: None, messages: vec![msg(50, CHAN + 1, 2, "autre salon")] });
+        s.select_channel(CHAN);
+        history(&mut s, None, 1..4);
+        s.take_commands();
+        let guilds = s.guilds.clone();
+        s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds: guilds.clone(), dms: Vec::new() });
+        assert_eq!(ids(&s, CHAN), vec![1, 2, 3], "salon ouvert gardé");
+        assert_eq!(ids(&s, CHAN + 1), vec![50], "salon gardé, position comprise");
+        let asked: Vec<Cmd> = s.take_commands().into_iter().filter(|c| matches!(c, Cmd::History { .. })).collect();
+        assert_eq!(asked, vec![Cmd::History { channel_id: CHAN, before: None }]);
+        history(&mut s, None, 2..6);
+        assert_eq!(ids(&s, CHAN), vec![2, 3, 4, 5]);
+        assert!(!s.chans[&CHAN].offline);
+
+        // Autre compte : tout est vidé.
+        s.apply(Event::Ready { me: User::new(ME + 1, "autre".into()), guilds, dms: Vec::new() });
+        assert!(s.chans.get(&(CHAN + 1)).is_none_or(|cs| cs.msgs.is_empty()));
+        assert!(s.chans.get(&CHAN).is_none_or(|cs| cs.msgs.is_empty()));
+    }
+
+    // ------------------------------------------------------------ modifications
+
+    fn edit(s: &mut Store, id: u64, text: &str, edited: Option<i64>) {
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id, content: text.into(), edited });
+    }
+
+    /// Aperçu de lien ajouté par Discord : même texte, pas de date de
+    /// modification. Ni « (modifié) », ni redessin.
+    #[test]
+    fn a_link_preview_update_is_not_an_edit() {
+        let mut s = store();
+        history(&mut s, None, 1..3);
+        let before = s.chans[&CHAN].rev;
+        edit(&mut s, 2, "x", None);
+        let m = s.chans[&CHAN].msgs.back().unwrap();
+        assert!(!m.edited);
+        assert_eq!(s.chans[&CHAN].rev, before, "rien à redessiner");
+        // Une vraie modification : étiquette et redessin.
+        edit(&mut s, 2, "y", Some(1_000));
+        let m = s.chans[&CHAN].msgs.back().unwrap();
+        assert!(m.edited && m.content == "y" && m.meta.edited_at == 1_000);
+        assert_ne!(s.chans[&CHAN].rev, before);
+        // Même texte et même date rejoués : rien ne change.
+        let after = s.chans[&CHAN].rev;
+        edit(&mut s, 2, "y", Some(1_000));
+        assert_eq!(s.chans[&CHAN].rev, after);
+    }
+
+    /// Deux modifications arrivées dans le désordre : la plus récente reste.
+    #[test]
+    fn an_older_edit_does_not_replace_a_newer_one() {
+        let mut s = store();
+        history(&mut s, None, 1..3);
+        edit(&mut s, 2, "deuxième", Some(2_000));
+        edit(&mut s, 2, "première", Some(1_000));
+        assert_eq!(s.chans[&CHAN].msgs.back().unwrap().content, "deuxième");
+    }
+
+    // ------------------------------------------------------------ page et direct
+
+    /// Course entre la dernière page et le direct : la page, produite avant,
+    /// ne défait ni création, ni suppression, ni modification arrivées pendant
+    /// la requête.
+    #[test]
+    fn the_last_page_keeps_what_the_live_feed_did_meanwhile() {
+        let mut s = store();
+        s.guild = Some(9);
+        s.select_channel(CHAN);
+        s.take_commands();
+        history(&mut s, None, 1..6);
+        // Retour au présent demandé : le journal s'ouvre.
+        s.chans.get_mut(&CHAN).unwrap().offline = true;
+        s.ensure_history(CHAN);
+        assert_eq!(s.take_commands(), vec![Cmd::History { channel_id: CHAN, before: None }]);
+        s.apply(Event::MessageCreate(msg(9, CHAN, 3, "créé")));
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 2 });
+        edit(&mut s, 4, "corrigé", Some(5_000));
+        // Page produite avant tout cela.
+        history(&mut s, None, 1..8);
+        assert_eq!(ids(&s, CHAN), vec![1, 3, 4, 5, 6, 7, 9], "créé gardé, supprimé absent");
+        let m = s.chans[&CHAN].msgs.iter().find(|m| m.id == 4).unwrap();
+        assert!(m.edited && m.content == "corrigé");
+        assert!(s.take_commands().is_empty(), "pas de nouvelle demande");
+        // Journal fermé : une page suivante est prise telle quelle.
+        history(&mut s, None, 1..4);
+        assert_eq!(ids(&s, CHAN), vec![1, 2, 3]);
+    }
+
+    /// Plus de notes que le journal n'en porte : la page est gardée et
+    /// redemandée une seule fois.
+    #[test]
+    fn an_overflowing_journal_asks_once_more() {
+        let mut s = store();
+        s.guild = Some(9);
+        s.select_channel(CHAN);
+        s.take_commands();
+        history(&mut s, None, 1..3);
+        s.chans.get_mut(&CHAN).unwrap().offline = true;
+        s.ensure_history(CHAN);
+        s.take_commands();
+        for i in 0..(MAX_PENDING_CREATED as u64 + 2) {
+            s.apply(Event::MessageCreate(msg(100 + i, CHAN, 3, "direct")));
+        }
+        history(&mut s, None, 1..3);
+        let asked: Vec<Cmd> = s.take_commands();
+        assert_eq!(asked, vec![Cmd::History { channel_id: CHAN, before: None }]);
+        assert!(s.chans[&CHAN].loading);
+        // La deuxième page est prise telle quelle, même si le direct a débordé de nouveau.
+        for i in 0..(MAX_PENDING_CREATED as u64 + 2) {
+            s.apply(Event::MessageCreate(msg(200 + i, CHAN, 3, "direct")));
+        }
+        history(&mut s, None, 1..3);
+        assert!(s.take_commands().is_empty());
+    }
+
+    /// Salon jamais chargé : une modification d'un message pas encore en
+    /// mémoire (de la page, ou créé pendant la requête) est notée et rendue
+    /// sur la page produite avant elle.
+    #[test]
+    fn an_edit_of_a_message_not_yet_in_memory_survives_the_page() {
+        let mut s = store();
+        s.guild = Some(9);
+        s.select_channel(CHAN);
+        assert_eq!(s.take_commands(), vec![Cmd::History { channel_id: CHAN, before: None }]);
+        s.apply(Event::MessageCreate(msg(9, CHAN, 3, "créé")));
+        edit(&mut s, 9, "créé, corrigé", Some(5_000));
+        edit(&mut s, 4, "corrigé", Some(5_000));
+        history(&mut s, None, 1..8);
+        assert_eq!(ids(&s, CHAN), vec![1, 2, 3, 4, 5, 6, 7, 9]);
+        let get = |s: &Store, id| s.chans[&CHAN].msgs.iter().find(|m| m.id == id).cloned().unwrap();
+        let (a, b) = (get(&s, 4), get(&s, 9));
+        assert!(a.edited && a.content == "corrigé");
+        assert!(b.edited && b.content == "créé, corrigé");
     }
 
     #[test]
@@ -3166,12 +3743,36 @@ mod tests {
         assert_eq!(s.chans[&CHAN].rev, rev);
     }
 
+    /// Réponse différée d'un robot : les composants v2 montrent la pièce jointe,
+    /// qui n'est plus répétée sous le message ; le compteur d'octets reste exact.
+    #[test]
+    fn message_app_keeps_the_byte_count_exact() {
+        use crate::state::interactions::{AppMeta, Component, InteractionEvent, FLAG_COMPONENTS_V2};
+        use crate::state::model::Attachment;
+        let mut s = store();
+        history(&mut s, None, 1..3);
+        let mut att = Attachment::file("grand-nom-de-fichier.txt", "https://exemple.invalide/a/b/c");
+        att.id = 777;
+        s.apply(Event::MessageMedia { channel_id: CHAN, id: 2, attachments: Some(vec![att.clone()]), embeds: None });
+        assert_eq!(s.check_bounds(), Ok(()));
+        let app = AppMeta { flags: FLAG_COMPONENTS_V2, components: vec![Component::File(Box::new(att))], ..AppMeta::default() };
+        s.apply(Event::Interactions(InteractionEvent::MessageApp {
+            channel_id: CHAN,
+            id: 2,
+            app: Some(Box::new(app)),
+            edited: false,
+        }));
+        assert!(s.chans[&CHAN].msgs[1].attachments.is_empty());
+        assert!(s.chans[&CHAN].msgs[1].meta.app.is_some());
+        assert_eq!(s.check_bounds(), Ok(()));
+    }
+
     #[test]
     fn message_update_absent_is_ignored() {
         let mut s = store();
         history(&mut s, None, 1..3);
-        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 99, content: "z".into() });
-        s.apply(Event::MessageUpdate { channel_id: 4242, id: 1, content: "z".into() });
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 99, content: "z".into(), edited: Some(1) });
+        s.apply(Event::MessageUpdate { channel_id: 4242, id: 1, content: "z".into(), edited: Some(1) });
         assert!(s.chans[&CHAN].msgs.iter().all(|m| m.content == "x" && !m.edited));
         assert!(!s.chans.contains_key(&4242));
     }
@@ -3774,5 +4375,211 @@ mod tests {
         s.flush_batch();
         assert!(s.channel_perms(1500).is_some());
         assert!(s.flush_batch().is_none());
+    }
+
+    // ------------------------------------------------------------ mémoire en octets, dernier salon (lot L81)
+
+    /// Message de `kib` Kio de texte.
+    fn big(id: u64, channel: u64, kib: usize) -> Message {
+        msg(id, channel, 2, &"m".repeat(kib << 10))
+    }
+
+    /// Ajoute des salons de texte au serveur 9 : `n` salons numérotés depuis 1000.
+    fn with_channels(s: &mut Store, n: u64) {
+        for i in 0..n {
+            s.guilds[0].channels.push(chan(1000 + i, ChannelKind::Text, 1 + i as i32, None));
+        }
+        s.refresh_permissions();
+    }
+
+    #[test]
+    fn a_channel_of_big_messages_stays_under_its_byte_bound() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        history(&mut s, None, 1..51);
+        for i in 0..400 {
+            s.apply(Event::MessageCreate(big(10_000 + i, CHAN, 16)));
+            assert_eq!(s.check_bounds(), Ok(()), "message {i}");
+        }
+        let cs = &s.chans[&CHAN];
+        assert!(cs.bytes() <= MAX_CHAN_BYTES, "{} octets", cs.bytes());
+        assert!(cs.msgs.len() < MAX_CACHED_MESSAGES, "la borne en octets agit avant celle du nombre");
+        // Le plus récent est gardé, les plus anciens sont partis, et un salon qui perd le haut le sait.
+        assert_eq!(cs.msgs.back().map(|m| m.id), Some(10_399));
+        assert!(cs.more);
+    }
+
+    /// Un message bien plus lourd que 16 Kio (robot aux dix embeds) qui arrive
+    /// dans un salon proche de sa borne, haut affiché : il est retiré par la
+    /// borne, mais compté comme manqué et gardé pour le retour au présent.
+    #[test]
+    fn a_heavy_message_at_the_bound_is_counted_as_missed() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        history(&mut s, None, 1..51);
+        let mut i = 0;
+        while s.chans[&CHAN].bytes() + (60 << 10) <= MAX_CHAN_BYTES {
+            s.apply(Event::MessageCreate(big(10_000 + i, CHAN, 16)));
+            i += 1;
+        }
+        let front = s.chans[&CHAN].msgs.front().map(|m| m.id).unwrap_or(0);
+        s.set_viewing(CHAN, Some((front, front + 3)));
+        assert_eq!(s.chans[&CHAN].missed(), 0);
+        s.apply(Event::MessageCreate(big(50_000, CHAN, 60)));
+        let cs = &s.chans[&CHAN];
+        assert_eq!(cs.missed(), 1, "le gros message n'est pas perdu sans être compté");
+        assert!(cs.newer && !cs.contains(50_000));
+        assert!(cs.live.iter().any(|m| m.id == 50_000) || cs.bytes() <= MAX_CHAN_BYTES);
+        assert_eq!(s.check_bounds(), Ok(()));
+    }
+
+    #[test]
+    fn the_visible_part_is_never_evicted_by_bytes() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        let messages = (0..60).map(|i| big(100 + i, CHAN, 100)).collect();
+        s.apply(Event::History { channel_id: CHAN, before: None, messages });
+        // 60 x 100 Kio = 6 Mio : les plus anciens sont partis, le bas est gardé.
+        assert!(s.chans[&CHAN].bytes() <= MAX_CHAN_BYTES);
+        let (first, last) = (s.chans[&CHAN].msgs.front().map(|m| m.id).unwrap(), s.chans[&CHAN].msgs.back().map(|m| m.id).unwrap());
+        // L'interface affiche tout ce qui reste : une nouvelle page 100 Kio ne le fait pas partir.
+        s.set_viewing(CHAN, Some((first, last)));
+        s.apply(Event::MessageCreate(big(5_000, CHAN, 100)));
+        let ids = ids(&s, CHAN);
+        assert!(ids.contains(&first) && ids.contains(&last), "la partie affichée reste");
+        assert_eq!(s.check_bounds(), Ok(()));
+    }
+
+    #[test]
+    fn all_channels_together_stay_under_the_global_bound() {
+        let mut s = store();
+        with_channels(&mut s, 12);
+        // 12 salons de 3 Mio chacun : 36 Mio, au-delà des 24 Mio permis.
+        for i in 0..12u64 {
+            let c = 1000 + i;
+            s.select_channel(c);
+            s.take_commands();
+            let messages = (0..30).map(|j| big(100 + j, c, 100)).collect();
+            s.apply(Event::History { channel_id: c, before: None, messages });
+            assert_eq!(s.check_bounds(), Ok(()), "salon {i}");
+        }
+        assert!(s.cached_bytes() <= MAX_CACHED_BYTES + MAX_CHAN_BYTES, "{}", s.cached_bytes());
+        // Le salon affiché est gardé, avec tous ses messages ; les plus anciens consultés sont partis.
+        assert!(s.chans.contains_key(&1011) && s.chans[&1011].msgs.len() == 30);
+        assert!(!s.chans.contains_key(&1000));
+    }
+
+    /// Les bornes tiennent après chaque événement d'un scénario mêlant pages,
+    /// créations, suppressions, modifications et retour au présent.
+    #[test]
+    fn bounds_hold_after_every_event_of_a_mixed_scenario() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        let top = 1_000_000;
+        let page = HISTORY_PAGE as u64;
+        let ok = |s: &Store, step: &str| assert_eq!(s.check_bounds(), Ok(()), "{step}");
+        let big_page = |range: std::ops::Range<u64>| -> Vec<Message> { range.map(|i| big(i, CHAN, 20)).collect() };
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: big_page(top..top + page) });
+        ok(&s, "première page");
+        for round in 0..6 {
+            let front = s.chans[&CHAN].msgs.front().map_or(0, |m| m.id);
+            s.set_viewing(CHAN, Some((front, front + 3)));
+            assert!(s.load_older(CHAN));
+            s.take_commands();
+            s.apply(Event::History { channel_id: CHAN, before: Some(front), messages: big_page(front - page..front) });
+            ok(&s, "page plus ancienne");
+            s.apply(Event::MessageCreate(big(top + page + 10 + round, CHAN, 20)));
+            ok(&s, "création hors fenêtre");
+            s.apply(Event::MessageUpdate { channel_id: CHAN, id: front, content: "y".repeat(30 << 10), edited: None });
+            ok(&s, "modification");
+            s.apply(Event::MessageDelete { channel_id: CHAN, id: front + 1 });
+            ok(&s, "suppression");
+        }
+        assert!(s.return_to_present(CHAN));
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: big_page(top..top + page) });
+        ok(&s, "retour au présent");
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: top });
+        ok(&s, "suppression au présent");
+    }
+
+    #[test]
+    fn byte_counter_follows_media_and_edits() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.take_commands();
+        history(&mut s, None, 1..6);
+        let before = s.chans[&CHAN].bytes();
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 3, content: "z".repeat(10_000), edited: None });
+        assert!(s.chans[&CHAN].bytes() >= before + 9_000);
+        let embeds = (0..10).map(|_| crate::state::media::Embed::text(Some("t"), Some(&"d".repeat(1000)))).collect();
+        s.apply(Event::MessageMedia { channel_id: CHAN, id: 3, attachments: None, embeds: Some(embeds) });
+        assert!(s.chans[&CHAN].bytes() >= before + 19_000);
+        assert_eq!(s.check_bounds(), Ok(()));
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 3 });
+        assert_eq!(s.check_bounds(), Ok(()));
+    }
+
+    #[test]
+    fn a_guild_click_reopens_the_last_channel_seen_there() {
+        let mut s = store();
+        with_channels(&mut s, 2);
+        let (a, b) = (1000, 1001);
+        s.guilds.push(Guild::new(8, "H".into(), vec![chan(2000, ChannelKind::Text, 0, None)]));
+        s.refresh_permissions();
+        assert!(s.select_guild(9));
+        assert_eq!(s.channel, Some(CHAN), "sans historique : le premier salon");
+        s.select_channel(a);
+        s.select_channel(b);
+        assert!(s.select_guild(8));
+        assert_eq!(s.channel, Some(2000));
+        assert!(s.select_guild(9));
+        assert_eq!(s.channel, Some(b));
+        // Salon supprimé : le premier visible.
+        assert!(s.select_guild(8));
+        s.apply(Event::ChannelDelete { guild_id: Some(9), id: b });
+        assert!(s.select_guild(9));
+        assert_eq!(s.channel, Some(CHAN));
+    }
+
+    #[test]
+    fn the_last_channel_is_skipped_when_hidden_or_not_openable() {
+        let mut s = store();
+        with_channels(&mut s, 2);
+        s.guilds.push(Guild::new(8, "H".into(), vec![chan(2000, ChannelKind::Text, 0, None)]));
+        s.refresh_permissions();
+        s.select_channel(1000);
+        s.select_guild(8);
+        s.access.get_mut(&9).unwrap().hidden.insert(1000);
+        assert!(s.select_guild(9));
+        assert_eq!(s.channel, Some(CHAN), "salon caché : le premier visible");
+        // Un forum retenu n'est pas rouvert.
+        s.guilds[0].channels[1].kind = ChannelKind::Forum;
+        s.access.get_mut(&9).unwrap().hidden.clear();
+        s.last_in_guild.set(9, 1000);
+        s.select_guild(8);
+        assert!(s.select_guild(9));
+        assert_eq!(s.channel, Some(CHAN));
+    }
+
+    #[test]
+    fn last_channels_are_capped_and_the_oldest_forgotten() {
+        let mut l = LastInGuild::default();
+        for g in 0..(MAX_LAST_IN_GUILD as u64 + 10) {
+            l.set(g, g + 5000);
+        }
+        assert_eq!(l.len(), MAX_LAST_IN_GUILD);
+        assert_eq!(l.get(0), None);
+        assert_eq!(l.get(10), Some(5010));
+        // Remis à jour : il devient le plus récent.
+        l.set(10, 7);
+        l.set(9999, 1);
+        assert_eq!(l.get(10), Some(7));
+        assert_eq!(l.pairs().last(), Some(&(9999, 1)));
+        assert_eq!(l.get(11), None, "le plus ancien part, pas celui qu'on vient de revoir");
+        assert_eq!(l.pairs().len(), l.len());
     }
 }

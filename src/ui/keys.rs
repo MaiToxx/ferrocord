@@ -65,6 +65,7 @@ pub(super) fn action_label(a: Action) -> Text {
         Action::ToggleDeafen => crate::i18n::table::voice::t::ACT_DEAFEN,
         Action::PushToTalk => crate::i18n::table::voice::t::ACT_PTT,
         Action::PushToTalk2 => crate::i18n::table::voice::t::ACT_PTT2,
+        Action::PushToMute => crate::i18n::table::voice::t::ACT_PTM,
         Action::MsgReply => crate::i18n::table::a11y::t::ACT_MSG_REPLY,
         Action::MsgEdit => crate::i18n::table::a11y::t::ACT_MSG_EDIT,
         Action::MsgReact => crate::i18n::table::a11y::t::ACT_MSG_REACT,
@@ -434,10 +435,10 @@ impl App {
         self.tabs_keys(ui);
         self.guild_number_keys(ui);
         // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus (en
-        // mode appui-pour-parler seulement), ni pendant qu'on le choisit.
-        let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
-        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2));
-        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5"));
+        // mode appui-pour-parler ou dans un salon qui l'exige), ni pendant qu'on le choisit.
+        let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk || self.voice_force_ptt();
+        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute));
+        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4") || self.nav.bindings.mute_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5") || self.nav.bindings.mute_uses("Mouse5"));
         let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
             self.step_history(false);
@@ -575,7 +576,7 @@ impl App {
             // Vocal (phase 4) ; l'appui-pour-parler se lit touche tenue (`ui::voice`).
             Action::ToggleMute => self.voice_toggle_mute(),
             Action::ToggleDeafen => self.voice_toggle_deaf(),
-            Action::PushToTalk | Action::PushToTalk2 => {}
+            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute => {}
             // Message sélectionné (`msg_select`).
             Action::MsgReply | Action::MsgEdit | Action::MsgReact | Action::MsgPin | Action::MsgCopy | Action::MsgDelete => {}
             Action::Search => {
@@ -720,7 +721,7 @@ impl App {
         settings::note(ui, t, nt::MOUSE_NOTE.get(lang));
         // Combinaison attendue : la première touche pressée (hors
         // modificateurs seuls) la donne ; Échap seul annule.
-        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2)) = self.nav.capturing {
+        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute)) = self.nav.capturing {
             // Appui-pour-parler : même choix que la page « Voix et vidéo »
             // (ponctuation et pavé par leur code réel, boutons de souris,
             // modificateur seul), pour que le crochet global lise la bonne touche.
@@ -792,7 +793,7 @@ impl App {
                 }
             });
             // Sous la ligne, pas dans sa colonne (qui se remplit de gauche à droite).
-            if matches!(a, Action::PushToTalk | Action::PushToTalk2) && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
+            if a.is_hold() && self.nav.capturing != Some(a) && c.as_ref().is_some_and(settings::voice::window_only) {
                 settings::note(ui, t, crate::i18n::table::audio::t::PTT_WINDOW_ONLY.get(lang));
             }
         }
@@ -918,7 +919,9 @@ pub(super) mod tests {
 
     /// Un bouton latéral choisi pour l'appui-pour-parler ne fait pas naviguer :
     /// ni pendant son choix (page des raccourcis), ni une fois choisi en mode
-    /// appui-pour-parler ; en détection de voix il recule toujours.
+    /// appui-pour-parler ou dans un salon sans détection de la voix ; en détection
+    /// de voix dans un salon qui l'accepte, il recule toujours. Appui-pour-couper :
+    /// jamais de navigation.
     #[test]
     fn side_button_chosen_for_push_to_talk_does_not_navigate() {
         let side = || egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Extra1, pressed: true, modifiers: Default::default() };
@@ -950,6 +953,37 @@ pub(super) mod tests {
         app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
         frame(&mut app, vec![side()]);
         assert_ne!(app.store.channel, Some(20));
+        // d) Détection de voix réglée, mais je suis dans un salon dont @everyone n'a
+        // pas USE_VAD : l'appui-pour-parler est forcé, le bouton ne navigue pas.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::Voice;
+        app.nav.bindings.set(Action::PushToTalk, Chord::parse("Mouse4"));
+        let everyone = crate::state::perms::Permissions(crate::state::perms::Permissions::VIEW_CHANNEL.0 | crate::state::perms::Permissions::CONNECT.0 | crate::state::perms::Permissions::SPEAK.0);
+        let mut guild = Guild::new(8, "Beta".into(), vec![chan(20, "accueil", 0)]);
+        guild.owner_id = Some(99);
+        guild.roles = vec![crate::state::model::Role { id: 8, name: "@everyone".into(), color: 0, position: 0, permissions: everyone, mentionable: false }];
+        guild.me = Some(crate::state::model::Member { roles: vec![], nick: None, timeout_until: None });
+        app.store.apply(crate::state::Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![Guild::new(9, "Alpha".into(), vec![chan(10, "général", 0), chan(11, "hors-sujet", 1)]), guild], dms: vec![] });
+        let salon = crate::state::voice::VoiceChannel { id: 30, guild_id: 8, name: "vocal".into(), stage: false, position: 0, parent: None, overwrites: Some(vec![]), user_limit: 0, bitrate: 0 };
+        app.store.apply(crate::state::Event::Voice(crate::state::voice::VoiceEvent::Guild { guild_id: 8, channels: vec![salon], states: vec![] }));
+        app.store.voice.me = Some(crate::state::voice::MyVoice { guild_id: Some(8), channel_id: 30 });
+        assert!(app.voice_force_ptt(), "le salon doit exiger l'appui-pour-parler");
+        app.open(Some(8), 20);
+        frame(&mut app, Vec::new());
+        assert_eq!(app.store.channel, Some(20));
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
+        // Contre-essai : plus dans le salon, l'appui-pour-parler n'est plus forcé et
+        // le bouton recule (l'historique le permettait ; seule la garde l'empêchait).
+        app.store.voice.me = None;
+        frame(&mut app, vec![side()]);
+        assert_ne!(app.store.channel, Some(20));
+        // e) Appui-pour-couper sur le bouton latéral, mode détection de voix : pas de navigation.
+        let mut app = prepared();
+        app.local.prefs.audio.mode = crate::state::audio_prefs::InputMode::Voice;
+        app.nav.bindings.set(Action::PushToMute, Chord::parse("Mouse4"));
+        frame(&mut app, vec![side()]);
+        assert_eq!(app.store.channel, Some(20));
     }
 
     #[test]

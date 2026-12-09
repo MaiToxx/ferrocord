@@ -139,6 +139,11 @@ impl App {
         self.panes.wins.iter().filter_map(|w| w.place.channel).collect()
     }
 
+    /// Une fenêtre détachée est ouverte (vue : elle reste dessinée fenêtre principale masquée).
+    pub(super) fn has_detached_windows(&self) -> bool {
+        !self.panes.wins.is_empty()
+    }
+
     /// Ouvre `place` dans sa fenêtre ; déjà ouverte, elle passe devant.
     pub fn detach_open(&mut self, place: Place) {
         if !self.detach_offered() {
@@ -379,12 +384,21 @@ impl App {
             return;
         }
         if !self.detach_on() {
-            self.panes.wins.clear();
+            for w in std::mem::take(&mut self.panes.wins) {
+                if let Some(cid) = w.place.channel {
+                    super::player::window_closed(&self.ctx, window_id(cid));
+                }
+            }
             return;
         }
         let mut wins = std::mem::take(&mut self.panes.wins);
         for w in &mut wins {
             self.detached_window(w);
+        }
+        for w in wins.iter().filter(|w| w.close) {
+            if let Some(cid) = w.place.channel {
+                super::player::window_closed(&self.ctx, window_id(cid));
+            }
         }
         wins.retain(|w| !w.close);
         // Fenêtres ouvertes pendant cette image.
@@ -409,6 +423,10 @@ impl App {
 
     fn detached_body(&mut self, ui: &mut egui::Ui, class: egui::ViewportClass, w: &mut Win, cid: u64, name: &str) {
         let t = self.theme.clone();
+        // Écrire dans un salon détaché est une activité : la racine ne lit pas ces événements.
+        if ui.input(super::desk::has_user_input) {
+            crate::platform::memoire::note_input();
+        }
         if class != egui::ViewportClass::EmbeddedWindow {
             let (close, outer, inner) = ui.input(|i| {
                 let v = i.viewport();
@@ -712,6 +730,42 @@ mod tests {
             }
         }
         assert_eq!(a.panes_visible(), [11, 20], "vue scindée et fenêtre détachée dessinées");
+    }
+
+    /// Lot L92 : un salon détaché ouvert est une fenêtre vue : la fenêtre
+    /// principale masquée ne met pas Ferrocord en arrière-plan, rien n'est rendu
+    /// à 31 s ; sans lui, le délai court.
+    #[test]
+    fn a_detached_window_keeps_the_app_out_of_the_background() {
+        use std::time::{Duration, Instant};
+        let mut a = app();
+        sized(&mut a, 1500.0, Vec::new());
+        a.detach_open(AT11);
+        a.main_hidden = true;
+        let t0 = Instant::now();
+        a.away_tick(t0);
+        a.away_tick(t0 + Duration::from_secs(31));
+        assert!(a.desk.away_since.is_none() && !a.desk.away_released, "fenêtre détachée ouverte : pas d'arrière-plan");
+        a.panes.wins.clear();
+        a.away_tick(t0 + Duration::from_secs(40));
+        assert!(a.desk.away_since.is_some(), "plus aucune autre fenêtre : arrière-plan");
+        a.away_tick(t0 + Duration::from_secs(71));
+        assert!(a.desk.away_released);
+    }
+
+    /// Lot L92 : taper dans une fenêtre détachée est une entrée (la racine ne
+    /// lit pas ses événements) ; une passe sans événement n'en est pas une.
+    #[test]
+    fn typing_in_a_detached_window_counts_as_input() {
+        let ctx = egui::Context::default();
+        let seen = |events: Vec<egui::Event>| {
+            let mut yes = false;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| yes = ui.input(super::super::desk::has_user_input)).textures_delta.clear();
+            yes
+        };
+        assert!(seen(vec![egui::Event::Text("a".into())]));
+        assert!(seen(vec![egui::Event::PointerMoved(egui::pos2(3.0, 3.0))]));
+        assert!(!seen(Vec::new()));
     }
 
     #[test]

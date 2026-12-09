@@ -411,12 +411,19 @@ impl App {
         }
 
         section(ui, t, at::SEC_PROCESSING.get(lang));
-        // Suppression de bruit : seulement avec le plugin RNNoise (l'étage
-        // d'origine a été retiré, 0.1.13).
-        let rnn_on = crate::plugins::noise_on();
-        for (slot, label, tip, shown) in [(&mut v.noise_suppression, at::NOISE, at::NOISE_TIP, rnn_on), (&mut v.echo_cancellation, at::ECHO, at::ECHO_TIP, true), (&mut v.auto_gain, at::AGC, at::AGC_TIP, true)] {
+        // Suppression de bruit : celle de WebRTC agit toujours ; si WebRTC n'a
+        // pas pu servir (repli), il faut un plugin de suppression de bruit
+        // (RNNoise ou DeepFilterNet ; l'étage d'origine a été retiré, 0.1.13).
+        let noise_works = crate::audio::dsp::noise_suppression_works();
+        for (slot, label, tip, shown) in [(&mut v.noise_suppression, at::NOISE, at::NOISE_TIP, noise_works), (&mut v.echo_cancellation, at::ECHO, at::ECHO_TIP, true), (&mut v.auto_gain, at::AGC, at::AGC_TIP, true)] {
             if shown && let Some(on) = toggle(ui, label.get(lang), tip.get(lang), Some(*slot), true) {
                 *slot = on;
+            }
+        }
+        if crate::audio::dsp::webrtc::fallback_active() {
+            note(ui, t, at::PROCESSING_FALLBACK.get(lang));
+            if !noise_works {
+                note(ui, t, at::NOISE_NEEDS_PLUGIN.get(lang));
             }
         }
 

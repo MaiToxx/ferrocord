@@ -178,9 +178,9 @@ fn porte_vocale_avec_maintien() {
     let quiet = sine(200.0, 0.001, 0, FRAME * 30);
     let out = e.push_capture(&quiet);
     // 15 trames de maintien (300 ms ; la DTX peut en taire la fin),
-    // puis 5 trames de silence.
+    // la trame de fermeture qui s'éteint, puis 5 trames de silence.
     let held = out.iter().filter(|f| f.as_slice() != SILENCE).count();
-    assert!((8..=15).contains(&held), "{held}");
+    assert!((8..=16).contains(&held), "{held}");
     assert_eq!(out.len(), held + 5);
     assert!(out[held..].iter().all(|f| f.as_slice() == SILENCE));
     assert!(!e.speaking_now());
@@ -204,8 +204,66 @@ fn appui_pour_parler() {
     assert!(e.speaking_now());
     e.set_gate(Gate::PushToTalk { pressed: false });
     let out = e.push_capture(&loud);
-    assert_eq!(out.len(), 5);
-    assert!(out.iter().all(|f| f.as_slice() == SILENCE));
+    // Une dernière trame qui s'éteint, puis les silences de fin.
+    assert_eq!(out.len(), 6);
+    assert!(out[0].len() > 2 && out[0].as_slice() != SILENCE);
+    assert!(out[1..].iter().all(|f| f.as_slice() == SILENCE));
+}
+
+/// Ce que reçoit la prise d'enregistrement : la porte s'ouvre et se ferme en
+/// fondu de 240 échantillons, sans marche.
+#[test]
+fn the_gate_fades_in_and_out() {
+    let mut cap = Capture::new();
+    let taps: Arc<Mutex<Vec<Vec<f32>>>> = Arc::default();
+    let t = taps.clone();
+    cap.set_tap(Some(Box::new(move |pcm: &[f32]| t.lock().unwrap().push(pcm.to_vec()))));
+    let loud = vec![0.5f32; FRAME];
+    cap.set_gate(Gate::PushToTalk { pressed: true });
+    cap.push_with(&loud, |f| f.fill(0.0));
+    cap.push_with(&loud, |f| f.fill(0.0));
+    cap.set_gate(Gate::PushToTalk { pressed: false });
+    cap.push_with(&loud, |f| f.fill(0.0));
+    cap.push_with(&loud, |f| f.fill(0.0));
+    let taps = taps.lock().unwrap();
+    let (opening, steady, closing, closed) = (&taps[0], &taps[1], &taps[2], &taps[3]);
+    assert_eq!(opening[0], 0.0);
+    assert!(opening[..240].windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.5 / 240.0 + 1e-6));
+    assert!(opening[240..].iter().all(|v| *v == 0.5));
+    assert!(steady.iter().all(|v| *v == 0.5), "fondu seulement à l'ouverture");
+    assert_eq!(closing[0], 0.5);
+    assert!(closing[..240].windows(2).all(|w| w[1] < w[0]));
+    assert!(closing[239] < 0.01 && closing[240..].iter().all(|v| *v == 0.0), "le silence suit sans marche");
+    assert!(closed.is_empty(), "porte fermée : rien n'est enregistré");
+}
+
+struct ResetCount(Arc<Mutex<u32>>);
+
+impl crate::audio::Processor for ResetCount {
+    fn process(&mut self, _mono: &mut [f32], _far_end: &[f32]) -> f32 {
+        -20.0
+    }
+    fn reset(&mut self) {
+        *self.0.lock().unwrap() += 1;
+    }
+}
+
+/// La réouverture d'un périphérique remet le traitement et la porte à zéro ;
+/// la rupture de la référence d'écho, le seul traitement.
+#[test]
+fn reset_reaches_the_processor() {
+    let n = Arc::new(Mutex::new(0));
+    let mut cap = Capture::new();
+    cap.set_processor(Some(Box::new(ResetCount(n.clone()))));
+    cap.set_gate(Gate::Voice { auto: true, threshold_db: -40.0 });
+    for _ in 0..10 {
+        cap.push_with(&vec![0.01f32; FRAME], |f| f.fill(0.0));
+    }
+    assert_eq!(*n.lock().unwrap(), 0, "aucune remise à zéro sans réouverture");
+    cap.reset_processing();
+    assert_eq!(*n.lock().unwrap(), 1);
+    cap.reset();
+    assert_eq!(*n.lock().unwrap(), 2);
 }
 
 #[test]
@@ -682,4 +740,17 @@ fn les_etages_du_son_coutent_des_cycles() {
     for (stage, was) in stages.iter().zip(before) {
         assert!(SANTE.etages.cumul(*stage) > was, "{stage:?} n'a rien coûté");
     }
+}
+
+/// Le débit voulu atteint l'encodeur de la capture, sans le recréer, et ne le
+/// retouche pas tant qu'il ne change pas.
+#[test]
+fn le_debit_de_la_capture_suit_la_demande() {
+    let mut cap = Capture::new();
+    assert_eq!(cap.bitrate_in_codec(), Some(DEFAULT_BITRATE as i32));
+    cap.set_bitrate(128_000);
+    assert_eq!(cap.bitrate_in_codec(), Some(128_000));
+    cap.set_bitrate(128_000);
+    cap.set_bitrate(8_000);
+    assert_eq!(cap.bitrate_in_codec(), Some(8_000));
 }

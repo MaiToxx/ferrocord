@@ -73,7 +73,7 @@ pub(super) struct Clips {
 
 impl Clips {
     pub(super) fn new() -> Self {
-        let settings = super::Settings { muted: true, deafened: false, prefs: Default::default(), extras: Default::default() };
+        let settings = super::Settings { muted: true, ..Default::default() };
         Clips {
             http: None,
             cache: Arc::new(Mutex::new(Cache::new(CACHE_BYTES))),

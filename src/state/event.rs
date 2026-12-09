@@ -56,7 +56,7 @@ pub enum Event {
     ChannelUpsert { guild_id: u64, channel: Channel },
     ChannelDelete { guild_id: Option<u64>, id: u64 },
     MessageCreate(Message),
-    MessageUpdate { channel_id: u64, id: u64, content: String },
+    MessageUpdate { channel_id: u64, id: u64, content: String, edited: Option<i64> },
     MessageDelete { channel_id: u64, id: u64 },
     /// MESSAGE_UPDATE qui apporte des pièces jointes ou des embeds (aperçu
     /// de lien ajouté par Discord, pièce jointe retirée) : `None` = absent du

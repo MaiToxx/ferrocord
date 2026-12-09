@@ -489,6 +489,8 @@ fn route(template: &'static str, channel: u64) -> Route {
 struct RawContent {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    edited_timestamp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -572,8 +574,10 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: SocialCmd) {
             let ev = match call(route("PATCH /channels/{}/messages/{}", channel_id), reqwest::Method::PATCH, url, Some(body)).await {
                 // Le texte renvoyé fait foi (MESSAGE_UPDATE arrivera aussi).
                 Ok(body) => {
-                    let content = serde_json::from_str::<RawContent>(&body).ok().and_then(|r| r.content).unwrap_or(content);
-                    Event::MessageUpdate { channel_id, id: message_id, content }
+                    let raw = serde_json::from_str::<RawContent>(&body).ok();
+                    let edited = raw.as_ref().and_then(|r| r.edited_timestamp.as_deref()).map(super::raw::stamp_ms).or_else(|| Some(chrono::Utc::now().timestamp_millis()));
+                    let content = raw.and_then(|r| r.content).unwrap_or(content);
+                    Event::MessageUpdate { channel_id, id: message_id, content, edited }
                 }
                 Err(e) => e.into_event(|error| social(SocialEvent::EditFailed { channel_id, message_id, content, error })),
             };

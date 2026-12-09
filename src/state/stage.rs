@@ -343,7 +343,7 @@ mod tests {
         g.me = Some(crate::state::model::Member { roles: Vec::new(), ..Default::default() });
         s.apply(Event::GuildCreate(g));
         for (id, stage) in [(STAGE, true), (VOICE, false)] {
-            s.apply(Event::Voice(VoiceEvent::ChannelUpsert(crate::state::voice::VoiceChannel { id, guild_id: G, name: "salon".into(), stage, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0 })));
+            s.apply(Event::Voice(VoiceEvent::ChannelUpsert(crate::state::voice::VoiceChannel { id, guild_id: G, name: "salon".into(), stage, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0, bitrate: 0 })));
         }
         s
     }

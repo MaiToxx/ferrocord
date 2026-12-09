@@ -33,7 +33,21 @@ pub enum Jump {
 impl Store {
     /// La dernière page attendue de ce salon est périmée (saut) : vrai une fois.
     pub(super) fn skip_present(&mut self, channel_id: u64) -> bool {
-        self.chans.get_mut(&channel_id).is_some_and(|cs| std::mem::take(&mut cs.skip_present))
+        let Some(cs) = self.chans.get_mut(&channel_id) else { return false };
+        if !std::mem::take(&mut cs.skip_present) {
+            return false;
+        }
+        // Page autour déjà arrivée : elle a pris le journal de la dernière page
+        // ignorée (`around_page`). Un journal présent ici appartient à une
+        // demande ouverte depuis : on n'y touche pas.
+        if cs.asked_around.is_some() {
+            // Le journal de la dernière page ignorée sert à la page du saut,
+            // qui le ferme à son arrivée (ou à son échec).
+            if let Some(p) = cs.since_ask.as_mut() {
+                p.own_page = true;
+            }
+        }
+        true
     }
 
     /// Où chercher depuis la vue ouverte : le serveur entier, sinon le MP ou groupe.
@@ -125,6 +139,8 @@ impl Store {
                 }
                 cs.asked_around = Some(message_id);
                 cs.error = None;
+                // Suppressions et modifications arrivées pendant la requête.
+                cs.open_own_journal();
                 self.outbox.push(Cmd::Search(SearchCmd::Around { channel_id, around: message_id }));
             }
             Jump::Loading
@@ -175,7 +191,10 @@ impl Store {
         if std::mem::take(&mut cs.skip_present) {
             // La dernière page en route n'est plus périmée.
         } else if !cs.loaded {
+            cs.since_ask = Some(Default::default());
             self.outbox.push(Cmd::History { channel_id, before: None });
+        } else {
+            cs.close_own_journal();
         }
         true
     }
@@ -195,10 +214,19 @@ impl Store {
         cs.loading = false;
         let older = page.iter().any(|m| m.id < around);
         let newer = page.iter().any(|m| m.id > around) || page.len() >= HISTORY_PAGE;
+        // Suppressions et modifications notées pendant une dernière page en
+        // route ; les créations rejoignent la fenêtre au retour au présent.
+        let (mut page, mut raws) = (page, raws);
+        // Le journal ouvert pour ce saut se ferme ici ; celui d'une dernière
+        // page en route reste, sauf si elle est ignorée (`skip_present`).
+        let closed = cs.close_own_journal().or_else(|| if cs.skip_present { cs.since_ask.take() } else { None });
+        if let Some(p) = closed.as_ref().or(cs.since_ask.as_ref()) {
+            p.reconcile(&mut page, &mut raws, !newer);
+        }
         let live = &cs.live;
         cs.stamped.retain(|id, _| live.iter().any(|m| m.id == *id));
         cs.stamped.extend(raws);
-        cs.msgs = page.into();
+        cs.set_window(page.into());
         cs.loaded = true;
         cs.error = None;
         cs.error_newer = None;
@@ -292,6 +320,89 @@ mod tests {
         assert!(!s.chans[&CHAN].newer, "page courte : retour au présent");
         assert_eq!(s.jump_to_message(CHAN, 505), Jump::Shown);
         assert!(s.take_commands().is_empty());
+    }
+
+    /// Salon chargé au présent, saut vers un message d'une autre plage : ce
+    /// qui est supprimé ou modifié pendant la requête ne revient pas avec la page.
+    #[test]
+    fn a_jump_page_keeps_what_the_live_feed_did_meanwhile() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(900..=949) });
+        s.take_commands();
+        assert_eq!(s.jump_to_message(CHAN, 500), Jump::Loading);
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 505 });
+        s.apply(Event::MessageUpdate { channel_id: CHAN, id: 506, content: "corrigé".into(), edited: Some(7_000) });
+        around(&mut s, 500, 490..=520);
+        let cs = &s.chans[&CHAN];
+        assert!(!cs.msgs.iter().any(|m| m.id == 505), "supprimé pendant la requête");
+        let m = cs.msgs.iter().find(|m| m.id == 506).unwrap();
+        assert!(m.edited && m.content == "corrigé");
+        assert!(cs.since_ask.is_none(), "journal fermé à l'arrivée de la page");
+    }
+
+    /// Même chose pour une page plus ancienne, et le journal se ferme à son échec.
+    #[test]
+    fn an_older_page_keeps_deletions_made_meanwhile() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(900..=900 + HISTORY_PAGE as u64 - 1) });
+        s.take_commands();
+        assert!(s.load_older(CHAN));
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 850 });
+        s.apply(Event::History { channel_id: CHAN, before: Some(900), messages: page(850..=899) });
+        assert!(!ids(&s).contains(&850) && ids(&s).contains(&851));
+        assert!(s.chans[&CHAN].since_ask.is_none());
+        // Échec : le journal se ferme aussi.
+        assert!(s.load_older(CHAN));
+        assert!(s.chans[&CHAN].since_ask.is_some());
+        s.apply(Event::HistoryError { channel_id: CHAN, before: Some(851), after: None, error: Problem::Forbidden });
+        assert!(s.chans[&CHAN].since_ask.is_none());
+    }
+
+    /// La dernière page ignorée (saut) arrive avant la page autour : son
+    /// journal est refermé par celle-ci, et ne laisse rien d'inerte derrière.
+    #[test]
+    fn a_skipped_present_page_arriving_first_does_not_leave_its_journal_open() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(900..=949) });
+        s.chans.get_mut(&CHAN).unwrap().offline = true;
+        s.take_commands();
+        s.ensure_history(CHAN);
+        assert_eq!(s.jump_to_message(CHAN, 500), Jump::Loading);
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(901..=950) });
+        around(&mut s, 500, 490..=520);
+        assert!(s.chans[&CHAN].since_ask.is_none(), "journal fermé par la page autour");
+        // Une page plus ancienne se réconcilie avec un vrai journal.
+        s.take_commands();
+        assert!(s.load_older(CHAN));
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 485 });
+        s.apply(Event::History { channel_id: CHAN, before: Some(490), messages: page(440..=489) });
+        assert!(!ids(&s).contains(&485), "suppression arrivée pendant la requête");
+        assert!(s.chans[&CHAN].since_ask.is_none());
+    }
+
+    /// La page autour arrive d'abord, une page plus ancienne est demandée, puis
+    /// la dernière page périmée arrive : elle ne doit pas effacer le journal
+    /// de la demande plus ancienne.
+    #[test]
+    fn a_stale_present_page_after_the_around_page_keeps_the_older_journal() {
+        let mut s = store();
+        s.select_channel(CHAN);
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(900..=949) });
+        s.chans.get_mut(&CHAN).unwrap().offline = true;
+        s.take_commands();
+        s.ensure_history(CHAN);
+        assert_eq!(s.jump_to_message(CHAN, 500), Jump::Loading);
+        around(&mut s, 500, 490..=520);
+        s.take_commands();
+        assert!(s.load_older(CHAN));
+        s.apply(Event::History { channel_id: CHAN, before: None, messages: page(901..=950) });
+        s.apply(Event::MessageDelete { channel_id: CHAN, id: 485 });
+        s.apply(Event::History { channel_id: CHAN, before: Some(490), messages: page(440..=489) });
+        assert!(!ids(&s).contains(&485), "suppression arrivée pendant la requête");
+        assert!(s.chans[&CHAN].since_ask.is_none());
     }
 
     #[test]

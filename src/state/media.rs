@@ -76,6 +76,9 @@ pub struct Attachment {
     /// Change quand l'adresse est rafraîchie (lot T13) : l'image en échec
     /// sous l'ancienne adresse n'est pas confondue avec la nouvelle.
     pub rev: u32,
+    /// Empreinte ThumbHash (`placeholder`, 64 octets au plus) : aperçu flou
+    /// montré à la place de l'image pendant son chargement.
+    pub placeholder: Option<Box<[u8]>>,
     /// Message vocal (`duration_secs`, `waveform`) : lecteur au lieu de la carte.
     pub voice: Option<super::voice_msg::VoiceNote>,
 }
@@ -168,13 +171,16 @@ pub struct EmbedMedia {
     /// Empreinte de l'adresse : une image remplacée à la même place
     /// (embed mis à jour) n'est pas confondue avec l'ancienne.
     pub rev: u32,
+    /// Empreinte ThumbHash (`placeholder`, 64 octets au plus) : aperçu flou
+    /// montré à la place de l'image pendant son chargement.
+    pub placeholder: Option<Box<[u8]>>,
 }
 
 impl EmbedMedia {
     pub fn new(url: String, proxy_url: Option<String>, width: u32, height: u32, flags: u64) -> Self {
         let rev = fnv32(proxy_url.as_deref().unwrap_or(&url));
         let animated = flags & MEDIA_IS_ANIMATED != 0;
-        EmbedMedia { url, proxy_url, width, height, animated, rev }
+        EmbedMedia { url, proxy_url, width, height, animated, rev, placeholder: None }
     }
 }
 

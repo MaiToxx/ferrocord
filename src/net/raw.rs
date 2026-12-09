@@ -1295,6 +1295,7 @@ impl RawMessage {
         });
         meta.mention_roles = self.mention_roles.iter().flatten().filter_map(|r| r.parse().ok()).collect();
         meta.flags = self.flags.unwrap_or(0);
+        meta.edited_at = self.edited_timestamp.as_deref().map_or(0, stamp_ms);
         meta.tts = self.tts.unwrap_or(false);
         meta.thread = self.thread.as_ref().and_then(super::threads::RawThread::stub).map(Box::new);
         meta.stickers = super::stickers::items(self.sticker_items);
@@ -1339,6 +1340,31 @@ impl RawMessage {
     }
 }
 
+// Adapté de Serein (crates/model/src/lib.rs, Patch<T>), © 2026 Serein contributors, MIT OR Apache-2.0, repris sous MIT.
+/// Champ de paquet à trois états : absent, nul ou valeur (la différence entre
+/// « rien n'a changé » et « vidé »).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Patch<T> {
+    #[default]
+    Absent,
+    Null,
+    Value(T),
+}
+
+/// Horodatage ISO d'un message en ms Unix ; 0 s'il est illisible (connu, mais sans date).
+pub(super) fn stamp_ms(s: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(s).map_or(0, |t| t.timestamp_millis())
+}
+
+/// `edited_timestamp` indulgent : une forme inattendue vaut « absent ».
+fn de_edit_stamp<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<i64>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Patch::Null,
+        serde_json::Value::String(s) => Patch::Value(stamp_ms(&s)),
+        _ => Patch::Absent,
+    })
+}
+
 #[derive(Deserialize)]
 pub(super) struct RawMessageUpdate {
     #[serde(deserialize_with = "de_id")]
@@ -1347,6 +1373,11 @@ pub(super) struct RawMessageUpdate {
     pub channel_id: u64,
     #[serde(default)]
     pub content: Option<String>,
+    /// Horodatage de la dernière modification : absent, nul (le texte n'a pas
+    /// été modifié par son auteur : aperçu de lien ajouté par Discord, par
+    /// exemple) ou valeur.
+    #[serde(default, deserialize_with = "de_edit_stamp")]
+    pub edited_timestamp: Patch<i64>,
     /// Absents : inchangés.
     #[serde(default, deserialize_with = "super::media::de_opt_items")]
     pub attachments: Option<Vec<RawAttachment>>,
@@ -1482,6 +1513,16 @@ pub(super) fn guild_texts() -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
     use crate::state::SystemKind;
+
+    /// `edited_timestamp` d'un MESSAGE_UPDATE : absent, nul ou valeur.
+    #[test]
+    fn edited_timestamp_has_three_states() {
+        let read = |extra: &str| serde_json::from_str::<RawMessageUpdate>(&format!(r#"{{ "id": "1", "channel_id": "2", "content": "x"{extra} }}"#)).unwrap().edited_timestamp;
+        assert_eq!(read(""), Patch::Absent);
+        assert_eq!(read(r#", "edited_timestamp": null"#), Patch::Null);
+        assert_eq!(read(r#", "edited_timestamp": "2024-01-01T00:00:00+00:00""#), Patch::Value(1_704_067_200_000));
+        assert_eq!(read(r#", "edited_timestamp": 5"#), Patch::Absent, "forme inattendue : absent");
+    }
 
     /// Le serveur lu par champs ([`Parts`]) est celui qu'on lisait d'un bloc,
     /// sur tous les jeux d'essai et toutes les formes hostiles.

@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.83"
+version = "0.1.84"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -97,6 +97,14 @@ nnnoiseless = { version = "0.5.2", default-features = false }
 # Transformée de Fourier du plugin DeepFilterNet (audio/dsp/dfn) : déjà dans Cargo.lock (tirée par
 # nnnoiseless), seulement rendue directe, à la version verrouillée ; aucune crate en plus.
 realfft = "=3.5.1"
+# Annulation d'écho AEC3, suppression de bruit légère et gain automatique (AGC2) de
+# WebRTC (lot L103) : `sonora`, port en Rust pur (BSD-3-Clause), sans fonctionnalité
+# par défaut. Elle tire sonora-aec3, -agc2, -common-audio, -fft, -ns et -simd, plus
+# derive_more, derive_more-impl et unicode-xid (nouvelles dans Cargo.lock). Elle
+# remplace la chaîne maison (audio/dsp/echo.rs, highpass.rs, agc.rs), gardée comme
+# repli si elle ne peut être créée ou tombe en panne en cours d'appel.
+# Poids de l'exécutable de release : à mesurer par l'orchestrateur (docs/mesures.md).
+sonora = { version = "=0.3.0", default-features = false }
 # Codec H.264 de la vidéo (lot M2), REPLI LOGICIEL : OpenH264 de Cisco (C++,
 # BSD-2), compilé depuis ses sources et lié statiquement, derrière une
 # interface sûre. Sert quand Windows n'a ni encodeur matériel ni décodeur
@@ -241,6 +249,22 @@ opt-level = 3
 [profile.dev.package.realfft]
 opt-level = 3
 [profile.dev.package.easyfft]
+opt-level = 3
+# Sonora (AEC3, bruit, AGC2) : sans cela le traitement temps réel ne tient pas en
+# débogage, et l'essai de coût ne dirait rien de la version livrée.
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-simd]
 opt-level = 3
 
 # Lot « gl » : glutin-winit avec « EGL d'abord » réglable (ANGLE, Direct3D 11) : eframe 0.37

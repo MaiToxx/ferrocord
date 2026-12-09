@@ -30,6 +30,18 @@ fn dim(v: Option<i64>) -> u32 {
     v.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
 }
 
+/// Empreinte ThumbHash reçue en base64 : `None` si elle est absente, vide,
+/// mal formée ou plus longue que [`crate::images::thumbhash::MAX_LEN`] octets.
+fn decode_placeholder(text: Option<&str>) -> Option<Box<[u8]>> {
+    let text = text?.trim();
+    // Quatre caractères codent trois octets : garde-fou avant tout décodage.
+    if text.is_empty() || text.len() > crate::images::thumbhash::MAX_LEN.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = crate::theme::share::base64_decode(text)?;
+    (!bytes.is_empty() && bytes.len() <= crate::images::thumbhash::MAX_LEN).then(|| bytes.into_boxed_slice())
+}
+
 #[derive(Deserialize)]
 pub(super) struct RawAttachment {
     #[serde(default, deserialize_with = "lenient")]
@@ -55,6 +67,9 @@ pub(super) struct RawAttachment {
     duration_secs: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     waveform: Option<String>,
+    /// Empreinte ThumbHash en base64.
+    #[serde(default, deserialize_with = "lenient")]
+    placeholder: Option<String>,
 }
 
 impl RawAttachment {
@@ -73,6 +88,7 @@ impl RawAttachment {
             ..Attachment::default()
         }
         .analysed(self.flags.unwrap_or(0));
+        let a = Attachment { placeholder: decode_placeholder(self.placeholder.as_deref()), ..a };
         // Les champs ne valent que pour un son (« Content-Type must begin with audio/ »).
         Attachment { voice: voice.filter(|_| a.kind == crate::state::model::MediaKind::Audio), ..a }
     }
@@ -91,19 +107,24 @@ struct RawMedia {
     height: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]
     flags: Option<u64>,
+    /// Empreinte ThumbHash en base64.
+    #[serde(default, deserialize_with = "lenient")]
+    placeholder: Option<String>,
 }
 
 impl RawMedia {
     fn into_media(self) -> Option<EmbedMedia> {
         let proxy = self.proxy_url.filter(|u| !u.is_empty());
         let url = self.url.filter(|u| !u.is_empty()).or_else(|| proxy.clone())?;
-        Some(EmbedMedia::new(url, proxy, dim(self.width), dim(self.height), self.flags.unwrap_or(0)))
+        let mut media = EmbedMedia::new(url, proxy, dim(self.width), dim(self.height), self.flags.unwrap_or(0));
+        media.placeholder = decode_placeholder(self.placeholder.as_deref());
+        Some(media)
     }
 }
 
 /// Icône d'auteur ou de pied.
 fn icon(url: Option<String>, proxy: Option<String>) -> Option<EmbedMedia> {
-    RawMedia { url, proxy_url: proxy, width: None, height: None, flags: None }.into_media()
+    RawMedia { url, proxy_url: proxy, width: None, height: None, flags: None, placeholder: None }.into_media()
 }
 
 #[derive(Deserialize)]
@@ -238,6 +259,24 @@ mod tests {
         assert!(a[0].proxy_url.starts_with("https://media.discordapp.net/attachments/"));
         assert_eq!(a[0].fetch_url(), a[0].proxy_url);
         assert_eq!((a[1].kind, a[1].width), (MediaKind::File, 0));
+    }
+
+    #[test]
+    fn placeholder_is_read_only_when_valid() {
+        let un = |p: &str| {
+            let json = format!(r#"{{"attachments":[{{"filename":"a.png","url":"u","content_type":"image/png","placeholder":{p}}}],"embeds":[{{"type":"image","thumbnail":{{"url":"u","proxy_url":"p","placeholder":{p}}}}}]}}"#);
+            let (a, e) = read(&json);
+            (a[0].placeholder.clone(), e[0].thumbnail.as_ref().and_then(|m| m.placeholder.clone()))
+        };
+        let valide = un(r#""1QcSHQRnh493V4dIh4eXh1h4kJUI""#);
+        assert_eq!(valide.0.as_deref().map(<[u8]>::len), Some(21));
+        assert_eq!(valide.0, valide.1);
+        // Absent, vide, mal formé, d'un autre type ou trop long : aucune empreinte, rien ne casse.
+        for mauvais in ["null", r#""""#, r#""@@@@""#, "5", r#""AAAAA""#, &format!("\"{}\"", "A".repeat(200))] {
+            assert_eq!(un(mauvais), (None, None), "{mauvais}");
+        }
+        let (a, _) = read(r#"{"attachments":[{"filename":"a.png","url":"u"}]}"#);
+        assert_eq!(a[0].placeholder, None);
     }
 
     #[test]

@@ -50,6 +50,8 @@ struct RawVoiceChannel {
     permission_overwrites: Option<Vec<Item<RawOverwrite>>>,
     #[serde(default, deserialize_with = "de_lenient")]
     user_limit: Option<u32>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    bitrate: Option<u32>,
 }
 
 impl RawVoiceChannel {
@@ -69,6 +71,7 @@ impl RawVoiceChannel {
             parent: self.parent_id,
             overwrites,
             user_limit: self.user_limit.unwrap_or(0),
+            bitrate: self.bitrate.unwrap_or(0),
         })
     }
 }
@@ -404,6 +407,16 @@ mod tests {
         assert!(matches!(decode("CHANNEL_DELETE", r#"{ "id": "9", "guild_id": "1", "type": 2 }"#).as_slice(), [Event::Voice(VoiceEvent::ChannelDelete { guild_id: 1, id: 9 })]));
         assert!(matches!(decode("GUILD_DELETE", r#"{ "id": "1" }"#).as_slice(), [Event::Voice(VoiceEvent::GuildGone(1))]));
         assert!(decode("GUILD_DELETE", r#"{ "id": "1", "unavailable": true }"#).is_empty());
+    }
+
+    #[test]
+    fn the_room_bitrate_is_read_leniently() {
+        let with = r#"{ "id": "9", "guild_id": "1", "type": 2, "name": "v", "bitrate": 96000 }"#;
+        let evs = decode("CHANNEL_UPDATE", with);
+        assert!(matches!(evs.as_slice(), [Event::Voice(VoiceEvent::ChannelUpsert(VoiceChannel { bitrate: 96_000, .. }))]), "{evs:?}");
+        let without = r#"{ "id": "9", "guild_id": "1", "type": 2, "name": "v", "bitrate": "beaucoup" }"#;
+        let evs = decode("CHANNEL_UPDATE", without);
+        assert!(matches!(evs.as_slice(), [Event::Voice(VoiceEvent::ChannelUpsert(VoiceChannel { bitrate: 0, .. }))]), "{evs:?}");
     }
 
     #[test]

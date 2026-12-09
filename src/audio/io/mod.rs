@@ -10,6 +10,7 @@
 
 #[cfg(any(windows, target_os = "android"))]
 mod backend;
+pub mod mic;
 pub mod resample;
 pub mod ring;
 pub mod service;
@@ -67,6 +68,50 @@ impl fmt::Display for AudioError {
 }
 
 impl std::error::Error for AudioError {}
+
+/// Compteur d'ouvertures de flux (capture ou lecture) : il avance à chaque
+/// ouverture ou réouverture d'un périphérique. Les chaînes de traitement
+/// de la voix le comparent à ce qu'elles ont vu et repartent de zéro quand il
+/// a bougé : l'écho appris sur l'ancien casque ne vaut rien sur le nouveau.
+static STREAM_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Génération courante des flux ouverts (voir [`STREAM_GENERATION`]).
+pub fn stream_generation() -> u32 {
+    STREAM_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Suit la génération des flux : dit une fois, à chaque changement, qu'un
+/// périphérique a été (ré)ouvert depuis le dernier regard.
+pub struct StreamWatch {
+    seen: u32,
+}
+
+impl StreamWatch {
+    pub fn new() -> Self {
+        StreamWatch { seen: stream_generation() }
+    }
+
+    /// Vrai une fois par ouverture de flux depuis le dernier appel.
+    pub fn poll(&mut self) -> bool {
+        self.changed(stream_generation())
+    }
+
+    fn changed(&mut self, now: u32) -> bool {
+        std::mem::replace(&mut self.seen, now) != now
+    }
+}
+
+impl Default for StreamWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Un flux vient d'être ouvert : les chaînes de traitement repartent de zéro.
+#[cfg(any(windows, target_os = "android"))]
+fn bump_stream_generation() {
+    STREAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Ce que donne la capture : du mono à 48 kHz, en morceaux de taille quelconque.
 pub type CaptureFn = Box<dyn FnMut(&[f32]) + Send>;
@@ -230,6 +275,18 @@ mod tests {
         assert_eq!(pick(Some("a"), &[]), Pick::Missing("a".into()));
         assert_eq!(display_name("b", &list), "Micro b");
         assert_eq!(display_name("zz", &list), "zz");
+    }
+
+    /// Remise à zéro : une fois par réouverture, jamais sans.
+    #[test]
+    fn stream_watch_reports_each_reopening_once() {
+        let mut w = StreamWatch { seen: 7 };
+        assert!(!w.changed(7));
+        assert!(!w.changed(7));
+        assert!(w.changed(8), "réouverture");
+        assert!(!w.changed(8));
+        assert!(w.changed(10), "deux ouvertures entre deux regards : une seule remise à zéro");
+        assert!(!w.changed(10));
     }
 
     #[test]

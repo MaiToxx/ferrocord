@@ -788,8 +788,16 @@ impl App {
         let over_bar = !hovered
             && ui.ctx().pointer_hover_pos().is_some_and(|p| list_rect.contains(p) && ui.ctx().layer_id_at(p) == Some(super::msg_actions::bar_layer()));
         let bar_wheel = if over_bar { ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y)) } else { 0.0 };
-        let wheel = if hovered { ui.input(|i| i.smooth_scroll_delta.y) } else { bar_wheel };
+        // Défilement au clic du milieu : la session pousse la liste comme une molette, une image après l'autre.
+        super::scroll::note_feed(ui.ctx(), list_rect, ui.layer_id());
+        let auto = super::scroll::auto(ui.ctx()).map_or(0.0, |a| super::scroll::wheel_delta(&a, ui.input(|i| i.stable_dt)));
+        let bar_wheel = bar_wheel + auto;
+        let wheel = if hovered { ui.input(|i| i.smooth_scroll_delta.y) + auto } else { bar_wheel };
         let scroll_to = if bar_wheel != 0.0 { (offset - bar_wheel).clamp(0.0, max_offset) } else { offset };
+        // Une image de plus seulement si la session peut encore faire bouger la liste (pas en butée).
+        if auto != 0.0 && scroll_to != offset {
+            ui.ctx().request_repaint();
+        }
         let now = ui.input(|i| i.time);
         let images = &self.images;
         let store = &self.store;
@@ -1816,7 +1824,7 @@ mod tests {
                     _ => {
                         let id = h.app.store.chans.get(&CHAN).and_then(|c| c.msgs.back()).map(|m| m.id);
                         if let Some(id) = id {
-                            h.app.store.apply(Event::MessageUpdate { channel_id: CHAN, id, content: "modifié ".repeat(1 + rng.below(40) as usize) });
+                            h.app.store.apply(Event::MessageUpdate { channel_id: CHAN, id, content: "modifié ".repeat(1 + rng.below(40) as usize), edited: Some(1) });
                         }
                     }
                 }
@@ -1981,6 +1989,228 @@ mod tests {
         let back = first(&h);
         assert_ne!(start, up, "la vue est montée");
         assert_ne!(up, back, "la vue est redescendue");
+    }
+
+    /// Défilement au clic du milieu : la session pousse la liste (vers les messages plus anciens quand le
+    /// pointeur passe au-dessus du repère) jusqu'à Échap, qui l'arrête.
+    #[test]
+    fn middle_click_scrolls_the_feed_until_escape() {
+        use crate::ui::scroll;
+        let mut h = Harness::new();
+        h.size = egui::vec2(1100.0, 720.0);
+        let server: Vec<Message> = (0..500).map(|i| msg(i, CHAN)).collect();
+        h.app.store.apply(Event::History { channel_id: CHAN, before: None, messages: server });
+        for _ in 0..30 {
+            h.frame(0.0);
+        }
+        let ctx = h.app.ctx.clone();
+        let offset = |h: &Harness| {
+            let v = &h.app.list.views[&CHAN];
+            v.geo.offset_for(v.anchor, v.last_h)
+        };
+        let step = |h: &mut Harness, mut events: Vec<egui::Event>| {
+            scroll::filter_events(&ctx, &mut events, false);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), time: Some(h.time), events, ..Default::default() };
+            h.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| h.app.main_ui(ui));
+            out.textures_delta.clear();
+        };
+        let middle = |pressed| egui::Event::PointerButton { pos: egui::pos2(700.0, 350.0), button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+        let start = offset(&h);
+        // Sans session, un pointeur loin du repère ne fait rien.
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 150.0))]);
+        assert_eq!(offset(&h), start);
+        // Clic du milieu sur la liste, puis pointeur au-dessus du repère : la liste remonte (messages plus anciens).
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 350.0)), middle(true)]);
+        step(&mut h, vec![middle(false)]);
+        assert!(scroll::auto(&ctx).is_some_and(|a| a.latched));
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 150.0))]);
+        for _ in 0..30 {
+            step(&mut h, Vec::new());
+        }
+        let moved = offset(&h);
+        assert!(moved < start - 100.0, "la liste doit avoir remonté : {start} -> {moved}");
+        // Échap : la session s'arrête, la liste ne bouge plus.
+        step(&mut h, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        assert!(scroll::auto(&ctx).is_none());
+        // Loin du départ, les hauteurs estimées se corrigent à la mesure : on laisse la vue se poser,
+        // puis plus rien ne doit la faire bouger.
+        for _ in 0..30 {
+            step(&mut h, Vec::new());
+        }
+        let stopped = offset(&h);
+        for _ in 0..10 {
+            step(&mut h, Vec::new());
+        }
+        assert_eq!(offset(&h), stopped);
+    }
+
+    /// La carte d'emoji, dessinée par l'application : Échap la ferme, un clic ailleurs aussi.
+    #[test]
+    fn emoji_card_closes_on_escape_and_on_an_outside_click() {
+        use crate::ui::emoji_card;
+        let mut h = Harness::new();
+        let ctx = h.app.ctx.clone();
+        let step = |h: &mut Harness, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), time: Some(h.time), events, ..Default::default() };
+            h.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| h.app.main_ui(ui));
+            out.textures_delta.clear();
+        };
+        let info = || emoji_card::Info { id: Some(42), unicode: None, animated: false, name: "tasse".into() };
+        let anchor = egui::Rect::from_min_size(egui::pos2(500.0, 300.0), egui::vec2(20.0, 20.0));
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // Échap.
+        emoji_card::open(&ctx, info(), anchor);
+        step(&mut h, Vec::new());
+        step(&mut h, Vec::new());
+        assert!(emoji_card::is_open(&ctx), "la carte reste ouverte sans action");
+        step(&mut h, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        assert!(!emoji_card::is_open(&ctx));
+        // Clic ailleurs.
+        emoji_card::open(&ctx, info(), anchor);
+        step(&mut h, Vec::new());
+        step(&mut h, Vec::new());
+        let away = egui::pos2(100.0, 650.0);
+        step(&mut h, vec![egui::Event::PointerMoved(away), press(away, true)]);
+        step(&mut h, vec![press(away, false)]);
+        assert!(!emoji_card::is_open(&ctx));
+    }
+
+    /// Session accrochée avec le pointeur dans la zone morte : la liste ne bouge pas, et plus aucune
+    /// image n'est demandée (pas de réveil au repos à la cadence de l'écran).
+    #[test]
+    fn a_latched_session_in_the_dead_zone_wakes_nothing() {
+        use crate::ui::scroll;
+        let mut h = Harness::new();
+        h.size = egui::vec2(1100.0, 720.0);
+        let server: Vec<Message> = (0..500).map(|i| msg(i, CHAN)).collect();
+        h.app.store.apply(Event::History { channel_id: CHAN, before: None, messages: server });
+        for _ in 0..30 {
+            h.frame(0.0);
+        }
+        let ctx = h.app.ctx.clone();
+        let step = |h: &mut Harness, mut events: Vec<egui::Event>| -> std::time::Duration {
+            scroll::filter_events(&ctx, &mut events, false);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), time: Some(h.time), events, ..Default::default() };
+            h.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| h.app.main_ui(ui));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+        };
+        let middle = |pressed| egui::Event::PointerButton { pos: egui::pos2(700.0, 350.0), button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 350.0)), middle(true)]);
+        step(&mut h, vec![middle(false)]);
+        assert!(scroll::auto(&ctx).is_some_and(|a| a.latched));
+        // Quelques images pour finir les animations, puis le pointeur ne bouge plus.
+        for _ in 0..90 {
+            step(&mut h, Vec::new());
+        }
+        for _ in 0..5 {
+            let delay = step(&mut h, Vec::new());
+            assert!(!delay.is_zero(), "une image demandée à vide : {delay:?}");
+        }
+        assert!(scroll::auto(&ctx).is_some(), "la session continue");
+    }
+
+    /// Session accrochée dont la poussée est sans effet (liste déjà tout en bas, pointeur sous le repère) :
+    /// la liste ne bouge pas et aucune image n'est demandée pour rien.
+    #[test]
+    fn a_latched_session_pushing_against_the_end_wakes_nothing() {
+        use crate::ui::scroll;
+        let mut h = Harness::new();
+        h.size = egui::vec2(1100.0, 720.0);
+        let server: Vec<Message> = (0..500).map(|i| msg(i, CHAN)).collect();
+        h.app.store.apply(Event::History { channel_id: CHAN, before: None, messages: server });
+        for _ in 0..30 {
+            h.frame(0.0);
+        }
+        let ctx = h.app.ctx.clone();
+        let step = |h: &mut Harness, mut events: Vec<egui::Event>| -> std::time::Duration {
+            scroll::filter_events(&ctx, &mut events, false);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), time: Some(h.time), events, ..Default::default() };
+            h.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| h.app.main_ui(ui));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+        };
+        let middle = |pressed| egui::Event::PointerButton { pos: egui::pos2(700.0, 350.0), button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 350.0)), middle(true)]);
+        step(&mut h, vec![middle(false)]);
+        assert!(scroll::auto(&ctx).is_some_and(|a| a.latched));
+        // Pointeur sous le repère : la session pousse vers les messages récents, la liste y est déjà.
+        step(&mut h, vec![egui::Event::PointerMoved(egui::pos2(700.0, 600.0))]);
+        for _ in 0..90 {
+            step(&mut h, Vec::new());
+        }
+        let a = scroll::auto(&ctx).expect("la session continue");
+        assert!(scroll::wheel_delta(&a, 1.0 / 60.0) != 0.0, "la poussée est bien non nulle");
+        for _ in 0..5 {
+            let delay = step(&mut h, Vec::new());
+            assert!(!delay.is_zero(), "une image demandée contre la butée : {delay:?}");
+        }
+    }
+
+    /// Calendrier des filtres de date, de bout en bout : sous `avant:`, le clic sur le mois précédent
+    /// garde la grille ouverte (le champ garde le clavier), puis un clic sur un jour insère la date.
+    #[test]
+    fn search_calendar_survives_a_month_click_and_inserts_the_day() {
+        use chrono::Datelike;
+        let mut h = Harness::new();
+        h.size = egui::vec2(1100.0, 720.0);
+        let ctx = h.app.ctx.clone();
+        let step = |h: &mut Harness, events: Vec<egui::Event>| -> Vec<egui::epaint::ClippedShape> {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), time: Some(h.time), events, ..Default::default() };
+            h.time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| h.app.main_ui(ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let find = |shapes: &[egui::epaint::ClippedShape], text: &str| -> Option<egui::Pos2> {
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(x) if x.galley.job.text == text => Some(x.pos + x.galley.size() / 2.0),
+                _ => None,
+            })
+        };
+        for _ in 0..5 {
+            step(&mut h, Vec::new());
+        }
+        h.app.search.expand = true;
+        step(&mut h, Vec::new());
+        step(&mut h, vec![egui::Event::Text("avant:".into())]);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = step(&mut h, Vec::new());
+        }
+        assert_eq!(h.app.search.text, "avant:");
+        let prev = find(&shapes, "‹").expect("la grille s'ouvre sous avant:");
+        let today = chrono::Local::now().date_naive();
+        let first = |d: chrono::NaiveDate| d.with_day(1).unwrap();
+        let click = |h: &mut Harness, at: egui::Pos2| {
+            let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+            let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+            step(h, vec![egui::Event::PointerMoved(at)]);
+            step(h, vec![press]);
+            step(h, vec![release])
+        };
+        click(&mut h, prev);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = step(&mut h, Vec::new());
+        }
+        assert!(find(&shapes, "‹").is_some(), "la grille reste ouverte après le clic sur le mois");
+        let month = h.app.search.cal.month.expect("mois choisi");
+        // Le plus tardif des deux relevés : un passage de minuit en fin de mois ne fait pas échouer l'essai.
+        let today = today.max(chrono::Local::now().date_naive());
+        assert!(month < first(today), "mois précédent : {month}");
+        // Un jour du mois montré (le 15) : la date entre dans le champ.
+        let day = find(&shapes, "15").expect("le jour 15");
+        click(&mut h, day);
+        for _ in 0..2 {
+            step(&mut h, Vec::new());
+        }
+        let want = format!("avant:{} ", month.with_day(15).unwrap().format("%Y-%m-%d"));
+        assert_eq!(h.app.search.text, want);
     }
 
     /// Un cran de molette parcourt toute sa distance dans la liste des

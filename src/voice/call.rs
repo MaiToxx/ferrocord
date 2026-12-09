@@ -59,6 +59,7 @@ pub(super) struct Start {
     pub settings: Settings,
     pub users: HashMap<u64, (f32, bool)>,
     pub ptt: bool,
+    pub ptm: bool,
     pub opts: Options,
     pub out: Out,
     /// Ma caméra : `Some(None)` = la caméra par défaut.
@@ -171,10 +172,10 @@ pub(super) fn failure(r: CloseReason) -> Option<String> {
 /// seconde ou plus). La boucle de l'appel n'attend jamais dessus : pendant
 /// ce temps elle ne lisait plus la connexion vocale, dont la file se
 /// remplissait jusqu'à la bloquer, battement compris (audit 0.1.33).
-fn start_open(opts: &Options, prefs: &crate::state::audio_prefs::AudioPrefs, shared: &Arc<Shared>, net: &tmpsc::Sender<VoiceCtl>, aud: &tmpsc::UnboundedSender<AudioUp>, users: &HashMap<u64, (f32, bool)>) -> Task<(Media, Option<String>)> {
+fn start_open(opts: &Options, prefs: &crate::state::audio_prefs::AudioPrefs, listen_only: bool, shared: &Arc<Shared>, net: &tmpsc::Sender<VoiceCtl>, aud: &tmpsc::UnboundedSender<AudioUp>, users: &HashMap<u64, (f32, bool)>) -> Task<(Media, Option<String>)> {
     let (backend, prefs, shared, net, aud, users) = (opts.backend.clone(), prefs.clone(), shared.clone(), net.clone(), aud.clone(), users.clone());
     tokio::task::spawn_blocking(move || {
-        let (m, err) = Media::open(backend.as_ref(), &prefs, shared, net, aud, &users);
+        let (m, err) = if listen_only { Media::open_listen(backend.as_ref(), &prefs, shared, aud, &users) } else { Media::open(backend.as_ref(), &prefs, shared, net, aud, &users) };
         (m, err.as_ref().map(error_text))
     })
 }
@@ -230,7 +231,7 @@ fn e2ee_up(e: EndToEnd) -> E2ee {
 }
 
 pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
-    let Start { params, mut settings, mut users, ptt, opts, out, camera, video } = s;
+    let Start { params, mut settings, mut users, ptt, ptm, opts, out, camera, video } = s;
     let me = params.user_id;
     let dave = DaveSession::new(params.user_id, params.dave_group_id()).ok().map(|d| Arc::new(Mutex::new(d)));
     let crypto: Box<dyn FrameCrypto> = match &dave {
@@ -242,6 +243,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut send_codec = Codec::H264;
     let (aud_tx, mut aud_rx) = tmpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(&settings, ptt));
+    shared.set_ptm(ptm);
     let (announce_tx, mut announce_rx) = tmpsc::unbounded_channel::<Announce>();
     // Vidéo annoncée voulue, pas encore partie (la dernière remplace la précédente).
     let mut video_state: Option<VoiceCtl> = None;
@@ -249,11 +251,11 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut held = false;
     let mut cam: Camera = camera.map(|c| (c.clone(), video.camera(&opts, c, &net, &announce_tx, me, send_codec)));
     let mut receiving = Receiving::new(opts.video.clone(), video.sink.clone(), net.clone(), video.report.clone());
-    let devices = |s: &Settings| (s.prefs.input_device.clone(), s.prefs.output_device.clone());
+    let devices = |s: &Settings| (s.prefs.input_device.clone(), s.prefs.output_device.clone(), s.listen_only);
     // Périphériques en cours d'ouverture (ou ouverts) et leur ouverture en cours.
     let mut media = Media::closed();
     let mut asked = devices(&settings);
-    let mut opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
+    let mut opening = Some(start_open(&opts, &settings.prefs, settings.listen_only, &shared, &net, &aud_tx, &users));
     // Ouverture ratée de bout en bout : nouvelle tentative à 2, 5, puis 10 s,
     // avec un seul message tant que l'erreur ne change pas.
     let mut retries: u32 = 0;
@@ -292,7 +294,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
             }
             _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() && opening.is_none() => {
                 retry_at = None;
-                opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
+                opening = Some(start_open(&opts, &settings.prefs, settings.listen_only, &shared, &net, &aud_tx, &users));
             }
             c = joined(&mut coding) => match c {
                 // Le groupe a changé pendant le calcul (arrivée, départ, retour
@@ -452,12 +454,19 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     if devices(&settings) != asked {
                         asked = devices(&settings);
                         close_media(std::mem::replace(&mut media, Media::closed()));
+                        // La capture fermée ne dira plus qu'on s'est tu : l'anneau « parle » s'éteint ici.
+                        if me_speaking {
+                            me_speaking = false;
+                            out.event(VoiceEvent::Speaking { user_id: me, speaking: false });
+                            let _ = net.try_send(VoiceCtl::Speaking(false));
+                        }
                         retries = 0;
                         retry_at = None;
-                        opening = Some(start_open(&opts, &settings.prefs, &shared, &net, &aud_tx, &users));
+                        opening = Some(start_open(&opts, &settings.prefs, settings.listen_only, &shared, &net, &aud_tx, &users));
                     }
                 }
                 Some(Msg::Ptt(b)) => shared.set_ptt(b),
+                Some(Msg::Ptm(b)) => shared.set_ptm(b),
                 // Enregistrement local : les fils audio prennent (ou rendent) leur prise au rappel suivant.
                 Some(Msg::Record(tx)) => shared.set_rec(tx),
                 Some(Msg::UserVolume(u, v)) => {

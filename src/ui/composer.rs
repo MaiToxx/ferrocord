@@ -524,6 +524,7 @@ impl App {
                         })
                         .collect()
                 });
+                super::markdown::paint_rules(ui, out.text_edit.galley_pos, &out.text_edit.galley, kept.borrow().rules());
                 super::emoji::paint_spots(ui, out.text_edit.galley_pos, &out.text_edit.galley, &spots.borrow());
                 out
             })

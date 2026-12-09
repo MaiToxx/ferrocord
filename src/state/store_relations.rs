@@ -174,6 +174,10 @@ impl Store {
     /// visible) : l'accusé jusqu'au dernier message partira après
     /// `reads::ACK_DELAY`, regroupé avec ce qui arrive entre-temps.
     pub fn note_reading(&mut self, channel: u64, now: Instant) {
+        // Instantané de démarrage affiché : aucun accusé avant READY (les pastilles ne sont qu'une avance).
+        if self.offline.user.is_some() {
+            return;
+        }
         let Some(cs) = self.chans.get(&channel) else { return };
         if !cs.loaded || cs.newer {
             return;
@@ -185,6 +189,9 @@ impl Store {
     /// Envoie les accusés arrivés à échéance ; renvoie la prochaine échéance
     /// (l'interface se réveille à ce moment-là, pas avant).
     pub fn flush_acks(&mut self, now: Instant) -> Option<Instant> {
+        if self.offline.user.is_some() {
+            return None;
+        }
         for (channel_id, message_id) in self.reads.take_due(now) {
             self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id, message_id }));
         }
@@ -208,6 +215,9 @@ impl Store {
     /// « Marquer comme lu » sur un salon ou un MP.
     pub fn mark_read(&mut self, channel: u64) {
         self.clear_unread(channel);
+        if self.offline.user.is_some() {
+            return;
+        }
         if let Some(message_id) = self.reads.take_now(channel) {
             self.outbox.push(Cmd::Relations(RelationsCmd::Ack { channel_id: channel, message_id }));
         }

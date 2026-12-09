@@ -11,11 +11,14 @@
 //! recherche vers l'avant s'arrête au premier caractère qui l'invalide, et
 //! les marqueurs d'emphase sont appariés par une pile (voir `inline`).
 
+mod highlight;
 mod inline;
 mod resolve;
 pub mod syntax;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_syntax;
 
 pub(crate) use resolve::plain_doc;
 pub use resolve::{parse_message, MessageContext};

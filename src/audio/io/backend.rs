@@ -9,7 +9,8 @@
 //! ignorée). L'ouverture et l'arrêt du fil sont bornés dans le temps, et les
 //! paniques de `cpal` sont contenues.
 
-use super::{downmix, resample::Resampler, spread, AudioError, CaptureFn, DeviceInfo, PlaybackFn};
+use super::mic::{Downmix, Resampler as MicResampler};
+use super::{resample::Resampler, spread, AudioError, CaptureFn, DeviceInfo, PlaybackFn};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use std::str::FromStr;
@@ -88,21 +89,25 @@ pub(super) fn list(input: bool) -> Vec<DeviceInfo> {
 struct Capture {
     cb: CaptureFn,
     channels: usize,
-    rs: Resampler,
+    /// Mono intelligent d'un flux de capture : son état repart à chaque ouverture.
+    downmix: Downmix,
+    /// Rééchantillonneur polyphasé ; `None` à 48 kHz.
+    rs: Option<MicResampler>,
     mono: Vec<f32>,
     out: Vec<f32>,
 }
 
 impl Capture {
     fn new(cb: CaptureFn) -> Self {
-        Capture { cb, channels: 1, rs: Resampler::new(RATE, RATE, 1), mono: vec![0.0; CHUNK], out: Vec::new() }
+        Capture { cb, channels: 1, downmix: Downmix::new(1, RATE), rs: None, mono: vec![0.0; CHUNK], out: Vec::new() }
     }
 
     /// Hors du fil temps réel : le flux n'est pas encore lancé.
     fn configure(&mut self, channels: usize, rate: u32) {
         self.channels = channels.max(1);
-        self.rs = Resampler::new(rate, RATE, 1);
-        self.out = vec![0.0; self.rs.max_output(CHUNK)];
+        self.downmix = Downmix::new(self.channels, rate);
+        self.rs = MicResampler::new(rate);
+        self.out = if self.rs.is_some() { vec![0.0; MicResampler::max_output(rate, CHUNK)] } else { Vec::new() };
     }
 
     fn feed<T: Copy>(&mut self, data: &[T])
@@ -117,7 +122,7 @@ impl Capture {
             for (d, s) in frame[..k].iter_mut().zip(f) {
                 *d = f32::from_sample_(*s);
             }
-            self.mono[n] = downmix(&frame[..k]);
+            self.mono[n] = self.downmix.mix(&frame[..k]);
             n += 1;
             if n == CHUNK {
                 self.flush(n);
@@ -131,9 +136,14 @@ impl Capture {
 
     fn flush(&mut self, n: usize) {
         let Capture { cb, rs, mono, out, .. } = self;
-        let (_, written) = rs.process(&mono[..n], out);
-        if written > 0 {
-            cb(&out[..written]);
+        match rs {
+            None => cb(&mono[..n]),
+            Some(rs) => {
+                let written = rs.process_block(&mono[..n], out);
+                if written > 0 {
+                    cb(&out[..written]);
+                }
+            }
         }
     }
 }
@@ -529,6 +539,9 @@ impl Side {
             self.return_fails = 0;
         }
         self.stream = Some(stream);
+        // Seule une ouverture réussie remet les chaînes à zéro : une construction
+        // qui échoue et se réessaie toutes les 2 s ne doit pas les faire pomper.
+        super::bump_stream_generation();
         Ok(())
     }
 

@@ -127,19 +127,29 @@ impl Options {
 }
 
 /// Ce que l'appel en cours doit appliquer (comparé à chaque passe).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Settings {
     pub muted: bool,
     pub deafened: bool,
     pub prefs: AudioPrefs,
     /// Plugins vocaux (lot E4), lus sur le fil de l'interface à chaque passe.
     pub extras: crate::audio::dsp::Extras,
+    /// Le salon exige l'appui-pour-parler (pas de détection de la voix).
+    pub force_ptt: bool,
+    /// Aucun droit de parler : seule la sortie est ouverte (le micro reste fermé).
+    pub listen_only: bool,
+    /// Débit de l'encodeur voulu, en bits par seconde (0 : celui par défaut).
+    pub bitrate: u32,
+    /// Capture du son partagé d'un direct : ni touche d'appui-pour-couper ni
+    /// autre touche du micro de l'appel ne la concernent.
+    pub share: bool,
 }
 
 /// Interface -> tâche de l'appel.
 enum Msg {
     Settings(Settings),
     Ptt(bool),
+    Ptm(bool),
     UserVolume(u64, f32),
     UserMuted(u64, bool),
     Codes,
@@ -258,6 +268,8 @@ pub struct Voice {
     /// Volume et muet réglés par personne (gardés hors appel, appliqués en entrant).
     users: HashMap<u64, (f32, bool)>,
     ptt: bool,
+    /// Appui-pour-couper tenu dans la fenêtre.
+    ptm: bool,
     /// Attente de la réponse à l'op 4 en cours (numéro, patience en multiples du délai).
     waiting: Option<(u64, u32)>,
     waits: u64,
@@ -301,6 +313,7 @@ impl Voice {
             settings: None,
             users: HashMap::new(),
             ptt: false,
+            ptm: false,
             waiting: None,
             waits: 0,
             camera: None,
@@ -314,7 +327,7 @@ impl Voice {
             video_out: Vec::new(),
             clips: clips::Clips::new(),
             files: player::Files::default(),
-            ptt_targets: [None, None],
+            ptt_targets: [None; 3],
             hook: None,
             rec: None,
             rec_out: Vec::new(),
@@ -425,7 +438,7 @@ impl Voice {
         };
         let out = call::Out { generation: self.generation, tx: self.up_tx.clone(), wake: self.wake.clone() };
         let video = call::VideoCx { sink: self.sink(), report: self.report(), player: self.player.clone(), in_call: self.in_call.clone() };
-        let start = call::Start { params, settings, users: self.users.clone(), ptt: self.ptt, opts: self.opts.clone(), out, camera: self.camera.clone(), video };
+        let start = call::Start { params, settings, users: self.users.clone(), ptt: self.ptt, ptm: self.ptm, opts: self.opts.clone(), out, camera: self.camera.clone(), video };
         self.rt.spawn(call::run(start, rx));
         self.running = Some(Running { generation: self.generation, key: Key::of(t), tx });
         // La sortie seule laisse la place à celle de l'appel.
@@ -566,9 +579,15 @@ impl Voice {
 
     /// Crochet clavier global : seulement pendant un appel en appui-pour-parler.
     fn sync_hook(&mut self) {
-        let ptt = self.settings.as_ref().is_some_and(|s| s.prefs.mode == crate::state::audio_prefs::InputMode::PushToTalk);
+        let ptt = self.settings.as_ref().is_some_and(|s| s.prefs.mode == crate::state::audio_prefs::InputMode::PushToTalk || s.force_ptt);
         let on = ptt && self.running.is_some();
-        let want = self.ptt_targets.map(|t| t.filter(|_| on));
+        // L'appui-pour-couper vaut dans tous les modes, pendant un appel.
+        let mute_on = self.running.is_some();
+        let mut want = self.ptt_targets;
+        for (i, t) in want.iter_mut().enumerate() {
+            let live = if i == 2 { mute_on } else { on };
+            *t = t.filter(|_| live);
+        }
         ptt_hook::sync(&mut self.hook, want);
     }
 }
@@ -585,9 +604,9 @@ impl Drop for Voice {
 impl VoiceLink for Voice {
     fn sync(&mut self, want: &VoiceWant<'_>) {
         let extras = crate::audio::dsp::Extras::current();
-        let same = self.settings.as_ref().is_some_and(|s| s.muted == want.muted && s.deafened == want.deafened && s.extras == extras && s.prefs == *want.audio);
+        let same = self.settings.as_ref().is_some_and(|s| s.muted == want.muted && s.deafened == want.deafened && s.extras == extras && s.prefs == *want.audio && s.force_ptt == want.force_ptt && s.listen_only == want.listen_only && s.bitrate == want.bitrate);
         if !same {
-            let s = Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras };
+            let s = Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, bitrate: want.bitrate, share: false };
             self.send(Msg::Settings(s.clone()));
             self.clips.settings(&s);
             self.settings = Some(s);
@@ -608,7 +627,7 @@ impl VoiceLink for Voice {
             CallWant::Open(t) => {
                 let held = self.running.as_ref().is_some_and(|r| r.key.is(&t)) || self.expiring.as_ref().is_some_and(|(_, k)| k.is(&t));
                 if !held {
-                    let s = self.settings.clone().unwrap_or(Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras });
+                    let s = self.settings.clone().unwrap_or(Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, bitrate: want.bitrate, share: false });
                     self.start(&t, s);
                 }
             }
@@ -632,6 +651,10 @@ impl VoiceLink for Voice {
             VoiceCmd::SetPtt(b) => {
                 self.ptt = b;
                 self.send(Msg::Ptt(b));
+            }
+            VoiceCmd::SetPtm(b) => {
+                self.ptm = b;
+                self.send(Msg::Ptm(b));
             }
             _ => return,
         }
@@ -708,7 +731,7 @@ impl VoiceLink for Voice {
         Voice::record(self, c);
     }
 
-    fn set_ptt_keys(&mut self, k: [Option<PttKey<'_>>; 2]) {
+    fn set_ptt_keys(&mut self, k: [Option<PttKey<'_>>; 3]) {
         let t = k.map(|k| k.and_then(|k| ptt_keys::target(&k)));
         if t != self.ptt_targets {
             self.ptt_targets = t;

@@ -45,7 +45,7 @@ fn named_at(rest: &str, links: &[(String, String)]) -> Option<(usize, Img)> {
 /// Mise en page du texte du champ de saisie, emojis en image. `fmt` : thème
 /// pour l'aperçu de la mise en forme (gras, code, mentions… ; F4), sinon
 /// texte uni.
-pub(super) fn input_job(ui: &egui::Ui, text: &str, links: &[(String, String)], font: &FontId, wrap: f32, fmt: Option<&Tokens>) -> (LayoutJob, Vec<Spot>) {
+pub(super) fn input_job(ui: &egui::Ui, text: &str, links: &[(String, String)], font: &FontId, wrap: f32, fmt: Option<&Tokens>) -> (LayoutJob, Vec<Spot>, Vec<super::markdown::Rule>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut spots = Vec::new();
@@ -93,7 +93,8 @@ pub(super) fn input_job(ui: &egui::Ui, text: &str, links: &[(String, String)], f
         prev = Some(c);
     }
     plain(&mut job, from, text.len());
-    (job, spots)
+    let rules = super::markdown::take_rules(&mut job);
+    (job, spots, rules)
 }
 
 /// Dernière mise en page du champ de saisie (lot L98) : le curseur qui
@@ -108,6 +109,8 @@ pub(super) struct Kept {
     key: u64,
     galley: Option<Arc<Galley>>,
     spots: Vec<Spot>,
+    /// Soulignements et barrés du texte, peints après lui (voir `markdown::take_rules`).
+    rules: Vec<super::markdown::Rule>,
     /// Remplissage de l'atlas et génération des polices au dernier passage.
     fill: f32,
     fonts: u64,
@@ -117,6 +120,13 @@ pub(super) struct Kept {
     /// Mises en page refaites depuis le début (essais).
     #[cfg(test)]
     built: usize,
+}
+
+impl Kept {
+    /// Traits de soulignement et de barré de la dernière mise en page.
+    pub(super) fn rules(&self) -> &[super::markdown::Rule] {
+        &self.rules
+    }
 }
 
 /// Empreinte de tout ce dont dépend `input_job`.
@@ -165,11 +175,12 @@ pub(super) fn input_layout(ui: &egui::Ui, kept: &mut Kept, text: &str, links: &[
     {
         return (g.clone(), kept.spots.clone());
     }
-    let (job, spots) = input_job(ui, text, links, font, wrap, fmt);
+    let (job, spots, rules) = input_job(ui, text, links, font, wrap, fmt);
     let galley = super::bidi::layout(ui, job);
     kept.key = key;
     kept.galley = Some(galley.clone());
     kept.spots = spots.clone();
+    kept.rules = rules;
     #[cfg(test)]
     {
         kept.built += 1;
@@ -534,7 +545,7 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
             let font = FontId::proportional(14.0);
-            let (job, spots) = input_job(ui, "salut :fire: a:fire: :blob: :inconnu: 👍 é", &links, &font, 300.0, None);
+            let (job, spots, _) = input_job(ui, "salut :fire: a:fire: :blob: :inconnu: 👍 é", &links, &font, 300.0, None);
             assert_eq!(job.text, "salut :fire: a:fire: :blob: :inconnu: 👍 é");
             got = spots.iter().map(|s| (s.chars.clone(), s.img)).collect();
         });
@@ -547,6 +558,25 @@ mod tests {
         assert_eq!((got[2].0.clone(), Some(got[2].1)), (38..39, up));
         assert_eq!(custom_id("<:a:7>"), Some(7));
         assert_eq!(custom_id("pas une syntaxe"), None);
+    }
+
+    /// Aperçu de la saisie : le souligné et le barré ne sont plus confiés à egui mais gardés à part
+    /// (en glyphes), pour être peints à la ligne de base.
+    #[test]
+    fn input_underline_and_strike_are_kept_apart() {
+        let ctx = egui::Context::default();
+        let t = crate::theme::Tokens::default();
+        let mut got = None;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let font = FontId::proportional(14.0);
+            let (job, _, rules) = input_job(ui, "a __bc__ ~~d~~", &[], &font, 300.0, Some(&t));
+            assert!(job.sections.iter().all(|s| s.format.underline == egui::Stroke::NONE && s.format.strikethrough == egui::Stroke::NONE));
+            got = Some(rules.iter().map(|r| (r.chars.clone(), r.strike)).collect::<Vec<_>>());
+        });
+        out.textures_delta.clear();
+        // Les marques `__` et `~~` sont estompées, pas soulignées : le trait couvre le texte entre elles.
+        assert_eq!(got.unwrap(), vec![(4..6, false), (11..12, true)]);
     }
 
     /// Lot L98 : même brouillon, même largeur, même thème : une seule mise en

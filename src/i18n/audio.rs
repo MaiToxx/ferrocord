@@ -53,6 +53,8 @@ pub mod t {
         SEC_PROCESSING = "Traitement de la voix", "Voice processing";
         NOISE = "Suppression du bruit", "Noise suppression";
         NOISE_TIP = "Retire les bruits de fond (ventilateur, clavier, rue) en gardant la voix.", "Removes background noise (fan, keyboard, street) while keeping your voice.";
+        PROCESSING_FALLBACK = "Annulation de l'écho\u{a0}: version légère (repli).", "Echo cancellation: light version (fallback).";
+        NOISE_NEEDS_PLUGIN = "Dans cette version légère, la suppression du bruit demande le plugin «\u{a0}Suppression de bruit RNNoise\u{a0}».", "In this light version, noise suppression needs the “RNNoise noise suppression” plugin.";
         ECHO = "Annulation de l'écho", "Echo cancellation";
         ECHO_TIP = "Empêche les autres de s'entendre quand votre micro reprend vos haut-parleurs.", "Stops others from hearing themselves when your mic picks up your speakers.";
         AGC = "Contrôle automatique du gain", "Automatic gain control";

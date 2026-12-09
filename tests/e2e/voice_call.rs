@@ -39,6 +39,7 @@ struct Want {
     muted: bool,
     deafened: bool,
     prefs: AudioPrefs,
+    listen_only: bool,
 }
 
 const STOP: u8 = 0;
@@ -49,7 +50,7 @@ const WAIT_SERVER: u8 = 4;
 
 impl Want {
     fn new(server: &FakeVoice) -> Self {
-        Want { channel: CHANNEL, endpoint: server.endpoint(), token: Secret::new(VOICE_TOKEN.into()), call: OPEN, muted: false, deafened: false, prefs: prefs() }
+        Want { channel: CHANNEL, endpoint: server.endpoint(), token: Secret::new(VOICE_TOKEN.into()), call: OPEN, muted: false, deafened: false, prefs: prefs(), listen_only: false }
     }
 
     fn sync(&self, v: &mut Voice) {
@@ -61,7 +62,7 @@ impl Want {
             OPEN => CallWant::Open(target),
             _ => CallWant::Keep,
         };
-        v.sync(&VoiceWant { call, muted: self.muted, deafened: self.deafened, audio: &self.prefs });
+        v.sync(&VoiceWant { call, muted: self.muted, deafened: self.deafened, audio: &self.prefs, force_ptt: false, listen_only: self.listen_only, bitrate: 64_000 });
     }
 }
 
@@ -377,4 +378,43 @@ async fn a_new_error_after_a_recovery_keeps_the_banner() {
         assert!(v.poll().iter().all(|e| !matches!(e, VoiceEvent::AudioProblem(None))), "le bandeau ne doit pas s'effacer");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Sans droit de parler (écoute seule), seule la sortie est ouverte : pas de
+/// micro, donc pas d'indicateur de confidentialité. Le droit rendu rouvre avec
+/// la capture ; le muet du serveur ne rouvre rien.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ecoute_seule_n_ouvre_que_la_sortie() {
+    let dev = FakeAudio::new();
+    let mut server = FakeVoice::start().await;
+    let mut v = Voice::new(tokio::runtime::Handle::current(), opts(&dev), Arc::new(|| {}));
+    let mut want = Want::new(&server);
+    want.listen_only = true;
+    want.muted = true;
+    want.sync(&mut v);
+    let mut c = server.accept().await;
+    server.handshake(&mut c, &[AES], 0).await;
+    until(&mut v, "Connected", |e| matches!(e, VoiceEvent::Connected)).await;
+    wait_for("sortie ouverte", || dev.open_now.load(SeqCst) == 1).await;
+    assert_eq!(dev.output_only.load(SeqCst), 1, "ouverture de la sortie seule");
+    want.call = KEEP;
+    want.sync(&mut v);
+
+    // Droit de parler rendu : réouverture complète (capture comprise).
+    want.listen_only = false;
+    want.muted = false;
+    want.sync(&mut v);
+    wait_for("réouverture avec capture", || dev.opened.load(SeqCst) == 2 && dev.open_now.load(SeqCst) == 1).await;
+    assert_eq!(dev.output_only.load(SeqCst), 1, "plus d'ouverture de la sortie seule");
+
+    // Muet du serveur : le micro est coupé, aucun périphérique n'est rouvert.
+    want.muted = true;
+    want.sync(&mut v);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(dev.opened.load(SeqCst), 2, "muet : aucune réouverture");
+
+    // Droit retiré de nouveau : retour à la sortie seule.
+    want.listen_only = true;
+    want.sync(&mut v);
+    wait_for("retour à la sortie seule", || dev.output_only.load(SeqCst) == 2 && dev.open_now.load(SeqCst) == 1).await;
 }
