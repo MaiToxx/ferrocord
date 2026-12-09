@@ -229,12 +229,11 @@ impl App {
         self.ctx.request_repaint();
     }
 
-    /// Ctrl+G (`gifs`) ou Ctrl+S : ouvre ou ferme l'onglet dans le salon `cid`
-    /// (les autocollants seulement s'il y en a à proposer).
-    pub(super) fn picker_shortcut(&mut self, cid: u64, gifs: bool) {
+    /// Ctrl+G (`gifs`) ou Ctrl+S : ouvre ou ferme l'onglet de la saisie.
+    pub(super) fn picker_shortcut(&mut self, gifs: bool) {
         if gifs {
             self.toggle_picker(Tab::Gifs);
-        } else if !self.store.picker_stickers(cid).is_empty() {
+        } else {
             self.toggle_picker(Tab::Stickers);
         }
     }
@@ -360,11 +359,8 @@ impl App {
     }
 
     /// Bouton des autocollants : une feuille carrée au coin décollé.
-    pub(super) fn sticker_button(&mut self, ui: &mut egui::Ui, t: &Tokens, cid: u64) {
-        // Hors serveur ou sans autocollant disponible : rien à proposer.
-        if self.store.picker_stickers(cid).is_empty() {
-            return;
-        }
+    pub(super) fn sticker_button(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        // Toujours là où l'on écrit, comme GIF et emojis : le sélecteur dit s'il n'y a rien.
         let tip = gt::OPEN_STICKERS.get(self.lang);
         let stroke = t.shapes.border.max(1.0) * 1.5;
         self.picker_button(ui, t, Tab::Stickers, tip, |ui, at, color, _| {
@@ -474,7 +470,7 @@ impl App {
             crate::sonde!(ui, "emojis.carte", crate::ui::releve::sonde::carte(ui));
             t.picker_frame().show(ui, |ui| {
                 ui.set_width(emoji_picker::width(ui.ctx(), &t));
-                let src = Sources::of(store, cid, true);
+                let src = Sources::of_composer(store, cid, st.tab == Tab::Stickers);
                 chosen = emoji_picker::body(ui, &t, lang, st, &mut query, &src, images);
             });
         });

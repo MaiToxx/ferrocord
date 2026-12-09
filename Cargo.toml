@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.84"
+version = "0.1.85"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -52,7 +52,7 @@ futures-util ={ version = "0.3.34", default-features = false, features = ["sink"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # Illustrations vectorielles des badges : sans texte, sans polices, sans images incluses.
 resvg = { version = "0.50", default-features = false }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "deflate"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # Langue du système au démarrage (Windows : GetUserPreferredUILanguages), sans dépendance.
 sys-locale = "0.3.2"
@@ -144,6 +144,11 @@ wry = { version = "=0.57.0", default-features = false }
 # écrire d'`unsafe` nous-mêmes ; seulement windows-sys 0.61 (déjà présent,
 # via winit) et raw-window-handle (déjà présent). Lot T8.
 rfd = { version = "0.18.0", default-features = false }
+# Liste des fichiers copiés dans l'Explorateur (CF_HDROP), sans `unsafe` de
+# notre côté (lot L116). Déjà verrouillée (tirée par egui-winit) : les
+# fonctionnalités s'unifient avec les siennes. Aucune crate nouvelle dans Cargo.lock : seule
+# une ligne `arboard` s'ajoute aux dépendances de ferrocord.
+arboard = { version = "=3.7.0", default-features = false }
 # Coffre à jetons : Gestionnaire d'identifiants de Windows, sans écrire
 # d'`unsafe` nous-mêmes. Seulement le magasin natif Windows (pas de recherche
 # par expression régulière, pas d'autres systèmes).

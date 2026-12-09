@@ -9,6 +9,8 @@
 //! sûres ; leur `unsafe` reste dans ces bibliothèques.
 
 pub mod icon;
+/// Menu et infobulle de l'icône de la zone de notification, en données pures (lot L118).
+pub mod tray_menu;
 /// Fichier `keys.toml` des raccourcis clavier (lot navigation).
 pub mod keys;
 #[cfg(windows)]
@@ -39,6 +41,12 @@ pub enum DeskEvent {
     /// « Redémarrer Ferrocord » : fermer puis relancer le même exécutable.
     TrayRestart,
     TrayQuit,
+    /// « Couper le micro » du menu de l'icône (sans montrer la fenêtre).
+    TrayMute,
+    /// « Mettre en sourdine » du menu de l'icône.
+    TrayDeafen,
+    /// « Se déconnecter » du menu de l'icône.
+    TrayLeave,
     /// Windows bloque les notifications de Ferrocord (réglages du système) ou non.
     Blocked(bool),
 }
@@ -57,6 +65,57 @@ pub struct TrayState {
     /// Couleurs de l'icône et de la pastille (jetons du thème), RVB.
     pub accent: [u8; 3],
     pub badge: [u8; 3],
+    /// L'appel en cours (`None` hors appel).
+    pub voice: Option<TrayVoice>,
+    /// Muet et sourdine choisis, aussi hors appel (cases du menu).
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    /// Vert du repère « en appel » et rouge du repère « muet » (jetons du thème), RVB.
+    pub online: [u8; 3],
+    pub danger: [u8; 3],
+}
+
+impl TrayState {
+    /// Repère vocal de l'icône (`Idle` hors appel).
+    pub fn look(&self) -> icon::Look {
+        self.voice.as_ref().map_or(icon::Look::Idle, TrayVoice::look)
+    }
+}
+
+/// Ce que l'icône dit de l'appel en cours.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayVoice {
+    /// Micro coupé (par moi, par le serveur, ou auditeur de conférence).
+    pub muted: bool,
+    /// Sourdine (par moi ou par le serveur).
+    pub deafened: bool,
+    /// Je parle (déjà lissé par l'interface : voir `ui::desk`).
+    pub speaking: bool,
+    /// Nom du salon ou de la conversation, borné et sans contrôles.
+    pub channel: std::sync::Arc<str>,
+}
+
+impl TrayVoice {
+    /// Repère de l'icône : sourdine, puis micro coupé, puis parole, puis appel.
+    pub fn look(&self) -> icon::Look {
+        if self.deafened {
+            icon::Look::Deafened
+        } else if self.muted {
+            icon::Look::Muted
+        } else if self.speaking {
+            icon::Look::Speaking
+        } else {
+            icon::Look::InCall
+        }
+    }
+}
+
+/// Plus long nom de salon montré dans l'infobulle (caractères).
+const TRAY_CHANNEL_MAX: usize = 64;
+
+/// Nom de salon prêt pour l'infobulle : contrôles retirés, borné.
+pub fn tray_channel(name: &str) -> std::sync::Arc<str> {
+    name.chars().filter(|c| !c.is_control()).take(TRAY_CHANNEL_MAX).collect::<String>().into()
 }
 
 /// Statuts proposés par le menu de l'icône, dans l'ordre de Discord.
@@ -91,6 +150,10 @@ pub trait Desktop {
     fn check_blocked(&mut self) {}
     /// Met l'icône dans cet état (rien n'est fait s'il n'a pas changé).
     fn tray(&mut self, state: &TrayState);
+    /// Pose la pastille de `count` mentions sur le bouton de la barre des
+    /// tâches (0 : la retire) ; `label` pour les lecteurs d'écran. Appelée
+    /// seulement quand le compte change.
+    fn badge(&mut self, _count: u32, _color: [u8; 3], _label: &str) {}
     /// Événements arrivés depuis le dernier appel.
     fn poll(&mut self) -> Vec<DeskEvent>;
 }
@@ -104,6 +167,8 @@ pub enum Call {
     Sound(Kind, u8),
     Silence(Kind),
     Tray(TrayState),
+    /// Pastille de la barre des tâches (compte posé).
+    Badge(u32),
     Retire(u64),
     CheckBlocked,
 }
@@ -157,6 +222,10 @@ impl Desktop for Recorder {
 
     fn tray(&mut self, state: &TrayState) {
         self.record(Call::Tray(state.clone()));
+    }
+
+    fn badge(&mut self, count: u32, _color: [u8; 3], _label: &str) {
+        self.record(Call::Badge(count));
     }
 
     fn retire(&mut self, channel: u64) {

@@ -741,7 +741,7 @@ impl App {
                     if !calque {
                         ui.add_space(t.spacing.item_y);
                     }
-                    cosmetics::tag_ui(ui, &self.images, t, &tag);
+                    cosmetics::tag_ui(ui, &self.images, t, &tag, true);
                 }
                 if badges {
                     if !calque {

@@ -97,6 +97,9 @@
 //!   `--pointer` sur ‹ et `--left-click`, le mois précédent ; lot L96), `lecture` (lot L96 : message
 //!   avec `~~`code`~~` et `__`bas`__`, souligné et barré, blocs de code HTML, Rust et YAML,
 //!   textes inventés ; avec `--pointer` et `--middle-hold` sur le fil : repère de défilement),
+//!   `liens-discord` (lot L117 : liens de salon, de message, d'un autre serveur, d'un salon caché, de MP et lien
+//!   masqué, en pastilles ; avec `--pointer` sur une pastille, son survol), `carte-tag` (carte du tag de serveur
+//!   d'Alice, profil fictif chargé, membre du serveur) et `carte-tag-erreur` (la demande a échoué),
 //!   `emojis-carte` (comme `emojis` sans le sélecteur : avec `--pointer` sur un emoji du premier message et
 //!   `--left-click`, la carte de l'emoji, standard ou du serveur ; lot L96), `saisie-traits` (brouillon avec `__souligné__` et `~~barré~~` dans la saisie ; lot L96), `emojis` (vrai gras, emojis
 //!   en image dans le texte, en grand, en réaction et dans un statut, emoji
@@ -144,6 +147,8 @@
 //!   avec `--view login`, `connexion-mdp` (formulaire rempli), `connexion-refus`,
 //!   `connexion-a2f`, `fenetre-verification` et `fenetre-verification-sans-vue` (fenêtre de
 //!   vérification, sans jamais ouvrir de vue) : lot L106 ;
+//!   avec `--view connexion`, `demarrage-instantane` et `demarrage-amis` (instantané
+//!   complet affiché avant READY : fil fidèle, noms colorés, muets, page Amis ; lot L121) ;
 //!   avec `--view connexion`, `hors-ligne` (historique hors ligne d'une
 //!   session précédente affiché avant READY, temps affiché) : lot H ;
 //!   `mon-compte` (carte de mon compte ouverte au-dessus du panneau
@@ -1650,6 +1655,8 @@ fn history() -> HashMap<u64, Vec<Message>> {
 /// inventés ; ni registre, ni réseau, ni navigateur.
 struct PreviewInstall {
     sent: bool,
+    /// Scène `maj-cumulee` : le manifeste porte l'historique de trois versions passées.
+    history: bool,
 }
 
 impl ferrocord::install::Installer for PreviewInstall {
@@ -1666,7 +1673,16 @@ impl ferrocord::install::Installer for PreviewInstall {
         if std::mem::replace(&mut self.sent, true) {
             return Vec::new();
         }
-        let m = update::Manifest { version: update::Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [0; 32], size: 21 << 20, notes: "Démarrage avec Windows, liens Discord, licences complètes.".into(), deflate: None };
+        let history = if self.history {
+            vec![
+                (update::Version(0, 1, 9), "Retouches de l'écran de connexion.\nCorrections de la liste des salons.".to_string()),
+                (update::Version(0, 1, 8), "Partage d'écran : son capté dans sa propre session.".to_string()),
+                (update::Version(0, 1, 7), "Sons de notification téléchargés sur le poste.\nMenu de l'icône de la zone de notification.".to_string()),
+            ]
+        } else {
+            Vec::new()
+        };
+        let m = update::Manifest { version: update::Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [0; 32], size: 21 << 20, notes: "Démarrage avec Windows, liens Discord, licences complètes.".into(), deflate: None, history };
         vec![
             InstallEvent::Registry { autostart: Autostart::On { minimized: true }, protocol: Protocol::Other(r#""C:\Users\moi\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#.into()) },
             InstallEvent::Update(update::Status::Available(m)),
@@ -1876,6 +1892,14 @@ enum Scene {
     Parcourir,
     /// Message vocal reçu (phase 6) : carte avec onde et durée, bouton micro dans la saisie.
     MessagesVocaux,
+    /// Fichiers joints non image (lot L122 ; vue `guild`) : une carte PDF et une carte ZIP, bouton
+    /// « Télécharger ». Avec `--right-click --pointer x,y` sur la carte : menu Enregistrer, Copier le lien, Ouvrir le lien.
+    FichierJoint,
+    /// Notes de version cumulées (lot L122 ; avec `--settings ferrocord`) : mise à jour disponible dont
+    /// l'historique compte trois versions passées, d'où la zone défilante.
+    MajCumulee,
+    /// Arrêt après trois fermetures de protocole (lot L122 ; vue `login`) : message `ProtocolLoop` (code 4002).
+    ArretProtocole,
     /// Alerte AutoMod dans le fil, avec son détail et ses actions (lot V).
     AlerteAutomod,
     /// Messages d'une personne bloquée repliés dans le fil (lot FF, F1).
@@ -2048,6 +2072,10 @@ enum Scene {
     Sondages,
     /// Emojis et autocollants (lot T4), sélecteur de la saisie ouvert.
     Emojis,
+    /// Sélecteur des autocollants dans un MP (lot L116) : deux serveurs, celui de Beta verrouillé sans Nitro.
+    AutocollantsTous,
+    /// Le même sélecteur dans un salon d'Alpha, sans Nitro : Alpha envoyable, Beta verrouillé (lot L116).
+    AutocollantsServeur,
     /// Suggestions d'autocollants au-dessus de la saisie pour le mot écrit (0.1.11).
     SuggestionsAutocollants,
     /// Sélecteur de GIF (lot G) : tuiles des favoris, des tendances et des catégories.
@@ -2071,6 +2099,12 @@ enum Scene {
     Recherche,
     /// Messages d'emojis sans le sélecteur ouvert : clic sur un emoji, carte de l'emoji (lot L96).
     EmojisCarte,
+    /// Liens de salon et de message en pastilles (lot L117) : salon, message, autre serveur, salon caché, MP, lien masqué.
+    LiensDiscord,
+    /// Carte du tag de serveur d'Alice, profil chargé, membre du serveur (lot L117).
+    CarteTag,
+    /// `CarteTag` quand la demande a échoué : « Informations du serveur indisponibles » et « Réessayer ».
+    CarteTagErreur,
     /// Paramètres du serveur (lot A6) : page Emojis d'Alpha (niveau 1, un emoji animé).
     ParametresEmojis,
     /// Page Autocollants, formulaire d'envoi rempli.
@@ -2178,6 +2212,12 @@ enum Scene {
     /// Avec `--view connexion` : l'historique hors ligne d'une session
     /// précédente s'affiche avant READY, qui n'arrive jamais (lot H).
     HorsLigne,
+    /// Avec `--view connexion` : l'instantané complet d'une session précédente (lot L121) est
+    /// affiché avant READY, qui n'arrive jamais : fil avec réponse, embeds et réactions, noms
+    /// colorés, serveur et salon muets.
+    DemarrageInstantane,
+    /// La même chose sur la page Amis : amis en ligne de la veille et demandes en attente.
+    DemarrageAmis,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2302,6 +2342,61 @@ fn offline_scene_store() -> Store {
     }
     s.account.show_startup_folders(vec![ferrocord::state::usersettings::schema::Folder { id: Some(7), name: Some("Amis".into()), color: Some(0x0058_65f2), guilds: vec![ALPHA, 2_000_000_000_000_000_002] }]);
     s
+}
+
+/// Instantané des scènes `demarrage-instantane` et `demarrage-amis` (lot L121) : la session de
+/// la vue serveur avec la page Amis chargée, un salon et un serveur muets, puis le magasin des
+/// personnes est vidé pour que l'instantané, seul, repose présences et rôles. `amis` : l'écran
+/// de départ est la page Amis.
+fn startup_scene_snapshot(amis: bool) -> Option<ferrocord::state::offline::Snapshot> {
+    use ferrocord::state::usersettings::notif::{ChannelNotif, GuildNotif, Level, Mute};
+    use ferrocord::state::usersettings::AccountEvent;
+    // Même session sociale que la page Amis (amis, présences, demandes).
+    // Scène serveur : la session classique (deux serveurs, un salon d'annonces) ; page Amis : la sociale.
+    let (mut s, _) = if amis {
+        AMIS.store(true, std::sync::atomic::Ordering::Relaxed);
+        filled_store(View::Friends, Some(Scene::Amis))
+    } else {
+        filled_store(View::Guild, None)
+    };
+    s.select_guild(ALPHA);
+    s.select_channel(GENERAL);
+    // Une réponse de bob_fictif, qui porte le rôle coloré « Modération » (posé par les événements
+    // en direct) : l'instantané garde la réponse citée et la couleur du nom.
+    let mut reply = fixture("message_create_reply");
+    let last = s.chans.get(&GENERAL).and_then(|c| c.msgs.iter().map(|m| m.id).max()).unwrap_or(0);
+    reply["d"]["id"] = (last + 1).to_string().into();
+    reply["d"]["member"]["roles"] = serde_json::json!(["2000000000000001009"]);
+    for e in packet(&reply) {
+        s.apply(e);
+    }
+    let mut alpha = GuildNotif::new(Some(ALPHA));
+    alpha.channels.insert(ANNONCES, ChannelNotif { mute: Mute { on: true, until_ms: None }, level: Level::Inherit, flags: 0 });
+    let mut beta = GuildNotif::new(Some(2_000_000_000_000_000_002));
+    beta.mute = Mute { on: true, until_ms: Some(ferrocord::state::store::now_ms() + 86_400_000) };
+    s.apply(Event::Account(AccountEvent::GuildSettings { all: vec![alpha, beta], partial: false }));
+    let mut snap = ferrocord::state::offline::Snapshot::capture(&s)?;
+    if amis {
+        snap.guild = None;
+        snap.channel = None;
+    }
+    // Le fil se résume à un message à embed et à la réponse : tout reste à l'écran.
+    if !amis {
+        for c in &mut snap.chans {
+            let msgs = &mut std::sync::Arc::make_mut(c).msgs;
+            // Un message à embed (le premier), puis la réponse.
+            let embed = msgs.iter().position(|m| !m.embeds.is_empty());
+            let last = msgs.len().saturating_sub(1);
+            let mut i = 0;
+            msgs.retain(|_| {
+                i += 1;
+                Some(i - 1) == embed || i - 1 == last
+            });
+        }
+    }
+    eprintln!("instantané de la scène : {} relations, {} présences, {} réglages", snap.relations.len(), snap.presences.len(), snap.notifs.len());
+    people().clear();
+    Some(snap)
 }
 
 /// Magasin dans l'état d'une session ouverte (sur #général, ou sur la
@@ -2454,6 +2549,18 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             s.apply(e);
         }
     }
+    if scene == Some(Scene::FichierJoint) {
+        let mut m = fixture("message_create_simple");
+        m["d"]["id"] = "5000000000000000410".into();
+        m["d"]["content"] = "Les documents du projet.".into();
+        m["d"]["attachments"] = serde_json::json!([
+            { "id": "5000000000000000411", "filename": "cahier-des-charges.pdf", "size": 2_411_724, "url": "https://cdn.discordapp.com/attachments/1/2/cahier-des-charges.pdf", "proxy_url": "https://media.discordapp.net/attachments/1/2/cahier-des-charges.pdf", "content_type": "application/pdf" },
+            { "id": "5000000000000000412", "filename": "sources-v2.zip", "size": 48_532_480, "url": "https://cdn.discordapp.com/attachments/1/3/sources-v2.zip", "proxy_url": "https://media.discordapp.net/attachments/1/3/sources-v2.zip", "content_type": "application/zip" }
+        ]);
+        for e in packet(&m) {
+            s.apply(e);
+        }
+    }
     if scene == Some(Scene::AlerteAutomod) {
         for e in packet(&fixture("message_create_automod")) {
             s.apply(e);
@@ -2585,6 +2692,21 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if scene == Some(Scene::Lecture) {
         lecture_store(&mut s);
     }
+    if scene == Some(Scene::LiensDiscord) {
+        liens_store(&mut s);
+    }
+    if matches!(scene, Some(Scene::CarteTag | Scene::CarteTagErreur)) {
+        // Profil du serveur d'Alice, comme après la réponse (jeu inventé, aucun réseau) ou en échec.
+        use ferrocord::state::guild_profile::{GuildProfile, GuildProfileEvent};
+        s.guild_profile_open(ALPHA);
+        let _ = s.take_commands();
+        let result = if scene == Some(Scene::CarteTag) {
+            Ok(GuildProfile { name: "Atelier Alpha".into(), icon: None, tag: None, members: 1284, online: 93 })
+        } else {
+            Err(ferrocord::state::Problem::Http(404))
+        };
+        s.apply(Event::GuildProfile(GuildProfileEvent::Got { guild: ALPHA, result }));
+    }
     if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::Reponse)) {
         saisie_store(&mut s);
     }
@@ -2612,6 +2734,19 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     if matches!(scene, Some(Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons)) {
         expressions_store(&mut s);
+    }
+    if matches!(scene, Some(Scene::AutocollantsTous | Scene::AutocollantsServeur)) {
+        // Alpha et Beta ont des autocollants ; le profil est lu, sans Nitro : ceux de Beta sont grisés dans un MP.
+        use ferrocord::state::emoji::{GuildSticker, StickerEvent, StickerFormat};
+        use ferrocord::state::usersettings::{AccountEvent, Profile};
+        emojis_store(&mut s);
+        let beta = vec![
+            GuildSticker { id: 7_000_000_000_000_000_611, name: "Bravo".into(), format: StickerFormat::Png, available: true, tags: String::new() },
+            GuildSticker { id: 7_000_000_000_000_000_612, name: "Merci".into(), format: StickerFormat::Png, available: true, tags: String::new() },
+        ];
+        s.apply(Event::Stickers(StickerEvent::Guild { guild_id: 2_000_000_000_000_000_002, stickers: beta }));
+        let profile = Profile { id: ME, username: "moi.fictif".into(), global_name: Some("Moi Fictif".into()), email: None, phone: None, verified: true, mfa: true, premium: 0, bio: String::new(), pronouns: String::new(), accent: None };
+        s.apply(Event::Account(AccountEvent::Profile(Ok(profile))));
     }
     if matches!(scene, Some(Scene::Emojis | Scene::EmojisCarte | Scene::SuggestionsAutocollants | Scene::Gifs | Scene::GifsRecherche | Scene::GifsFavoris | Scene::SuperReaction)) {
         emojis_store(&mut s);
@@ -3373,6 +3508,27 @@ fn lecture_store(s: &mut Store) {
     }
 }
 
+/// Scène `liens-discord` : un lien de salon, de message, d'un autre serveur, d'un salon caché ou
+/// introuvable, de MP, et un lien masqué (identifiants inventés).
+fn liens_store(s: &mut Store) {
+    let texts = [
+        ("5000000000000000970", format!("Le salon : https://discord.com/channels/{ALPHA}/{GENERAL}")),
+        ("5000000000000000971", format!("Le message : https://discord.com/channels/{ALPHA}/{GENERAL}/5000000000000000960 puis la suite.")),
+        ("5000000000000000972", format!("Un autre serveur : https://discord.com/channels/{GAMMA}/{GAMMA_SALON}/5000000000000000961")),
+        ("5000000000000000973", format!("Un salon inconnu : <https://www.discord.com/channels/{ALPHA}/3000000000000000999>")),
+        ("5000000000000000974", format!("Un MP : https://discord.com/channels/@me/{DM}/5000000000000000962")),
+        ("5000000000000000975", format!("Un lien masqué : [voir le salon](https://discord.com/channels/{ALPHA}/{GENERAL})")),
+    ];
+    for (id, content) in texts {
+        let mut m = fixture("message_create_simple");
+        m["d"]["id"] = id.into();
+        m["d"]["content"] = content.into();
+        for e in packet(&m) {
+            s.apply(e);
+        }
+    }
+}
+
 fn emojis_store(s: &mut Store) {
     use ferrocord::state::emoji::{GuildSticker, StickerEvent, StickerFormat};
     use ferrocord::state::model::Emoji;
@@ -3728,6 +3884,11 @@ impl Backend for Offline {
                 // Découverte de serveurs (lot ND) : jeux d'essai synthétiques, quelle que soit la recherche.
                 Cmd::Discovery(ferrocord::state::discovery::DiscoveryCmd::Categories { .. }) => self.push(Event::Discovery(ferrocord::state::discovery::DiscoveryEvent::Categories(Ok(ferrocord::net::decode_discovery_categories(&fixture("nd/rest_discovery_categories").to_string()).unwrap_or_default())))),
                 Cmd::Discovery(ferrocord::state::discovery::DiscoveryCmd::Search { seq, .. }) => self.push(Event::Discovery(ferrocord::state::discovery::DiscoveryEvent::Results { seq, result: Ok(ferrocord::net::decode_discoverable(&fixture("nd/rest_discoverable_guilds").to_string()).unwrap_or_default()) })),
+                // Carte du tag de serveur (lot L117) : profil inventé, aucune requête.
+                Cmd::GuildProfile(ferrocord::state::guild_profile::GuildProfileCmd::Get { guild }) => {
+                    let profile = ferrocord::state::guild_profile::GuildProfile { name: "Atelier Alpha".into(), icon: None, tag: None, members: 1284, online: 93 };
+                    self.push(Event::GuildProfile(ferrocord::state::guild_profile::GuildProfileEvent::Got { guild, result: Ok(profile) }));
+                }
                 // Inventaire (lot ND) : jeu d'essai synthétique, le même pour les deux listes.
                 Cmd::Inventory(_) => {
                     let mine = ferrocord::net::decode_entitlements(&fixture("nd/rest_entitlements").to_string()).unwrap_or_default();
@@ -4205,7 +4366,7 @@ fn args() -> Result<Args, String> {
             "--profile-full" => a.profile_full = true,
             "--set" => a.set.push(it.next().ok_or("--set attend section.clé=valeur")?),
             "--no-images" => a.no_images = true,
-            "--gallery" => a.gallery = Some(it.next().ok_or("--gallery attend icones, composants ou fenetre")?),
+            "--gallery" => a.gallery = Some(it.next().ok_or("--gallery attend icones, composants, fenetre ou icones-zone")?),
             "--sons" => a.sons = Some(it.next().ok_or("--sons attend un dossier")?.into()),
             "--cadence" => {
                 let v = it.next().ok_or("--cadence attend ecran, 120 ou 60")?;
@@ -4268,6 +4429,9 @@ fn args() -> Result<Args, String> {
                     Some("fichier-details") => Scene::FichierDetails,
                     Some("parcourir") => Scene::Parcourir,
                     Some("messages-vocaux") => Scene::MessagesVocaux,
+                    Some("fichier-joint") => Scene::FichierJoint,
+                    Some("maj-cumulee") => Scene::MajCumulee,
+                    Some("arret-protocole") => Scene::ArretProtocole,
                     Some("entete") => Scene::Entete,
                     Some("entete-sujet") => Scene::EnteteSujet,
                     Some("entete-fils") => Scene::EnteteFils,
@@ -4319,6 +4483,11 @@ fn args() -> Result<Args, String> {
                     Some("galerie") => Scene::Galerie,
                     Some("emojis") => Scene::Emojis,
                     Some("emojis-carte") => Scene::EmojisCarte,
+                    Some("liens-discord") => Scene::LiensDiscord,
+                    Some("carte-tag") => Scene::CarteTag,
+                    Some("carte-tag-erreur") => Scene::CarteTagErreur,
+                    Some("autocollants-tous") => Scene::AutocollantsTous,
+                    Some("autocollants-serveur") => Scene::AutocollantsServeur,
                     Some("suggestions-autocollants") => Scene::SuggestionsAutocollants,
                     Some("gifs") => Scene::Gifs,
                     Some("gifs-recherche") => Scene::GifsRecherche,
@@ -4453,6 +4622,8 @@ fn args() -> Result<Args, String> {
                     Some("profil-edition-sans-nitro") => Scene::ProfilEditionSansNitro,
                     Some("profil-edition-style") => Scene::ProfilEditionStyle,
                     Some("hors-ligne") => Scene::HorsLigne,
+                    Some("demarrage-instantane") => Scene::DemarrageInstantane,
+                    Some("demarrage-amis") => Scene::DemarrageAmis,
                     Some("glyphes") => Scene::Glyphes,
                     Some("polices-nom") => Scene::PolicesNom,
                     _ => return Err("--scene : nom de scène inconnu (la liste est dans la correspondance juste au-dessus, examples/preview.rs)".into()),
@@ -4477,6 +4648,9 @@ fn args() -> Result<Args, String> {
                     MPCHAT.store(true, std::sync::atomic::Ordering::Relaxed);
                     a.view = View::Dm;
                 }
+                if a.scene == Some(Scene::AutocollantsTous) {
+                    a.view = View::Dm;
+                }
                 if matches!(a.scene, Some(Scene::Effet | Scene::EffetFixe)) {
                     EFFET.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -4486,7 +4660,7 @@ fn args() -> Result<Args, String> {
                 if a.scene == Some(Scene::ProfilCarte) {
                     CARTE.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                if matches!(a.scene, Some(Scene::Parures | Scene::ParuresAnimees | Scene::ProfilCarte)) {
+                if matches!(a.scene, Some(Scene::Parures | Scene::ParuresAnimees | Scene::ProfilCarte | Scene::CarteTag | Scene::CarteTagErreur)) {
                     PARURES.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 MY_THEME.store(match a.scene {
@@ -5259,7 +5433,9 @@ fn main() -> eframe::Result {
             }
             let connected = !args.view.starts_offline();
             let mut queue = Vec::new();
-            if args.notice {
+            if args.scene == Some(Scene::ArretProtocole) {
+                queue.push(Event::Fatal { problem: Problem::ProtocolLoop { code: 4002 }, bad_token: false });
+            } else if args.notice {
                 queue.push(if connected {
                     Event::Error(Problem::TooManyRequests)
                 } else {
@@ -5318,6 +5494,10 @@ fn main() -> eframe::Result {
             if args.scene == Some(Scene::HorsLigne) {
                 app.attach_offline(Box::new(PreviewOffline(ferrocord::state::offline::Snapshot::capture(&offline_scene_store()), Vec::new())));
             }
+            // Instantané complet (lot L121) : amis, présences, muets, rôles, messages fidèles.
+            if matches!(args.scene, Some(Scene::DemarrageInstantane | Scene::DemarrageAmis)) {
+                app.attach_offline(Box::new(PreviewOffline(startup_scene_snapshot(args.scene == Some(Scene::DemarrageAmis)), Vec::new())));
+            }
             if args.view == View::Removing {
                 app.ask_remove_account(AccountKey::of_user(SECOND));
             }
@@ -5350,7 +5530,7 @@ fn main() -> eframe::Result {
                 let mut p = app.local_prefs();
                 p.update_manifest = "https://exemple.invalid/ferrocord/manifeste.json".into();
                 app.set_local_prefs(p);
-                app.attach_install(Box::new(PreviewInstall { sent: false }), None, &Default::default());
+                app.attach_install(Box::new(PreviewInstall { sent: false, history: args.scene == Some(Scene::MajCumulee) }), None, &Default::default());
             }
             if args.desk_blocked {
                 // Lot L90 : Windows bloque les notifications de l'application (ligne rouge de la section Bureau).
@@ -5498,8 +5678,19 @@ fn main() -> eframe::Result {
                 app.open(Some(ALPHA), GENERAL);
                 app.set_composer_text("dan");
             }
-            if args.scene == Some(Scene::EmojisCarte) {
+            if matches!(args.scene, Some(Scene::EmojisCarte | Scene::LiensDiscord | Scene::CarteTag | Scene::CarteTagErreur)) {
                 app.open(Some(ALPHA), GENERAL);
+            }
+            if matches!(args.scene, Some(Scene::CarteTag | Scene::CarteTagErreur)) {
+                app.preview_tag_card(ALPHA, "RUST");
+            }
+            if args.scene == Some(Scene::AutocollantsTous) {
+                app.open(None, DM);
+                app.open_sticker_picker();
+            }
+            if args.scene == Some(Scene::AutocollantsServeur) {
+                app.open(Some(ALPHA), GENERAL);
+                app.open_sticker_picker();
             }
             if args.scene == Some(Scene::Emojis) {
                 app.open(Some(ALPHA), GENERAL);
@@ -5997,7 +6188,7 @@ fn main() -> eframe::Result {
                 // produire sans optimisation ; la capture les attend.
                 settle: if args.mobile.as_deref() == Some("appui-long") {
                     SETTLE + Duration::from_millis(1500)
-                } else if matches!(args.scene, Some(Scene::Parures | Scene::ParuresAnimees | Scene::Effet | Scene::EffetFixe | Scene::ProfilCarte)) {
+                } else if matches!(args.scene, Some(Scene::Parures | Scene::ParuresAnimees | Scene::Effet | Scene::EffetFixe | Scene::ProfilCarte | Scene::CarteTag | Scene::CarteTagErreur)) {
                     SETTLE + Duration::from_millis(3500)
                 } else {
                     SETTLE

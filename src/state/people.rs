@@ -377,6 +377,20 @@ pub struct People {
     /// `fresh` liste les utilisateurs réécrits depuis.
     stale_since: Option<std::time::Instant>,
     fresh: HashSet<u64>,
+    /// Membres et présences posés par l'instantané de démarrage (lot L121) :
+    /// ils ne viennent pas de Discord tant qu'ils figurent ici. Un membre
+    /// réécrit (ou dont les rôles sont relus) en sort ; READY retire les
+    /// membres qui y restent ([`People::drop_seeded`]).
+    seeded_members: HashSet<(u64, u64)>,
+    seeded_presences: HashSet<u64>,
+}
+
+/// Ce que l'instantané de démarrage a posé, à reprendre dans la table d'une
+/// autre connexion ([`People::take_seeds`], [`People::absorb_seeds`]).
+#[derive(Debug, Default)]
+pub struct Seeds {
+    pub presences: Vec<(u64, Presence)>,
+    pub members: Vec<((u64, u64), MemberInfo)>,
 }
 
 /// Une session neuve annonce ses présences en quelques centaines de
@@ -400,6 +414,8 @@ impl Default for People {
             presence_rev: 0,
             stale_since: None,
             fresh: HashSet::new(),
+            seeded_members: HashSet::new(),
+            seeded_presences: HashSet::new(),
         }
     }
 }
@@ -428,6 +444,7 @@ impl People {
     /// Rôles d'un membre vus dans la liste des membres (lot P : couleur des
     /// noms dans la discussion). Le reste de ce qu'on sait du membre est gardé.
     pub fn note_roles(&mut self, guild_id: u64, user_id: u64, roles: &[u64]) {
+        self.seeded_members.remove(&(guild_id, user_id));
         match self.members.get_mut(&(guild_id, user_id)) {
             Some(m) if m.roles.as_deref() == Some(roles) => {}
             Some(m) => m.roles = Some(roles.to_vec()),
@@ -440,6 +457,7 @@ impl People {
 
     /// Renvoie vrai si l'utilisateur est affiché et que son membre a changé.
     pub fn upsert_member(&mut self, guild_id: u64, user_id: u64, m: MemberInfo) -> bool {
+        self.seeded_members.remove(&(guild_id, user_id));
         let changed = match self.members.get_mut(&(guild_id, user_id)) {
             Some(old) if *old == m => false,
             Some(old) => {
@@ -458,6 +476,7 @@ impl People {
     /// Renvoie vrai si l'utilisateur est affiché et que sa présence a changé :
     /// c'est le seul cas où un PRESENCE_UPDATE réveille l'interface.
     pub fn set_presence(&mut self, user_id: u64, p: Presence) -> bool {
+        self.seeded_presences.remove(&user_id);
         let changed = match self.presences.get_mut(&user_id) {
             Some(old) if *old == p => false,
             Some(old) => {
@@ -508,6 +527,85 @@ impl People {
             self.presence_rev = self.presence_rev.wrapping_add(1);
         }
         redraw
+    }
+
+    /// Présences de l'instantané de démarrage (lot L121), posées comme celles
+    /// d'une session qui s'achève : celles que la session neuve réécrit les
+    /// remplacent, les autres partent avec [`People::purge_stale_presences`]
+    /// (READY les marque anciennes). Une présence déjà connue est gardée.
+    pub fn seed_presences(&mut self, list: Vec<(u64, Presence)>) {
+        for (id, p) in list {
+            if self.presences.get(&id).is_some() {
+                continue;
+            }
+            let (watched, kept) = (&self.watched, &self.kept);
+            self.presences.insert(id, p, |k| watched.contains(k) || kept.contains(k));
+            self.seeded_presences.insert(id);
+        }
+        self.presence_rev = self.presence_rev.wrapping_add(1);
+    }
+
+    /// Rôles des auteurs de messages gardés par l'instantané de démarrage
+    /// (couleur des noms avant READY). Un membre déjà connu est gardé.
+    pub fn seed_members(&mut self, guild_id: u64, list: Vec<(u64, Vec<u64>)>) {
+        for (user_id, roles) in list {
+            if self.members.get(&(guild_id, user_id)).is_some() {
+                continue;
+            }
+            let watched = &self.watched;
+            self.members.insert((guild_id, user_id), MemberInfo { roles: Some(roles), ..Default::default() }, |(_, u)| watched.contains(u));
+            self.seeded_members.insert((guild_id, user_id));
+        }
+    }
+
+    /// READY : les membres posés par l'instantané que la session neuve n'a pas
+    /// réécrits disparaissent. `presences` : les présences posées et non
+    /// réécrites partent aussi (instantané d'un autre compte, ou purge de la
+    /// session neuve déjà passée ou sans objet) ; sinon elles restent jusqu'à
+    /// cette purge. Vrai si quelque chose est parti.
+    pub fn drop_seeded(&mut self, presences: bool) -> bool {
+        let seeded = std::mem::take(&mut self.seeded_members);
+        let mut gone = self.members.retain(|k| !seeded.contains(k));
+        let seeded = std::mem::take(&mut self.seeded_presences);
+        if (presences || self.stale_since.is_none()) && !seeded.is_empty() {
+            gone |= self.presences.retain(|k| !seeded.contains(k));
+            self.presence_rev = self.presence_rev.wrapping_add(1);
+        }
+        gone
+    }
+
+    /// Retire ce que l'instantané a posé, pour le reprendre dans une autre table.
+    pub fn take_seeds(&mut self) -> Seeds {
+        let presences = std::mem::take(&mut self.seeded_presences);
+        let members = std::mem::take(&mut self.seeded_members);
+        Seeds {
+            presences: presences.iter().filter_map(|id| Some((*id, self.presences.get(id)?.clone()))).collect(),
+            members: members.iter().filter_map(|k| Some((*k, self.members.get(k)?.clone()))).collect(),
+        }
+    }
+
+    /// Reprend ce que [`People::take_seeds`] a retiré d'une autre table.
+    pub fn absorb_seeds(&mut self, seeds: Seeds) {
+        self.seed_presences(seeds.presences);
+        for (k, m) in seeds.members {
+            if self.members.get(&k).is_none() {
+                let watched = &self.watched;
+                self.members.insert(k, m, |(_, u)| watched.contains(u));
+                self.seeded_members.insert(k);
+            }
+        }
+    }
+
+    /// Statut et texte du statut personnalisé d'un utilisateur en ligne (ce
+    /// que l'instantané garde : jamais d'activité de jeu ni de musique).
+    pub fn startup_presence(&self, user_id: u64) -> Option<(Status, Option<String>)> {
+        let p = self.presences.get(&user_id).filter(|p| p.status != Status::Offline)?;
+        Some((p.status, p.custom().and_then(|a| a.state.clone()).filter(|t| !t.is_empty())))
+    }
+
+    /// Rôles connus d'un membre, sans compter l'accès.
+    pub fn roles_of(&self, guild_id: u64, user_id: u64) -> Option<&[u64]> {
+        self.members.get(&(guild_id, user_id))?.roles.as_deref()
     }
 
     /// MP à deux avec `user_id`.
@@ -624,6 +722,8 @@ impl People {
         self.kept.clear();
         self.stale_since = None;
         self.fresh.clear();
+        self.seeded_members.clear();
+        self.seeded_presences.clear();
     }
 }
 

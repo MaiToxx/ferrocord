@@ -4,8 +4,15 @@
 
 use super::{parse, parse_from, Doc, Resolve, TimeStyle};
 use crate::i18n::{t, time, Lang};
+use crate::state::chat_link::{self, ChatLink, MAX_NAME};
 use crate::state::model::Message;
+use crate::state::perms::{Permissions, Verdict};
 use crate::state::store::{now_ms, Store};
+
+/// Séparateur entre le salon et le message ou le fil d'une pastille de lien.
+const SEP: char = '\u{203a}';
+/// Symbole du message dans une pastille (l'emoji, dessiné comme les autres).
+const BUBBLE: char = '\u{1f4ac}';
 
 /// Ce qu'il faut pour mettre en mots un message.
 pub struct MessageContext<'a> {
@@ -34,6 +41,38 @@ impl Resolve for MessageContext<'_> {
 
     fn channel(&self, id: u64) -> String {
         self.store.channel_name(id).unwrap_or_else(|| t::UNKNOWN_CHANNEL.get(self.lang)).to_string()
+    }
+
+    /// Pastille d'une adresse de salon ou de message (lot L117) : seulement ce que je peux déjà
+    /// lire ici. Un salon caché, introuvable ou d'un serveur non rejoint reste neutre ; le salon
+    /// d'un autre serveur n'est désigné que par le nom du serveur.
+    fn chat_link(&self, link: &ChatLink) -> Option<String> {
+        use crate::i18n::table::tagcard::t as pill;
+        let store = self.store;
+        let msg_mark = |name: String| if link.message.is_some() { format!("{name} {SEP} {BUBBLE}") } else { name };
+        let unknown = || format!("#{}", pill::PILL_UNKNOWN_CHANNEL.get(self.lang));
+        let Some(guild) = link.guild else {
+            // Messages privés : le nom de la conversation si elle est connue.
+            return Some(match store.dms.iter().find(|d| d.id == link.channel) {
+                Some(dm) if !chat_link::clean(&dm.name, MAX_NAME).is_empty() => msg_mark(chat_link::clean(&dm.name, MAX_NAME)),
+                _ => pill::PILL_UNKNOWN_DM.get(self.lang).to_string(),
+            });
+        };
+        let Some(g) = store.guilds.iter().find(|g| g.id == guild) else { return Some(unknown()) };
+        if self.message.guild_id != Some(guild) {
+            return Some(msg_mark(chat_link::clean(&g.name, MAX_NAME)));
+        }
+        let readable = |id: u64| !store.is_hidden(id) && store.can(id, Permissions::VIEW_CHANNEL) != Verdict::Refuse && store.can(id, Permissions::READ_MESSAGE_HISTORY) != Verdict::Refuse;
+        // Fil (publication de forum comprise) : le salon parent doit être lisible.
+        if let Some(t) = store.threads.get(link.channel).filter(|t| t.guild_id == guild) {
+            let Some(parent) = g.channels.iter().find(|c| c.id == t.parent_id).filter(|c| readable(c.id)) else { return Some(unknown()) };
+            let (parent_name, name) = (chat_link::clean(&parent.name, MAX_NAME), chat_link::clean(&t.name, MAX_NAME));
+            return Some(if parent.kind.is_forum() { format!("#{parent_name} {SEP} {name}") } else { msg_mark(format!("#{name}")) });
+        }
+        Some(match g.channels.iter().find(|c| c.id == link.channel).filter(|c| readable(c.id)) {
+            Some(c) => msg_mark(format!("#{}", chat_link::clean(&c.name, MAX_NAME))),
+            None => unknown(),
+        })
     }
 
     fn time(&self, secs: i64, style: TimeStyle) -> Option<String> {
@@ -126,6 +165,88 @@ fn parse_message_inner(store: &Store, message: &Message, lang: Lang, h24: bool) 
         }
     }
     doc
+}
+
+#[cfg(test)]
+mod pill_tests {
+    use super::*;
+    use crate::state::model::{Channel, ChannelKind, Dm, Guild, Member, Overwrite, OverwriteKind, Role, User};
+    use crate::state::perms::Permissions as P;
+
+    const G: u64 = 9;
+    const OPEN: u64 = 20;
+    const SECRET: u64 = 21;
+    const FORUM: u64 = 23;
+
+    fn channel(id: u64, name: &str, kind: ChannelKind, overwrites: Vec<Overwrite>) -> Channel {
+        Channel { id, name: name.into(), kind, position: id as i32, parent: None, overwrites: Some(overwrites), slowmode: 0 }
+    }
+
+    /// Serveur 9 « Atelier » (salon lisible, salon caché, forum et sa publication) et serveur 8 « Ailleurs ».
+    fn store() -> Store {
+        let mut s = Store::new();
+        s.me = Some(User::new(1, "moi".into()));
+        let base = P(P::VIEW_CHANNEL.0 | P::SEND_MESSAGES.0 | P::READ_MESSAGE_HISTORY.0);
+        let hidden = Overwrite { id: G, kind: OverwriteKind::Role, allow: P::NONE, deny: P::VIEW_CHANNEL };
+        let mut atelier = Guild::new(
+            G,
+            "Atelier".into(),
+            vec![channel(OPEN, "général", ChannelKind::Text, Vec::new()), channel(SECRET, "secret", ChannelKind::Text, vec![hidden]), channel(FORUM, "idées", ChannelKind::Forum, Vec::new())],
+        );
+        atelier.roles = vec![Role { id: G, name: "@everyone".into(), color: 0, position: 0, permissions: base, mentionable: false }];
+        atelier.owner_id = Some(2);
+        atelier.me = Some(Member::default());
+        s.guilds.push(atelier);
+        s.guilds.push(Guild::new(8, "Ailleurs".into(), vec![channel(80, "coulisses", ChannelKind::Text, Vec::new())]));
+        s.dms.push(Dm::new(50, "Alice\u{202e}".into(), 0));
+        s.refresh_permissions();
+        s
+    }
+
+    fn pill(s: &Store, guild: Option<u64>, channel: u64, message: Option<u64>) -> String {
+        let m = tests_message(G);
+        MessageContext { store: s, message: &m, lang: Lang::Fr, h24: true }.chat_link(&ChatLink { guild, channel, message }).unwrap_or_default()
+    }
+
+    #[test]
+    fn pills_name_only_what_can_be_read() {
+        let s = store();
+        let unknown = format!("#{}", crate::i18n::table::tagcard::t::PILL_UNKNOWN_CHANNEL.get(Lang::Fr));
+        assert_eq!(pill(&s, Some(G), OPEN, None), "#général");
+        assert_eq!(pill(&s, Some(G), OPEN, Some(5)), "#général \u{203a} \u{1f4ac}");
+        // Salon caché : jamais son nom.
+        assert!(s.is_hidden(SECRET));
+        assert_eq!(pill(&s, Some(G), SECRET, Some(5)), unknown);
+        // Salon qui n'existe pas, ou serveur non rejoint.
+        assert_eq!(pill(&s, Some(G), 999, None), unknown);
+        assert_eq!(pill(&s, Some(77), 80, Some(1)), unknown);
+        // Autre serveur rejoint : son nom, jamais celui du salon.
+        assert_eq!(pill(&s, Some(8), 80, Some(1)), "Ailleurs \u{203a} \u{1f4ac}");
+        assert_eq!(pill(&s, Some(8), 80, None), "Ailleurs");
+        // MP : nom nettoyé de la conversation, ou texte neutre.
+        assert_eq!(pill(&s, None, 50, None), "Alice");
+        assert_eq!(pill(&s, None, 51, None), crate::i18n::table::tagcard::t::PILL_UNKNOWN_DM.get(Lang::Fr));
+    }
+}
+
+#[cfg(test)]
+fn tests_message(guild: u64) -> Message {
+    Message {
+        id: 1,
+        channel_id: 20,
+        guild_id: Some(guild),
+        author_id: 0,
+        author: String::new(),
+        author_avatar: crate::state::model::Avatar::default_for(0),
+        content: String::new(),
+        attachments: Vec::new(),
+        embeds: Vec::new(),
+        mentions: Vec::new(),
+        mention_everyone: false,
+        edited: false,
+        system: None,
+        meta: Default::default(),
+    }
 }
 
 #[cfg(test)]

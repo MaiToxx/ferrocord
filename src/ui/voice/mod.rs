@@ -528,6 +528,20 @@ mod ptt_tests {
         assert!(chord_held(&chord("V", true), true, true, egui::Modifiers::NONE));
     }
 
+    /// Le son d'un direct retenu à 50 % suit la même courbe que les voix.
+    #[test]
+    fn stream_audio_prefs_use_the_volume_curve() {
+        use crate::state::voice::{volume_gain, VoiceCmd};
+        use crate::state::Cmd;
+        let key = 77 | crate::voice::STREAM_AUDIO;
+        let mut app = crate::ui::keys::tests::app();
+        app.local.prefs.voice.users.insert(key, UserVoice { volume: 50, muted: false });
+        let _ = app.store.take_commands();
+        app.voice_send_stream_prefs();
+        let cmds = app.store.take_commands();
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(key, volume_gain(50)))), "{cmds:?}");
+    }
+
     /// Préférence enregistrée pour X, X déjà dans l'appel d'un MP : après
     /// « Accepter » et une passe, le moteur reçoit son volume et son muet.
     #[test]
@@ -544,7 +558,7 @@ mod ptt_tests {
         app.store.accept_call(50);
         app.voice_sounds();
         let cmds = app.store.take_commands();
-        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
+        assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, crate::state::voice::volume_gain(40)))), "{cmds:?}");
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
     }
 

@@ -54,6 +54,8 @@ pub mod backdrop {
 mod prefs_desk;
 // Lecture à voix haute d'un message (lot R du groupe 3).
 pub mod speech;
+// Enregistrer un fichier : nom sûr, écriture atomique, boîte « Enregistrer sous » (audit 2, lot L122).
+pub mod save;
 // Horloge de dernière entrée, pour le statut inactif automatique (lot FF).
 pub mod idle;
 // Identité d'application de Windows (AppUserModelID) du processus (audit 2, lot L90).
@@ -66,7 +68,11 @@ pub mod memoire;
 pub mod netwatch;
 // Vue de vérification (captcha) temporaire, WebView2 sous Windows (lot L106).
 pub mod captcha;
+// Fichiers copiés dans l'Explorateur, lus au presse-papiers (audit 2, lot L116).
+pub mod clipboard_files;
 
+// Pastille du nombre de mentions sur le bouton de la barre des tâches (lot L118).
+pub mod badge;
 // Raccourcis globaux (micro, casque) hors de la fenêtre.
 pub mod hotkeys;
 // Pointeur pendant un glisser-déposer de fichiers (dépôt sur un salon de la liste).
@@ -166,12 +172,14 @@ pub fn desktop_dir() -> Option<PathBuf> {
 
 /// Client HTTP à compléter (agent, délais…). Sur Android, les certificats
 /// sont vérifiés par les racines de Mozilla embarquées : le vérificateur du
-/// système de reqwest y exige une classe Java absente de l'APK.
+/// système de reqwest y exige une classe Java absente de l'APK. La
+/// décompression est coupée (les options `gzip` et `deflate` de reqwest
+/// l'activent sinon partout) : seul le client de l'API la rallume.
 pub fn http_builder() -> reqwest::ClientBuilder {
     #[cfg(target_os = "android")]
-    return reqwest::Client::builder().tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| reqwest::Certificate::from_der(c).ok()));
+    return reqwest::Client::builder().tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| reqwest::Certificate::from_der(c).ok())).no_gzip().no_deflate();
     #[cfg(not(target_os = "android"))]
-    reqwest::Client::builder()
+    reqwest::Client::builder().no_gzip().no_deflate()
 }
 
 /// Touche retour sans écran précédent : sur Android, l'application passe en

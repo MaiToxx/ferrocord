@@ -47,7 +47,12 @@ where
         tokio::select! {
             f = rx.recv() => {
                 let Some(f) = f else { break };
-                let out = proto.handle(&f);
+                // Une panique du décodeur sur une trame hostile ne doit pas arrêter Ferrocord :
+                // la connexion est fermée (l'état de `proto` peut être incohérent).
+                let Some(out) = crate::panics::contain(|| proto.handle(&f)) else {
+                    crate::sharelog::line(format_args!("rpc : trame RPC refusée : analyse interrompue"));
+                    break;
+                };
                 let mut failed = false;
                 for reply in &out.replies {
                     failed |= w.write_all(reply).await.is_err();
@@ -156,6 +161,20 @@ mod tests {
         assert!(matches!(log.first(), Some(RpcEvent::Connected { conn: 3, app_id: 77, .. })));
         assert!(details.len() <= 2 && details.last() == Some(&Some("trois".into())), "{details:?}");
         assert_eq!(log.last(), Some(&RpcEvent::Disconnected { conn: 3 }));
+    }
+
+    #[tokio::test]
+    async fn panicking_frame_closes_only_that_connection() {
+        let (sink, log) = recorder();
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(session_with(server, 5, sink, fake_proc, HANDSHAKE_WAIT, GAP));
+        send(&mut client, OP_HANDSHAKE, json!({ "v": 1, "client_id": "77" })).await;
+        assert_eq!(recv(&mut client).await.1["evt"], "READY");
+        client.write_all(&encode(OP_FRAME, super::super::proto::PANIC_TRIGGER)).await.unwrap_or_else(|e| panic!("{e}"));
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(matches!(ended, Ok(Ok(()))), "la session se termine sans paniquer : {ended:?}");
+        let log = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(log.last(), Some(&RpcEvent::Disconnected { conn: 5 }));
     }
 
     #[tokio::test]

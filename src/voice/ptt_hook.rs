@@ -7,22 +7,48 @@
 //! Seul fichier `unsafe` du vocal : l'API Win32 l'exige, et aucune crate déjà
 //! présente ne l'enveloppe.
 //!
-//! Posé seulement pendant un appel en appui-pour-parler (l'orchestrateur
-//! tient le [`Hook`] et le lâche à la fin), sur un fil à lui qui fait tourner
-//! la boucle de messages exigée par Windows. Le crochet ne regarde que les
+//! Un seul crochet par processus, sur un fil à lui qui fait tourner la boucle
+//! de messages exigée par Windows. Deux propriétaires s'en servent : le vocal
+//! (appui-pour-parler et appui-pour-couper, pendant un appel) et l'interface
+//! (bascules globales du micro et du casque sur une touche seule, lot L118).
+//! Il est posé tant que l'un des deux veut une touche, retiré quand plus
+//! personne n'en veut. Le crochet ne regarde que les
 //! touches choisies (`ptt_keys::filter`) : aucune autre frappe n'est lue ni
 //! retenue, et toutes sont transmises telles quelles au reste du système.
 //! Une minuterie du même fil relâche un appui dont le relâchement a échappé
 //! au crochet (fenêtre élevée au premier plan), sans jamais toucher à un
 //! appui de moins de 100 ms : Windows appelle le crochet avant de mettre à
-//! jour l'état asynchrone de la touche.
+//! jour l'état asynchrone de la touche. Elle n'est armée que pendant qu'une
+//! case est tenue : hors appui, le fil du crochet ne se réveille jamais.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use super::ptt_keys::{Target, Targets};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::ptt_keys::{Slots, Target, Targets, Toggles, VOICE_SLOTS};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Touches choisies enfoncées (une case par raccourci ; lu par le fil de capture de l'appel).
-static PRESSED: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static PRESSED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+
+/// Fronts d'appui vus pour chaque bascule globale, pas encore repris par l'interface.
+/// Atomiques : le crochet n'y prend aucun verrou.
+static FIRED_TOGGLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Reprend (et remet à zéro) les fronts des deux bascules : combien de fois
+/// chacune a été frappée depuis le dernier appel.
+pub fn take_toggles() -> [u32; 2] {
+    [FIRED_TOGGLE[0].swap(0, Ordering::AcqRel), FIRED_TOGGLE[1].swap(0, Ordering::AcqRel)]
+}
+
+/// Un front d'appui de la bascule `i`, et le réveil de l'interface. Sans verrou.
+fn fire_toggle(i: usize) {
+    FIRED_TOGGLE[i].fetch_add(1, Ordering::AcqRel);
+    wake();
+}
+
+/// Front simulé sur la bascule `i` (essais : aucun crochet réel).
+#[cfg(test)]
+pub fn simulate_toggle(i: usize) {
+    FIRED_TOGGLE[i].fetch_add(1, Ordering::AcqRel);
+}
 
 /// Réveil de l'interface à chaque front (appui, relâchement) vu par le crochet
 /// ou par le sondage des boutons de souris : le son d'appui part tout de suite,
@@ -108,6 +134,8 @@ pub fn pressed() -> bool {
 /// Comme [`pressed`], mais interroge aussi l'état asynchrone des boutons de
 /// souris et le retient : appelée par le seul fil de capture de l'appel.
 pub fn poll() -> bool {
+    // Les bascules globales sur un bouton de souris sont lues à chaque passe, quoi qu'il en soit des autres.
+    imp::mouse_pressed(VOICE_SLOTS..5);
     PRESSED[..2].iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_pressed(0..2)
 }
 
@@ -135,9 +163,9 @@ fn pack_opt(t: &Option<Target>) -> u64 {
 
 #[cfg(windows)]
 mod imp {
-    use super::super::ptt_keys::{filter, mouse_step, stale, Mods, Targets};
-    use super::{pack_opt, unpack, PRESSED};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use super::super::ptt_keys::{filter, mouse_step, stale, toggle_front, watchdog_needed, Mods, Slots, VOICE_SLOTS};
+    use super::{fire_toggle, pack_opt, unpack, PRESSED};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{mpsc, OnceLock};
     use std::thread::JoinHandle;
     use std::time::Instant;
@@ -146,22 +174,40 @@ mod imp {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT, WM_TIMER,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT, WM_TIMER,
     };
 
     /// Touches surveillées par le crochet, lues par le rappel.
-    static TARGETS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static TARGETS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     /// Boutons de souris surveillés, lus par la capture.
-    static MOUSE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static MOUSE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     /// Bouton de souris retenu comme enfoncé (un par case) : les modificateurs
     /// ne sont exigés qu'au passage de relâché à enfoncé.
-    static MOUSE_HELD: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+    static MOUSE_HELD: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
     /// Instant (ms depuis le premier appui lu) où chaque touche a été vue enfoncée.
-    static PRESS_AT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static PRESS_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     /// Délai de la minuterie anti-blocage (ms) : un relâchement manqué est
     /// repris moins de 100 + 150 ms après (jamais en dessous de l'âge minimal).
     const WATCHDOG_MS: u32 = 150;
+    /// Numéro de la minuterie armée (0 = aucune) ; lu et écrit par le seul fil
+    /// du crochet (rappel compris), qui est aussi celui de la minuterie.
+    static TIMER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Arme la minuterie si une case est tenue, la coupe sinon : hors appui, le
+    /// fil du crochet ne se réveille pas. À n'appeler que depuis le fil du crochet.
+    fn sync_timer() {
+        let need = watchdog_needed(PRESSED.iter().map(|p| p.load(Ordering::Relaxed)));
+        let id = TIMER.load(Ordering::Relaxed);
+        if need && id == 0 {
+            // SAFETY: minuterie du fil courant, sans fenêtre ni rappel.
+            TIMER.store(unsafe { SetTimer(None, 0, WATCHDOG_MS, None) }, Ordering::Relaxed);
+        } else if !need && id != 0 {
+            // SAFETY: coupe la minuterie armée plus haut sur ce même fil.
+            let _ = unsafe { KillTimer(None, id) };
+            TIMER.store(0, Ordering::Relaxed);
+        }
+    }
 
     fn now_ms() -> u64 {
         EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -179,9 +225,13 @@ mod imp {
 
     /// Un bouton de souris choisi est tenu. Les modificateurs voulus ne sont
     /// lus qu'au passage de relâché à enfoncé ; ensuite seul le bouton compte.
+    ///
+    /// Les cases des bascules (à partir de `VOICE_SLOTS`) ne renvoient rien :
+    /// un front d'appui y est compté pour l'interface (`fire_toggle`).
     pub fn mouse_pressed(slots: std::ops::Range<usize>) -> bool {
         let mut any = false;
-        for (slot, held) in MOUSE[slots.clone()].iter().zip(&MOUSE_HELD[slots]) {
+        let first = slots.start;
+        for (i, (slot, held)) in MOUSE[slots.clone()].iter().zip(&MOUSE_HELD[slots]).enumerate() {
             let Some(t) = unpack(slot.load(Ordering::Relaxed)) else {
                 held.store(false, Ordering::Relaxed);
                 continue;
@@ -189,10 +239,17 @@ mod imp {
             let was = held.load(Ordering::Relaxed);
             let now = mouse_step(&t, was, down(t.vk as u16), mods);
             held.store(now, Ordering::Relaxed);
-            if now != was {
-                super::wake();
+            let at = first + i;
+            if at >= VOICE_SLOTS {
+                if now && !was {
+                    fire_toggle(at - VOICE_SLOTS);
+                }
+            } else {
+                if now != was {
+                    super::wake();
+                }
+                any |= now;
             }
-            any |= now;
         }
         any
     }
@@ -204,7 +261,7 @@ mod imp {
 
     /// Boutons de souris à surveiller (le reste des cases est vidé) ; un
     /// changement de bouton remet à zéro l'état « tenu ».
-    pub fn set_mouse(t: &Targets) {
+    pub fn set_mouse(t: &Slots) {
         for ((slot, held), t) in MOUSE.iter().zip(&MOUSE_HELD).zip(t) {
             let new = pack_opt(t);
             if slot.swap(new, Ordering::Relaxed) != new {
@@ -235,19 +292,28 @@ mod imp {
             // `lparam` pointe un KBDLLHOOKSTRUCT valide le temps de l'appel ;
             // on n'en lit qu'un champ, sans le garder.
             let vk = unsafe { (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode };
-            for ((slot, pressed), at) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT) {
+            let mut changed = false;
+            for (i, ((slot, pressed), at)) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT).enumerate() {
                 let was = pressed.load(Ordering::Relaxed);
-                if let Some(t) = unpack(slot.load(Ordering::Relaxed))
-                    && let Some(p) = filter(&t, wparam.0 as u32, vk, was, mods)
-                {
+                let Some(t) = unpack(slot.load(Ordering::Relaxed)) else { continue };
+                // Bascule (cases après le vocal) : un front par appui, aucun si la
+                // fenêtre de Ferrocord a le clavier (règle pure : `toggle_front`).
+                let (state, fire) = if i >= VOICE_SLOTS { toggle_front(&t, wparam.0 as u32, vk, was, ours, mods) } else { (filter(&t, wparam.0 as u32, vk, was, mods), false) };
+                if let Some(p) = state {
                     if p && !was {
                         at.store(now_ms(), Ordering::Relaxed);
                     }
                     pressed.store(p, Ordering::Relaxed);
-                    if p != was {
+                    changed |= p != was;
+                    if fire {
+                        fire_toggle(i - VOICE_SLOTS);
+                    } else if i < VOICE_SLOTS && p != was {
                         super::wake();
                     }
                 }
+            }
+            if changed {
+                sync_timer();
             }
         }
         // SAFETY: les paramètres reçus sont transmis tels quels au crochet
@@ -255,16 +321,25 @@ mod imp {
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    /// La fenêtre principale de Ferrocord a le clavier. Sans allocation ni verrou.
+    fn ours() -> bool {
+        // SAFETY: GetForegroundWindow ne prend aucun argument et ne touche à aucune mémoire de l'appelant.
+        let front = unsafe { GetForegroundWindow() };
+        crate::platform::caption::window() == Some(front)
+    }
+
     /// Relâche un appui que l'état asynchrone dit fini (et qui dure depuis
     /// assez longtemps pour que cet état soit à jour).
     fn release_stale() {
-        for ((slot, pressed), at) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT) {
+        for (i, ((slot, pressed), at)) in TARGETS.iter().zip(&PRESSED).zip(&PRESS_AT).enumerate() {
             if let Some(t) = unpack(slot.load(Ordering::Relaxed))
                 && pressed.load(Ordering::Relaxed)
                 && stale(true, down(t.vk as u16), now_ms().saturating_sub(at.load(Ordering::Relaxed)))
             {
                 pressed.store(false, Ordering::Relaxed);
-                super::wake();
+                if i < VOICE_SLOTS {
+                    super::wake();
+                }
             }
         }
     }
@@ -275,7 +350,11 @@ mod imp {
     }
 
     impl Hook {
-        pub fn start(targets: Targets) -> Option<Hook> {
+        pub fn start(targets: Slots) -> Option<Hook> {
+            // Les essais ne posent jamais de crochet réel.
+            if cfg!(test) {
+                return None;
+            }
             for (slot, t) in TARGETS.iter().zip(&targets) {
                 slot.store(pack_opt(t), Ordering::Relaxed);
             }
@@ -308,12 +387,14 @@ mod imp {
                     // messages exigée par les crochets bas niveau, `msg`
                     // reste une variable locale valide.
                     unsafe {
-                        let timer = SetTimer(None, 0, WATCHDOG_MS, None);
+                        // Aucune minuterie au départ : `hook_proc` l'arme à l'enfoncement d'une case.
                         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                             if msg.message == WM_TIMER {
                                 release_stale();
+                                sync_timer();
                             }
                         }
+                        let timer = TIMER.swap(0, Ordering::Relaxed);
                         if timer != 0 {
                             let _ = KillTimer(None, timer);
                         }
@@ -354,12 +435,12 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::super::ptt_keys::Targets;
+    use super::super::ptt_keys::Slots;
 
     pub struct Hook;
 
     impl Hook {
-        pub fn start(_targets: Targets) -> Option<Hook> {
+        pub fn start(_targets: Slots) -> Option<Hook> {
             None
         }
     }
@@ -372,7 +453,7 @@ mod imp {
         false
     }
 
-    pub fn set_mouse(_t: &Targets) {}
+    pub fn set_mouse(_t: &Slots) {}
 
     pub fn key_down(_vk: u32) -> bool {
         false
@@ -385,12 +466,17 @@ mod imp {
 
 pub use imp::{key_down, vk_char, Hook};
 
+/// Les cinq cases voulues, les trois du vocal puis les deux bascules de l'interface.
+fn merge(voice: Targets, toggles: Toggles) -> Slots {
+    [voice[0], voice[1], voice[2], toggles[0], toggles[1]]
+}
+
 /// Cibles au clavier seulement (le crochet) et aux boutons de souris seulement
 /// (lus par état asynchrone, sans crochet).
-fn split(want: Targets) -> (Targets, Targets) {
+fn split(want: Slots) -> (Slots, Slots) {
     let mut kb = want;
     let mut mouse = want;
-    for i in 0..3 {
+    for i in 0..want.len() {
         if want[i].is_some_and(|t| super::ptt_keys::is_mouse(t.vk)) {
             kb[i] = None;
         } else {
@@ -402,17 +488,55 @@ fn split(want: Targets) -> (Targets, Targets) {
 
 /// Le crochet voulu : posé, remplacé ou retiré (jamais posé pour des boutons
 /// de souris seuls). Un échec de pose est retenu avec ses touches : pas de
-/// nouvel essai à chaque image.
-pub(super) fn sync(hook: &mut Option<(Targets, Option<Hook>)>, want: Targets) {
-    let (kb, mouse) = split(want);
-    imp::set_mouse(&mouse);
-    if hook.as_ref().map_or([None; 3], |h| h.0) == kb {
+/// nouvel essai à chaque image. `start` pose le crochet (double dans les essais).
+fn resync<H>(hook: &mut Option<(Slots, Option<H>)>, kb: Slots, start: impl FnOnce(Slots) -> Option<H>) {
+    if hook.as_ref().map_or([None; 5], |h| h.0) == kb {
         return;
     }
     *hook = None;
     if kb.iter().any(Option::is_some) {
-        *hook = Some((kb, Hook::start(kb)));
+        *hook = Some((kb, start(kb)));
     }
+}
+
+/// Ce que veulent les deux propriétaires du crochet, et le crochet posé.
+struct Shared {
+    voice: Targets,
+    toggles: Toggles,
+    hook: Option<(Slots, Option<Hook>)>,
+}
+
+impl Shared {
+    fn apply(&mut self) {
+        let (kb, mouse) = split(merge(self.voice, self.toggles));
+        imp::set_mouse(&mouse);
+        resync(&mut self.hook, kb, Hook::start);
+    }
+}
+
+static SHARED: std::sync::Mutex<Shared> = std::sync::Mutex::new(Shared { voice: [None; 3], toggles: [None; 2], hook: None });
+
+fn with_shared(f: impl FnOnce(&mut Shared)) {
+    if let Ok(mut s) = SHARED.lock() {
+        f(&mut s);
+    }
+}
+
+/// Touches voulues par le vocal (appui-pour-parler, appui-pour-couper) : le
+/// crochet reste posé tant que les bascules de l'interface en veulent une.
+pub(super) fn sync_voice(want: Targets) {
+    with_shared(|s| {
+        s.voice = want;
+        s.apply();
+    });
+}
+
+/// Touches voulues par l'interface pour ses deux bascules globales.
+pub(super) fn sync_toggles(want: Toggles) {
+    with_shared(|s| {
+        s.toggles = want;
+        s.apply();
+    });
 }
 
 #[cfg(test)]
@@ -449,15 +573,61 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 
+    fn key(vk: u32) -> Option<Target> {
+        Some(Target { vk, ctrl: false, alt: false, shift: false })
+    }
+
     #[test]
     fn mouse_targets_never_get_a_keyboard_hook() {
-        let key = Some(Target { vk: 0x56, ctrl: false, alt: false, shift: false });
-        let mouse = Some(Target { vk: 0x05, ctrl: false, alt: false, shift: false });
-        assert_eq!(split([key, mouse, None]), ([key, None, None], [None, mouse, None]));
-        let mut h = None;
-        sync(&mut h, [mouse, None, None]);
+        let (k, mouse) = (key(0x56), key(0x05));
+        assert_eq!(split(merge([k, mouse, None], [None, None])), ([k, None, None, None, None], [None, mouse, None, None, None]));
+        // Une bascule sur un bouton de souris n'appelle pas de crochet non plus.
+        assert_eq!(split(merge([None; 3], [mouse, None])), ([None; 5], [None, None, None, mouse, None]));
+        let mut h: Option<(Slots, Option<u8>)> = None;
+        resync(&mut h, split(merge([mouse, None, None], [mouse, None])).0, |_| Some(1));
         assert!(h.is_none());
-        // Les statiques globales ne restent pas posées pour les autres essais.
-        sync(&mut h, [None; 3]);
+    }
+
+    /// Le crochet est partagé : posé tant que le vocal OU l'interface veut une touche,
+    /// retiré quand plus personne n'en veut ; aucun crochet réel ici (`start` est un double).
+    #[test]
+    fn the_hook_stays_while_either_owner_wants_a_key() {
+        let (v, m) = (key(0x56), key(0x4D));
+        let starts = std::cell::Cell::new(0);
+        let start = |_: Slots| {
+            starts.set(starts.get() + 1);
+            Some(())
+        };
+        let mut h: Option<(Slots, Option<()>)> = None;
+        let want = |voice: Targets, toggles: Toggles| split(merge(voice, toggles)).0;
+        // L'appel pose le crochet, la bascule globale vient s'y ajouter : un seul crochet, remplacé.
+        resync(&mut h, want([v, None, None], [None, None]), start);
+        assert!(h.is_some());
+        resync(&mut h, want([v, None, None], [m, None]), start);
+        assert_eq!(starts.get(), 2, "remplacé pour ajouter la case");
+        // Même demande : rien n'est refait.
+        resync(&mut h, want([v, None, None], [m, None]), start);
+        assert_eq!(starts.get(), 2);
+        // L'appel finit alors qu'une bascule globale reste : crochet gardé (avec la seule bascule).
+        resync(&mut h, want([None; 3], [m, None]), start);
+        assert!(h.as_ref().is_some_and(|h| h.0 == [None, None, None, m, None]), "gardé pour la bascule");
+        // Plus personne : retiré.
+        resync(&mut h, want([None; 3], [None, None]), start);
+        assert!(h.is_none(), "retiré quand plus personne n'en veut");
+        // Une bascule seule, sans appel, pose bien le crochet.
+        resync(&mut h, want([None; 3], [None, m]), start);
+        assert!(h.is_some());
+    }
+
+    /// Les fronts des bascules se comptent sans verrou et se reprennent à zéro.
+    #[test]
+    fn toggle_fronts_are_counted_and_taken_once() {
+        let _lock = super::super::toggle_test_lock();
+        let _ = take_toggles();
+        simulate_toggle(0);
+        simulate_toggle(0);
+        simulate_toggle(1);
+        assert_eq!(take_toggles(), [2, 1]);
+        assert_eq!(take_toggles(), [0, 0]);
     }
 }

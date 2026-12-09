@@ -4,7 +4,7 @@
 //! le faux serveur local.
 
 use crate::support::{ids::*, *};
-use ferrocord::state::{Cmd, Event, Status};
+use ferrocord::state::{Cmd, Event, Problem, Status};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -491,4 +491,67 @@ async fn an_unanswered_probe_closes_the_connection_and_resumes() {
     assert_eq!(s.conn.closed_with().await, Some(4000));
     assert!(at.elapsed() >= Duration::from_secs(4), "{:?}", at.elapsed());
     assert_eq!(s.gw.accept().await.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+}
+
+// ====================================================================== fermetures de protocole
+
+/// Ferme la connexion courante avec `code`, accepte la reprise qui suit (même session, op 6)
+/// et la valide par RESUMED : la session redevient établie.
+async fn reopen(s: &mut Setup, code: u16, seq: u64) {
+    s.conn.close(code).await;
+    let mut conn = s.gw.accept().await;
+    let d = conn.hello_resume(QUIET).await;
+    assert_eq!(d["session_id"], "session-fictive-0001", "la reprise garde la même session");
+    conn.dispatch("RESUMED", seq, json!({})).await;
+    s.client.until("RESUMED", |e| matches!(e, Event::Status(Status::Connected))).await;
+    s.conn = conn;
+}
+
+async fn stopped_with(s: &mut Setup, code: u16) {
+    s.client.until("arrêt de protocole", |e| matches!(e, Event::Fatal { problem: Problem::ProtocolLoop { code: c }, bad_token: false } if *c == code)).await;
+}
+
+/// Trois 4002 de suite, chacun juste après un RESUMED : les deux premiers suivent la reprise
+/// ordinaire, le troisième arrête la connexion (un paquet fautif serait renvoyé en boucle).
+#[tokio::test]
+async fn three_4002_closes_in_a_row_stop_the_connection() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    reopen(&mut s, 4002, 2).await;
+    reopen(&mut s, 4002, 3).await;
+    s.conn.close(4002).await;
+    stopped_with(&mut s, 4002).await;
+}
+
+/// Une session qui a tenu au-delà de `stable_after` (30 × BASE) remet le compte à zéro.
+#[tokio::test]
+async fn a_session_that_held_resets_the_protocol_count() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    reopen(&mut s, 4002, 2).await;
+    reopen(&mut s, 4002, 3).await;
+    tokio::time::sleep(BASE * 45).await;
+    s.conn.close(4002).await;
+    // Pas d arrêt : la reprise revient.
+    let mut conn = s.gw.accept().await;
+    assert_eq!(conn.hello_resume(QUIET).await["session_id"], "session-fictive-0001");
+}
+
+/// Une coupure entre deux fermetures de protocole ne remet rien à zéro ; 4001 et 4005 comptent aussi.
+#[tokio::test]
+async fn a_plain_cut_does_not_reset_and_4001_4005_count_too() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    reopen(&mut s, 4002, 2).await;
+    reopen(&mut s, 1001, 3).await;
+    reopen(&mut s, 4001, 4).await;
+    s.conn.close(4005).await;
+    stopped_with(&mut s, 4005).await;
+}
+
+/// 4003 et 4000 ne sont pas des fermetures de protocole : elles ne comptent pas.
+#[tokio::test]
+async fn closes_4003_and_4000_are_not_counted() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    reopen(&mut s, 4002, 2).await;
+    reopen(&mut s, 4003, 3).await;
+    reopen(&mut s, 4000, 4).await;
+    reopen(&mut s, 4002, 5).await;
 }

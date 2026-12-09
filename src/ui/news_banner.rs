@@ -45,7 +45,8 @@ impl App {
     /// « Télécharger » : garde les notes de la version pour le lancement qui suivra l'installation.
     pub(super) fn news_keep(&self, m: &crate::install::update::Manifest) {
         if let Some(dir) = &self.news.dir {
-            news::save(dir, &m.version.to_string(), &m.notes);
+            // Les notes de chaque version sautée, pas seulement de la dernière.
+            news::save(dir, &m.version.to_string(), &news::cumulative(m, crate::install::update::Version::current(), self.lang));
         }
     }
 

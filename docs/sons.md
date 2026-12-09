@@ -97,3 +97,14 @@ logique partagent le même état : un seul son par appui.
   de faux octets dont l'essai calcule l'empreinte (juste : écrit ; fausse :
   rien ; trop gros : refusé ; déjà présent : aucune requête ; hors ligne : sans
   plantage).
+
+## Courbe du volume par personne et des directs (lot L124)
+
+Le curseur de volume d'une personne ou du son d'un direct (0 à 200 %) suit une
+courbe en décibels (`state::voice::volume_gain`) : de 0 à 100 %, de -50 dB à
+0 dB ; de 100 à 200 %, jusqu'à +6 dB ; 0 coupe et 100 % laisse le son intact.
+Les pourcentages enregistrés ne changent pas, mais une voix réglée sous 100 %
+s'entend plus bas qu'avant (50 % vaut -25 dB, et non plus -6 dB) ; pour retrouver
+l'ancien niveau, remonter le curseur vers 85 à 90 %. Essais :
+`state::voice::tests::volume_curve_follows_decibels`,
+`ui::voice::ptt_tests` (préférences rejouées et son d'un direct).

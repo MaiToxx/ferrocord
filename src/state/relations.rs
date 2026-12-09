@@ -284,6 +284,8 @@ pub enum RelationsNotice {
     Captcha { action: RelationsAction },
     /// Des actions d'amis attendent leur tour (file espacée du réseau).
     Queued { waiting: u32, every_s: u32 },
+    /// Écriture refusée : l'instantané de démarrage est affiché, Discord n'a pas encore répondu.
+    NotConnected,
     /// Avis de la garde anti-rafale : `n` écritures de ce genre récemment.
     Rafale { genre: super::notice::Genre, n: u32 },
 }
@@ -311,9 +313,60 @@ pub struct Relations {
     pub(super) opening: Option<u64>,
     /// Demandes d'ami reçues pendant la session, pas encore annoncées (lot FF).
     fresh_incoming: Vec<u64>,
+    /// Les relations viennent de l'instantané de démarrage (lot L121), pas de
+    /// Discord : remplacées à READY, jamais écrites.
+    startup: bool,
 }
 
+/// Relations gardées au plus par l'instantané de démarrage.
+pub const MAX_STARTUP: usize = 2000;
+
 impl Relations {
+    /// Relations à garder dans l'instantané : amis d'abord, puis demandes
+    /// reçues, envoyées et bloqués, chacun trié par identifiant (même fichier
+    /// d'une capture à l'autre), au plus [`MAX_STARTUP`]. La personne suit
+    /// chaque relation.
+    pub fn startup_list(&self) -> Vec<Relation> {
+        let rank = |k: RelKind| match k {
+            RelKind::Friend => Some(0u8),
+            RelKind::Incoming => Some(1),
+            RelKind::Outgoing => Some(2),
+            RelKind::Blocked => Some(3),
+            RelKind::Other => None,
+        };
+        let mut all: Vec<(u8, &Relation)> = self.relations.values().filter_map(|r| Some((rank(r.kind)?, r))).collect();
+        all.sort_unstable_by_key(|(k, r)| (*k, r.id));
+        all.truncate(MAX_STARTUP);
+        all.into_iter().map(|(_, r)| Relation { user: self.people.get(&r.id).cloned(), ..r.clone() }).collect()
+    }
+
+    /// Relations de l'instantané de démarrage, montrées avant READY (page Amis,
+    /// pastille des demandes). Sans effet une fois des relations connues.
+    pub(super) fn show_startup(&mut self, list: Vec<Relation>) {
+        if self.startup || !self.relations.is_empty() {
+            return;
+        }
+        for r in list {
+            self.add(r);
+        }
+        // Rien n'est une demande « arrivée pendant la session ».
+        self.fresh_incoming.clear();
+        self.startup = true;
+        self.bump();
+    }
+
+    /// Relations montrées par l'instantané ? (Toute écriture est alors refusée.)
+    pub fn is_startup(&self) -> bool {
+        self.startup
+    }
+
+    /// READY : oublie ce que l'instantané avait posé (les relations fraîches suivent).
+    pub(super) fn clear_startup(&mut self) {
+        if self.startup {
+            self.clear();
+        }
+    }
+
     pub fn rev(&self) -> u64 {
         self.rev
     }

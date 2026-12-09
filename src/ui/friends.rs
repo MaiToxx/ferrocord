@@ -313,6 +313,7 @@ pub(super) fn notice_text(lang: Lang, n: &RelationsNotice, h24: bool) -> String 
     match n {
         RelationsNotice::RequestSent { username } => f::request_sent(lang, username),
         RelationsNotice::Captcha { .. } => st::CAPTCHA.get(lang).to_string(),
+        RelationsNotice::NotConnected => crate::i18n::table::interactions::t::NOT_CONNECTED.get(lang).to_string(),
         RelationsNotice::Queued { waiting, every_s } => f::queued(lang, p::actions_waiting(lang, u64::from(*waiting)), every_s),
         RelationsNotice::Rafale { genre, .. } => match genre {
             Genre::Messages => st::RAFALE_MESSAGES,

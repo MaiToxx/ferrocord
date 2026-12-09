@@ -154,6 +154,7 @@ Mode « bureau » (défaut sous Windows), compte utilisateur.
 | Passerelle vocale (WebSocket) | le même | `Origin`, `Accept-Language` ; Identify vocal sans propriétés | jeton vocal seulement |
 | Voix (UDP) | sans objet | aucun | aucun |
 | CDN (images, émojis, autocollants, enregistrer une image, export) | le même | aucun | jamais |
+| CDN (fichier joint enregistré par « Télécharger » : boîte « Enregistrer sous », écriture en flux dans un fichier voisin renommé à la fin, 512 Mio au plus) | le même | aucun | jamais |
 | CDN (sons, messages vocaux, audio et vidéo joints) | le même | aucun | jamais |
 | Connexion par QR code | le même | WebSocket : `Origin`, `Accept-Language` ; échange du ticket : comme l'API | aucun |
 | Connexion par mot de passe (lot L106) | le même | comme l'API, plus `X-Fingerprint` (lu une fois dans `/experiments`) ; rejeu d'un défi : `X-Captcha-Key`, `X-Captcha-Rqtoken`, `X-Captcha-Session-Id` | aucun |

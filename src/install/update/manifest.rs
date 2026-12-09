@@ -17,6 +17,11 @@
 //! exécutable compressé (deflate brut, niveau 9) : `sha256` et `taille`
 //! restent ceux de l'exécutable décompressé, les seuls que lisent les anciens
 //! clients (les champs inconnus sont ignorés).
+//!
+//! `historique` (facultatif) : `[{"version": "0.1.83", "notes": "…"}, …]`, du plus récent au plus
+//! ancien, versions strictement inférieures à `version`, 20 entrées de 1 500 caractères au plus ;
+//! une entrée illisible est écartée. [`Manifest::notes_since`] en tire les notes de chaque version
+//! que l'utilisateur a sautée.
 
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
@@ -26,6 +31,10 @@ pub use super::source::CHANNEL;
 pub const PRODUCT: &str = "ferrocord";
 /// Manifeste plus gros : refusé avant toute lecture.
 pub const MAX_MANIFEST: usize = 64 * 1024;
+/// Entrées au plus de l'historique des notes (du plus récent au plus ancien).
+pub const HISTORY_MAX: usize = 20;
+/// Caractères au plus des notes d'une version de l'historique.
+pub const HISTORY_NOTES_MAX: usize = 1500;
 /// Exécutable plus gros : refusé (l'actuel fait une cinquantaine de Mo).
 pub const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
@@ -44,6 +53,15 @@ impl Version {
     /// Version de cet exécutable.
     pub fn current() -> Version {
         Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version(0, 0, 0))
+    }
+}
+
+impl Manifest {
+    /// Notes à montrer à qui a `installed` : la version proposée, puis chaque version de
+    /// l'historique strictement supérieure à `installed`, de la plus récente à la plus ancienne.
+    pub fn notes_since(&self, installed: Version) -> Vec<(Version, &str)> {
+        let older = self.history.iter().filter(|(v, _)| *v > installed).map(|(v, n)| (*v, n.as_str()));
+        std::iter::once((self.version, self.notes.as_str())).chain(older).collect()
     }
 }
 
@@ -69,6 +87,9 @@ pub struct Manifest {
     pub sha256: [u8; 32],
     pub size: u64,
     pub notes: String,
+    /// Notes des versions précédentes, de la plus récente à la plus ancienne (toutes
+    /// strictement inférieures à `version`) : absentes des anciens manifestes.
+    pub history: Vec<(Version, String)>,
     /// Version compressée du même exécutable : absente des anciens manifestes.
     pub deflate: Option<Deflate>,
 }
@@ -117,6 +138,27 @@ struct Payload {
     url_deflate: Option<String>,
     #[serde(default)]
     taille_deflate: Option<u64>,
+    /// Notes des versions précédentes : lues entrée par entrée (une entrée illisible est écartée).
+    #[serde(default)]
+    historique: serde_json::Value,
+}
+
+/// Historique lu : entrées lisibles, strictement antérieures à `version`, de la plus récente
+/// à la plus ancienne, bornées en nombre et en longueur.
+fn read_history(raw: &serde_json::Value, version: Version) -> Vec<(Version, String)> {
+    let Some(list) = raw.as_array() else { return Vec::new() };
+    let mut out: Vec<(Version, String)> = list
+        .iter()
+        .filter_map(|e| {
+            let v = Version::parse(e.get("version")?.as_str()?)?;
+            let notes = e.get("notes")?.as_str()?;
+            (v < version).then(|| (v, notes.chars().take(HISTORY_NOTES_MAX).collect()))
+        })
+        .collect();
+    out.sort_by_key(|e| std::cmp::Reverse(e.0));
+    out.dedup_by_key(|e| e.0);
+    out.truncate(HISTORY_MAX);
+    out
 }
 
 fn stable() -> String {
@@ -162,7 +204,22 @@ pub fn verify(bytes: &[u8], key: &[u8; 32]) -> Result<Manifest, ManifestError> {
     let env: Envelope = serde_json::from_slice(bytes).map_err(|_| ManifestError::Format("enveloppe"))?;
     let sig: [u8; 64] = unhex(&env.signature).ok_or(ManifestError::Format("signature"))?;
     UnparsedPublicKey::new(&ED25519, key).verify(env.manifeste.as_bytes(), &sig).map_err(|_| ManifestError::Signature)?;
-    let p: Payload = serde_json::from_str(&env.manifeste).map_err(|_| ManifestError::Format("contenu"))?;
+    // La lecture du contenu (même signé) passe sous `contain` : une panique de l'analyseur
+    // devient un refus ordinaire.
+    crate::panics::contain(|| read_payload(&env.manifeste)).unwrap_or(Err(ManifestError::Format("contenu")))
+}
+
+/// Texte qui fait paniquer la lecture du contenu dans les tests.
+#[cfg(test)]
+const PANIC_TRIGGER: &str = "manifeste-panique-de-test";
+
+/// Lit le texte signé : champs, bornes, adresses.
+fn read_payload(text: &str) -> Result<Manifest, ManifestError> {
+    #[cfg(test)]
+    if text == PANIC_TRIGGER {
+        panic!("lecteur de test");
+    }
+    let p: Payload = serde_json::from_str(text).map_err(|_| ManifestError::Format("contenu"))?;
     if p.produit != PRODUCT {
         return Err(ManifestError::Product);
     }
@@ -190,7 +247,7 @@ pub fn verify(bytes: &[u8], key: &[u8; 32]) -> Result<Manifest, ManifestError> {
         }
         _ => return Err(ManifestError::Format("exécutable compressé incomplet")),
     };
-    Ok(Manifest { version, url: p.url, sha256, size: p.taille, notes: p.notes.chars().take(2000).collect(), deflate })
+    Ok(Manifest { version, url: p.url, sha256, size: p.taille, notes: p.notes.chars().take(2000).collect(), history: read_history(&p.historique, version), deflate })
 }
 
 /// Texte du manifeste à signer (utilisé par `tools/signer` et les tests).
@@ -205,10 +262,26 @@ pub fn payload_json_on(channel: &str, version: &str, url: &str, sha256: &[u8; 32
 
 /// Comme [`payload_json_on`], avec l'exécutable compressé `deflate` (adresse, taille).
 pub fn payload_json_deflate(channel: &str, version: &str, url: &str, sha256: &[u8; 32], size: u64, notes: &str, deflate: Option<(&str, u64)>) -> String {
+    payload_json_full(channel, version, url, sha256, size, notes, deflate, &[])
+}
+
+/// Comme [`payload_json_deflate`], avec l'historique `history` (version, notes), du plus
+/// récent au plus ancien ; vide : pas de champ.
+pub fn payload_json_history(channel: &str, version: &str, url: &str, sha256: &[u8; 32], size: u64, notes: &str, history: &[(&str, &str)]) -> String {
+    payload_json_full(channel, version, url, sha256, size, notes, None, history)
+}
+
+/// Tous les champs facultatifs à la fois.
+#[allow(clippy::too_many_arguments)]
+fn payload_json_full(channel: &str, version: &str, url: &str, sha256: &[u8; 32], size: u64, notes: &str, deflate: Option<(&str, u64)>, history: &[(&str, &str)]) -> String {
     let mut p = serde_json::json!({ "produit": PRODUCT, "canal": channel, "version": version, "url": url, "sha256": hex(sha256), "taille": size, "notes": notes });
     if let (Some((url, size)), Some(map)) = (deflate, p.as_object_mut()) {
         map.insert("url_deflate".into(), url.into());
         map.insert("taille_deflate".into(), size.into());
+    }
+    if let (false, Some(map)) = (history.is_empty(), p.as_object_mut()) {
+        let list: Vec<_> = history.iter().map(|(v, n)| serde_json::json!({ "version": v, "notes": n })).collect();
+        map.insert("historique".into(), list.into());
     }
     p.to_string()
 }
@@ -264,7 +337,7 @@ mod tests {
         let pk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
         let payload = payload_json("0.2.0", "https://exemple.invalid/ferrocord.exe", &[7; 32], 1234, "Corrections");
         let m = verify(&signed(&k, &payload), &pk).unwrap();
-        assert_eq!(m, Manifest { version: Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [7; 32], size: 1234, notes: "Corrections".into(), deflate: None });
+        assert_eq!(m, Manifest { version: Version(0, 2, 0), url: "https://exemple.invalid/ferrocord.exe".into(), sha256: [7; 32], size: 1234, notes: "Corrections".into(), deflate: None, history: Vec::new() });
     }
 
     #[test]
@@ -313,6 +386,62 @@ mod tests {
         assert_eq!(verify(&signed(&k, &with("https://exemple.invalid/f.deflate", MAX_BINARY + 1)), &pk), Err(ManifestError::Format("taille compressée")));
         let half = old.replace('}', ",\"url_deflate\":\"https://exemple.invalid/f.deflate\"}");
         assert_eq!(verify(&signed(&k, &half), &pk), Err(ManifestError::Format("exécutable compressé incomplet")));
+    }
+
+    #[test]
+    fn a_panicking_reader_is_a_plain_refusal() {
+        let k = keypair();
+        let pk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+        assert_eq!(verify(&signed(&k, PANIC_TRIGGER), &pk), Err(ManifestError::Format("contenu")));
+    }
+
+    fn with_history(history: &[(&str, &str)]) -> Manifest {
+        let k = keypair();
+        let pk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+        let payload = payload_json_history("stable", "0.1.84", "https://exemple.invalid/f.exe", &[7; 32], 1234, "notes 84", history);
+        verify(&signed(&k, &payload), &pk).unwrap()
+    }
+
+    #[test]
+    fn notes_since_lists_skipped_versions_newest_first() {
+        let m = with_history(&[("0.1.83", "n83"), ("0.1.82", "n82"), ("0.1.81", "n81"), ("0.1.79", "n79")]);
+        let seen: Vec<_> = m.notes_since(Version(0, 1, 80)).into_iter().map(|(v, n)| (v.to_string(), n.to_string())).collect();
+        let want: Vec<_> = [("0.1.84", "notes 84"), ("0.1.83", "n83"), ("0.1.82", "n82"), ("0.1.81", "n81")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(seen, want);
+        // Qui n'a manqué que la dernière : la seule version proposée.
+        assert_eq!(m.notes_since(Version(0, 1, 83)), vec![(Version(0, 1, 84), "notes 84")]);
+    }
+
+    #[test]
+    fn unreadable_or_newer_history_entries_are_dropped() {
+        let m = with_history(&[("0.1.83", "n83"), ("n'importe quoi", "x"), ("0.1.84", "pas plus ancien"), ("0.2.0", "futur"), ("0.1.82", "n82")]);
+        assert_eq!(m.history.iter().map(|(v, _)| v.to_string()).collect::<Vec<_>>(), ["0.1.83", "0.1.82"]);
+        // Sans historique : la seule version proposée.
+        assert_eq!(with_history(&[]).notes_since(Version(0, 1, 1)), vec![(Version(0, 1, 84), "notes 84")]);
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let names: Vec<String> = (0..30).map(|i| format!("0.1.{i}")).collect();
+        let list: Vec<(&str, &str)> = names.iter().rev().map(|n| (n.as_str(), "x")).collect();
+        let m = with_history(&list);
+        assert_eq!(m.history.len(), HISTORY_MAX);
+        let long = "é".repeat(HISTORY_NOTES_MAX + 50);
+        let m = with_history(&[("0.1.83", long.as_str())]);
+        assert_eq!(m.history[0].1.chars().count(), HISTORY_NOTES_MAX);
+    }
+
+    /// Un client d'avant l'historique (lecteur figé) ignore le champ inconnu.
+    #[test]
+    fn a_reader_without_history_ignores_the_field() {
+        #[derive(Deserialize)]
+        struct Old {
+            version: String,
+            notes: String,
+        }
+        let payload = payload_json_history("stable", "0.1.84", "https://exemple.invalid/f.exe", &[7; 32], 1234, "n84", &[("0.1.83", "n83")]);
+        let old: Old = serde_json::from_str(&payload).unwrap();
+        assert_eq!((old.version.as_str(), old.notes.as_str()), ("0.1.84", "n84"));
     }
 
     #[test]

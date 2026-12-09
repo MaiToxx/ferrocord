@@ -248,13 +248,25 @@ fn sort_label(s: Sort, lang: Lang) -> &'static str {
     }
 }
 
-/// Clic sur un lien : un lien de message (`https://discord.com/channels/…`)
-/// est ouvert dans Ferrocord à l'image suivante ; vrai s'il l'a été.
+/// Clic sur un lien : un lien de message ou de salon (`https://discord.com/channels/…`, hôtes
+/// `www.`, `ptb.` et `canary.` compris) est ouvert dans Ferrocord à l'image suivante, jamais dans le
+/// navigateur ; vrai s'il l'a été.
 pub(super) fn follow_link(ctx: &egui::Context, url: &str) -> bool {
-    let Some((_, channel, message)) = s::message_link(url) else { return false };
-    ctx.data_mut(|d| d.insert_temp(Id::unique("saut-lien"), (channel, message)));
-    ctx.request_repaint();
+    let Some(link) = crate::state::chat_link::parse(url) else { return false };
+    open_chat_link(ctx, &link);
     true
+}
+
+/// Ouvre la destination d'une adresse de salon ou de message : le message (saut), sinon le salon ;
+/// un salon inconnu de cette session est annoncé par un message passager.
+pub(super) fn open_chat_link(ctx: &egui::Context, link: &crate::state::chat_link::ChatLink) {
+    match link.message {
+        Some(message) => {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("saut-lien"), (link.channel, message)));
+            ctx.request_repaint();
+        }
+        None => super::mentions::go_channel(ctx, link.channel),
+    }
 }
 
 /// Message montré hors de sa liste (`Acts::browse`) : l'extrait de réponse

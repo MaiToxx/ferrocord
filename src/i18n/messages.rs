@@ -38,6 +38,17 @@ pub mod t {
         OPEN_LINK = "Ouvrir le lien", "Open Link";
         IMAGE_COPIED = "Image copiée dans le presse-papiers.", "Image copied to the clipboard.";
         IMAGE_SAVED = "Image enregistrée.", "Image saved.";
+        // Fichiers joints enregistrés par Ferrocord (audit 2, lot L122).
+        FILE_DOWNLOAD = "Télécharger", "Download";
+        FILE_SAVE_TIP = "Enregistrer le fichier", "Save the file";
+        FILE_SAVE = "Enregistrer", "Save";
+        COPY_LINK = "Copier le lien", "Copy Link";
+        FILE_UNAVAILABLE = "fichier indisponible", "file unavailable";
+        FILE_TOO_BIG = "fichier trop gros", "file too large";
+        FILE_CANCELLED = "annulé", "cancelled";
+        FILE_STREAM_CUT = "flux interrompu", "download interrupted";
+        FILE_ADDRESS_REFUSED = "adresse de fichier refusée", "file address refused";
+        FILE_WRITE_CUT = "écriture interrompue", "write interrupted";
         // Liens externes (lot VID).
         WATCH_IN_BROWSER = "Regarder dans le navigateur", "Watch in Browser";
         LEAVING_TITLE = "Vous quittez Discord", "Leaving Discord";
@@ -64,6 +75,9 @@ pub mod f {
         new_since(count, time) = "{count} depuis {time}", "{count} since {time}";
         player_failed(why) = "Lecture impossible\u{a0}: {why}", "Can't play: {why}";
         image_failed(why) = "Image non récupérée\u{a0}: {why}", "Couldn't get the image: {why}";
+        download_started(name) = "Téléchargement de {name}…", "Downloading {name}…";
+        download_saved(name) = "{name} enregistré.", "{name} saved.";
+        download_failed(name, why) = "{name} non enregistré\u{a0}: {why}", "{name} was not saved: {why}";
         trust_domain(domain) = "Faire confiance aux liens vers {domain} désormais", "Trust {domain} links from now on";
     }
 }

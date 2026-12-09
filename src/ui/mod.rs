@@ -33,6 +33,8 @@ mod desk;
 mod composer_emoji;
 mod emoji;
 mod emoji_card;
+// Carte du tag de serveur, au clic sur un tag (lot L117).
+mod tag_card;
 mod emoji_picker;
 // Onglet GIF du sélecteur d'expressions (lot G).
 mod gif_picker;
@@ -1638,6 +1640,7 @@ impl App {
         scroll::paint_auto(ui.ctx(), &self.theme);
         self.mentions_ui(ui.ctx());
         self.emoji_card_ui(ui.ctx());
+        self.tag_card_ui(ui.ctx());
         // Édition rapide du profil, par-dessus la carte qui l'a ouverte.
         self.profile_editor_ui(ui);
         self.servers_ui(ui);

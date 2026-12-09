@@ -65,6 +65,7 @@ pub mod f {
         install_failed(why) = "Installation impossible\u{a0}: {why}", "Installation failed: {why}";
         updated(version) = "Ferrocord est passé à la version {version}.", "Ferrocord was updated to version {version}.";
         available(version) = "Version {version} disponible.", "Version {version} is available.";
+        notes_heading(version) = "Version {version}", "Version {version}";
         downloading(percent) = "Téléchargement… {percent}\u{a0}%", "Downloading… {percent}%";
         ready(version) = "Version {version} téléchargée et vérifiée.", "Version {version} downloaded and verified.";
         failed(why) = "Mise à jour impossible\u{a0}: {why}", "Update failed: {why}";

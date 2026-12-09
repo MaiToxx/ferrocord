@@ -39,6 +39,7 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 | **Choix de l'effet** dans « Modifier le profil » | resources/collectibles, List User Purchased Collectibles ; resources/user, Modify User Profile | `GET /users/@me/collectibles-purchases`, `PATCH /users/@me/profile` (`profile_effect_id`) | moyen (écriture ; Discord refuse sans droit) | **fait (lot ND)** |
 | **Choix de la décoration d'avatar et de la plaque** possédées | resources/user, Modify Current User (`avatar_decoration_sku_id`, `nameplate_sku_id`) | `PATCH /users/@me` | moyen (écriture) | **fait (lot ND)**, au clic dans « Modifier le profil » |
 | **Choix du tag de serveur** | resources/user, Set Guild Identity ; resources/guild, Guild Identity Structure | `PUT /users/@me/clan` (`identity_guild_id`, `identity_enabled`) | moyen (écriture) | **fait (lot ND)**, au clic dans « Modifier le profil » |
+| **Carte du tag de serveur** (icône, nom, tag, membres, en ligne) au clic sur un tag | route appelée par le client, non décrite officiellement ; champs lus : `name`, `icon_hash`, `tag`, `badge_hash`, `member_count`, `online_count` | `GET /guilds/{id}/profile` (une demande par clic, jamais au survol ni à la mise en forme ; cache de 32 serveurs, cinq minutes ; deux demandes en vol au plus ; réponse refusée au-delà de 64 Kio ; « Réessayer » = un clic, une demande) | faible (lecture) | **fait (lot L117)**, `state/guild_profile.rs`, `net/guild_profile.rs`, `ui/tag_card.rs` ; si Discord retire la route, la carte dit « Informations du serveur indisponibles » |
 | Polices et effets du nom (néon, pop…) | resources/user, Display Name Style | aucune (champs lus) | nul | couleurs et effets faits (dégradé, lueur, contour, ombre : lot profil) ; polices : les quatorze polices libres (OFL 1.1) sont embarquées et chargées à la demande (lots polices et polices2, `ui/fonts.rs`, table `NAMES`) ; Néo-Castel (7), publiée sur Gumroad seulement et sans licence libre, garde la police de Windows la plus proche, ou le fichier `polices/7.otf` posé par l'utilisateur dans le dossier des réglages ; l'association identifiant → police a été relue sur la source le 2026-11-15 (docs.discord.food/resources/user) et correspond à la table `NAMES` pour les seize identifiants |
 | Infobulle détaillée des badges (ancienneté du compte, de l'abonnement, du boost ; palier Nitro) | identifiants de badges : gist public XYZenix/c45156b7c883b5301c9028e39d71b479 ; dates : `premium_since`, `premium_guild_since`, identifiant du compte | aucune (champs lus) | nul | **fait (lot profil)** ; le nom du palier d'ancienneté du compte (« Grand pin »…) n'a aucune source publique : non affiché |
 | « Collection de jeux », « Liste de souhaits » sur la carte | resources/widgets ne décrit que des widgets de 20 jeux au plus ; rien sur la collection complète ni sur la liste de souhaits de la boutique | aucune | — | **écarté (lot profil)** : pas de source publique |
@@ -164,3 +165,11 @@ publique ne décrit `content-inventory`).
 Reste, hors de la liste traitée : le guide du serveur (« home », ligne de
 la section 4) et le tag de serveur côté administration. Plus aucune ligne
 n'est marquée « à relire ».
+
+## Réponses compressées de l'API (lot L124)
+
+Le client de l'API REST annonce `Accept-Encoding: gzip, deflate` et décode les
+réponses ; le plafond de 16 Mio porte sur le corps décompressé. Les autres
+clients HTTP (images, connexion, mise à jour, sons, traduction) restent sans
+décompression : `platform::http_builder` la coupe. Écart d'identité restant :
+le client officiel annonce aussi `br` et `zstd`, pas Ferrocord.

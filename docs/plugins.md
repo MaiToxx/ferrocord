@@ -112,6 +112,18 @@ ont changé (`Capture`) et `take_delta` :
   chaque salon dont les messages n'ont pas bougé, sont reprises de
   l'instantané précédent (`state::offline::Capture`) au lieu d'être
   refaites. Le fichier entier est encodé et réécrit à chaque instantané.
+  Le format (version 3) garde de quoi afficher un écran de départ juste avant
+  READY : amis, demandes et bloqués, présences des amis et des
+  correspondants des MP (statut et statut personnalisé, jamais une activité),
+  muets et niveaux de notification, rôles colorés et rôles des auteurs des
+  messages gardés (jamais de permissions), et pour chaque message sa réponse
+  citée, ses embeds et ses réactions. Une version 2 se lit encore (les
+  nouvelles parties y sont vides) ; le prochain enregistrement écrit la 3.
+  Rien ne part au réseau à cause de l'instantané : tant qu'il est affiché,
+  réglages de notification et actions sur les relations sont refusés (« pas
+  encore connecté »), et READY remplace tout ce qu'il a posé. Sous la borne
+  de 4 Mio, les salons les moins récents partent d'abord, puis les présences,
+  les membres, les relations qui ne sont pas des amis, enfin le reste.
 - Le fil des fichiers garde la clé déchiffrée : la clé n'est relue du disque
   et déprotégée (DPAPI) qu'une fois, et oubliée avec son fichier.
 

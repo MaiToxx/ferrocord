@@ -422,3 +422,85 @@ fn attached_texts_continue_spoiler_numbers() {
     assert_eq!(next.blocks[0].spans[0].style.spoiler, Some(2));
     assert_eq!(next.spoilers, 3);
 }
+
+// ------------------------------------------------------------------ liens de salon et de message (lot L117)
+
+/// Résolveur d'essai : un salon lisible 20 « général », un salon caché 21, un autre serveur 9
+/// « Ailleurs », un salon dont le nom porte un caractère de direction.
+struct Pills;
+
+impl Resolve for Pills {
+    fn user(&self, _: u64) -> String {
+        "inconnu".into()
+    }
+    fn role(&self, _: u64) -> (String, u32) {
+        ("rôle".into(), 0)
+    }
+    fn channel(&self, _: u64) -> String {
+        "salon".into()
+    }
+    fn time(&self, _: i64, _: TimeStyle) -> Option<String> {
+        None
+    }
+    fn chat_link(&self, link: &crate::state::chat_link::ChatLink) -> Option<String> {
+        use crate::i18n::table::tagcard::t;
+        let mark = |n: String| if link.message.is_some() { format!("{n} › \u{1f4ac}") } else { n };
+        Some(match (link.guild, link.channel) {
+            (Some(9), _) => mark("Ailleurs".into()),
+            (_, 20) => mark("#général".into()),
+            (_, 22) => mark(crate::state::chat_link::clean("#rap\u{202e}ide", 100)),
+            _ => format!("#{}", t::PILL_UNKNOWN_CHANNEL.get(crate::i18n::Lang::Fr)),
+        })
+    }
+}
+
+fn pills(src: &str) -> Doc {
+    parse(src, &Pills)
+}
+
+fn pill_of(d: &Doc) -> (&str, Mention) {
+    let s = d.blocks[0].spans.iter().find(|s| matches!(s.kind, SpanKind::Mention(Mention::ChatLink { .. }))).unwrap_or_else(|| panic!("pastille attendue : {d:#?}"));
+    match s.kind {
+        SpanKind::Mention(m) => (s.text.as_str(), m),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn chat_links_become_pills() {
+    let msg = "https://discord.com/channels/5/20/300";
+    let d = pills(msg);
+    let (text, m) = pill_of(&d);
+    assert_eq!(text, "#général › \u{1f4ac}");
+    let Mention::ChatLink { target, link } = m else { unreachable!() };
+    assert_eq!((target.guild, target.channel, target.message), (Some(5), 20, Some(300)));
+    assert_eq!(d.links[link as usize], msg, "l'adresse d'origine est gardée");
+    // Salon sans message : le nom seul.
+    assert_eq!(pill_of(&pills("https://www.discord.com/channels/5/20?jump=1")).0, "#général");
+    // Salon caché : texte neutre, comparé à la constante.
+    let unknown = format!("#{}", crate::i18n::table::tagcard::t::PILL_UNKNOWN_CHANNEL.get(crate::i18n::Lang::Fr));
+    assert_eq!(pill_of(&pills("https://discord.com/channels/5/21")).0, unknown);
+    // Autre serveur : son nom, jamais celui d'un salon.
+    assert_eq!(pill_of(&pills("https://discord.com/channels/9/77/1")).0, "Ailleurs › \u{1f4ac}");
+    // Entre chevrons : pastille aussi.
+    assert_eq!(pill_of(&pills("<https://discord.com/channels/5/20/300>")).0, "#général › \u{1f4ac}");
+    // Direction retirée du nom.
+    assert_eq!(pill_of(&pills("https://discord.com/channels/5/22")).0, "#rapide");
+    // Au milieu d'un texte, la ponctuation finale reste du texte.
+    let d = pills("voir https://discord.com/channels/5/20/300.");
+    assert_eq!(d.blocks[0].spans.len(), 3);
+    assert_eq!(d.blocks[0].spans[2].text, ".");
+}
+
+#[test]
+fn masked_and_default_chat_links_stay_links() {
+    let d = pills("[ici](https://discord.com/channels/5/20/300)");
+    assert_eq!(d.blocks[0].spans.len(), 1);
+    assert_eq!(d.blocks[0].spans[0].text, "ici");
+    assert!(matches!(d.blocks[0].spans[0].kind, SpanKind::Link(0)));
+    // Résolveur par défaut : un lien ordinaire, comme avant.
+    assert_eq!(line("https://discord.com/channels/5/20/300"), vec!["https://discord.com/channels/5/20/300[→https://discord.com/channels/5/20/300]"]);
+    // Adresse qui n'est pas de salon : lien ordinaire même avec un résolveur qui nomme tout.
+    assert!(matches!(pills("https://discord.com/invite/abc").blocks[0].spans[0].kind, SpanKind::Link(0)));
+    assert!(matches!(pills("https://discord.com.evil.test/channels/5/20/300").blocks[0].spans[0].kind, SpanKind::Link(0)));
+}

@@ -2570,3 +2570,82 @@ développement, libopus compilée avec ou sans optimisation donne le même ordre
   la texture existe) : tenu ; les commentaires de `MAX_BLURS` et de
   `Images::blur` restent exacts. Le défilement d'un salon complet avec pointeur
   simulé n'a pas été mesuré.
+
+## Fichiers copiés dans l'Explorateur, collés dans la saisie (audit 2, lot L116)
+
+Lecture de la liste de fichiers du presse-papiers (`CF_HDROP`, `platform::clipboard_files`) sur le fil
+d'interface, une fois par geste de collage. Essai `clipboard_read_cost` (à lancer à la main, il met dix
+fichiers temporaires au presse-papiers) : 20 lectures de dix fichiers, en cycles du fil appelant
+(`QueryThreadCycleTime`), première lecture écartée.
+
+- Médiane 848 000 cycles, max 2 390 000 cycles, en profil de développement : de l'ordre de 0,2 ms à
+  0,6 ms à 4 GHz.
+- Seuil de la spécification : 2 ms. Tenu, la lecture reste sur le fil d'interface ; elle n'a lieu que
+  sur un geste de collage (jamais par image).
+- Coût par image de la saisie au repos : le bouton des autocollants ne construit plus de liste à chaque
+  image (constat de lecture du code : `sticker_button` n'appelle plus `picker_stickers`) ; les
+  allocations par image, avant et après, ne sont pas mesurées (`FERROCORD_BANC_PROFIL` non lancé). Les
+  autocollants verrouillés ne se calculent que sur l'onglet Autocollants. Les émoticônes ne coûtent
+  rien par image (calcul à l'envoi seulement).
+
+## Windows pendant un appel : icône, pastille, raccourcis sur une touche seule (lot L118)
+
+- Icône de la zone de notification : l'état vocal (muet, sourdine, appel) est
+  recalculé à chaque image en appel sans allocation de chaîne (le nom du salon,
+  un `Arc<str>`, n'est refait que s'il change ; sinon un compte de références) ; « je parle » est lissé (300 ms) et l'icône n'est
+  mise à jour qu'une fois toutes les 150 ms au plus pour la seule parole ; les
+  images déjà dessinées sont gardées (10 au plus). Le menu n'est refait que si
+  ce qu'il montre change, jamais pour la parole.
+- Pastille de la barre des tâches : posée seulement quand le compte affiché
+  change (ou quand l'Explorateur refait le bouton). Coût de la pose : à mesurer
+  avec Ferrocord lancé.
+- Crochet clavier : un seul pour l'appui-pour-parler et les bascules globales,
+  cinq cases lues par des atomiques, aucun verrou dans le rappel ; un front de
+  bascule ne fait qu'un atomique et un réveil. La minuterie
+  anti-blocage du fil du crochet n'est armée que pendant qu'une case est tenue
+  (armée à l'enfoncement, coupée au relâchement ou quand `release_stale` ne
+  laisse plus rien d'enfoncé) : hors appui, le fil dort, sans réveil périodique.
+
+Mesures du lot, sans fenêtre, build de test non optimisé (`cargo test --lib
+-- --ignored --nocapture --test-threads=1 <essai>`, à refaire en `--release` si
+besoin) :
+
+| Mesure | Résultat |
+|---|---|
+| Cycles du fil par frappe (`QueryThreadCycleTime`), 5 cases remplies, 10 000 frappes simulées (`ptt_keys::tests::measure_cycles_per_keystroke`) | avant (filtre seul sur les cinq cases) 141 cycles ; après (filtre pour le vocal, `toggle_front` pour les deux bascules) 153 cycles ; objectif : moins de 1 µs à 4 GHz, soit 4 000 cycles |
+| Appels à `tray` sur 60 s d'appel simulé, parole par rafales (0,2 à 1,2 s, silences de 0,1 à 1 s), une image toutes les 16 ms de temps simulé (`ui::desk::tests::measure_tray_updates`) | 82 appels en 60 s, au plus 3 par seconde ; borne : 7 par seconde |
+
+La lecture du premier plan (`GetForegroundWindow`) n'a lieu qu'à l'enfoncement
+d'une touche choisie, jamais pour une autre frappe. Seule la pose de
+`SetOverlayIcon` reste à mesurer avec Ferrocord lancé.
+
+### Lot L124 : réponses REST compressées (gzip, deflate)
+
+- Mesure hors ligne, sans fenêtre : essai `#[ignore]` `rest_decompression_cost`
+  (`tests/e2e/rest.rs`), page de 100 messages construite sur la fixture
+  d'historique, dépendances de compression et d'analyse optimisées
+  (`CARGO_PROFILE_DEV_PACKAGE_MINIZ_OXIDE_OPT_LEVEL=3` et les variables de même
+  forme pour `ZLIB_RS` et `SERDE_JSON`), 1 000 pages, cycles du fil
+  (`voice::sante::cycles`, jamais le temps de fil).
+- Taille d'une page : 52 001 octets bruts, 815 octets en gzip, 803 octets en
+  zlib (niveau par défaut de flate2). Les cent messages de l'essai sont des
+  copies de la même fixture : le taux de compression est donc bien meilleur que
+  celui d'un vrai historique, il ne vaut que comme plafond.
+- Décompression d'une page, moyenne sur 1 000 pages : environ 0,68 million de
+  cycles en gzip, 0,98 million en zlib (l'écart entre les deux est dans le bruit
+  d'une machine chargée). Analyse JSON de la même page : environ 6,7 millions de
+  cycles.
+- Conclusion : décompresser une page coûte de l'ordre d'un dixième de son analyse
+  JSON, et se fait déjà sur le fil du client réseau, pas sur celui de l'interface.
+
+### Lot L121 : instantané de démarrage complet
+
+- Le format de l'instantané passe en version 3 (la version 2 se lit encore) :
+  relations, présences en ligne, réglages de notification, rôles colorés et
+  rôles des auteurs, réponse, embeds et réactions de chaque message gardé. Le
+  fichier reste sous 4 Mio (retrait ordonné, essai
+  `oversized_extras_never_break_the_byte_limit`).
+- Mesures en cycles, version optimisée, à relever : `Capture::snapshot` sur le
+  fil d'interface (compte chargé, avec et sans changement), taille et cycles
+  d'`encode` des versions 2 et 3, cycles de `decode` et `prepare`, délai
+  `shown_after` (écart à garder sous 20 ms).

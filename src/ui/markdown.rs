@@ -27,6 +27,9 @@ pub(super) enum Hot {
     Versions,
     /// Mention de salon : aller au salon (F3).
     Channel(u64),
+    /// Adresse de salon ou de message en pastille (lot L117) : l'ouvrir ici au clic, jamais dans
+    /// le navigateur ; `link` : l'adresse d'origine (copie, infobulle).
+    ChatLink { link: String, target: crate::state::chat_link::ChatLink },
     /// Mention de rôle : liste de ses membres (F3). `name` : nom vu.
     Role { id: u64, name: String },
     /// Bouton « copier » d'un bloc de code (V9) : son texte.
@@ -270,6 +273,17 @@ pub(super) fn zones_ui(ui: &mut egui::Ui, t: &Tokens, msg: u64, seen: super::pro
                 if resp.clicked() {
                     super::mentions::go_channel(ui.ctx(), id);
                 }
+            }
+            Hot::ChatLink { link, target } => {
+                if resp.hovered() && !t.calque() {
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(3), t.markdown.mention_bg);
+                }
+                if resp.clicked() {
+                    super::search::open_chat_link(ui.ctx(), &target);
+                }
+                resp.context_menu(|ui| super::composer_menu::link_menu(ui, t, &link));
+                // L'adresse réelle, visible avant de cliquer.
+                resp.on_hover_text(link);
             }
             Hot::Role { id, name } => {
                 if resp.clicked() {
@@ -608,6 +622,7 @@ impl Render<'_> {
                 match m {
                     Mention::User(id) => hot = Some(Hot::User { id: *id, name: s.text.trim_start_matches('@').to_string() }),
                     Mention::Channel(id) => hot = Some(Hot::Channel(*id)),
+                    Mention::ChatLink { target, link } => hot = self.doc.links.get(*link as usize).map(|u| Hot::ChatLink { link: u.clone(), target: *target }),
                     Mention::Role { id, .. } => hot = Some(Hot::Role { id: *id, name: s.text.clone() }),
                     _ => {}
                 }
@@ -1505,5 +1520,62 @@ mod tests {
         assert_eq!(bars("aagaa", true).len(), 1, "le barré ne s'interrompt pas");
         // Les deux tronçons gardent la même hauteur : le trait reste droit.
         assert!((cut[0].top() - cut[1].top()).abs() < 1e-3);
+    }
+
+    /// Résolveur qui nomme toute adresse de salon : pastille « #salon ».
+    struct Pill;
+    impl Resolve for Pill {
+        fn user(&self, _: u64) -> String {
+            "Alice".into()
+        }
+        fn role(&self, _: u64) -> (String, u32) {
+            ("Modo".into(), 0)
+        }
+        fn channel(&self, _: u64) -> String {
+            "général".into()
+        }
+        fn time(&self, secs: i64, _: TimeStyle) -> Option<String> {
+            Some(secs.to_string())
+        }
+        fn chat_link(&self, _: &crate::state::chat_link::ChatLink) -> Option<String> {
+            Some("#général".into())
+        }
+    }
+
+    /// Clic sur une pastille de lien : un message est ouvert ici (`saut-lien`), un salon par la
+    /// mention de salon ; jamais d'ouverture dans le navigateur.
+    #[test]
+    fn chat_link_pills_open_inside() {
+        for (url, message) in [("https://discord.com/channels/1/20/300", true), ("https://discord.com/channels/1/20", false)] {
+            let t = Tokens::default();
+            let d = parse(url, &Pill);
+            let ctx = egui::Context::default();
+            let frame = |events: Vec<egui::Event>| {
+                let mut zones = Zones::new();
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    zones.clear();
+                    doc_ui(ui, &t, Lang::Fr, 9, &d, &[], false, &mut zones);
+                    zones_ui(ui, &t, 9, crate::ui::profile::Seen::Here, zones.clone());
+                });
+                out.textures_delta.clear();
+                (zones, out)
+            };
+            frame(Vec::new());
+            let (zones, _) = frame(Vec::new());
+            assert_eq!(zones.len(), 1, "{zones:?}");
+            assert!(matches!(&zones[0].1, Hot::ChatLink { link, .. } if link == url), "{zones:?}");
+            let at = zones[0].0.center();
+            let (_, out) = frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]);
+            let jump = ctx.data_mut(|d| d.remove_temp::<(u64, u64)>(Id::unique("saut-lien")));
+            let channel = ctx.data_mut(|d| d.remove_temp::<u64>(Id::unique("ferrocord.mention.salon")));
+            assert_eq!(jump, message.then_some((20, 300)), "{url}");
+            assert_eq!(channel, (!message).then_some(20), "{url}");
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))), "{url}");
+        }
     }
 }

@@ -6,6 +6,10 @@
 //! ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version 0.2.0 --url https://…/ferrocord.exe [--notes "…" | --notes-fichier <fichier>] [--canal stable] [--url-deflate https://…/ferrocord.exe.deflate --sortie-deflate ferrocord.exe.deflate] --sortie manifeste.json
 //! ```
 //!
+//! `--historique-fichier` désigne un JSON `[{"version": "0.1.83", "notes": "…"}, …]` (du plus
+//! récent au plus ancien, 20 entrées de 1 500 caractères au plus) repris dans le texte signé :
+//! les notes des versions que l'utilisateur a pu sauter.
+//!
 //! Avec `--url-deflate`, `signe` écrit aussi l'exécutable compressé (deflate
 //! brut, niveau 9) et en nomme l'adresse et la taille dans le manifeste.
 //!
@@ -79,6 +83,34 @@ fn public(o: &HashMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Entrées au plus de l'historique (comme `HISTORY_MAX` de Ferrocord).
+const HISTORY_MAX: usize = 20;
+/// Caractères au plus des notes d'une entrée (comme `HISTORY_NOTES_MAX` de Ferrocord).
+const HISTORY_NOTES_MAX: usize = 1500;
+/// Manifeste signé au plus (comme `MAX_MANIFEST` de Ferrocord) ; l'historique en laisse 4 Kio au reste.
+const MAX_MANIFEST: usize = 64 * 1024;
+
+/// Historique `[{ "version": "x.y.z", "notes": "…" }, …]`, du plus récent au plus ancien :
+/// refusé s'il dépasse les bornes que Ferrocord relit.
+fn read_history(text: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("historique : {e}"))?;
+    let list = value.as_array().ok_or("historique : un tableau est attendu")?;
+    if list.len() > HISTORY_MAX {
+        return Err(format!("historique : {} entrées au plus", HISTORY_MAX));
+    }
+    for e in list {
+        let ok = e.get("version").is_some_and(serde_json::Value::is_string);
+        let notes = e.get("notes").and_then(serde_json::Value::as_str).ok_or("historique : chaque entrée porte « version » et « notes »")?;
+        if !ok || notes.chars().count() > HISTORY_NOTES_MAX {
+            return Err(format!("historique : notes de {HISTORY_NOTES_MAX} caractères au plus par entrée"));
+        }
+    }
+    if value.to_string().len() > MAX_MANIFEST - 4096 {
+        return Err("historique : trop gros pour le manifeste".into());
+    }
+    Ok(value)
+}
+
 fn sign(o: &HashMap<String, String>) -> Result<(), String> {
     let pkcs8 = std::fs::read(need(o, "privee")?).map_err(|e| format!("clé privée : {e}"))?;
     let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "clé privée illisible (PKCS#8 Ed25519 attendu)")?;
@@ -110,6 +142,11 @@ fn sign(o: &HashMap<String, String>) -> Result<(), String> {
         "taille": exe.len(),
         "notes": notes,
     });
+    // Notes des versions précédentes, reprises telles quelles dans le texte signé.
+    if let Some(path) = o.get("historique-fichier") {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path} : {e}"))?;
+        body["historique"] = read_history(&text)?;
+    }
     // Exécutable compressé (deflate brut, niveau 9) en plus du brut : `sha256`
     // et `taille` restent ceux de l'exécutable décompressé.
     if let Some(url_deflate) = o.get("url-deflate") {
@@ -126,6 +163,9 @@ fn sign(o: &HashMap<String, String>) -> Result<(), String> {
         println!("Exécutable compressé : {out} ({} octets pour {})", packed.len(), exe.len());
     }
     let payload = body.to_string();
+    if payload.len() > MAX_MANIFEST - 1024 {
+        return Err("manifeste trop gros".into());
+    }
     let signature = pair.sign(payload.as_bytes());
     UnparsedPublicKey::new(&ED25519, pair.public_key().as_ref()).verify(payload.as_bytes(), signature.as_ref()).map_err(|_| "signature non vérifiable")?;
     let envelope = serde_json::json!({ "manifeste": payload, "signature": hex(signature.as_ref()) }).to_string();
@@ -141,7 +181,7 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "cle" => options(rest).and_then(|o| key(&o)),
         Some((cmd, rest)) if cmd == "publique" => options(rest).and_then(|o| public(&o)),
         Some((cmd, rest)) if cmd == "signe" => options(rest).and_then(|o| sign(&o)),
-        _ => Err("usage : ferrocord-signer cle --privee <fichier> --publique <cle_publique.txt>\n        ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version x.y.z --url https://… [--notes … | --notes-fichier <fichier>] [--canal stable] [--url-deflate https://… --sortie-deflate <fichier>] --sortie <manifeste.json>\n        ferrocord-signer publique --privee <fichier>".into()),
+        _ => Err("usage : ferrocord-signer cle --privee <fichier> --publique <cle_publique.txt>\n        ferrocord-signer signe --privee <fichier> --exe <ferrocord.exe> --version x.y.z --url https://… [--notes … | --notes-fichier <fichier>] [--canal stable] [--historique-fichier <json>] [--url-deflate https://… --sortie-deflate <fichier>] --sortie <manifeste.json>\n        ferrocord-signer publique --privee <fichier>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -149,5 +189,30 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(n: usize, notes: &str) -> String {
+        let list: Vec<_> = (0..n).map(|i| serde_json::json!({ "version": format!("0.1.{i}"), "notes": notes })).collect();
+        serde_json::Value::from(list).to_string()
+    }
+
+    #[test]
+    fn history_within_bounds_is_kept() {
+        let v = read_history(&entries(HISTORY_MAX, "notes")).unwrap();
+        assert_eq!(v.as_array().map(Vec::len), Some(HISTORY_MAX));
+    }
+
+    #[test]
+    fn history_out_of_bounds_is_refused() {
+        assert!(read_history(&entries(HISTORY_MAX + 1, "x")).is_err(), "21 entrées");
+        assert!(read_history(&entries(1, &"é".repeat(HISTORY_NOTES_MAX + 1))).is_err(), "notes trop longues");
+        assert!(read_history("{}").is_err(), "pas un tableau");
+        assert!(read_history(r#"[{"version":"0.1.0"}]"#).is_err(), "entrée sans notes");
+        assert!(read_history(&entries(HISTORY_MAX, &"€".repeat(HISTORY_NOTES_MAX))).is_err(), "plus de 64 Kio");
     }
 }

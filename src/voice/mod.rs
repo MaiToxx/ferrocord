@@ -35,6 +35,31 @@ pub(crate) fn ptt_pressed() -> bool {
     ptt_hook::pressed()
 }
 
+/// Touches voulues par l'interface pour « Couper le micro » et « Couper le
+/// casque » en raccourcis globaux sur une touche seule ou un bouton de souris
+/// (lot L118) ; le crochet est partagé avec l'appui-pour-parler.
+pub(crate) fn set_toggles(want: ptt_keys::Toggles) {
+    ptt_hook::sync_toggles(want);
+}
+
+/// Fronts des deux bascules globales depuis le dernier appel (micro, casque).
+pub(crate) fn take_toggles() -> [u32; 2] {
+    ptt_hook::take_toggles()
+}
+
+/// Verrou des essais qui comptent des fronts de bascules (état commun à tout le processus).
+#[cfg(test)]
+pub(crate) fn toggle_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Front simulé sur une bascule globale (essais de l'interface : aucun crochet réel).
+#[cfg(test)]
+pub(crate) fn simulate_toggle(i: usize) {
+    ptt_hook::simulate_toggle(i);
+}
+
 /// Caractère que donne la touche de code `vk` dans la disposition en cours.
 pub(crate) fn vk_char(vk: u32) -> Option<char> {
     ptt_hook::vk_char(vk)
@@ -289,7 +314,6 @@ pub struct Voice {
     files: player::Files,
     /// Touche de l'appui-pour-parler et crochet global posé (pendant un appel).
     ptt_targets: ptt_keys::Targets,
-    hook: Option<(ptt_keys::Targets, Option<ptt_hook::Hook>)>,
     /// Enregistrement local en cours (plugin, lot E4) : son fil d'écriture.
     /// `None` hors enregistrement : ni fil, ni file.
     rec: Option<recorder::RecTx>,
@@ -328,7 +352,6 @@ impl Voice {
             clips: clips::Clips::new(),
             files: player::Files::default(),
             ptt_targets: [None; 3],
-            hook: None,
             rec: None,
             rec_out: Vec::new(),
         }
@@ -588,13 +611,15 @@ impl Voice {
             let live = if i == 2 { mute_on } else { on };
             *t = t.filter(|_| live);
         }
-        ptt_hook::sync(&mut self.hook, want);
+        ptt_hook::sync_voice(want);
     }
 }
 
 impl Drop for Voice {
     fn drop(&mut self) {
         self.stop();
+        // Le vocal n'a plus besoin du crochet (les bascules de l'interface peuvent le garder).
+        ptt_hook::sync_voice([None; 3]);
         for (_, r) in self.streams.drain() {
             let _ = r.tx.send(StreamMsg::Stop);
         }

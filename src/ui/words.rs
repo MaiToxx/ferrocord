@@ -57,6 +57,7 @@ pub fn problem(lang: Lang, p: &Problem, h24: bool) -> String {
         Problem::Api(m) => m.clone(),
         Problem::Blocked { retry_ms } => f::blocked(lang, at(lang, *retry_ms, h24)),
         Problem::Refused { code } => f::refused(lang, code),
+        Problem::ProtocolLoop { code } => f::protocol_loop(lang, code),
         Problem::Timeout { until_ms } => f::timeout_reason(lang, time::until(lang, *until_ms, h24)),
         Problem::MfaRequired => crate::i18n::table::admin::t::MFA_REQUIRED.get(lang).into(),
         Problem::AccountRestricted => t::ACCOUNT_RESTRICTED.get(lang).into(),
@@ -110,6 +111,9 @@ mod tests {
         assert_eq!(problem(fr, &Problem::Http(500), true), "Erreur HTTP 500");
         assert_eq!(problem(fr, &Problem::Api("Missing Access".into()), true), "Missing Access");
         assert_eq!(problem(fr, &Problem::Refused { code: 4013 }, true), "Connexion refusée par Discord (code 4013).");
+        let looped = problem(fr, &Problem::ProtocolLoop { code: 4002 }, true);
+        assert!(looped.contains("4002") && looped.contains("trois fois"), "{looped}");
+        assert!(problem(Lang::En, &Problem::ProtocolLoop { code: 4005 }, true).contains("4005"));
         assert_eq!(notice(fr, &Notice::NotSent(Problem::TooManyRequests), true), "Message non envoyé\u{a0}: Trop de requêtes, réessayez plus tard");
         assert_eq!(notice(fr, &Notice::LostAccess, true), "Vous n'avez plus accès à ce salon.");
     }

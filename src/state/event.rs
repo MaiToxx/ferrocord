@@ -171,6 +171,8 @@ pub enum Event {
     Summaries(super::summaries::SummaryEvent),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryEvent),
+    /// Profil public d'un serveur, pour la carte d'un tag (lot L117, `state::guild_profile`).
+    GuildProfile(super::guild_profile::GuildProfileEvent),
     /// Discord demande une vérification à une écriture que la personne peut résoudre (lot L106).
     Challenge(super::challenge::ChallengeEvent),
 }
@@ -273,6 +275,8 @@ pub enum Cmd {
     Summaries(super::summaries::SummaryCmd),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
     Discovery(super::discovery::DiscoveryCmd),
+    /// Profil public d'un serveur, une demande par clic sur un tag (lot L117, `state::guild_profile`).
+    GuildProfile(super::guild_profile::GuildProfileCmd),
     /// La personne a résolu le défi du geste de ce numéro : il repart, une seule fois (lot L106).
     Replay { request: u64, solved: crate::net::captcha::Solved },
 }

@@ -243,6 +243,9 @@ pub struct AccountState {
     snapshot: Snapshot,
     pending_proto: Option<PendingProto>,
     pub notifs: Notifs,
+    /// Les réglages de notification viennent de l'instantané de démarrage
+    /// (lot L121) : remplacés à READY, aucune écriture tant qu'ils sont là.
+    startup_notifs: bool,
     pending_guild: HashMap<Option<u64>, PendingGuild>,
     /// Replis demandés pendant une écriture du même serveur : envoyés à sa suite.
     collapse_wait: HashMap<Option<u64>, Vec<(u64, bool)>>,
@@ -304,6 +307,30 @@ impl AccountState {
         if self.proto == ProtoState::Missing {
             self.snapshot.folders.clear();
         }
+    }
+
+    /// Réglages de notification montrés avant READY (instantané de démarrage,
+    /// lot L121) : muets et niveaux, jamais écrits (toute écriture est refusée
+    /// tant qu'ils sont là), remplacés par ceux de Discord. Sans effet si des
+    /// réglages sont déjà connus.
+    pub fn show_startup_notifs(&mut self, list: Vec<GuildNotif>) {
+        if self.notifs.by_guild.is_empty() && !self.startup_notifs {
+            self.notifs.by_guild = list.into_iter().map(|g| (g.guild, g)).collect();
+            self.startup_notifs = true;
+        }
+    }
+
+    /// READY : oublie les réglages de départ (ceux de Discord arrivent ensuite).
+    pub fn clear_startup_notifs(&mut self) {
+        if self.startup_notifs {
+            self.startup_notifs = false;
+            self.notifs.by_guild.clear();
+        }
+    }
+
+    /// Les réglages de notification viennent de l'instantané de départ ?
+    pub fn startup_notifs(&self) -> bool {
+        self.startup_notifs
     }
 
     /// Valeur d'un réglage synchronisé (`None` : réglages inconnus).
@@ -417,6 +444,10 @@ impl AccountState {
     /// Change un réglage de notification d'un serveur (`guild` : `None` pour
     /// les messages privés) ou d'un de ses salons.
     pub fn change_notif(&mut self, guild: Option<u64>, channel: Option<u64>, change: Change, window_secs: i64) -> Result<(), Refusal> {
+        // Réglages de départ : rien n'est écrit par-dessus ce que Discord n'a pas encore dit.
+        if self.startup_notifs {
+            return Err(Refusal::Unknown);
+        }
         if self.pending_guild.contains_key(&guild) {
             return Err(Refusal::Busy);
         }
@@ -434,7 +465,7 @@ impl AccountState {
     /// Replie ou déplie des catégories. Le geste est toujours pris : pendant une
     /// écriture du même serveur, il s'affiche tout de suite et part à sa suite.
     pub fn set_collapsed(&mut self, guild: Option<u64>, list: Vec<(u64, bool)>) {
-        if list.is_empty() {
+        if list.is_empty() || self.startup_notifs {
             return;
         }
         if self.pending_guild.contains_key(&guild) {
@@ -628,6 +659,7 @@ impl AccountState {
                 if !partial {
                     self.notifs.by_guild.clear();
                 }
+                self.startup_notifs = false;
                 for g in all {
                     self.notifs.by_guild.insert(g.guild, g);
                 }

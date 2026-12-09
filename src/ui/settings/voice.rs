@@ -405,6 +405,8 @@ impl App {
                 match state {
                     GlobalState::Active => {}
                     GlobalState::Unsuitable => note(ui, t, &af::global_unsuitable(lang, name)),
+                    GlobalState::Passive => note(ui, t, &af::global_passive(lang, name)),
+                    GlobalState::Mouse => note(ui, t, &af::global_mouse(lang, name)),
                     GlobalState::Refused => note(ui, t, &af::global_refused(lang, name)),
                 }
             }

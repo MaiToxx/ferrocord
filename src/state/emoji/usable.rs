@@ -89,6 +89,7 @@ impl Store {
         h = mix(h, u64::from(self.has_nitro()) | u64::from(self.account.profile.ready().is_some()) << 1);
         h = mix(h, here.unwrap_or(0));
         h = mix(h, u64::from(self.can(channel, Permissions::USE_EXTERNAL_EMOJIS) == Verdict::Refuse));
+        h = mix(h, u64::from(self.can(channel, Permissions::USE_EXTERNAL_STICKERS) == Verdict::Refuse));
         for g in &self.guilds {
             h = mix(h, g.id);
             // Nom et icône : ils titrent la section du serveur.
@@ -111,15 +112,71 @@ impl Store {
                     h = mix(h, *r);
                 }
             }
+            // Autocollants : identifiant, disponibilité et nom (cherché et montré).
+            let stickers = self.stickers.guild(g.id);
+            h = mix(h, stickers.len() as u64);
+            for s in stickers {
+                h = mix(h, s.id ^ u64::from(s.available) << 63);
+                for b in s.name.bytes() {
+                    h = mix(h, u64::from(b));
+                }
+            }
         }
         h
     }
 
-    /// Autocollants du serveur de `channel` (disponibles) : ceux qu'on peut
-    /// envoyer sans Nitro. Hors serveur : aucun.
-    pub fn picker_stickers(&self, channel: u64) -> Vec<&GuildSticker> {
-        let Some(g) = self.guild_of(channel) else { return Vec::new() };
-        self.stickers.guild(g).iter().filter(|s| s.available).collect()
+    /// Autocollants disponibles d'un serveur (la liste est vide s'il n'en a pas).
+    fn available_stickers(&self, guild: u64) -> Vec<&GuildSticker> {
+        self.stickers.guild(guild).iter().filter(|s| s.available).collect()
+    }
+
+    /// Les autocollants des autres serveurs sont envoyables : Nitro, et dans un
+    /// salon de serveur la permission USE_EXTERNAL_STICKERS (toujours permise en MP).
+    fn external_stickers_ok(&self, channel: u64) -> bool {
+        self.has_nitro() && (self.guild_of(channel).is_none() || self.can(channel, Permissions::USE_EXTERNAL_STICKERS) != Verdict::Refuse)
+    }
+
+    /// Autocollants envoyables dans `channel`, par serveur : d'abord ceux du
+    /// serveur du salon (disponibles), puis, avec Nitro et la permission
+    /// USE_EXTERNAL_STICKERS, ceux des autres serveurs. En MP : ceux des
+    /// serveurs seulement, avec Nitro.
+    pub fn picker_stickers(&self, channel: u64) -> Vec<(&Guild, Vec<&GuildSticker>)> {
+        let here = self.guild_of(channel);
+        let mut out = Vec::new();
+        if let Some(g) = here.and_then(|id| self.guilds.iter().find(|g| g.id == id)) {
+            let list = self.available_stickers(g.id);
+            if !list.is_empty() {
+                out.push((g, list));
+            }
+        }
+        if self.external_stickers_ok(channel) {
+            for g in self.guilds.iter().filter(|g| Some(g.id) != here) {
+                let list = self.available_stickers(g.id);
+                if !list.is_empty() {
+                    out.push((g, list));
+                }
+            }
+        }
+        out
+    }
+
+    /// Autocollants des autres serveurs qu'on ne peut pas envoyer dans `channel`
+    /// (sans Nitro, ou avec Nitro mais sans USE_EXTERNAL_STICKERS) : le sélecteur
+    /// les montre grisés, avec l'explication. Profil pas encore lu : on ne sait pas
+    /// s'il y a Nitro, rien n'est verrouillé (comme [`Store::locked_emojis`]).
+    pub fn locked_stickers(&self, channel: u64) -> Vec<(&Guild, Vec<&GuildSticker>)> {
+        if self.account.profile.ready().is_none() || self.external_stickers_ok(channel) {
+            return Vec::new();
+        }
+        let here = self.guild_of(channel);
+        self.guilds
+            .iter()
+            .filter(|g| Some(g.id) != here)
+            .filter_map(|g| {
+                let list = self.available_stickers(g.id);
+                (!list.is_empty()).then_some((g, list))
+            })
+            .collect()
     }
 
     /// Autocollants à proposer pendant la frappe de `word` dans `channel` :
@@ -130,7 +187,7 @@ impl Store {
         if q.is_empty() {
             return Vec::new();
         }
-        self.picker_stickers(channel).into_iter().filter(|s| s.words().any(|w| crate::state::nav::fold(w).starts_with(&q))).take(STICKER_HINTS).collect()
+        self.picker_stickers(channel).into_iter().flat_map(|(_, list)| list).filter(|s| s.words().any(|w| crate::state::nav::fold(w).starts_with(&q))).take(STICKER_HINTS).collect()
     }
 }
 
@@ -141,6 +198,7 @@ pub const STICKER_HINTS: usize = 6;
 mod tests {
     use crate::state::emoji::{GuildSticker, StickerEvent, StickerFormat};
     use crate::state::model::{Channel, ChannelKind, Emoji, Guild, User};
+    use crate::state::perms::Permissions;
     use crate::state::{Event, Store};
 
     fn emoji(id: u64, roles: Vec<u64>) -> Emoji {
@@ -209,7 +267,7 @@ mod tests {
             GuildSticker { id: 6, name: "b".into(), format: StickerFormat::Png, available: false, tags: String::new() },
         ];
         s.apply(Event::Stickers(StickerEvent::Guild { guild_id: 9, stickers }));
-        assert_eq!(s.picker_stickers(100).iter().map(|s| s.id).collect::<Vec<_>>(), [5]);
+        assert_eq!(s.picker_stickers(100).iter().flat_map(|(_, l)| l.iter().map(|s| s.id)).collect::<Vec<_>>(), [5]);
         assert!(s.picker_stickers(12345).is_empty());
         // Suggestions : début d'un mot du nom ou d'une étiquette, sans casse
         // ni accents ; jamais un autocollant indisponible, six au plus.
@@ -225,5 +283,104 @@ mod tests {
         assert!(hints(&s, "").is_empty() && s.sticker_hints(12345, "chat").is_empty());
         s.apply(Event::GuildDelete(9));
         assert!(s.stickers.guild(9).is_empty());
+    }
+
+    const SERVER_A: u64 = 9;
+    const SERVER_B: u64 = 8;
+    const CHAN_A: u64 = 100;
+    const DM: u64 = 500;
+
+    fn sticker(id: u64) -> GuildSticker {
+        GuildSticker { id, name: format!("s{id}"), format: StickerFormat::Png, available: true, tags: String::new() }
+    }
+
+    /// Deux serveurs, un autocollant disponible chacun (A : 1, B : 2, et 3 indisponible), un MP.
+    /// `external` : USE_EXTERNAL_STICKERS permise dans le salon de A.
+    fn two_servers(premium: Option<u8>, external: bool) -> Store {
+        use crate::state::model::{Member, Overwrite, OverwriteKind, Role};
+        use crate::state::usersettings::{AccountEvent, Profile};
+        let mut s = Store::new();
+        let deny = if external { Permissions(0) } else { Permissions::USE_EXTERNAL_STICKERS };
+        let overwrites = vec![Overwrite { id: SERVER_A, kind: OverwriteKind::Role, allow: Permissions(0), deny }];
+        let chan = Channel { id: CHAN_A, name: "g".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(overwrites), slowmode: 0 };
+        let mut a = Guild::new(SERVER_A, "A".into(), vec![chan]);
+        a.roles = vec![Role { id: SERVER_A, name: "@everyone".into(), color: 0, position: 0, permissions: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::USE_EXTERNAL_STICKERS, mentionable: false }];
+        a.me = Some(Member::default());
+        a.owner_id = Some(999);
+        let mut b = Guild::new(SERVER_B, "B".into(), Vec::new());
+        b.owner_id = Some(999);
+        s.apply(Event::Ready { me: User::new(1, "moi".into()), guilds: vec![a, b], dms: Vec::new() });
+        s.apply(Event::Stickers(StickerEvent::Guild { guild_id: SERVER_A, stickers: vec![sticker(1)] }));
+        let mut gone = sticker(3);
+        gone.available = false;
+        s.apply(Event::Stickers(StickerEvent::Guild { guild_id: SERVER_B, stickers: vec![sticker(2), gone] }));
+        if let Some(premium) = premium {
+            s.apply(Event::Account(AccountEvent::Profile(Ok(Profile { premium, ..Default::default() }))));
+        }
+        s
+    }
+
+    fn ids(list: Vec<(&Guild, Vec<&GuildSticker>)>) -> Vec<(u64, Vec<u64>)> {
+        list.into_iter().map(|(g, l)| (g.id, l.iter().map(|s| s.id).collect())).collect()
+    }
+
+    /// MP sans Nitro : rien d'envoyable, tout est verrouillé (serveurs et ordre du magasin).
+    #[test]
+    fn direct_message_without_nitro_locks_every_server() {
+        let s = two_servers(Some(0), true);
+        assert!(s.picker_stickers(DM).is_empty());
+        assert_eq!(ids(s.locked_stickers(DM)), [(SERVER_A, vec![1]), (SERVER_B, vec![2])]);
+        assert!(s.sticker_hints(DM, "s1").is_empty(), "jamais un verrouillé dans les suggestions");
+    }
+
+    #[test]
+    fn server_without_nitro_sends_its_own_and_locks_the_others() {
+        let s = two_servers(Some(0), true);
+        assert_eq!(ids(s.picker_stickers(CHAN_A)), [(SERVER_A, vec![1])]);
+        assert_eq!(ids(s.locked_stickers(CHAN_A)), [(SERVER_B, vec![2])]);
+        assert_eq!(s.sticker_hints(CHAN_A, "s").iter().map(|x| x.id).collect::<Vec<_>>(), [1], "seul l'envoyable est suggéré");
+    }
+
+    #[test]
+    fn nitro_sends_its_own_then_the_others() {
+        let s = two_servers(Some(2), true);
+        assert_eq!(ids(s.picker_stickers(CHAN_A)), [(SERVER_A, vec![1]), (SERVER_B, vec![2])]);
+        assert!(s.locked_stickers(CHAN_A).is_empty());
+        // En MP avec Nitro : ceux de tous les serveurs.
+        assert_eq!(ids(s.picker_stickers(DM)), [(SERVER_A, vec![1]), (SERVER_B, vec![2])]);
+        assert!(s.locked_stickers(DM).is_empty());
+    }
+
+    /// Nitro mais USE_EXTERNAL_STICKERS refusée dans ce salon : les autres serveurs sont verrouillés.
+    #[test]
+    fn nitro_without_the_external_permission_locks_the_others() {
+        let s = two_servers(Some(2), false);
+        assert_eq!(ids(s.picker_stickers(CHAN_A)), [(SERVER_A, vec![1])]);
+        assert_eq!(ids(s.locked_stickers(CHAN_A)), [(SERVER_B, vec![2])]);
+        assert!(s.sticker_hints(CHAN_A, "s2").is_empty());
+        // L'empreinte le sait : la grille mémorisée change avec la permission.
+        assert_ne!(s.picker_stamp(CHAN_A), two_servers(Some(2), true).picker_stamp(CHAN_A));
+    }
+
+    /// Profil pas encore lu : on ne sait pas s'il y a Nitro, rien n'est verrouillé.
+    #[test]
+    fn unread_profile_locks_nothing() {
+        let s = two_servers(None, true);
+        assert!(s.locked_stickers(CHAN_A).is_empty() && s.locked_stickers(DM).is_empty());
+        assert_eq!(ids(s.picker_stickers(CHAN_A)), [(SERVER_A, vec![1])]);
+    }
+
+    /// Un autocollant qui apparaît ou disparaît change l'empreinte du sélecteur.
+    #[test]
+    fn picker_stamp_follows_the_stickers() {
+        let mut s = two_servers(Some(2), true);
+        let first = s.picker_stamp(CHAN_A);
+        s.apply(Event::Stickers(StickerEvent::Guild { guild_id: SERVER_A, stickers: vec![sticker(1), sticker(4)] }));
+        let added = s.picker_stamp(CHAN_A);
+        assert_ne!(first, added);
+        let mut gone = sticker(4);
+        gone.available = false;
+        s.apply(Event::Stickers(StickerEvent::Guild { guild_id: SERVER_A, stickers: vec![sticker(1), gone] }));
+        assert_ne!(added, s.picker_stamp(CHAN_A));
     }
 }

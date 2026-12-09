@@ -61,6 +61,14 @@ function Echec([string]$message) {
     exit 1
 }
 
+# Coupe un texte a `$max` unites UTF-16 au plus, sans separer une paire de substitution (emoji).
+function Couper-Notes([string]$texte, [int]$max) {
+    if ($texte.Length -le $max) { return $texte }
+    $fin = $max
+    if ([char]::IsHighSurrogate($texte[$fin - 1])) { $fin-- }
+    return $texte.Substring(0, $fin)
+}
+
 # Lance l'outil de signature ; rend sa sortie standard (jamais la clé privée,
 # que l'outil n'affiche pas).
 function Signer {
@@ -286,9 +294,50 @@ try {
         # Dans le manifeste (affiché dans Paramètres > Ferrocord) : les premières lignes seulement.
         $court = ($lignes | Select-Object -First 12) -join "`n"
     }
-    if ($court.Length -gt 1500) { $court = $court.Substring(0, 1500) }
+    $court = Couper-Notes $court 1500
     $notesCourtes = Join-Path $dist 'notes-manifeste.tmp'
     [IO.File]::WriteAllText($notesCourtes, $court, $sansBom)
+
+    # --- Historique des notes : les versions que l'utilisateur a pu sauter ----------
+    # Du plus récent au plus ancien, 20 entrées de 1 500 caractères au plus. Source : le manifeste
+    # de la version précédente s'il est sur le disque (ses notes, puis son historique), sinon les
+    # étiquettes git (12 lignes au plus par version).
+    $historique = New-Object System.Collections.ArrayList
+    $precedente = if ($derniere) { $derniere.TrimStart('v') } else { '' }
+    $manifestePrecedent = if ($precedente) { Join-Path (Split-Path -Parent $dist) "$precedente\ferrocord-manifeste.json" } else { '' }
+    $lu = $false
+    if ($manifestePrecedent -and (Test-Path -LiteralPath $manifestePrecedent -PathType Leaf)) {
+        try {
+            $enveloppe = [IO.File]::ReadAllText($manifestePrecedent, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $avant = $enveloppe.manifeste | ConvertFrom-Json
+            [void]$historique.Add(@{ version = [string]$avant.version; notes = [string]$avant.notes })
+            foreach ($e in @($avant.historique)) {
+                if ($e -and $e.version) { [void]$historique.Add(@{ version = [string]$e.version; notes = [string]$e.notes }) }
+            }
+            $lu = $true
+        } catch { $historique.Clear(); $lu = $false }
+    }
+    if (-not $lu) {
+        $etiquettes = @(& git tag --list 'v*' --sort=-v:refname --merged HEAD | Select-Object -First 21)
+        for ($i = 0; $i -lt $etiquettes.Count; $i++) {
+            $fin = $etiquettes[$i]
+            $plageEtiquette = if ($i + 1 -lt $etiquettes.Count) { "$($etiquettes[$i + 1])..$fin" } else { $fin }
+            $texte = (@(& git -c i18n.logOutputEncoding=utf-8 log --no-merges --pretty=format:'- %s' $plageEtiquette | Select-Object -First 12) -join "`n")
+            [void]$historique.Add(@{ version = $fin.TrimStart('v'); notes = $texte })
+        }
+    }
+    # Au plus 20 entrées, et 40 000 octets de notes en tout : les plus anciennes sont retirées d'abord
+    # (le signataire refuse un manifeste de plus de 60 Kio, ce qui ferait échouer la publication tard).
+    $historiqueFinal = New-Object System.Collections.ArrayList
+    $octets = 0
+    foreach ($e in @($historique | Select-Object -First 20)) {
+        $n = Couper-Notes ([string]$e.notes) 1500
+        $octets += [Text.Encoding]::UTF8.GetByteCount($n)
+        if ($octets -gt 40000) { break }
+        [void]$historiqueFinal.Add(@{ version = $e.version; notes = $n })
+    }
+    $cheminHistorique = Join-Path $dist 'historique-manifeste.tmp'
+    [IO.File]::WriteAllText($cheminHistorique, (ConvertTo-Json -InputObject @($historiqueFinal) -Depth 4), $sansBom)
 
     # --- Manifeste signé ---------------------------------------------------------
     $url = "https://github.com/$Depot/releases/download/$etiquette/$nomExe"
@@ -298,9 +347,9 @@ try {
     $cheminDeflate = Join-Path $dist $nomDeflate
     $urlDeflate = "https://github.com/$Depot/releases/download/$etiquette/$nomDeflate"
     try {
-        Signer signe --privee $ClePrivee --exe $cheminExe --version $version --url $url --url-deflate $urlDeflate --sortie-deflate $cheminDeflate --notes-fichier $notesCourtes --sortie $cheminManifeste | Out-Null
+        Signer signe --privee $ClePrivee --exe $cheminExe --version $version --url $url --url-deflate $urlDeflate --sortie-deflate $cheminDeflate --notes-fichier $notesCourtes --historique-fichier $cheminHistorique --sortie $cheminManifeste | Out-Null
     } finally {
-        Remove-Item -LiteralPath $notesCourtes -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $notesCourtes, $cheminHistorique -ErrorAction SilentlyContinue
     }
 
     # --- SHA256SUMS (format de sha256sum : empreinte, deux espaces, nom) --------
