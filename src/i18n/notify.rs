@@ -21,12 +21,13 @@ pub mod t {
         BADGE = "Pastille", "Badge";
         BADGE_TIP = "Nombre de mentions non lues dans le titre de la fenêtre et sur l'icône de la zone de notification\u{a0}; la fenêtre clignote dans la barre des tâches à chaque mention.", "Unread mention count in the window title and on the notification area icon; the window flashes in the taskbar on each mention.";
         TRAY = "Icône dans la zone de notification", "Notification area icon";
-        TRAY_TIP = "Près de l'horloge\u{a0}: afficher ou masquer la fenêtre, statut, quitter.", "Next to the clock: show or hide the window, status, quit.";
+        TRAY_TIP = "Près de l'horloge\u{a0}: afficher ou masquer la fenêtre, statut, redémarrer, quitter.", "Next to the clock: show or hide the window, status, restart, quit.";
         CLOSE_TO_TRAY = "Fermer dans la zone de notification", "Close to the notification area";
         CLOSE_TO_TRAY_TIP = "La croix de la fenêtre la masque au lieu de quitter\u{a0}; «\u{a0}Quitter\u{a0}» dans le menu de l'icône ferme Ferrocord.", "The window's close button hides it instead of quitting; “Quit” in the icon's menu closes Ferrocord.";
         TRAY_SHOW = "Afficher Ferrocord", "Show Ferrocord";
         TRAY_HIDE = "Masquer Ferrocord", "Hide Ferrocord";
         TRAY_STATUS = "Statut", "Status";
+        TRAY_RESTART = "Redémarrer Ferrocord", "Restart Ferrocord";
         TRAY_QUIT = "Quitter Ferrocord", "Quit Ferrocord";
         // Canal des notifications d'Android (réglages du système).
         CHANNEL_MESSAGES = "Messages", "Messages";

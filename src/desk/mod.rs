@@ -36,6 +36,8 @@ pub enum DeskEvent {
     TrayHide,
     /// Statut choisi dans le menu de l'icône (`online`, `idle`, `dnd`, `invisible`).
     TrayStatus(&'static str),
+    /// « Redémarrer Ferrocord » : fermer puis relancer le même exécutable.
+    TrayRestart,
     TrayQuit,
     /// Windows bloque les notifications de Ferrocord (réglages du système) ou non.
     Blocked(bool),
