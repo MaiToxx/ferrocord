@@ -73,6 +73,19 @@ disque à l'image). Le son de Ferrocord garde son rythme
 (4 s et 3 s : la durée de chaque son bouclé). Un fichier personnel suit lui
 aussi ce rythme de 4 s et 3 s : vise ces durées (la notice du dossier les rappelle).
 
+## Appuyer pour parler hors de la fenêtre
+
+Le son d'appui est décidé à chaque passe de logique de l'appli, qui tourne
+aussi fenêtre sans focus (en jeu), réduite ou cachée dans la zone de
+notification, quand le dessin, lui, ne tourne plus. L'état vient du crochet
+clavier global et des boutons de souris lus par la capture ; le crochet et la
+capture ne font que lever un drapeau atomique et réveiller (`unpark`) un petit
+fil, `ferrocord-reveil-appui`, qui seul demande l'image à l'interface (cette
+demande prend un verrou et peut attendre : jamais dans le crochet, qui
+retarderait la frappe dans tout le système). Fenêtre réduite ou cachée, le son
+peut arriver avec un retard allant jusqu'à 100 ms. Visible, le dessin et la
+logique partagent le même état : un seul son par appui.
+
 ## Essais
 
 - `audio::sons::tests` : table (seize entrées, hôte et chemin acceptés,

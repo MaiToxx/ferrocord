@@ -24,29 +24,90 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Touches choisies enfoncées (une case par raccourci ; lu par le fil de capture de l'appel).
 static PRESSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-/// Réveil de l'interface, appelé à chaque front (appui, relâchement) vu par le
-/// crochet ou par le sondage des boutons de souris : le son d'appui part tout
-/// de suite, même fenêtre sans focus (en jeu), sans attendre une image.
-static WAKE: std::sync::Mutex<Option<super::Wake>> = std::sync::Mutex::new(None);
+/// Réveil de l'interface à chaque front (appui, relâchement) vu par le crochet
+/// ou par le sondage des boutons de souris : le son d'appui part tout de suite,
+/// même fenêtre sans focus (en jeu), sans attendre une image.
+///
+/// Le réveil de l'appli (`request_repaint`) prend un verrou du contexte egui et
+/// peut attendre : il ne doit jamais tourner dans le crochet bas niveau (toute
+/// attente retarderait la frappe dans tout le système), ni dans la capture.
+/// Les fronts ne font donc qu'un atomique et un `unpark` ; le réveil lui-même
+/// est appelé par un petit fil à part, qui peut attendre.
+struct Reveil {
+    commun: std::sync::Arc<Commun>,
+    fil: std::thread::Thread,
+}
 
-/// Branche le réveil de l'interface (remplace le précédent).
+/// Ce que partagent les fronts et le fil du réveil.
+struct Commun {
+    /// Un front attend d'être signalé à l'interface.
+    attente: AtomicBool,
+    /// Rappel de l'appli ; seul le fil du réveil et `regler` le verrouillent, jamais un front.
+    rappel: std::sync::Mutex<Option<super::Wake>>,
+}
+
+impl Reveil {
+    fn new() -> Option<Reveil> {
+        let commun = std::sync::Arc::new(Commun { attente: AtomicBool::new(false), rappel: std::sync::Mutex::new(None) });
+        let c = commun.clone();
+        let fil = std::thread::Builder::new()
+            .name("ferrocord-reveil-appui".into())
+            .spawn(move || loop {
+                // `park` peut se réveiller sans signal : l'atomique tranche.
+                std::thread::park();
+                if c.attente.swap(false, Ordering::AcqRel)
+                    && let Ok(w) = c.rappel.lock()
+                    && let Some(f) = w.as_ref()
+                {
+                    f();
+                }
+            })
+            .ok()?;
+        Some(Reveil { commun, fil: fil.thread().clone() })
+    }
+
+    /// Sans verrou ni attente : un atomique et un `unpark`.
+    fn signaler(&self) {
+        self.commun.attente.store(true, Ordering::Release);
+        self.fil.unpark();
+    }
+
+    fn regler(&self, wake: super::Wake) {
+        if let Ok(mut w) = self.commun.rappel.lock() {
+            *w = Some(wake);
+        }
+    }
+}
+
+static REVEIL: std::sync::OnceLock<Option<Reveil>> = std::sync::OnceLock::new();
+
+/// Branche le réveil de l'interface (remplace le précédent) et lance le fil
+/// du réveil à la première fois.
 pub fn set_wake(wake: super::Wake) {
-    if let Ok(mut w) = WAKE.lock() {
-        *w = Some(wake);
+    if let Some(r) = REVEIL.get_or_init(Reveil::new) {
+        r.regler(wake);
     }
 }
 
-/// Réveille l'interface. Jamais bloquant : appelé depuis le crochet clavier de Windows.
+/// Signale un front à l'interface. Jamais bloquant : appelé depuis le crochet
+/// clavier de Windows et depuis la capture ; sans effet tant que `set_wake`
+/// n'a pas lancé le fil.
 fn wake() {
-    if let Ok(w) = WAKE.try_lock()
-        && let Some(f) = w.as_ref()
-    {
-        f();
+    if let Some(Some(r)) = REVEIL.get() {
+        r.signaler();
     }
 }
 
-/// Une touche ou un bouton de l'appui-pour-parler est tenu, où que soit le focus.
+/// Une touche ou un bouton de l'appui-pour-parler est tenu, où que soit le
+/// focus. Lecture sans effet, pour l'interface : seule la capture fait avancer
+/// l'état des boutons de souris (voir [`poll`]).
 pub fn pressed() -> bool {
+    PRESSED.iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_held()
+}
+
+/// Comme [`pressed`], mais interroge aussi l'état asynchrone des boutons de
+/// souris et le retient : appelée par le seul fil de capture de l'appel.
+pub fn poll() -> bool {
     PRESSED.iter().any(|p| p.load(Ordering::Relaxed)) || imp::mouse_pressed()
 }
 
@@ -128,6 +189,11 @@ mod imp {
             any |= now;
         }
         any
+    }
+
+    /// Un bouton de souris choisi est retenu comme tenu (lecture sans effet).
+    pub fn mouse_held() -> bool {
+        MOUSE_HELD.iter().any(|h| h.load(Ordering::Relaxed))
     }
 
     /// Boutons de souris à surveiller (le reste des cases est vidé) ; un
@@ -296,6 +362,10 @@ mod imp {
         false
     }
 
+    pub fn mouse_held() -> bool {
+        false
+    }
+
     pub fn set_mouse(_t: &Targets) {}
 
     pub fn key_down(_vk: u32) -> bool {
@@ -350,6 +420,27 @@ mod tests {
         assert_eq!(unpack(pack_opt(&None)), None);
         // Un code de zéro n'est pas confondu avec « pas de cible ».
         assert!(unpack(pack(&Target { vk: 0, ctrl: false, alt: false, shift: false })).is_some());
+    }
+
+    #[test]
+    fn a_front_wakes_the_ui_from_another_thread_without_a_lock() {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = Reveil::new().expect("fil du réveil");
+        let n2 = n.clone();
+        r.regler(std::sync::Arc::new(move || {
+            n2.fetch_add(1, Ordering::SeqCst);
+        }));
+        // Même verrou du rappel tenu : un front (crochet) ne l'attend pas.
+        let tenu = r.commun.rappel.lock().unwrap();
+        let t = std::time::Instant::now();
+        r.signaler();
+        assert!(t.elapsed() < std::time::Duration::from_millis(50), "un front ne doit rien attendre");
+        drop(tenu);
+        let fin = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while n.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < fin {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 
     #[test]

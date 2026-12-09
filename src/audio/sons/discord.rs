@@ -204,7 +204,7 @@ where
     let mut bilan = Bilan::default();
     // Les fichiers déjà bons sont reconnus avant toute requête ; un fichier faux est retiré.
     let (dir, entrees) = (dossier.to_path_buf(), table.to_vec());
-    let manquants: Vec<Entree> = tokio::task::spawn_blocking(move || {
+    let balayage = tokio::task::spawn_blocking(move || {
         entrees
             .into_iter()
             .filter(|e| {
@@ -217,10 +217,14 @@ where
                 }
                 true
             })
-            .collect()
+            .collect::<Vec<Entree>>()
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    // Tâche de balayage perdue : on ne sait rien des fichiers, pas de faux « déjà là ».
+    let Ok(manquants) = balayage else {
+        bilan.interrompue = true;
+        return bilan;
+    };
     bilan.deja = table.len().saturating_sub(manquants.len());
     if manquants.is_empty() {
         return bilan;

@@ -362,6 +362,15 @@ impl App {
         self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
     }
 
+    /// Son d'appui lu à chaque passe de logique, qui tourne aussi fenêtre
+    /// réduite ou cachée dans la zone de notification (le dessin, lui, non).
+    /// L'état est celui de [`PttCues`] : si le dessin passe aussi, le second
+    /// appel ne voit aucun changement, donc pas de doublon.
+    pub(super) fn ptt_cue_tick(&mut self) {
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
+    }
+
     /// Un son à l'appui, un au relâchement : rien quand l'appel finit ou que le
     /// mode change pendant l'appui. `hook` : le crochet clavier global (ou un
     /// bouton de souris sondé) dit que la touche est tenue ; il compte même
