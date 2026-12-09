@@ -348,6 +348,27 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+// Menus construits depuis le début du fil d'essai (voir `lazy_context_menu`).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Menu du clic droit créé au clic : `Response::context_menu` construit une fenêtre flottante
+/// et son style (une allocation) à chaque appel, menu ouvert ou non, soit un appel par ligne
+/// d'une liste à chaque image. Ici rien n'est construit tant que le menu n'est pas ouvert,
+/// par un clic droit à cet instant ou par un autre chemin (clavier, ouverture programmée :
+/// `Popup::open_id`) ; ouvert, il est construit à chaque image et gère seul sa fermeture
+/// (clic gauche sur la ligne, clic ailleurs, Échap).
+pub(crate) fn lazy_context_menu(resp: &Response, add: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
+    if !resp.secondary_clicked() && !egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp)) {
+        return None;
+    }
+    #[cfg(test)]
+    BUILT.with(|c| c.set(c.get() + 1));
+    resp.context_menu(add)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

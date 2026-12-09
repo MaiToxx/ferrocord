@@ -15,6 +15,12 @@
 
 use super::voice::Secret;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Attente de la première image d'un direct regardé avant d'abandonner (idée
+/// de Serein, © 2026 Serein contributors) : au-delà, la tuile propose de
+/// réessayer plutôt que d'attendre sans fin.
+pub const FIRST_PICTURE_WAIT: Duration = Duration::from_secs(30);
 
 /// Clé d'un direct, comme Discord la forme.
 pub fn stream_key(guild_id: Option<u64>, channel_id: u64, owner: u64) -> String {
@@ -104,6 +110,11 @@ pub struct StreamConn {
     /// Spectateurs (STREAM_CREATE, STREAM_UPDATE).
     pub viewers: Vec<u64>,
     pub paused: bool,
+    /// Début de l'attente de la première image (direct regardé) ; `None` : pas
+    /// en attente (mon direct, direct en pause, ou déjà abandonné).
+    pub since: Option<Instant>,
+    /// Une image de ce direct a été montrée.
+    pub pictured: bool,
     server: Option<(String, Secret)>,
     /// Le nouvel essai avec le même jeton, après une fermeture en `Connected`, est
     /// parti ; remis à zéro par un serveur neuf.
@@ -111,6 +122,24 @@ pub struct StreamConn {
 }
 
 impl StreamConn {
+    /// Attend encore sa première image (donc sujet à l'abandon).
+    fn waits(&self) -> bool {
+        !self.mine && !self.pictured && !self.paused && !matches!(self.state, StreamConnState::Failed(_))
+    }
+
+    /// Pause annoncée par l'émetteur : l'attente est suspendue, puis repart de
+    /// zéro à la reprise (l'émetteur n'envoie rien pendant la pause).
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if self.mine || self.pictured {
+            return;
+        }
+        self.since = (!paused).then_some(now);
+    }
+
     fn try_connecting(&mut self) {
         if !matches!(self.state, StreamConnState::Requested) {
             return;
@@ -160,6 +189,8 @@ pub enum StreamEvent {
     Connected { key: String },
     Failed { key: String, why: String },
     Closed { key: String },
+    /// Première image décodée d'un direct regardé (une seule fois par direct).
+    FirstPicture { key: String },
 }
 
 /// Directs en cours de cette session, par clé.
@@ -235,7 +266,21 @@ impl Streams {
 
     /// Op 18 ou 20 partie : le direct attend Discord.
     pub(super) fn request(&mut self, key: &str, mine: bool) {
-        self.conns.insert(key.to_string(), StreamConn { mine, ..Default::default() });
+        self.conns.insert(key.to_string(), StreamConn { mine, since: (!mine).then(Instant::now), ..Default::default() });
+    }
+
+    /// Directs regardés dont la première image se fait attendre depuis
+    /// `FIRST_PICTURE_WAIT` : sans image, pas en pause, pas le mien.
+    pub(super) fn overdue(&self, now: Instant) -> Vec<String> {
+        let mut keys: Vec<String> = self.conns.iter().filter(|(_, c)| c.waits() && c.since.is_some_and(|t| now.saturating_duration_since(t) >= FIRST_PICTURE_WAIT)).map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys
+    }
+
+    /// Temps restant avant l'échéance la plus proche (nul si déjà passée) ;
+    /// `None` quand aucun direct n'attend d'image.
+    pub(super) fn deadline(&self, now: Instant, watched: impl Fn(&str) -> bool) -> Option<Duration> {
+        self.conns.iter().filter(|(k, c)| c.waits() && watched(k)).filter_map(|(_, c)| c.since).map(|t| (t + FIRST_PICTURE_WAIT).saturating_duration_since(now)).min()
     }
 
     pub(super) fn forget(&mut self, key: &str) -> Option<StreamConn> {
@@ -244,6 +289,11 @@ impl Streams {
 
     /// Applique un événement ; rend la clé d'un direct que Discord a fermé.
     pub(super) fn apply(&mut self, e: StreamEvent) -> Option<(String, bool)> {
+        self.apply_at(e, Instant::now())
+    }
+
+    /// Comme [`Streams::apply`], à l'instant `now` (essais).
+    pub(super) fn apply_at(&mut self, e: StreamEvent, now: Instant) -> Option<(String, bool)> {
         match e {
             StreamEvent::Reset => self.clear(),
             StreamEvent::Preview { key, url } => {
@@ -259,7 +309,7 @@ impl Streams {
                 c.rtc_channel_id = rtc_channel_id.or(c.rtc_channel_id);
                 c.region = region;
                 c.viewers = viewers;
-                c.paused = paused;
+                c.set_paused(paused, now);
                 c.try_connecting();
             }
             StreamEvent::Update { key, region, viewers, paused } => {
@@ -271,7 +321,7 @@ impl Streams {
                     c.viewers = v;
                 }
                 if let Some(p) = paused {
-                    c.paused = p;
+                    c.set_paused(p, now);
                 }
             }
             StreamEvent::Server { key, endpoint, token } => {
@@ -313,6 +363,10 @@ impl Streams {
                     // sans limite : on attend alors un serveur neuf.
                     StreamConnState::Connected if !c.retried => {
                         c.retried = true;
+                        // Nouvel essai : l'attente de la première image repart.
+                        if c.since.is_some() {
+                            c.since = Some(now);
+                        }
                         c.state = StreamConnState::Requested;
                         c.try_connecting();
                     }
@@ -325,6 +379,11 @@ impl Streams {
                     }
                     StreamConnState::Requested | StreamConnState::Failed(_) => {}
                 }
+            }
+            StreamEvent::FirstPicture { key } => {
+                let c = self.conns.get_mut(&key)?;
+                c.pictured = true;
+                c.since = None;
             }
         }
         None
@@ -420,5 +479,45 @@ mod tests {
         assert_eq!(s.take_ended(), Some(("call:1:3".into(), EndReason::Full)));
         assert_eq!(EndReason::from_wire(Some("x"), true), EndReason::Unavailable);
         assert_eq!(EndReason::from_wire(Some("nouveau"), false), EndReason::Other("nouveau".into()));
+    }
+
+    /// Direct en pause de +10 s à +50 s : l'attente est suspendue puis repart de
+    /// zéro à la reprise, l'abandon n'a lieu qu'à +80 s.
+    #[test]
+    fn a_pause_suspends_the_wait_for_the_first_picture() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = Streams::default();
+        s.request("call:1:2", false);
+        if let Some(c) = s.conns.get_mut("call:1:2") {
+            c.since = Some(t0);
+        }
+        let update = |s: &mut Streams, paused, now| {
+            s.apply_at(StreamEvent::Update { key: "call:1:2".into(), region: None, viewers: None, paused: Some(paused) }, now);
+        };
+        update(&mut s, true, at(10));
+        assert!(s.overdue(at(200)).is_empty(), "en pause : jamais d'abandon");
+        assert_eq!(s.deadline(at(200), |_| true), None);
+        update(&mut s, false, at(50));
+        assert!(s.overdue(at(79)).is_empty(), "l'attente est repartie à +50 s");
+        assert_eq!(s.overdue(at(80)), vec!["call:1:2".to_string()]);
+        assert_eq!(s.deadline(at(60), |_| true), Some(Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn a_retry_after_a_close_restarts_the_wait() {
+        let t0 = Instant::now();
+        let mut s = Streams::default();
+        s.request("call:1:2", false);
+        if let Some(c) = s.conns.get_mut("call:1:2") {
+            c.since = Some(t0);
+        }
+        s.apply_at(StreamEvent::Server { key: "call:1:2".into(), endpoint: Some("e.example.invalid".into()), token: Secret::new("t".into()) }, t0);
+        s.apply_at(StreamEvent::Create { key: "call:1:2".into(), rtc_server_id: Some(9), rtc_channel_id: Some(8), region: None, viewers: vec![], paused: false }, t0);
+        s.apply_at(StreamEvent::Connected { key: "call:1:2".into() }, t0);
+        let later = t0 + Duration::from_secs(20);
+        s.apply_at(StreamEvent::Closed { key: "call:1:2".into() }, later);
+        assert!(s.overdue(t0 + FIRST_PICTURE_WAIT).is_empty());
+        assert_eq!(s.overdue(later + FIRST_PICTURE_WAIT), vec!["call:1:2".to_string()]);
     }
 }

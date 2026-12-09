@@ -72,6 +72,8 @@ pub(super) struct Composer {
     /// Une conversation vient d'être choisie pour y écrire : son champ prend
     /// le clavier dès qu'il est affiché.
     type_soon: Option<TypeSoon>,
+    /// Correcteur orthographique : dictionnaire, vague, mot visé (lot L120).
+    pub(super) spell: super::composer_ortho::Spell,
 }
 
 impl Composer {
@@ -476,7 +478,24 @@ impl App {
         // avant que la barre de réponse ne voie la touche) pour l'annuler.
         let replying = self.actions.reply.as_ref().is_some_and(|r| r.channel_id == cid);
         let store = &self.store;
-        let Composer { draft, cache, layout: kept, .. } = &mut self.input;
+        // Correcteur : réglages et mots du compte, dictionnaire démarré à la première saisie,
+        // réponses lues sans attendre (lot L120).
+        {
+            let me = store.me.as_ref().map(|u| u.id);
+            let prefs = &self.local.prefs.spelling;
+            let spell = &mut self.input.spell;
+            spell.checker.enabled = prefs.on;
+            spell.checker.set_lang(super::composer_ortho::lang_tag(lang));
+            if spell.checker.owner() != me {
+                spell.checker.load(me, me.and_then(|m| prefs.words.get(&m)).map_or(&[][..], Vec::as_slice));
+            }
+            if !cfg!(test) && prefs.on && !spell.checker.started() {
+                let ctx = ui.ctx().clone();
+                spell.checker.attach(crate::platform::orthographe::start(move || ctx.request_repaint()));
+            }
+            spell.checker.receive();
+        }
+        let Composer { draft, cache, layout: kept, spell, .. } = &mut self.input;
         let Draft { text, links } = draft;
         let links: &[(String, String)] = links;
         // Invite sur une ligne (champ vide seulement : sinon elle n'est pas dessinée).
@@ -526,6 +545,12 @@ impl App {
                 });
                 super::markdown::paint_rules(ui, out.text_edit.galley_pos, &out.text_edit.galley, kept.borrow().rules());
                 super::emoji::paint_spots(ui, out.text_edit.galley_pos, &out.text_edit.galley, &spots.borrow());
+                // Vague sous les mots que le dictionnaire ne connaît pas (lot L120).
+                let caret = out.text_edit.response.has_focus().then_some(out.text_edit.cursor_range).flatten().map(|r| {
+                    let text = out.text_edit.galley.text();
+                    text.char_indices().nth(r.primary.index.0).map_or(text.len(), |(i, _)| i)
+                });
+                spell.paint(ui, out.text_edit.galley_pos, &out.text_edit.galley, caret, links, t.colors.danger);
                 out
             })
             .inner;
@@ -538,6 +563,12 @@ impl App {
         }
         // Nom lu par les lecteurs d'écran : l'invite du champ (lot C5).
         super::a11y::name(ui.ctx(), out.text_edit.response.id, &hint);
+        // Clic droit sur un mot souligné : il devient la cible du menu (lot L120).
+        if out.text_edit.response.hovered()
+            && let Some(at) = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary).then(|| i.pointer.interact_pos()).flatten())
+        {
+            self.input.spell.aim(&out.text_edit.galley, out.text_edit.galley_pos, at);
+        }
         // Clic droit : couper, copier, coller (F7).
         self.composer_context_menu(ui, id, &out.text_edit.response.response);
         // Barre de mise en forme au-dessus du texte sélectionné (F32).
@@ -790,6 +821,21 @@ impl App {
         self.input.cache = None;
         self.input.recount();
         cut
+    }
+
+    /// Remplace `a..b` (caractères) du texte en cours par `new` (suggestion du correcteur) ;
+    /// `false` si le message dépasserait la limite.
+    pub(super) fn replace_composer(&mut self, a: usize, b: usize, new: &str) -> bool {
+        if self.composer_room() + (b - a) < new.chars().count() {
+            return false;
+        }
+        let text = &mut self.input.draft.text;
+        let at = |text: &str, n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+        let (x, y) = (at(text, a), at(text, b));
+        text.replace_range(x..y, new);
+        self.input.cache = None;
+        self.input.recount();
+        true
     }
 
     /// Lie un texte lisible (`:blob:`) à sa syntaxe (`<:blob:id>`) pour l'envoi.
@@ -1719,5 +1765,154 @@ mod tests {
         assert_eq!(wait_for_files(&mut h, 2).len(), 2);
         h.app.uploads.fake_clipboard = None;
         assert!(!h.app.paste_clipboard_files(CHAN), "rien de copié : le texte suit");
+    }
+
+    // ---- Correcteur orthographique (lot L120) ----
+
+    use crate::state::orthographe::tests::{checker, Fake};
+    use std::sync::{Arc, Mutex};
+
+    /// Harnais dont le correcteur factice trouve faux `wrong`.
+    fn spell_harness(wrong: &[&'static str], text: &str) -> (Harness, Arc<Mutex<Fake>>) {
+        let mut h = Harness::new();
+        let (c, fake) = checker(wrong);
+        let mut c = c;
+        c.set_lang(super::super::composer_ortho::lang_tag(h.app.lang));
+        h.app.input.spell.checker = c;
+        h.app.set_composer_text(text);
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        (h, fake)
+    }
+
+    /// Textes et lignes brisées (vagues) peints dans une image.
+    fn shapes_of(out: &egui::FullOutput) -> (Vec<(String, egui::Pos2)>, Vec<Vec<egui::Pos2>>) {
+        fn walk(s: &egui::epaint::Shape, texts: &mut Vec<(String, egui::Pos2)>, lines: &mut Vec<Vec<egui::Pos2>>, danger: egui::Color32) {
+            match s {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, lines, danger)),
+                egui::epaint::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.pos)),
+                egui::epaint::Shape::LineSegment { .. } => {}
+                egui::epaint::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(danger) => lines.push(p.points.clone()),
+                _ => {}
+            }
+        }
+        let danger = crate::theme::Tokens::default().colors.danger;
+        let (mut texts, mut lines) = (Vec::new(), Vec::new());
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts, &mut lines, danger));
+        (texts, lines)
+    }
+
+    #[test]
+    fn a_wavy_line_goes_under_the_wrong_word_only() {
+        let text = "un wordd `codde` <@123> https://exampel.com \u{1f600} fin ok";
+        let (mut h, fake) = spell_harness(&["wordd", "codde", "exampel", "fin"], text);
+        let asked: Vec<String> = fake.lock().unwrap().asks.iter().flat_map(|a| if let crate::state::orthographe::Ask::Check { words, .. } = a { words.clone() } else { Vec::new() }).collect();
+        assert!(asked.contains(&"wordd".to_string()) && !asked.contains(&"codde".to_string()) && !asked.contains(&"exampel".to_string()), "{asked:?}");
+        let sp = &h.app.input.spell;
+        let wanted: Vec<std::ops::Range<usize>> = ["wordd", "fin"].iter().map(|w| { let b = text.find(w).unwrap(); let c = text[..b].chars().count(); c..c + w.chars().count() }).collect();
+        assert_eq!(sp.chars, wanted, "seuls « wordd » et « fin » sont soulignés");
+        assert_eq!(sp.segs.len(), 2, "{:?}", sp.segs);
+        let out = h.frame(Vec::new());
+        assert_eq!(shapes_of(&out).1.len(), 2, "une ligne brisée par mot faux");
+    }
+
+    #[test]
+    fn nothing_is_recomputed_while_the_text_stays_the_same() {
+        let (mut h, fake) = spell_harness(&["wordd"], "un wordd ici");
+        let (rebuilt, splits, asks) = (h.app.input.spell.rebuilt, h.app.input.spell.checker.splits, fake.lock().unwrap().asks.len());
+        for _ in 0..5 {
+            h.frame(Vec::new());
+        }
+        let sp = &h.app.input.spell;
+        assert_eq!((sp.rebuilt, sp.checker.splits, fake.lock().unwrap().asks.len()), (rebuilt, splits, asks));
+    }
+
+    #[test]
+    fn turned_off_there_is_no_wave_and_nothing_is_asked() {
+        let mut h = Harness::new();
+        let (c, fake) = checker(&["wordd"]);
+        h.app.input.spell.checker = c;
+        h.app.local.prefs.spelling.on = false;
+        h.app.set_composer_text("un wordd ici");
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        assert!(fake.lock().unwrap().asks.is_empty());
+        assert!(h.app.input.spell.segs.is_empty());
+        // Remis : la vague revient.
+        h.app.set_spell_enabled(true);
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.app.input.spell.segs.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_menu_box_stays_when_spelling_was_off_at_launch() {
+        let mut h = Harness::new();
+        h.app.local.prefs.spelling.on = false;
+        h.frame(Vec::new());
+        assert!(!h.app.input.spell.checker.started(), "le fil n'a jamais démarré");
+        let view = h.app.spell_menu_view().expect("la case reste dans le menu");
+        assert!(!view.on);
+        h.app.set_spell_enabled(!view.on);
+        assert!(h.app.local.prefs.spelling.on);
+        assert!(h.app.spell_menu_view().is_some_and(|v| v.on), "cocher remet la vérification");
+    }
+
+    #[test]
+    fn an_added_word_is_not_underlined_and_is_kept_for_the_account() {
+        let (mut h, _) = spell_harness(&["wordd"], "un wordd ici");
+        assert_eq!(h.app.input.spell.segs.len(), 1);
+        h.app.spell_add("wordd");
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        assert!(h.app.input.spell.segs.is_empty());
+        assert_eq!(h.app.local.prefs.spelling.words.get(&ME), Some(&vec!["wordd".to_string()]));
+        // Autre compte : le mot ne le suit pas.
+        h.app.input.spell.checker.load(Some(ME + 1), &[]);
+        assert!(h.app.input.spell.checker.added().is_empty());
+    }
+
+    #[test]
+    fn right_click_on_the_word_offers_the_fix_and_applies_it() {
+        let text = "éé à wordd fin";
+        let (mut h, _) = spell_harness(&["wordd"], text);
+        let sp = &h.app.input.spell;
+        let s = sp.segs[0];
+        let at = sp.origin + egui::vec2((s.x0 + s.x1) / 2.0, s.base - 4.0);
+        let click = |h: &mut Harness, button: egui::PointerButton, pressed: bool| h.frame(vec![egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }]);
+        h.frame(vec![egui::Event::PointerMoved(at)]);
+        click(&mut h, egui::PointerButton::Secondary, true);
+        click(&mut h, egui::PointerButton::Secondary, false);
+        let mut out = h.frame(Vec::new());
+        for _ in 0..3 {
+            out = h.frame(Vec::new());
+        }
+        let (texts, _) = shapes_of(&out);
+        let lang = h.app.lang;
+        use crate::i18n::table::ff::t::{CUT, SPELL_ADD, SPELL_CHECK};
+        let pos = |label: &str| texts.iter().position(|(t, _)| t == label).unwrap_or_else(|| panic!("{label:?} absent de {texts:?}"));
+        let (fix, add, check, cut) = (pos("word"), pos(SPELL_ADD.get(lang)), pos(SPELL_CHECK.get(lang)), pos(CUT.get(lang)));
+        assert!(fix < add && add < check && check < cut, "ordre du menu : {texts:?}");
+        // Choisir la suggestion.
+        let row = texts[fix].1 + egui::vec2(4.0, 4.0);
+        h.frame(vec![egui::Event::PointerMoved(row)]);
+        h.frame(vec![egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        h.frame(vec![egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        h.frame(Vec::new());
+        assert_eq!(h.app.composer_text(), "éé à word fin");
+    }
+
+    #[test]
+    fn a_fix_that_would_pass_the_limit_is_refused() {
+        let mut h = Harness::new();
+        h.app.set_composer_text(&format!("{} wordd", "a".repeat(MESSAGE_MAX - 6)));
+        assert!(h.app.replace_composer(MESSAGE_MAX - 5, MESSAGE_MAX, "word"));
+        assert!(!h.app.replace_composer(MESSAGE_MAX - 5, MESSAGE_MAX - 1, &"x".repeat(10)));
+        assert!(h.app.composer_text().ends_with(" word"));
     }
 }

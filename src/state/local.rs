@@ -165,11 +165,13 @@ pub struct LocalPrefs {
     pub friend_groups: Box<super::friend_groups::FriendGroups>,
     /// Onglets, vue scindée, fenêtres détachées, zoom par salon (section `[fenetres]`, lot E2).
     pub windows: Box<super::windows::WindowPrefs>,
+    /// Correcteur orthographique de la saisie et mots ajoutés par compte (section `[orthographe]`, lot L120).
+    pub spelling: super::orthographe::SpellPrefs,
 }
 
 impl Default for LocalPrefs {
     fn default() -> Self {
-        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, frame_rate: FrameRate::Max120, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default() }
+        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, frame_rate: FrameRate::Max120, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default(), spelling: Default::default() }
     }
 }
 
@@ -277,6 +279,8 @@ impl LocalPrefs {
             + &self.friend_groups.to_toml()
             + "\n"
             + &self.windows.to_toml()
+            + "\n"
+            + &self.spelling.to_toml()
     }
 
     /// Section `[vocal]` (phase 4) : muet, sourdine, puis une ligne par
@@ -456,6 +460,11 @@ impl LocalPrefs {
                 super::windows::SECTION => {
                     if let Some(t) = v.as_table() {
                         p.windows = Box::new(super::windows::WindowPrefs::from_table(t));
+                    }
+                }
+                super::orthographe::SECTION => {
+                    if let Some(t) = v.as_table() {
+                        p.spelling = super::orthographe::SpellPrefs::from_table(t);
                     }
                 }
                 super::identity_prefs::SECTION => {

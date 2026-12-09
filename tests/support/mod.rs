@@ -585,6 +585,11 @@ impl FakeHttp {
         format!("http://127.0.0.1:{}/api/v10", self.port)
     }
 
+    /// Origine du faux serveur (`http://127.0.0.1:port`) : pour écrire des adresses vers lui-même.
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
     /// Racine du faux CDN (`http://127.0.0.1:port/cdn`).
     pub fn cdn(&self) -> String {
         format!("http://127.0.0.1:{}/cdn", self.port)
@@ -646,9 +651,23 @@ async fn serve_http(tcp: TcpStream, st: Arc<HttpState>, tx: mpsc::UnboundedSende
                 }
             }
         }
-        let mut body = vec![0; len];
-        if io.read_exact(&mut body).await.is_err() {
-            return;
+        // Au-delà de 16 Mio, le corps est lu puis jeté (mesures d'envoi de gros fichiers : le
+        // faux serveur ne doit pas tenir tout le fichier en mémoire) ; `body` reste alors vide.
+        let mut body = Vec::new();
+        if len > (16 << 20) {
+            let mut left = len;
+            let mut sink = vec![0u8; 64 << 10];
+            while left > 0 {
+                match io.read(&mut sink[..left.min(64 << 10)]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => left -= n,
+                }
+            }
+        } else {
+            body = vec![0; len];
+            if io.read_exact(&mut body).await.is_err() {
+                return;
+            }
         }
         let in_flight = st.in_flight.fetch_add(1, Ordering::SeqCst);
         let req = Request {

@@ -69,6 +69,39 @@ impl CdnHosts {
     }
 }
 
+/// Hôte du stockage où se déposent les pièces jointes (envoi en deux temps,
+/// lot L125) : exactement celui-ci, jamais un sous-domaine ni un autre hôte
+/// du même fournisseur.
+pub const UPLOAD_HOST: &str = "discord-attachments-uploads-prd.storage.googleapis.com";
+/// Longueur maximale d'une adresse de dépôt.
+const UPLOAD_URL_MAX: usize = 4096;
+
+impl CdnHosts {
+    /// Adresse de dépôt rendue par la réservation d'une pièce jointe, si elle
+    /// est acceptée.
+    ///
+    /// Adapté de Serein (crates/discord-api/src/upload.rs), © 2026 Serein
+    /// contributors, MIT OR Apache-2.0, repris sous MIT.
+    ///
+    /// En production : `https`, hôte exactement [`UPLOAD_HOST`], port 443,
+    /// sans identifiants ni fragment. Dans les essais : `http://127.0.0.1`
+    /// (tout port). L'adresse est signée : elle n'est jamais journalisée.
+    pub fn check_upload(self, url: &str) -> Option<reqwest::Url> {
+        if url.len() > UPLOAD_URL_MAX || !url.is_ascii() {
+            return None;
+        }
+        let u = reqwest::Url::parse(url).ok()?;
+        if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() || u.cannot_be_a_base() {
+            return None;
+        }
+        let ok = match self {
+            CdnHosts::Discord => u.scheme() == "https" && u.domain() == Some(UPLOAD_HOST) && u.port_or_known_default() == Some(443),
+            CdnHosts::Loopback => u.scheme() == "http" && u.host_str() == Some("127.0.0.1"),
+        };
+        ok.then_some(u)
+    }
+}
+
 /// Images des emojis Unicode : jeu Twemoji (graphismes sous licence CC-BY 4.0,
 /// © Twitter et contributeurs de jdecked/twemoji), version figée, servi par
 /// le CDN public jsDelivr et gardé dans le cache disque d'images. Seules les
@@ -664,6 +697,35 @@ pub(crate) mod tests {
 
     fn ok(rule: CdnHosts, url: &str) -> bool {
         rule.check(url).is_some()
+    }
+
+    #[test]
+    fn upload_host_rule() {
+        let h = super::UPLOAD_HOST;
+        for u in [format!("https://{h}/x?sig=1"), format!("https://{h}:443/x"), format!("https://{}/x", h.to_uppercase())] {
+            assert!(Discord.check_upload(&u).is_some(), "{u}");
+        }
+        let long = format!("https://{h}/{}", "a".repeat(4097 - 8 - h.len() - 1));
+        assert_eq!(long.len(), 4097);
+        for u in [
+            format!("http://{h}/x"),
+            format!("https://{h}:8443/x"),
+            format!("https://{h}.exemple.test/x"),
+            format!("https://exemple.{h}/x"),
+            format!("https://u:p@{h}/x"),
+            format!("https://{h}/x#f"),
+            format!("https://{h}/é"),
+            long,
+            "https://cdn.discordapp.com/x".to_string(),
+            "https://storage.googleapis.com/x".to_string(),
+            "http://127.0.0.1:1234/x".to_string(),
+        ] {
+            assert!(Discord.check_upload(&u).is_none(), "{u}");
+        }
+        assert!(Loopback.check_upload("http://127.0.0.1:1234/x?sig=1").is_some());
+        assert!(Loopback.check_upload("http://127.0.0.2/x").is_none());
+        assert!(Loopback.check_upload("https://127.0.0.1/x").is_none());
+        assert!(Loopback.check_upload(&format!("https://{h}/x")).is_none());
     }
 
     #[test]

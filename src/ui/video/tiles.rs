@@ -40,6 +40,8 @@ pub(super) struct TileView {
     pub paused: bool,
     /// Direct regardé dont la connexion n'est pas encore établie.
     pub connecting: bool,
+    /// Direct abandonné faute d'image : la tuile propose de réessayer.
+    pub gave_up: bool,
     /// Son d'un direct regardé (pas le mien) : sa clé dans les réglages par
     /// personne (identifiant de son auteur et bit `STREAM_AUDIO`), son volume
     /// et son muet. Réglé à part de la voix de la personne.
@@ -59,7 +61,17 @@ impl TileView {
         match self.kind {
             TileKind::Stream { watching: true, .. } if self.paused => Some(vt::PAUSED),
             TileKind::Stream { watching: true, .. } if self.connecting => Some(vt::CONNECTING),
+            TileKind::Stream { watching: false, .. } if self.gave_up => Some(vt::NO_PICTURE),
             _ => None,
+        }
+    }
+
+    /// Texte du bouton du centre d'un direct pas regardé.
+    fn watch_label(&self) -> crate::i18n::Text {
+        if self.gave_up {
+            vt::RETRY
+        } else {
+            vt::WATCH
         }
     }
 }
@@ -426,10 +438,14 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
         // Jamais plus étroit que son libellé : il passait sur deux lignes dans une tuile moyenne.
         // Mesuré avec la police du bouton commun, qui le dessine : l'ancienne mesure
         // (autre graisse) le laissait se casser en « Regarde / r » dans une tuile étroite.
-        let label = ui.painter().layout_no_wrap(vt::WATCH.get(lang).to_owned(), crate::ui::fonts::medium_font(t.typography.button), t.colors.on_accent).size().x + 2.0 * t.spacing.control_x;
+        let label = ui.painter().layout_no_wrap(v.watch_label().get(lang).to_owned(), crate::ui::fonts::medium_font(t.typography.button), t.colors.on_accent).size().x + 2.0 * t.spacing.control_x;
         let size = vec2((rect.width() * share).max(label).min((rect.width() - 2.0 * pad).max(label)), crate::ui::widgets::button_height(t).min(rect.height() * 0.8));
         // Sous l'avatar, jamais dessus : une tuile basse rapproche les deux.
-        let avatar_bottom = rect.center().y + (rect.height() * 0.38).min(rect.width() * 0.3) * 0.35;
+        let mut avatar_bottom = rect.center().y + (rect.height() * 0.38).min(rect.width() * 0.3) * 0.35;
+        // « Aucune image n'est arrivée. » prend la place sous l'avatar : le bouton descend d'une ligne.
+        if v.gave_up {
+            avatar_bottom += ui.fonts_mut(|f| f.row_height(&small)) + t.spacing.media_gap;
+        }
         let y = (rect.bottom() - pad * 3.0 - size.y * 1.5).max(avatar_bottom + pad + size.y / 2.0).min(rect.bottom() - pad - size.y / 2.0);
         Rect::from_center_size(pos2(rect.center().x, y), size)
     });
@@ -477,7 +493,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
         && let Tile::Stream(key) = &v.tile
     {
         let mut over = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let r = crate::ui::widgets::button_wide(&mut over, t, crate::ui::widgets::Kind::Primary, vt::WATCH.get(lang), b.width());
+        let r = crate::ui::widgets::button_wide(&mut over, t, crate::ui::widgets::Kind::Primary, v.watch_label().get(lang), b.width());
         if r.clicked() {
             act = Some(TileAct::Watch(key.clone()));
         }
@@ -633,6 +649,7 @@ mod tests {
             viewers: 0,
             paused,
             connecting,
+            gave_up: false,
             sound: None,
             voice: None,
         }
@@ -646,6 +663,22 @@ mod tests {
         assert!(view(false, false, watched).state_note().is_none(), "direct qui tourne : rien à dire");
         assert!(view(true, true, TileKind::Stream { watching: false, mine: false }).state_note().is_none());
         assert!(view(true, true, TileKind::Person { camera: true }).state_note().is_none());
+    }
+
+    #[test]
+    fn a_stream_given_up_offers_to_try_again() {
+        let idle = TileKind::Stream { watching: false, mine: false };
+        let mut v = view(false, false, idle);
+        assert!(v.state_note().is_none());
+        assert_eq!(v.watch_label().get(Lang::Fr), vt::WATCH.get(Lang::Fr));
+        v.gave_up = true;
+        assert_eq!(v.state_note().map(|n| n.get(Lang::Fr)), Some(vt::NO_PICTURE.get(Lang::Fr)));
+        assert_eq!(v.watch_label().get(Lang::Fr), "Réessayer");
+        assert_eq!(v.watch_label().get(Lang::En), "Try again");
+        // Un direct regardé ne propose jamais de réessayer.
+        let mut w = view(false, false, TileKind::Stream { watching: true, mine: false });
+        w.gave_up = true;
+        assert!(w.state_note().is_none());
     }
 
     #[test]

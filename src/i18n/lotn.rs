@@ -35,6 +35,15 @@ pub mod t {
 
         OPEN_WINDOW = "Paramètres de notification", "Notification Settings";
         DONE = "Terminé", "Done";
+        GUILD_PRIVACY = "Paramètres de confidentialité", "Privacy Settings";
+        GUILD_PRIVACY_UNKNOWN = "Vos réglages ne sont pas encore chargés\u{a0}: ces interrupteurs restent grisés.", "Your settings are not loaded yet: these switches stay greyed out.";
+        GUILD_PRIVACY_DMS = "Messages privés", "Direct Messages";
+        GUILD_PRIVACY_DMS_TIP = "Autoriser les messages privés des membres de ce serveur", "Allow direct messages from members of this server";
+        GUILD_PRIVACY_REQUESTS_TIP = "Restreindre les demandes de message venant des membres de ce serveur", "Restrict message requests from members of this server";
+        GUILD_PRIVACY_ACTIVITY ="Statut d'activité", "Activity Status";
+        GUILD_PRIVACY_ACTIVITY_TIP = "Montrer votre activité aux membres de ce serveur", "Show your activity to members of this server";
+        GUILD_PRIVACY_JOINING = "Rejoindre l'activité", "Join Activity";
+        GUILD_PRIVACY_JOINING_TIP = "Permettre aux membres de ce serveur de rejoindre votre activité", "Let members of this server join your activity";
         MUTE_NOTE = "Un serveur muet ne signale plus ses messages non lus, sauf si vous êtes mentionné.", "A muted server no longer shows unread messages unless you are mentioned.";
         SERVER_LEVEL = "Notifications du serveur", "Server Notification Settings";
         OVERRIDES = "Exceptions par salon", "Notification Overrides";

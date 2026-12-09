@@ -20,7 +20,7 @@ pub mod schema;
 use super::notice::{Notice, Problem};
 use notif::{Change, GuildNotif, GuildPatch, Notifs};
 use proto::{Field, Msg};
-use schema::{CustomStatus, Folder, Key, SValue};
+use schema::{CustomStatus, Folder, GuildList, Key, SValue};
 use std::collections::HashMap;
 
 /// Donnée chargée à la demande (à l'ouverture d'une page).
@@ -235,6 +235,27 @@ pub struct Snapshot {
     pub values: HashMap<Key, SValue>,
     pub custom_status: Option<CustomStatus>,
     pub folders: Vec<Folder>,
+    /// Listes de serveurs de `privacy` (rang : `GuildList::slot`), triées ; `None` : réglages inconnus ou illisibles.
+    pub guild_lists: Option<[Vec<u64>; 4]>,
+}
+
+/// Confidentialité d'un serveur, au sens des interrupteurs de sa fenêtre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuildPrivacy {
+    /// Messages privés des membres autorisés.
+    pub dms: bool,
+    /// Demandes de messages restreintes (le réglage global, inversé si le serveur est dans la liste 16).
+    pub requests_restricted: bool,
+    /// Activité visible des membres.
+    pub activity: bool,
+    /// Membres autorisés à rejoindre l'activité.
+    pub joining: bool,
+}
+
+/// Les quatre listes de serveurs de `privacy`, ou `None` si elles sont illisibles.
+fn read_guild_lists(root: &Msg) -> Option<[Vec<u64>; 4]> {
+    let [a, b, c, d] = GuildList::ALL.map(|l| schema::read_guild_list(root, l).ok());
+    Some([a?, b?, c?, d?])
 }
 
 #[derive(Default)]
@@ -392,10 +413,24 @@ impl AccountState {
                     values: ALL.iter().filter_map(|k| Some((*k, schema::read(root, *k).ok()?))).collect(),
                     custom_status: schema::read_custom_status(root).ok().flatten(),
                     folders: schema::read_folders(root).unwrap_or_default(),
+                    guild_lists: read_guild_lists(root),
                 }
             }
             _ => Snapshot::default(),
         };
+    }
+
+    /// Confidentialité du serveur `guild` (`None` : réglages inconnus ou illisibles).
+    pub fn guild_privacy(&self, guild: u64) -> Option<GuildPrivacy> {
+        let lists = self.snapshot.guild_lists.as_ref()?;
+        let has = |l: GuildList| lists[l.slot()].binary_search(&guild).is_ok();
+        let global = self.bool(Key::MessageRequestsRestricted)?;
+        Some(GuildPrivacy { dms: !has(GuildList::DmsRestricted), requests_restricted: global != has(GuildList::RequestsRestricted), activity: !has(GuildList::ActivityRestricted), joining: !has(GuildList::JoiningRestricted) })
+    }
+
+    /// Met `guild` dans la liste `list` (`on`) ou l'en retire : une écriture, rien d'autre ne change.
+    pub fn set_guild_privacy(&mut self, guild: u64, list: GuildList, on: bool) -> Result<(), Refusal> {
+        self.edit_top(schema::top::PRIVACY, |root| schema::write_guild_list(root, list, guild, on).is_ok())
     }
 
     /// Lit les réglages synchronisés depuis Discord (quand le READY n'en
@@ -928,5 +963,120 @@ mod tests {
         assert_eq!(s.apps.ready().map(Vec::len), Some(0));
         assert_eq!(s.apply(AccountEvent::AppRevoked { id: 3, result: Ok(()) }), None);
         assert_eq!(s.apps.ready().map(Vec::len), Some(0));
+    }
+
+    fn ids(list: &[u64]) -> Value {
+        Value::Len(list.iter().flat_map(|g| g.to_le_bytes()).collect())
+    }
+
+    /// Réglages d'essai : listes par serveur, champ 4, un champ inconnu (99) dans `privacy`.
+    fn with_lists(global_requests: Option<bool>, compact: bool) -> AccountState {
+        let mut privacy = Msg::default();
+        let mut put = |n: u32, list: &[u64]| {
+            if compact {
+                privacy.set(n, ids(list));
+            } else {
+                for g in list {
+                    privacy.fields.push(Field { num: n, value: Value::I64(*g) });
+                }
+            }
+        };
+        put(3, &[9]);
+        put(13, &[9, 12]);
+        put(16, &[12]);
+        privacy.set(4, Value::Varint(1));
+        privacy.set(99, Value::Len(b"futur".to_vec()));
+        if let Some(g) = global_requests {
+            privacy.set(17, Value::Len(wrapper(Value::Varint(u64::from(g))).encode()));
+        }
+        let mut versions = Msg::default();
+        versions.set(3, Value::Varint(4));
+        let mut root = Msg::default();
+        root.set(top::VERSIONS, Value::Len(versions.encode()));
+        root.set(top::PRIVACY, Value::Len(privacy.encode()));
+        let mut s = AccountState::default();
+        s.apply(AccountEvent::Proto { bytes: Some(root.encode()), partial: false });
+        s
+    }
+
+    #[test]
+    fn guild_privacy_is_read_from_the_lists() {
+        for compact in [true, false] {
+            let s = with_lists(None, compact);
+            let nine = s.guild_privacy(9).unwrap();
+            assert_eq!(nine, GuildPrivacy { dms: false, requests_restricted: false, activity: false, joining: true }, "compact : {compact}");
+            let twelve = s.guild_privacy(12).unwrap();
+            assert_eq!(twelve, GuildPrivacy { dms: true, requests_restricted: true, activity: false, joining: true });
+            // Serveur absent de toutes les listes : réglages du compte.
+            assert_eq!(s.guild_privacy(5).unwrap(), GuildPrivacy { dms: true, requests_restricted: false, activity: true, joining: true });
+            // Réglage global restreint : la liste 16 l'inverse.
+            let s = with_lists(Some(true), compact);
+            assert!(!s.guild_privacy(12).unwrap().requests_restricted);
+            assert!(s.guild_privacy(5).unwrap().requests_restricted);
+        }
+        assert_eq!(AccountState::default().guild_privacy(9), None, "réglages inconnus");
+    }
+
+    #[test]
+    fn writing_a_guild_list_changes_only_that_list() {
+        let mut s = with_lists(None, false);
+        s.set_guild_privacy(9, GuildList::DmsRestricted, false).unwrap();
+        let cmds = s.take_commands();
+        let [AccountCmd::PatchProto { body, .. }] = cmds.as_slice() else { panic!("{cmds:?}") };
+        let sent = Msg::decode(body).unwrap();
+        assert_eq!(sent.top_numbers(), vec![top::PRIVACY]);
+        let privacy = sent.message(top::PRIVACY).unwrap().unwrap();
+        assert!(!privacy.has(3), "liste vidée : champ retiré");
+        assert_eq!(privacy.repeated_fixed64(13), vec![9, 12], "autres listes intactes");
+        assert_eq!(privacy.varint(4), Some(1));
+        assert_eq!(privacy.bytes(99), Some(&b"futur"[..]), "champ inconnu gardé");
+        assert!(s.guild_privacy(9).unwrap().dms);
+        // Une écriture à la fois.
+        assert_eq!(s.set_guild_privacy(5, GuildList::ActivityRestricted, true), Err(Refusal::Busy));
+        assert!(s.take_commands().is_empty());
+    }
+
+    #[test]
+    fn adding_to_a_list_writes_one_sorted_compact_field() {
+        // Liste codée sans compactage (une occurrence par identifiant) : réécrite en une seule.
+        let mut s = with_lists(None, false);
+        s.set_guild_privacy(5, GuildList::ActivityRestricted, true).unwrap();
+        let AccountCmd::PatchProto { body, .. } = s.take_commands().remove(0) else { panic!() };
+        let privacy = Msg::decode(&body).unwrap().message(top::PRIVACY).unwrap().unwrap();
+        assert_eq!(privacy.fields.iter().filter(|f| f.num == 13).count(), 1);
+        let want: Vec<u8> = [5u64, 9, 12].iter().flat_map(|g| g.to_le_bytes()).collect();
+        assert_eq!(privacy.bytes(13), Some(&want[..]));
+        assert_eq!(privacy.bytes(99), Some(&b"futur"[..]));
+        assert_eq!(privacy.varint(4), Some(1));
+        assert_eq!(privacy.repeated_fixed64(3), vec![9]);
+        assert!(!s.guild_privacy(5).unwrap().activity);
+    }
+
+    #[test]
+    fn refused_guild_write_restores_the_previous_reading() {
+        let mut s = with_lists(None, true);
+        let before = s.proto_state().clone();
+        s.set_guild_privacy(5, GuildList::JoiningRestricted, true).unwrap();
+        assert!(!s.guild_privacy(5).unwrap().joining);
+        let AccountCmd::PatchProto { id, .. } = s.take_commands().remove(0) else { panic!() };
+        s.apply(AccountEvent::ProtoWritten { id, result: Err(Problem::Http(400)) });
+        assert!(s.guild_privacy(5).unwrap().joining, "état d'avant");
+        assert_eq!(s.proto_state(), &before);
+    }
+
+    #[test]
+    fn a_guild_list_is_bounded() {
+        let mut s = with_lists(None, true);
+        let full: Vec<u64> = (1..=schema::MAX_GUILD_LIST as u64).collect();
+        let mut root = match s.proto_state() {
+            ProtoState::Ready(r) => r.clone(),
+            _ => panic!(),
+        };
+        root.edit_path(&[top::PRIVACY], |p| p.set(15, ids(&full))).unwrap();
+        s.apply(AccountEvent::Proto { bytes: Some(root.encode()), partial: false });
+        assert_eq!(s.set_guild_privacy(100_000, GuildList::JoiningRestricted, true), Err(Refusal::Unknown));
+        assert!(s.take_commands().is_empty(), "rien n'est écrit");
+        // Retirer un identifiant d'une liste pleine reste permis.
+        s.set_guild_privacy(7, GuildList::JoiningRestricted, false).unwrap();
     }
 }

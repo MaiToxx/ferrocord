@@ -34,6 +34,8 @@ pub(super) struct NavUi {
     pub(super) inbox: super::inbox::InboxUi,
     /// Fenêtre « Paramètres de notification » d'un serveur (lot N).
     pub(super) notif_win: Option<super::notif_settings::Win>,
+    /// Fenêtre « Paramètres de confidentialité » d'un serveur (numéro du serveur).
+    pub(super) privacy_win: Option<u64>,
     /// Dernière action de navigation acceptée, pour ralentir la répétition (lot « fiable »).
     last_repeat: Option<(Action, std::time::Instant)>,
 }
@@ -478,10 +480,11 @@ impl App {
         self.inbox_ui(ui);
         self.shortcuts_window(ui);
         self.notif_window(ui);
+        self.server_privacy_window(ui);
         self.ff2_windows(ui);
         // Une fenêtre du lot ouverte garde ses touches (Échap, flèches).
         // Le sélecteur de partage aussi : Échap le ferme, au lieu de marquer le salon comme lu.
-        if !self.nav.switcher.open && !self.palette.open && !self.nav.inbox.open && !self.nav.shortcuts_open && !self.params.open && self.nav.notif_win.is_none() && !self.share_picker_open() {
+        if !self.nav.switcher.open && !self.palette.open && !self.nav.inbox.open && !self.nav.shortcuts_open && !self.params.open && self.nav.notif_win.is_none() && self.nav.privacy_win.is_none() && !self.share_picker_open() {
             self.shortcuts_late(ui);
         }
     }
@@ -844,6 +847,10 @@ pub(super) mod tests {
     use crate::desk::keys::MemoryKeys;
     use crate::state::model::{Channel, ChannelKind, Dm, Guild, User};
 
+    thread_local! {
+        pub(in super::super) static SENT: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     struct Offline;
 
     impl super::super::Backend for Offline {
@@ -856,7 +863,13 @@ pub(super) mod tests {
         fn poll(&mut self) -> Vec<crate::state::Event> {
             Vec::new()
         }
-        fn send(&mut self, _: Vec<crate::state::Cmd>) {}
+        fn send(&mut self, cmds: Vec<crate::state::Cmd>) {
+            // Écritures des réglages envoyées, pour les essais qui les comptent.
+            SENT.with_borrow_mut(|v| v.extend(cmds.into_iter().filter_map(|c| match c {
+                crate::state::Cmd::Account(crate::state::usersettings::AccountCmd::PatchProto { body, .. }) => Some(body),
+                _ => None,
+            })));
+        }
     }
 
     fn chan(id: u64, name: &str, pos: i32) -> Channel {

@@ -30,6 +30,8 @@ enum Pick {
     GuildSettings(u64),
     /// Fenêtre « Règles et vérification » (lot ND).
     Rules(u64),
+    /// Fenêtre « Paramètres de confidentialité » du serveur.
+    Privacy(u64),
 }
 
 /// Menu du clic droit à ouvrir après la liste.
@@ -207,7 +209,7 @@ impl App {
                 for m in menus {
                     match m {
                         Menu::Dm(resp) => {
-                            resp.context_menu(|ui| {
+                            crate::ui::menu::lazy_context_menu(&resp, |ui| {
                                 if self.mark_all_entry(ui) {
                                     pick = Some(Pick::MarkAll);
                                 }
@@ -216,14 +218,14 @@ impl App {
                             });
                         }
                         Menu::DmChat(c, resp) => {
-                            resp.context_menu(|ui| {
+                            crate::ui::menu::lazy_context_menu(&resp, |ui| {
                                 if let Some(m) = self.dm_context_menu(ui, c) {
                                     dm_pick = Some(m);
                                 }
                             });
                         }
                         Menu::Guild(id, resp) => {
-                            resp.context_menu(|ui| {
+                            crate::ui::menu::lazy_context_menu(&resp, |ui| {
                                 if self.guild_menu(ui) {
                                     pick = Some(Pick::MarkRead(vec![id]));
                                 }
@@ -241,7 +243,7 @@ impl App {
                             });
                         }
                         Menu::Folder { entry, guilds, name, color, resp } => {
-                            resp.context_menu(|ui| {
+                            crate::ui::menu::lazy_context_menu(&resp, |ui| {
                                 let lang = self.lang;
                                 if crate::ui::menu::item(ui, &self.theme, gx::MARK_FOLDER_READ.get(lang), Some(crate::theme::icons::Icon::Check), false).clicked() {
                                     pick = Some(Pick::MarkRead(guilds.clone()));
@@ -273,6 +275,7 @@ impl App {
                     Some(Pick::Ungroup(entry)) => self.write_folders(Edit::Ungroup { entry }),
                     Some(Pick::GuildSettings(id)) => self.open_guild_settings(id, None),
                     Some(Pick::Rules(id)) => self.show_verification(id),
+                    Some(Pick::Privacy(id)) => self.open_server_privacy(id),
                     None => {}
                 }
                 if let Some((id, p)) = admin {
@@ -446,6 +449,7 @@ impl App {
             Some(Pick::Leave(id)) => self.servers.leave = Some(id),
             Some(Pick::GuildSettings(id)) => self.open_guild_settings(id, None),
             Some(Pick::Rules(id)) => self.show_verification(id),
+            Some(Pick::Privacy(id)) => self.open_server_privacy(id),
             _ => {}
         }
     }
@@ -455,34 +459,23 @@ impl App {
     fn server_menu(&self, ui: &mut egui::Ui, id: u64) -> Option<Pick> {
         let lang = self.lang;
         let mut pick = None;
-        let mut any = false;
-        if !self.store.invite_channels(id).is_empty() {
-            any = true;
-            if crate::ui::menu::item(ui, &self.theme, gx::INVITE_PEOPLE.get(lang), Some(crate::theme::icons::Icon::FriendAdd), false).clicked() {
-                pick = Some(Pick::Invite(id));
-            }
+        if !self.store.invite_channels(id).is_empty() && crate::ui::menu::item(ui, &self.theme, gx::INVITE_PEOPLE.get(lang), Some(crate::theme::icons::Icon::FriendAdd), false).clicked() {
+            pick = Some(Pick::Invite(id));
         }
-        if self.store.can_open_guild_settings(id) {
-            any = true;
-            if crate::ui::menu::item(ui, &self.theme, crate::i18n::table::admin::t::MENU.get(lang), Some(crate::theme::icons::Icon::Gear), false).clicked() {
-                pick = Some(Pick::GuildSettings(id));
-            }
+        if self.store.can_open_guild_settings(id) && crate::ui::menu::item(ui, &self.theme, crate::i18n::table::admin::t::MENU.get(lang), Some(crate::theme::icons::Icon::Gear), false).clicked() {
+            pick = Some(Pick::GuildSettings(id));
         }
-        if self.store.can_manage_guild(id) {
-            any = true;
-            if crate::ui::menu::item(ui, &self.theme, gx::MANAGE_INVITES.get(lang), Some(crate::theme::icons::Icon::Link), false).clicked() {
-                pick = Some(Pick::Invites(id));
-            }
+        // Confidentialité propre au serveur : toujours proposée, juste après ses paramètres.
+        if crate::ui::menu::item(ui, &self.theme, crate::i18n::table::lotn::t::GUILD_PRIVACY.get(lang), Some(crate::theme::icons::Icon::ShieldLock), false).clicked() {
+            pick = Some(Pick::Privacy(id));
         }
-        if !self.store.owns_guild(id) {
-            any = true;
-            if crate::ui::menu::item(ui, &self.theme, gx::LEAVE_SERVER.get(lang), Some(crate::theme::icons::Icon::Logout), true).clicked() {
-                pick = Some(Pick::Leave(id));
-            }
+        if self.store.can_manage_guild(id) && crate::ui::menu::item(ui, &self.theme, gx::MANAGE_INVITES.get(lang), Some(crate::theme::icons::Icon::Link), false).clicked() {
+            pick = Some(Pick::Invites(id));
         }
-        if any {
-            crate::ui::menu::separator(ui, &self.theme);
+        if !self.store.owns_guild(id) && crate::ui::menu::item(ui, &self.theme, gx::LEAVE_SERVER.get(lang), Some(crate::theme::icons::Icon::Logout), true).clicked() {
+            pick = Some(Pick::Leave(id));
         }
+        crate::ui::menu::separator(ui, &self.theme);
         // Règles et vérification des membres (lot ND), lues au clic.
         if self.verification_entry(ui) {
             pick = Some(Pick::Rules(id));

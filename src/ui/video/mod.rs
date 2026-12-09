@@ -186,6 +186,7 @@ impl App {
             viewers: conn.map_or(0, |c| c.viewers.len()),
             paused: conn.is_some_and(|c| c.paused),
             connecting: conn.is_some_and(|c| matches!(c.state, StreamConnState::Requested | StreamConnState::Connecting { .. })),
+            gave_up: matches!(&i.tile, Tile::Stream(k) if self.store.video.gave_up(k)),
             tile: i.tile,
             kind: i.kind,
         }
@@ -506,6 +507,16 @@ impl App {
             if !text.is_empty() {
                 self.notify(text);
             }
+        }
+        // Direct sans image depuis trop longtemps : abandonné (une seule fois), avis et
+        // trace dans le journal ; sinon un réveil unique à la prochaine échéance.
+        let now = std::time::Instant::now();
+        for key in self.store.stream_give_up_overdue(now) {
+            crate::sharelog::line(format_args!("direct regardé : aucune image après {} s, abandon ({key})", crate::state::stream::FIRST_PICTURE_WAIT.as_secs()));
+            self.notify(vt::NO_PICTURE_NOTICE.get(self.lang).to_string());
+        }
+        if let Some(d) = self.store.stream_deadline(now) {
+            ui.ctx().request_repaint_after(d);
         }
         self.video_popouts(ui);
         self.video_fullscreen(ui);

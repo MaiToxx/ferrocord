@@ -160,6 +160,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Ferrocord, crate::i18n::table::install::t::AUTOSTART),
     (Page::Ferrocord, crate::i18n::table::install::t::PROTOCOL),
     (Page::Ferrocord, crate::i18n::table::install::t::SEC_UPDATES),
+    (Page::TextImages, crate::i18n::table::ff::t::SPELL_CHECK),
     (Page::Accessibility, s2::MOTION),
     (Page::Accessibility, s2::CONTRAST),
     (Page::Accessibility, s2::SATURATION),

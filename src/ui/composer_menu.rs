@@ -1,8 +1,9 @@
 //! Menus contextuels de la zone de saisie et d'un lien (F7), et texte collé
 //! trop long changé en fichier `message.txt` (F6), comme le client officiel.
 //!
-//! Le correcteur orthographique du client officiel n'a pas d'équivalent ici
-//! (F32) : le menu de la saisie s'en tient au presse-papiers.
+//! Le correcteur orthographique (lot L120) ajoute ses lignes en tête du menu
+//! de la saisie : suggestions, « Ajouter au dictionnaire », case « Vérifier l'orthographe »
+//! (`composer_ortho`).
 
 use super::{menu, App};
 use crate::i18n::table::ff::t as ft;
@@ -67,6 +68,12 @@ enum Edit {
     Copy,
     Paste,
     SelectAll,
+    /// Suggestion de la liste du correcteur (rang).
+    Replace(usize),
+    AddWord,
+    ToggleSpell,
+    /// Ligne inactive.
+    Nothing,
 }
 
 fn byte_at(text: &str, chars: usize) -> usize {
@@ -96,18 +103,46 @@ impl App {
         let kept = ctx.data(|d| d.get_temp::<Kept>(kept_id())).unwrap_or_default().0;
         let len = self.input_chars();
         let sel = kept.filter(|(a, b)| a != b && *b <= len);
-        let mut act = None;
+        // Correcteur orthographique : mot visé, suggestions, case (lot L120).
+        let spell = self.spell_menu_view();
+        let mut act: Option<Edit> = None;
         resp.context_menu(|ui| {
-            let mut line = |ui: &mut egui::Ui, on: bool, text: &str, icon: Option<Icon>, e: Edit| {
+            let line = |ui: &mut egui::Ui, act: &mut Option<Edit>, on: bool, text: &str, icon: Option<Icon>, e: Edit| {
                 if ui.add_enabled_ui(on, |ui| menu::item(ui, &t, text, icon, false)).inner.clicked() {
-                    act = Some(e);
+                    *act = Some(e);
                 }
             };
-            line(ui, sel.is_some(), ft::CUT.get(lang), None, Edit::Cut);
-            line(ui, sel.is_some(), ft::COPY.get(lang), None, Edit::Copy);
-            line(ui, true, ft::PASTE.get(lang), None, Edit::Paste);
+            if let Some(view) = &spell {
+                if let Some((_, list)) = &view.target {
+                    match list {
+                        None => line(ui, &mut act, false, ft::SPELL_LOOKING.get(lang), None, Edit::Nothing),
+                        Some(list) if list.is_empty() => line(ui, &mut act, false, ft::SPELL_NONE.get(lang), None, Edit::Nothing),
+                        Some(list) => {
+                            for (i, (s, fits)) in list.iter().enumerate() {
+                                line(ui, &mut act, *fits, s, None, Edit::Replace(i));
+                            }
+                        }
+                    }
+                    menu::separator(ui, &t);
+                    let (text, on) = if view.full { (ft::SPELL_FULL.get(lang), false) } else { (ft::SPELL_ADD.get(lang), true) };
+                    line(ui, &mut act, on, text, None, Edit::AddWord);
+                    menu::separator(ui, &t);
+                }
+                if view.unsupported && view.on {
+                    line(ui, &mut act, false, ft::SPELL_NO_DICT.get(lang), None, Edit::Nothing);
+                }
+                let mut on = view.on;
+                if menu::check(ui, &t, ft::SPELL_CHECK.get(lang), &mut on) {
+                    act = Some(Edit::ToggleSpell);
+                    ui.close();
+                }
+                menu::separator(ui, &t);
+            }
+            line(ui, &mut act, sel.is_some(), ft::CUT.get(lang), None, Edit::Cut);
+            line(ui, &mut act, sel.is_some(), ft::COPY.get(lang), None, Edit::Copy);
+            line(ui, &mut act, true, ft::PASTE.get(lang), None, Edit::Paste);
             menu::separator(ui, &t);
-            line(ui, len > 0, ft::SELECT_ALL.get(lang), None, Edit::SelectAll);
+            line(ui, &mut act, len > 0, ft::SELECT_ALL.get(lang), None, Edit::SelectAll);
         });
         let Some(act) = act else { return };
         let mut state = state.unwrap_or_default();
@@ -136,6 +171,25 @@ impl App {
                 }
             }
             (Edit::SelectAll, _) => set(&mut state, 0, len),
+            (Edit::Replace(i), _) => {
+                let picked = spell.as_ref().and_then(|v| v.target.as_ref()).and_then(|(t, list)| Some((t.range.clone(), list.as_ref()?.get(i)?.0.clone())));
+                if let Some((r, new)) = picked
+                    && self.replace_composer(r.start, r.end, &new)
+                {
+                    let end = r.start + new.chars().count();
+                    set(&mut state, end, end);
+                    self.input.spell.target = None;
+                }
+            }
+            (Edit::AddWord, _) => {
+                if let Some((t, _)) = spell.as_ref().and_then(|v| v.target.as_ref()) {
+                    self.spell_add(&t.word);
+                }
+            }
+            (Edit::ToggleSpell, _) => {
+                let on = spell.as_ref().is_some_and(|v| v.on);
+                self.set_spell_enabled(!on);
+            }
             _ => {}
         }
         egui::TextEdit::store_state(&ctx, id, state);

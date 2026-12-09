@@ -196,9 +196,16 @@ fn hardware_encoder(w: u32, h: u32, fps: u32, bps: u32) -> Option<Box<dyn Encode
 }
 
 /// Décodeur de repli pour un décodeur de la carte graphique qui échoue : le
-/// décodeur H.264 de Windows sur le processeur, sinon OpenH264. Les autres
-/// codecs n'ont qu'un décodeur (déjà logiciel) : rendu tel quel.
+/// décodeur H.264 de Windows sur le processeur, sinon OpenH264 ; VP9 et AV1
+/// sans gestionnaire Direct3D. VP8 n'a qu'un décodeur (déjà logiciel) : rendu
+/// tel quel.
 pub fn software_decoder_for(c: Codec) -> Option<Box<dyn Decoder>> {
+    #[cfg(windows)]
+    match c {
+        Codec::Vp9 => return mf::MfDecoder::vp9_software().ok().map(|d| Box::new(d) as Box<dyn Decoder>),
+        Codec::Av1 => return mf::MfDecoder::av1_software().ok().map(|d| Box::new(d) as Box<dyn Decoder>),
+        _ => {}
+    }
     if c != Codec::H264 {
         return decoder(c);
     }

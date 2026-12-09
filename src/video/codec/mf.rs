@@ -1059,21 +1059,40 @@ impl MfDecoder {
 
     /// Décodeur VP8 logiciel, s'il est installé. Le type d'entrée attend la
     /// première image clé, qui donne la taille.
+    /// VP8 reste sur le processeur : la transformée des extensions annonce Direct3D 11
+    /// (relevé), mais refuse une petite image (0xc00d6d76 sur un jeu de 96 × 64) et
+    /// le VP8 d'un direct n'est pas assez lourd pour le justifier.
     pub fn vp8() -> Result<Self, CodecError> {
-        Self::vpx(Codec::Vp8)
+        Self::vpx(Codec::Vp8, None)
     }
 
-    /// Décodeur VP9 des mêmes extensions.
+    /// Décodeur VP9 des mêmes extensions, sur la carte graphique quand la
+    /// transformée prend le gestionnaire Direct3D, sinon sur le processeur.
     pub fn vp9() -> Result<Self, CodecError> {
-        Self::vpx(Codec::Vp9)
+        Self::vpx(Codec::Vp9, vpx_manager())
     }
 
-    /// Décodeur AV1 logiciel de l'« Extension vidéo AV1 », s'il est installé.
+    /// Décodeur AV1 de l'« Extension vidéo AV1 », s'il est installé, avec la
+    /// même règle que VP9.
     pub fn av1() -> Result<Self, CodecError> {
-        Self::vpx(Codec::Av1)
+        Self::vpx(Codec::Av1, vpx_manager())
     }
 
-    fn vpx(codec: Codec) -> Result<Self, CodecError> {
+    /// VP9 sur le processeur seulement : repli d'un décodeur de la carte
+    /// graphique qui échoue (voir `voice::video`).
+    pub fn vp9_software() -> Result<Self, CodecError> {
+        Self::vpx(Codec::Vp9, None)
+    }
+
+    /// AV1 sur le processeur seulement.
+    pub fn av1_software() -> Result<Self, CodecError> {
+        Self::vpx(Codec::Av1, None)
+    }
+
+    /// `manager` : gestionnaire Direct3D à donner à la transformée avant tout
+    /// type ; accepté, l'image est décodée par la carte graphique, refusé (ou
+    /// transformée qui ne sait pas Direct3D 11), le processeur décode.
+    fn vpx(codec: Codec, manager: Option<IMFDXGIDeviceManager>) -> Result<Self, CodecError> {
         if !ready() {
             return Err(CodecError::Internal("Media Foundation indisponible sur ce fil".into()));
         }
@@ -1083,8 +1102,21 @@ impl MfDecoder {
             match unsafe { a.ActivateObject::<IMFTransform>() } {
                 Ok(mft) => {
                     // SAFETY: objet neuf, valeur passée par valeur.
-                    let _ = unsafe { mft.GetAttributes().and_then(|at| at.SetUINT32(&MF_LOW_LATENCY, 1)) };
-                    return Ok(Self::with(codec, mft, Some(a)));
+                    let aware = unsafe {
+                        mft.GetAttributes().is_ok_and(|at| {
+                            let _ = at.SetUINT32(&MF_LOW_LATENCY, 1);
+                            at.GetUINT32(&MF_SA_D3D11_AWARE).is_ok_and(|v| v == 1)
+                        })
+                    };
+                    // Le gestionnaire se donne avant les types, comme pour H.264.
+                    // SAFETY: objet neuf ; le gestionnaire reste vivant (compté) pendant l'appel.
+                    let hardware = manager.as_ref().is_some_and(|m| aware && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize) }.is_ok());
+                    if manager.is_some() {
+                        log_vpx_path(codec, aware, hardware);
+                    }
+                    let mut d = Self::with(codec, mft, Some(a));
+                    d.hardware = hardware;
+                    return Ok(d);
                 }
                 Err(e) => {
                     last = hr(e);
@@ -1109,7 +1141,7 @@ impl MfDecoder {
         if self.key_size.is_some() {
             // Le type ne change plus en cours de flux (mesuré : 0xc00d6d74) :
             // nouvelle transformée.
-            *self = Self::vpx(self.codec)?;
+            *self = Self::vpx(self.codec, if self.hardware { super::dxva::manager() } else { None })?;
         }
         // SAFETY: objet valide, type neuf passé par référence.
         let set = unsafe {
@@ -1138,6 +1170,11 @@ impl MfDecoder {
             for i in 0.. {
                 let Ok(t) = self.mft.GetOutputAvailableType(0, i) else { break };
                 let sub = t.GetGUID(&MF_MT_SUBTYPE)?;
+                // Par la carte graphique : NV12, son format natif, relu par `hardware_or_lock_frame`.
+                if self.hardware && sub == MFVideoFormat_NV12 {
+                    chosen = Some((t, true));
+                    break;
+                }
                 // AV1 : NV12 seulement. Mesuré : le décodeur propose IYUV, l'accepte,
                 // puis refuse de sortir la première image (0xc00d36b4).
                 if self.codec != Codec::Av1 && (sub == MFVideoFormat_I420 || sub == MFVideoFormat_IYUV) {
@@ -1434,6 +1471,38 @@ fn wait_late<T>(one: &mut Option<std::sync::MutexGuard<'static, ()>>, codec: Cod
     Ok(None)
 }
 
+/// VP9 et AV1 par la carte graphique. Garde de mesure : à `false`, ils restent
+/// sur le processeur (le code du chemin reste) ; voir « Lot L123 » dans
+/// `docs/mesures.md`.
+const VPX_HARDWARE: bool = true;
+
+/// Gestionnaire Direct3D à donner à un décodeur VP9 ou AV1 ; `None` avec
+/// `FERROCORD_DXVA=0` ou si `VPX_HARDWARE` est faux.
+fn vpx_manager() -> Option<IMFDXGIDeviceManager> {
+    if VPX_HARDWARE { super::dxva::manager() } else { None }
+}
+
+/// Une ligne du journal par processus et par codec : par où VP9 ou AV1 est décodé.
+fn log_vpx_path(codec: Codec, aware: bool, hardware: bool) {
+    static LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let (bit, name) = match codec {
+        Codec::Vp9 => (1, "VP9"),
+        Codec::Av1 => (2, "AV1"),
+        _ => return,
+    };
+    if LOGGED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let how = if hardware {
+        "décodage par la carte graphique"
+    } else if aware {
+        "décodage sur le processeur, gestionnaire refusé"
+    } else {
+        "décodage sur le processeur, transformée sans Direct3D"
+    };
+    crate::sharelog::line(format_args!("{name} : {how}"));
+}
+
 /// Le verrou [`VPX_ONE`], pour les codecs qui en ont besoin.
 fn vpx_guard(codec: Codec) -> Option<std::sync::MutexGuard<'static, ()>> {
     matches!(codec, Codec::Vp8 | Codec::Vp9).then(|| VPX_ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -1636,6 +1705,62 @@ mod tests {
         assert!(a >= 10, "{a} images");
     }
 
+    /// Suite VP9 de `n` images 1920 × 1080 (mire mobile), par l'encodeur des extensions.
+    fn vp9_stream(n: u32) -> Option<Vec<EncodedFrame>> {
+        let mut enc = MfVp8Encoder::vp9(1920, 1080, 30, 6_000_000).ok()?;
+        let mut out = Vec::new();
+        for t in 0..n {
+            out.extend(enc.encode(&pattern(1920, 1080, t), t == 0).ok()?);
+        }
+        Some(out)
+    }
+
+    /// Décode toute la suite : nombre d'images, luminance moyenne de la dernière, dimensions.
+    fn decode_all(d: &mut MfDecoder, stream: &[EncodedFrame]) -> (usize, f64, (u32, u32)) {
+        let (mut shown, mut mean, mut size) = (0, 0.0, (0, 0));
+        for f in stream {
+            if let Some(img) = d.decode(f).unwrap_or_else(|e| panic!("{e}")) {
+                shown += 1;
+                mean = luma_mean(&img);
+                size = (img.width, img.height);
+            }
+        }
+        (shown, mean, size)
+    }
+
+    #[test]
+    fn vp9_decodes_the_same_pictures_with_and_without_the_direct3d_manager() {
+        if !ready() {
+            return;
+        }
+        let (Some(stream), Ok(mut soft)) = (vp9_stream(30), MfDecoder::vp9_software()) else {
+            eprintln!("extension VP9 absente : sauté");
+            return;
+        };
+        let Ok(mut with) = MfDecoder::vp9() else { return };
+        assert!(!Decoder::hardware(&soft));
+        let (a, b) = (decode_all(&mut soft, &stream), decode_all(&mut with, &stream));
+        eprintln!("VP9 : processeur {a:?}, gestionnaire ({}) {b:?}", Decoder::hardware(&with));
+        assert_eq!((a.0, a.2), (b.0, b.2), "même nombre d'images, mêmes dimensions");
+        assert!((a.1 - b.1).abs() <= 2.0, "luminance moyenne : {} contre {}", a.1, b.1);
+        assert!(a.0 >= 25, "{} images", a.0);
+    }
+
+    #[test]
+    fn the_software_fallbacks_for_vp9_and_av1_never_report_hardware() {
+        if !ready() {
+            return;
+        }
+        for c in [Codec::Vp9, Codec::Av1] {
+            if let Some(d) = crate::video::codec::software_decoder_for(c) {
+                assert!(!d.hardware(), "{c:?}");
+            }
+        }
+        if let Ok(d) = MfDecoder::av1_software() {
+            assert!(!Decoder::hardware(&d));
+        }
+    }
+
     #[test]
     fn the_software_decoder_never_reports_hardware() {
         if !ready() {
@@ -1678,6 +1803,21 @@ mod tests {
         let manager = super::super::dxva::manager();
         let after = mo(crate::perf::memory::usage());
         eprintln!("gestionnaire : {} ; mémoire de travail et privée (Mio) avant {before:?}, après {after:?}", manager.is_some());
+        // Les transformées logicielles de VP8, VP9 et AV1 : savent-elles Direct3D 11, et
+        // prennent-elles le gestionnaire ?
+        for (name, codec) in [("VP8", Codec::Vp8), ("VP9", Codec::Vp9), ("AV1", Codec::Av1)] {
+            for a in transforms(MFT_CATEGORY_VIDEO_DECODER, SOFTWARE, &vpx_format(codec), None) {
+                // SAFETY: objet énuméré, valide ; arrêté en fin de tour.
+                let (aware, accepted) = unsafe {
+                    let Ok(mft) = a.ActivateObject::<IMFTransform>() else { continue };
+                    let aware = mft.GetAttributes().ok().and_then(|at| at.GetUINT32(&MF_SA_D3D11_AWARE).ok());
+                    let accepted = manager.as_ref().map(|m| mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize).is_ok());
+                    let _ = a.ShutdownObject();
+                    (aware, accepted)
+                };
+                eprintln!("décodeur {name} ({}) : MF_SA_D3D11_AWARE {aware:?}, message accepté {accepted:?}", friendly_name(&a));
+            }
+        }
     }
 
     #[test]
@@ -1723,6 +1863,47 @@ mod tests {
             let hw = Decoder::hardware(&hard);
             let hard = run(hard, skip);
             eprintln!("copie en I420 {} : logiciel {} cycles et {} us par image ; matériel ({hw}) {} cycles et {} us par image", !skip, soft.0, soft.1, hard.0, hard.1);
+        }
+    }
+
+    /// Mesure, non lancée par défaut : cycles du processus par image VP9 décodée en 1080p,
+    /// processeur contre carte graphique (gestionnaire Direct3D), avec et sans copie en
+    /// plans, et mémoire de travail avant et après la création d'un décodeur avec gestionnaire.
+    /// `cargo test --release --lib measure_the_vp9_decoding_cost -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "mesure : à lancer seule, sur un PC au repos"]
+    fn measure_the_vp9_decoding_cost() {
+        if !ready() {
+            return;
+        }
+        let Some(stream) = vp9_stream(60) else {
+            eprintln!("extension VP9 absente : sauté");
+            return;
+        };
+        let run = |mut d: MfDecoder, skip: bool| -> (u64, u128) {
+            // Premières images hors mesure (ouverture du décodeur).
+            for f in &stream[..5] {
+                let _ = d.decode(f);
+            }
+            let (c0, t0) = (process_cycles(), Instant::now());
+            for f in &stream[5..] {
+                if skip {
+                    let _ = d.decode_skip(f);
+                } else if let Ok(Some(img)) = d.decode(f) {
+                    d.recycle(img);
+                }
+            }
+            ((process_cycles() - c0) / (stream.len() as u64 - 5), t0.elapsed().as_micros() / (stream.len() as u128 - 5))
+        };
+        let mo = |u: Option<crate::perf::memory::Usage>| u.map(|u| (u.working as f64 / 1_048_576.0, u.private as f64 / 1_048_576.0));
+        for skip in [false, true] {
+            let soft = run(MfDecoder::vp9_software().unwrap_or_else(|e| panic!("{e}")), skip);
+            let before = mo(crate::perf::memory::usage());
+            let hard = MfDecoder::vp9().unwrap_or_else(|e| panic!("{e}"));
+            let after = mo(crate::perf::memory::usage());
+            let hw = Decoder::hardware(&hard);
+            let hard = run(hard, skip);
+            eprintln!("VP9 copie en I420 {} : processeur {} cycles et {} us par image ; carte graphique ({hw}) {} cycles et {} us par image ; mémoire (Mio) avant {before:?}, après {after:?}", !skip, soft.0, soft.1, hard.0, hard.1);
         }
     }
 }

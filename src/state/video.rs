@@ -89,6 +89,10 @@ pub struct VideoStates {
     pub share: Option<Share>,
     /// Directs regardés (op 20 envoyée).
     watching: Vec<String>,
+    /// Directs abandonnés faute d'image (`GAVE_UP_KEPT` au plus) : la tuile
+    /// propose « Réessayer ». Retirés quand je regarde de nouveau ou que le
+    /// direct se termine.
+    gave_up: Vec<String>,
     /// Tuile mise en avant ; les autres passent dans la bande.
     pub focus: Option<Tile>,
     /// Tuiles détachées dans leur propre fenêtre.
@@ -113,11 +117,19 @@ impl VideoStates {
         &self.watching
     }
 
+    /// Ce direct a été abandonné faute d'image (il propose « Réessayer »).
+    pub fn gave_up(&self, key: &str) -> bool {
+        self.gave_up.iter().any(|k| k == key)
+    }
+
     /// Caméra ou partage actifs : l'indicateur reste affiché.
     pub fn sending(&self) -> bool {
         self.camera || self.share.is_some()
     }
 }
+
+/// Directs abandonnés retenus au plus.
+const GAVE_UP_KEPT: usize = 16;
 
 impl Store {
     /// Tuiles d'un salon vocal ou d'un appel : une par personne, puis une par
@@ -216,6 +228,7 @@ impl Store {
         if !in_my_call || !live || self.video.watching(key) || self.me.as_ref().is_some_and(|m| m.id == parts.owner) {
             return false;
         }
+        self.video.gave_up.retain(|k| k != key);
         self.video.watching.push(key.to_string());
         self.stream.request(key, false);
         self.push_command(Cmd::Video(VideoCmd::Watch { stream_key: key.to_string() }));
@@ -328,10 +341,43 @@ impl Store {
         } else {
             self.video.watching.retain(|k| k != key);
         }
+        self.video.gave_up.retain(|k| k != key);
         self.video_untile(&Tile::Stream(key.to_string()));
     }
 
+    /// Directs regardés qui n'ont montré aucune image depuis
+    /// `FIRST_PICTURE_WAIT` (jamais en pause, jamais le mien).
+    pub fn stream_overdue(&self, now: Instant) -> Vec<String> {
+        self.stream.overdue(now).into_iter().filter(|k| self.video.watching(k)).collect()
+    }
+
+    /// Temps avant la prochaine échéance d'attente d'image (pour un réveil
+    /// unique) ; `None` quand rien n'attend.
+    pub fn stream_deadline(&self, now: Instant) -> Option<Duration> {
+        self.stream.deadline(now, |k| self.video.watching(k))
+    }
+
+    /// Abandonne les directs dont l'attente est échue : l'écoute s'arrête (op 19,
+    /// donc plus de demandes d'image clé) et la clé est retenue pour proposer
+    /// « Réessayer ». Rend les clés abandonnées.
+    pub fn stream_give_up_overdue(&mut self, now: Instant) -> Vec<String> {
+        let keys = self.stream_overdue(now);
+        for k in &keys {
+            self.video_stop_watching(k);
+            self.video.gave_up.retain(|g| g != k);
+            self.video.gave_up.push(k.clone());
+            if self.video.gave_up.len() > GAVE_UP_KEPT {
+                self.video.gave_up.remove(0);
+            }
+        }
+        keys
+    }
+
     pub(super) fn apply_stream(&mut self, e: super::stream::StreamEvent) {
+        // STREAM_DELETE d'un direct abandonné : plus rien à réessayer.
+        if let super::stream::StreamEvent::Delete { key, .. } = &e {
+            self.video.gave_up.retain(|k| k != key);
+        }
         if let Some((key, mine)) = self.stream.apply(e) {
             self.video_stream_ended(&key, mine);
         }

@@ -27,6 +27,16 @@ pub mod t {
         COPY = "Copier", "Copy";
         PASTE = "Coller", "Paste";
         SELECT_ALL = "Tout sélectionner", "Select All";
+
+        // Correcteur orthographique de la saisie (lot L120).
+        SPELL_CHECK = "Vérifier l'orthographe", "Check spelling";
+        SPELL_TIP = "Souligne les mots inconnus du dictionnaire de Windows\u{a0}; les mots ajoutés restent sur cet ordinateur, pour ce compte.", "Underlines words unknown to the Windows dictionary; added words stay on this computer, for this account.";
+        SPELL_SECTION = "Saisie", "Text box";
+        SPELL_ADD = "Ajouter au dictionnaire", "Add to Dictionary";
+        SPELL_NONE = "Aucune suggestion", "No Suggestions";
+        SPELL_LOOKING = "Recherche…", "Looking Up…";
+        SPELL_NO_DICT = "Aucun dictionnaire pour cette langue", "No dictionary for this language";
+        SPELL_FULL = "Dictionnaire personnel plein", "Personal dictionary is full";
         OPEN_LINK = "Ouvrir le lien", "Open Link";
         COPY_LINK = "Copier le lien", "Copy Link";
 

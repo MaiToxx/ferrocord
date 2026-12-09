@@ -21,6 +21,74 @@ pub mod top {
     pub const GUILD_FOLDERS: u32 = 14;
 }
 
+/// Listes de serveurs de `privacy` (`repeated fixed64`) : un serveur y est présent
+/// quand son réglage diffère du réglage par défaut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuildList {
+    /// Serveurs dont les messages privés des membres sont refusés.
+    DmsRestricted = 3,
+    /// Serveurs qui ne voient pas l'activité.
+    ActivityRestricted = 13,
+    /// Serveurs dont les membres ne peuvent pas rejoindre l'activité.
+    JoiningRestricted = 15,
+    /// Serveurs où le filtre des demandes de messages est l'inverse du réglage global.
+    RequestsRestricted = 16,
+}
+
+impl GuildList {
+    pub const ALL: [GuildList; 4] = [GuildList::DmsRestricted, GuildList::ActivityRestricted, GuildList::JoiningRestricted, GuildList::RequestsRestricted];
+
+    /// Numéro du champ dans `privacy`.
+    pub const fn field(self) -> u32 {
+        self as u32
+    }
+
+    /// Rang dans `Snapshot::guild_lists`.
+    pub const fn slot(self) -> usize {
+        match self {
+            GuildList::DmsRestricted => 0,
+            GuildList::ActivityRestricted => 1,
+            GuildList::JoiningRestricted => 2,
+            GuildList::RequestsRestricted => 3,
+        }
+    }
+}
+
+/// Plus d'identifiants qu'une liste n'en porte : l'écriture est refusée.
+pub const MAX_GUILD_LIST: usize = 4096;
+
+/// Une liste de serveurs de `privacy`, triée et sans doublon (`Err` : `privacy` illisible).
+pub fn read_guild_list(root: &Msg, list: GuildList) -> Result<Vec<u64>, DecodeError> {
+    let mut ids = root.message(top::PRIVACY)?.map(|p| p.repeated_fixed64(list.field())).unwrap_or_default();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Ajoute (`on`) ou retire `guild` de `list` : une seule occurrence compacte du champ, triée,
+/// à la place de toutes les existantes (retirée si la liste est vide) ; le reste de `privacy`,
+/// champs inconnus compris, est gardé. `Err` : `privacy` illisible ou liste trop longue.
+pub fn write_guild_list(root: &mut Msg, list: GuildList, guild: u64, on: bool) -> Result<(), DecodeError> {
+    let mut ids = read_guild_list(root, list)?;
+    match (ids.binary_search(&guild), on) {
+        (Err(i), true) => ids.insert(i, guild),
+        (Ok(i), false) => {
+            ids.remove(i);
+        }
+        _ => {}
+    }
+    if ids.len() > MAX_GUILD_LIST {
+        return Err(DecodeError::Truncated);
+    }
+    root.edit_path(&[top::PRIVACY], |p| {
+        if ids.is_empty() {
+            p.remove(list.field());
+        } else {
+            p.set(list.field(), Value::Len(ids.iter().flat_map(|g| g.to_le_bytes()).collect()));
+        }
+    })
+}
+
 /// Codage d'un réglage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

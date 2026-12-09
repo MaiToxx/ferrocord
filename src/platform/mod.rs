@@ -60,6 +60,8 @@ pub mod save;
 pub mod idle;
 // Identité d'application de Windows (AppUserModelID) du processus (audit 2, lot L90).
 pub mod app_identity;
+// Correcteur orthographique de Windows (audit 2, lot L120).
+pub mod orthographe;
 // Résolution des minuteries pendant un média (audit 2, lot L90).
 pub mod media_timer;
 // Mémoire de travail rendue en arrière-plan (audit 2, lot L92).

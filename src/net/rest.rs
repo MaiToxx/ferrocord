@@ -143,6 +143,10 @@ fn http_retry_after(value: &str, now_ms: i64) -> Option<Duration> {
 /// Ce que partagent toutes les requêtes d'une connexion.
 pub(super) struct Ctx {
     http: reqwest::Client,
+    /// Client du stockage des pièces jointes (L125) : sans jeton ni en-têtes d'identité, sans redirection.
+    pub(super) storage: reqwest::Client,
+    /// Hôtes de dépôt acceptés (`CdnHosts::check_upload`).
+    pub(super) upload_hosts: super::cdn::CdnHosts,
     token: String,
     pub(super) api_root: String,
     pub(super) out: Out,
@@ -822,8 +826,11 @@ fn enqueue(tasks: &mut JoinSet<()>, ctx: &Arc<Ctx>, queues: &mut HashMap<u64, Se
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn command_task(
     http: reqwest::Client,
+    storage: reqwest::Client,
+    upload_hosts: super::cdn::CdnHosts,
     token: String,
     api_root: String,
     mut rx: tmpsc::UnboundedReceiver<Cmd>,
@@ -833,6 +840,8 @@ pub(super) async fn command_task(
 ) {
     let ctx = Arc::new(Ctx {
         http,
+        storage,
+        upload_hosts,
         token,
         api_root,
         out,
