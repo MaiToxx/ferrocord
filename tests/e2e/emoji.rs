@@ -21,7 +21,7 @@ async fn stickers_received_and_sent() {
     // Autocollants du serveur, puis un message qui en porte.
     s.conn.dispatch_fixture("guild_stickers_update", 30).await;
     s.client.until("autocollants", |e| matches!(e, Event::Stickers(StickerEvent::Guild { .. }))).await;
-    let offered: Vec<u64> = s.client.store.picker_stickers(GENERAL).iter().map(|x| x.id).collect();
+    let offered: Vec<u64> = s.client.store.picker_stickers(GENERAL).iter().flat_map(|(_, l)| l.iter().map(|x| x.id)).collect();
     assert_eq!(offered, [WAVE], "seuls les disponibles");
     s.conn.dispatch_fixture("message_create_sticker", 31).await;
     s.client.until("message", |e| matches!(e, Event::MessageCreate(m) if m.id == STICKER_MSG)).await;

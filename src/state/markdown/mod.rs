@@ -24,6 +24,8 @@ pub(crate) use resolve::plain_doc;
 pub use resolve::{parse_message, MessageContext};
 pub use syntax::Class;
 
+use super::chat_link::ChatLink;
+
 /// Mise en mots de ce qui dépend du magasin, de la langue ou de l'horloge.
 pub trait Resolve {
     /// Nom affiché d'un utilisateur mentionné (sans `@`).
@@ -32,6 +34,11 @@ pub trait Resolve {
     fn role(&self, id: u64) -> (String, u32);
     /// Nom d'un salon (sans `#`).
     fn channel(&self, id: u64) -> String;
+    /// Texte de la pastille d'une adresse de salon ou de message (lot L117) ; `None` : l'adresse
+    /// reste un lien ordinaire.
+    fn chat_link(&self, _link: &ChatLink) -> Option<String> {
+        None
+    }
     /// Horodatage `<t:secondes:style>` ; `None` : laissé tel quel (hors plage).
     fn time(&self, secs: i64, style: TimeStyle) -> Option<String>;
     /// Horodatage relatif `<t:…:R>` : instant (ms Unix) où son texte changera.
@@ -197,6 +204,9 @@ pub enum Mention {
     Here,
     /// Commande `</nom:id>`.
     Command(u64),
+    /// Adresse de salon ou de message du client web, en pastille (lot L117) ; `link` : indice de
+    /// l'adresse d'origine dans `Doc::links` (copie, infobulle).
+    ChatLink { target: ChatLink, link: u32 },
 }
 
 /// Profondeur maximale des listes imbriquées (au-delà : même niveau).

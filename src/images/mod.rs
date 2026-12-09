@@ -115,7 +115,16 @@ pub trait Source: Send + Sync + 'static {
     fn anim_url(&self, _image: &ImageRef, _size: u32) -> Option<String> {
         None
     }
+    /// Télécharge un fichier joint morceau par morceau vers `write` (jamais plus d'un morceau en
+    /// mémoire), refusé au-delà de `max` octets. Seul le CDN le fait ; une source locale refuse.
+    fn fetch_to(&self, _url: String, _max: u64, _cancel: Arc<AtomicBool>, _write: FileSink) -> FetchToFuture {
+        Box::pin(async { Err(FetchError::Refused("téléchargement de fichier indisponible".into())) })
+    }
 }
+
+/// Où [`Source::fetch_to`] écrit chaque morceau reçu.
+pub type FileSink = Box<dyn FnMut(&[u8]) -> std::io::Result<()> + Send>;
+pub type FetchToFuture = Pin<Box<dyn Future<Output = Result<u64, FetchError>> + Send>>;
 
 impl Source for Cdn {
     fn url(&self, image: &ImageRef, size: u32) -> String {
@@ -138,6 +147,11 @@ impl Source for Cdn {
     fn fetch_sound(&self, url: String, max: usize) -> FetchFuture {
         let cdn = self.clone();
         Box::pin(async move { cdn.fetch_sound(&url, max).await })
+    }
+
+    fn fetch_to(&self, url: String, max: u64, cancel: Arc<AtomicBool>, write: FileSink) -> FetchToFuture {
+        let cdn = self.clone();
+        Box::pin(async move { cdn.fetch_to(&url, max, &cancel, write).await })
     }
 }
 
@@ -367,6 +381,43 @@ impl Images {
         let Some(rt) = &self.rt else { return false };
         let job = self.source.fetch(url);
         rt.spawn(async move { done(job.await) });
+        true
+    }
+
+    /// Télécharge `url` dans le fichier `dest`, à la demande de l'utilisateur (pièce jointe) : en
+    /// flux vers un fichier voisin (`platform::save::Pending`) renommé à la fin, donc rien en
+    /// mémoire que le morceau en cours, et jamais de fichier tronqué à la place de l'ancien.
+    /// `done` (taille écrite, ou l'échec) est appelé sur un fil du runtime ; création et validation (`sync_all`, renommage) passent par `spawn_blocking`, et chaque morceau écrit est celui du flux (quelques dizaines de Kio). `false` : chargement désactivé.
+    pub fn download_to(&self, url: String, dest: PathBuf, max: u64, cancel: Arc<AtomicBool>, done: impl FnOnce(Result<u64, cdn::FetchError>) + Send + 'static) -> bool {
+        use std::io::Write;
+        let Some(rt) = &self.rt else { return false };
+        let source = self.source.clone();
+        rt.spawn(async move {
+            // Création (et suppression d'un orphelin), puis `sync_all` et renommage à la fin : sur un
+            // fil bloquant, pas sur les deux fils du runtime partagé (passerelle, signalement vocal).
+            let started = tokio::task::spawn_blocking(move || crate::platform::save::Pending::start(&dest)).await;
+            let pending = match started {
+                Ok(Ok(p)) => Arc::new(std::sync::Mutex::new(Some(p))),
+                Ok(Err(e)) => return done(Err(FetchError::Network(format!("écriture : {}", e.kind())))),
+                Err(_) => return done(Err(FetchError::Network("écriture interrompue".into()))),
+            };
+            let sink = pending.clone();
+            let write: FileSink = Box::new(move |chunk| {
+                let mut guard = sink.lock().unwrap_or_else(|p| p.into_inner());
+                guard.as_mut().map_or(Ok(()), |p| p.file().write_all(chunk))
+            });
+            let result = source.fetch_to(url, max, cancel, write).await;
+            // Le partiel est renommé si tout est arrivé ; sinon il est supprimé (abandon).
+            let taken = pending.lock().unwrap_or_else(|p| p.into_inner()).take();
+            done(match (result, taken) {
+                (Ok(size), Some(p)) => match tokio::task::spawn_blocking(move || p.commit()).await {
+                    Ok(r) => r.map(|()| size).map_err(|e| FetchError::Network(format!("écriture : {}", e.kind()))),
+                    Err(_) => Err(FetchError::Network("écriture interrompue".into())),
+                },
+                (Err(e), _) => Err(e),
+                (Ok(_), None) => Err(FetchError::Network("écriture interrompue".into())),
+            });
+        });
         true
     }
 

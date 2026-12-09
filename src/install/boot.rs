@@ -65,7 +65,7 @@ mod tests {
         let body = b"version 2";
         std::fs::write(l.file(swap::NEW), body).unwrap();
         let sha: [u8; 32] = digest::digest(&digest::SHA256, body).as_ref().try_into().unwrap();
-        swap::stage(l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha, size: body.len() as u64, notes: String::new(), deflate: None }).unwrap();
+        swap::stage(l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha, size: body.len() as u64, notes: String::new(), deflate: None, history: Vec::new() }).unwrap();
     }
 
     /// Un canal par « processus en vie » : un processus terminé a rendu le sien.

@@ -92,6 +92,11 @@ const RESUMES_REFUSED_MAX: u32 = 3;
 /// Hello absent, fin de flux, zombie) avant de repasser par la passerelle
 /// par défaut ; la session, elle, est gardée.
 const RESUMES_UNREACHABLE_MAX: u32 = 3;
+/// Fermetures de protocole (4001, 4002, 4005) de suite avant d'arrêter la connexion : un
+/// paquet fautif de Ferrocord serait renvoyé en boucle. Les deux premières suivent la
+/// reprise ordinaire (une coupure isolée peut venir d'un paquet rare) ; seule une session
+/// qui a tenu (`STABLE_FACTOR`) remet le compte à zéro.
+const PROTOCOL_CLOSES_MAX: u32 = 3;
 /// Gigue maximale (ms) entre le signal de retour du réseau et la nouvelle tentative.
 const NET_WAKE_JITTER_MS: u64 = 1000;
 /// Au signal de retour du réseau, en session : un heartbeat part tout de
@@ -165,6 +170,8 @@ enum End {
     Reconnect,
     /// Discord demande de ralentir (4008, 4015) : reprise après une longue attente.
     Slow,
+    /// Fermeture « de protocole » (4001, 4002, 4005) : reprise gardée, mais comptée.
+    Protocol { code: u16 },
     /// Flux compressé illisible : les connexions suivantes ne compressent plus.
     BadCompression(InflateError),
     Fatal { problem: Problem, bad_token: bool },
@@ -329,6 +336,7 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
     let mut identifies = IdentifyLimiter::new(ep.identify_interval, ep.identify_per_day);
     let stable_after = ep.reconnect_base.saturating_mul(STABLE_FACTOR);
     let (mut refused, mut unreachable) = (0u32, 0u32);
+    let mut protocol_closes = 0u32;
     loop {
         out.send(Event::Status(if st.resume.is_some() { Status::Resuming } else { Status::Connecting }));
         let resuming = st.resumable();
@@ -353,6 +361,7 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         let stable = prog.established && started.elapsed() >= stable_after;
         if stable {
             failures = 0;
+            protocol_closes = 0;
         }
         // Reprise qui n'aboutit pas : ne pas la retenter sans fin.
         if prog.established {
@@ -378,6 +387,18 @@ pub(super) async fn gateway_task(token: String, ep: Endpoints, out: Out, mut sub
         let mut min_wait = Duration::ZERO;
         match result {
             Ok(End::Reconnect) => {
+                if !stable {
+                    failures += 1;
+                }
+            }
+            Ok(End::Protocol { code }) => {
+                protocol_closes += 1;
+                if protocol_closes >= PROTOCOL_CLOSES_MAX {
+                    crate::sharelog::line(format_args!("passerelle : arrêt après {protocol_closes} fermetures de protocole de suite (dernier code {code})"));
+                    out.send(Event::Fatal { problem: Problem::ProtocolLoop { code }, bad_token: false });
+                    return;
+                }
+                // Avant l'arrêt : même traitement qu'une fermeture ordinaire (reprise, recul, gigue).
                 if !stable {
                     failures += 1;
                 }
@@ -522,10 +543,10 @@ where
         self.recent.iter().map(|(op, size)| format!("op {op} : {size} o")).collect::<Vec<_>>().join(", ")
     }
 
-    /// Fermeture 4002 (paquet illisible pour Discord) : les derniers envois
-    /// (opération et taille) au journal technique, rien d'autre.
-    fn log_decode_error_close(&self) {
-        crate::sharelog::line(format_args!("passerelle : fermeture 4002 (paquet refusé par Discord) ; derniers envois : {}", self.recent_line()));
+    /// Fermeture de protocole (4001, 4002, 4005 : paquet refusé par Discord) : les derniers envois
+    /// (opération et taille, dont le dernier opcode) au journal technique, rien d'autre.
+    fn log_protocol_close(&self, code: u16) {
+        crate::sharelog::line(format_args!("passerelle : fermeture {code} (paquet refusé par Discord) ; derniers envois : {}", self.recent_line()));
     }
 
     async fn raw(&mut self, text: String) -> Result<(), BoxError> {
@@ -1112,10 +1133,10 @@ where
                     Frame::Input(i) => i,
                     Frame::Close(code) => {
                         *answered = true;
-                        // 4002 : Discord n'a pas pu lire un de nos paquets. Les derniers
-                        // envois (opération et taille) éclairent la cause ; relance ordinaire.
-                        if code == Some(4002) {
-                            gw.log_decode_error_close();
+                        // 4001, 4002, 4005 : Discord n'a pas pu lire ou a refusé un de nos
+                        // paquets. Les derniers envois (opération et taille) éclairent la cause.
+                        if let Some(c @ (4001 | 4002 | 4005)) = code {
+                            gw.log_protocol_close(c);
                         }
                         return Ok(close_reason(code, &mut w.st.resume, &mut w.st.seq));
                     }
@@ -1240,7 +1261,11 @@ fn close_reason(code: Option<u16>, resume: &mut Option<Resume>, seq: &mut Option
         // Débit dépassé, trop de sessions : la session reste, mais on attend
         // une fenêtre entière avant de revenir.
         4008 | 4015 => End::Slow,
-        // 1000, 1001, 4000 à 4003, 4005, sans code, inconnu : reprise tentée
+        // Opcode inconnu, charge illisible, déjà identifié : un de nos paquets est fautif.
+        // Reprise tentée comme d'habitude, mais comptée : `PROTOCOL_CLOSES_MAX` de suite
+        // arrêtent la connexion (rejouer le même paquet répéterait la faute).
+        c @ (4001 | 4002 | 4005) => End::Protocol { code: c },
+        // 1000, 1001, 4000, 4003, sans code, inconnu : reprise tentée
         // (si Discord a oublié la session, il répond op 9 et l'Identify suit,
         // espacé par le limiteur).
         _ => End::Reconnect,
@@ -1694,7 +1719,7 @@ mod tests {
                     assert!(!bad_token);
                     assert_eq!(problem, Problem::Refused { code });
                 }
-                End::Reconnect | End::Slow | End::BadCompression(_) => panic!("{code} devrait être fatal"),
+                End::Reconnect | End::Slow | End::Protocol { .. } | End::BadCompression(_) => panic!("{code} devrait être fatal"),
             }
         }
     }
@@ -1719,8 +1744,17 @@ mod tests {
     }
 
     #[test]
+    fn close_4001_4002_4005_are_protocol_closes_keeping_resume() {
+        for code in [4001, 4002, 4005] {
+            let (mut r, mut s) = resumable();
+            assert!(matches!(close_reason(Some(code), &mut r, &mut s), End::Protocol { code: c } if c == code), "{code}");
+            assert!(r.is_some() && s == Some(42), "{code} : la reprise doit être gardée");
+        }
+    }
+
+    #[test]
     fn close_other_or_none_reconnect_keeping_resume() {
-        for code in [Some(1000), Some(1001), Some(1006), Some(4000), Some(4001), Some(4002), Some(4003), Some(4005), Some(4999), None] {
+        for code in [Some(1000), Some(1001), Some(1006), Some(4000), Some(4999), None] {
             let (mut r, mut s) = resumable();
             assert!(matches!(close_reason(code, &mut r, &mut s), End::Reconnect));
             assert!(r.is_some(), "{code:?} : la reprise doit être gardée");

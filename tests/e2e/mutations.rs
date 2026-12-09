@@ -11,6 +11,7 @@
 use ferrocord::net::Decoder;
 use serde_json::{json, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Déformations essayées par fichier.
@@ -290,4 +291,190 @@ fn a_faulty_decoder_is_caught_and_named() {
     let sain = |_: &str, _: &str| {};
     assert!(shake("message_essai.json", "MESSAGE_CREATE", &d, &sain).1.is_empty());
     assert_eq!(shake("message_essai.json", "MESSAGE_CREATE", &d, &faulty).1, failures);
+}
+
+// ============================================================ octets bruts
+
+/// Déformations d'un texte ou d'octets reçus : troncature, octets au hasard, UTF-8 invalide,
+/// morceau retiré. Même graine fixe (rejouable) et mêmes bornes de durée que les paquets de la passerelle.
+fn raw_mutation(base: &[u8], rng: &mut Rng) -> (String, Vec<u8>) {
+    let mut b = base.to_vec();
+    match rng.below(5) {
+        0 => {
+            let cut = rng.below(b.len().max(1));
+            b.truncate(cut);
+            (format!("troncature à l'octet {cut}"), b)
+        }
+        1 => {
+            for _ in 0..=rng.below(4) {
+                if !b.is_empty() {
+                    let i = rng.below(b.len());
+                    b[i] = rng.next() as u8;
+                }
+            }
+            ("octets au hasard".into(), b)
+        }
+        2 => {
+            let at = rng.below(b.len() + 1);
+            let junk: Vec<u8> = (0..=rng.below(8)).map(|_| rng.next() as u8).collect();
+            b.splice(at..at, junk);
+            (format!("octets insérés en {at}"), b)
+        }
+        3 => {
+            // UTF-8 invalide : octets qui ne commencent aucune séquence, ou séquence coupée.
+            let at = rng.below(b.len() + 1);
+            let bad = [[0xFFu8, 0xFE], [0xC0, 0x80], [0xE2, 0x82], [0xF8, 0x88]][rng.below(4)];
+            b.splice(at..at, bad);
+            (format!("UTF-8 invalide en {at}"), b)
+        }
+        _ => {
+            let from = rng.below(b.len().max(1));
+            let to = (from + rng.below(12)).min(b.len());
+            b.drain(from..to);
+            (format!("octets {from}..{to} retirés"), b)
+        }
+    }
+}
+
+/// Déforme `bases` (texte ou octets) puis passe chaque résultat à `run` sous `catch_unwind` ;
+/// une ligne par déformation qui panique. Les originaux intacts passent d'abord.
+fn shake_raw(label: &str, bases: &[Vec<u8>], run: &dyn Fn(&[u8])) -> (usize, Vec<String>) {
+    let mut rng = Rng(seed_of(label));
+    let (start, mut done, mut failures) = (Instant::now(), 0, Vec::new());
+    for base in bases {
+        if catch_unwind(AssertUnwindSafe(|| run(base))).is_err() {
+            failures.push(format!("{label} : original intact, panique"));
+        }
+    }
+    while done < MUTATIONS && start.elapsed() < PER_FILE {
+        let base = &bases[rng.below(bases.len())];
+        let (what, bytes) = raw_mutation(base, &mut rng);
+        if catch_unwind(AssertUnwindSafe(|| run(&bytes))).is_err() {
+            failures.push(format!("{label} : {what} : panique\n    octets : {:?}", bytes.iter().take(120).collect::<Vec<_>>()));
+        }
+        done += 1;
+    }
+    (done, failures)
+}
+
+fn assert_no_panic(label: &str, done: usize, failures: Vec<String>) {
+    assert!(done >= 100, "{label} : {done} déformations seulement dans le délai (machine trop chargée ?)");
+    assert!(failures.is_empty(), "{label} : {} panique(s) :\n{}", failures.len(), failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// Trame RPC (tube local) : n'importe quel programme de l'ordinateur peut l'écrire.
+fn rpc_frame(op: u32, body: &[u8]) -> ferrocord::rpc::Frame {
+    ferrocord::rpc::Frame { op, body: body.to_vec() }
+}
+
+#[test]
+fn rpc_frames_survive_mutations() {
+    use ferrocord::rpc::{Proto, OP_FRAME, OP_HANDSHAKE, OP_PING};
+    let handshake = json!({ "v": 1, "client_id": "1234567890123456" });
+    let activity = json!({
+        "cmd": "SET_ACTIVITY", "nonce": "n-1",
+        "args": { "pid": 4242, "activity": {
+            "type": 0, "details": "En partie", "state": "Niveau 3",
+            "timestamps": { "start": 1_700_000_000, "end": 1_700_003_600 },
+            "assets": { "large_image": "grande", "large_text": "Texte", "small_image": "petite" },
+            "party": { "id": "p-1", "size": [1, 4] },
+            "buttons": [{ "label": "Site", "url": "https://exemple.invalid" }],
+            "instance": true } }
+    });
+    let ready = || {
+        let mut p = Proto::default();
+        let first = p.handle(&rpc_frame(OP_HANDSHAKE, handshake.to_string().as_bytes()));
+        assert!(p.ready() && !first.replies.is_empty(), "la poignée de main intacte doit être comprise");
+        p
+    };
+    // Le banc ne vaut que si la commande intacte est comprise.
+    assert!(ready().handle(&rpc_frame(OP_FRAME, activity.to_string().as_bytes())).activity.is_some());
+
+    // Poignée de main déformée (JSON structuré, puis octets bruts), sur un Proto neuf.
+    let (done, mut failures) = shake("poignee.json", "RPC", &handshake, &|_, text| {
+        let _ = Proto::default().handle(&rpc_frame(OP_HANDSHAKE, text.as_bytes()));
+    });
+    assert!(done >= 100, "poignée de main : {done} déformations");
+    let bases = vec![handshake.to_string().into_bytes(), b"{\"v\":\"1\",\"client_id\":12}".to_vec(), Vec::new()];
+    let (n, f) = shake_raw("poignee-octets", &bases, &|b| {
+        let _ = Proto::default().handle(&rpc_frame(OP_HANDSHAKE, b));
+    });
+    assert!(n >= 100);
+    failures.extend(f);
+    // SET_ACTIVITY déformée, après une poignée de main valide.
+    let (done, f) = shake("activite.json", "RPC", &activity, &|_, text| {
+        let _ = ready().handle(&rpc_frame(OP_FRAME, text.as_bytes()));
+    });
+    assert!(done >= 100, "SET_ACTIVITY : {done} déformations");
+    failures.extend(f);
+    let bases = vec![activity.to_string().into_bytes()];
+    let (n, f) = shake_raw("activite-octets", &bases, &|b| {
+        let mut p = ready();
+        let _ = p.handle(&rpc_frame(OP_FRAME, b));
+        let _ = p.handle(&rpc_frame(OP_PING, b));
+    });
+    assert!(n >= 100);
+    failures.extend(f);
+    assert!(failures.is_empty(), "{} panique(s) :\n{}", failures.len(), failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+#[test]
+fn theme_files_survive_mutations() {
+    use ferrocord::state::look_prefs::LookPrefs;
+    use ferrocord::theme::share::{export, parse, Image, Package};
+    let png = {
+        let img = image::RgbaImage::from_fn(24, 16, |x, y| image::Rgba([(x * 9) as u8, (y * 13) as u8, 80, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).unwrap_or_else(|e| panic!("{e}"));
+        out.into_inner()
+    };
+    let lang = ferrocord::i18n::Lang::Fr;
+    let pkg = Package { name: "Braise d hiver".into(), author: "Camille Fictive".into(), tokens: ferrocord::theme::Preset::Sombre.tokens(), look: LookPrefs::default(), image: Some(Image { bytes: Arc::new(png), kind: "png" }) };
+    let text = export(&pkg, lang);
+    assert!(parse(text.as_bytes(), lang).is_ok(), "le fichier intact doit être lu");
+    assert!(text.contains("[image]"), "le fichier d'essai porte une image");
+    // Déformé en octets bruts (UTF-8 invalide, troncature…).
+    let bases = vec![text.clone().into_bytes(), export(&Package { image: None, ..pkg.clone() }, ferrocord::i18n::Lang::En).into_bytes()];
+    let (done, f) = shake_raw("theme-octets", &bases, &|b| {
+        let _ = parse(b, lang);
+    });
+    assert_no_panic("thème (octets)", done, f);
+    // Le texte du thème seul, sans l'image (que le décodeur d'image reste hors du banc).
+    let text_only = vec![text.lines().take(40).collect::<Vec<_>>().join("\n").into_bytes()];
+    let (done, f) = shake_raw("theme-texte", &text_only, &|b| {
+        let _ = parse(b, lang);
+        let _ = parse(String::from_utf8_lossy(b).as_bytes(), ferrocord::i18n::Lang::En);
+    });
+    assert_no_panic("thème (texte)", done, f);
+}
+
+#[test]
+fn signed_manifests_survive_mutations() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use ferrocord::install::update::manifest::{envelope_json, payload_json_history, verify};
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap_or_else(|_| panic!("clé d'essai"));
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap_or_else(|_| panic!("clé d'essai"));
+    let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap_or_else(|_| panic!("clé publique"));
+    let intact = payload_json_history("stable", "0.2.0", "https://exemple.invalid/f.exe", &[7; 32], 1234, "Corrections", &[("0.1.9", "notes 0.1.9"), ("0.1.8", "notes 0.1.8")]);
+    let signed = |payload: &str| envelope_json(payload, key.sign(payload.as_bytes()).as_ref()).into_bytes();
+    assert!(verify(&signed(&intact), &public).is_ok(), "le manifeste intact doit être lu");
+    // Charges déformées puis signées : seule la lecture du contenu est mise à l'épreuve.
+    let value: Value = serde_json::from_str(&intact).unwrap_or(Value::Null);
+    let (done, f) = shake("manifeste.json", "MANIFESTE", &value, &|_, text| {
+        let _ = verify(&signed(text), &public);
+    });
+    assert_no_panic("manifeste (JSON)", done, f);
+    // Enveloppes entières déformées (signature fausse, UTF-8 invalide, tronquées).
+    let (done, f) = shake_raw("manifeste-octets", &[signed(&intact)], &|b| {
+        let _ = verify(b, &public);
+    });
+    assert_no_panic("manifeste (octets)", done, f);
+    // Charges déformées en octets, signées telles quelles quand elles sont du texte.
+    let (done, f) = shake_raw("manifeste-charge", &[intact.clone().into_bytes()], &|b| {
+        if let Ok(text) = std::str::from_utf8(b) {
+            let _ = verify(&signed(text), &public);
+        }
+    });
+    assert_no_panic("manifeste (charge)", done, f);
 }

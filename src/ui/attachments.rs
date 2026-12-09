@@ -14,6 +14,7 @@
 
 use super::viewer::{self, ViewSrc};
 use crate::images::{Image, Images};
+use crate::i18n::table::messages::t as mt;
 use crate::i18n::{decimal, f, t as tx, Lang};
 use crate::state::model::{Attachment, ImageRef, MediaKind, Message};
 use crate::state::store::Sensitive;
@@ -25,6 +26,8 @@ use std::collections::HashSet;
 pub(super) enum Action<'a> {
     /// Ouvre une adresse dans l'application par défaut (navigateur).
     Open(&'a str),
+    /// Enregistre un fichier joint là où la boîte « Enregistrer sous » le dit (geste de l'utilisateur).
+    Download { url: &'a str, name: &'a str },
     /// Comme `Open`, sans la confirmation des liens externes : bouton de
     /// lecture d'une vidéo que seul son site sait jouer (YouTube, Twitch).
     OpenDirect(&'a str),
@@ -91,11 +94,16 @@ impl<'a> Hot<'a> {
             if let Action::View(src) = &action {
                 resp.context_menu(|ui| super::image_ops::menu(ui, t, src));
             }
+            // Clic droit sur un fichier joint : enregistrer, copier le lien, l'ouvrir.
+            if let Action::Download { url, name } = &action {
+                resp.context_menu(|ui| super::image_ops::file_menu(ui, t, url, name));
+            }
             if !resp.clicked() {
                 continue;
             }
             match action {
                 Action::Open(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                Action::Download { url, name } => super::image_ops::ask(ui.ctx(), super::image_ops::Op::Download, url, name),
                 Action::OpenDirect(url) => super::links::open_direct(ui.ctx(), url),
                 Action::View(src) => viewer::open(ui.ctx(), &src),
                 Action::Reveal(key) => {
@@ -531,7 +539,9 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             icons::paint(icon, ui.painter(), icon_rect, t.colors.muted);
             // Bouton à droite, mesuré d'abord pour laisser le reste au nom.
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let label = ui.painter().layout_no_wrap(tx::OPEN.get(lang).to_string(), font, t.colors.button_text);
+            // « Télécharger » quand Ferrocord sait enregistrer (Windows), sinon « Ouvrir » comme avant.
+            let save = super::image_ops::CAN_SAVE;
+            let label = ui.painter().layout_no_wrap(if save { mt::FILE_DOWNLOAD } else { tx::OPEN }.get(lang).to_string(), font, t.colors.button_text);
             // Fichier pas encore envoyé (sans adresse, voir `pending.rs`) : son nom seul, rien à ouvrir.
             let openable = !a.url.is_empty();
             let button = if openable { label.size() + 2.0 * ui.spacing().button_padding } else { Vec2::ZERO };
@@ -555,9 +565,10 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             ui.painter().rect_filled(brect, t.r_row(), t.colors.button_bg);
             ui.painter().galley(brect.center() - label.size() / 2.0, label, t.colors.button_text);
             if live {
-                let tip = Some(tx::OPEN_EXTERNAL_TIP.get(lang));
-                hot.add(names.inner, Action::Open(&a.url), tip);
-                hot.add(brect, Action::Open(&a.url), tip);
+                let action = || if save { Action::Download { url: &a.url, name: a.display_name() } } else { Action::Open(&a.url) };
+                let tip = Some(if save { mt::FILE_SAVE_TIP } else { tx::OPEN_EXTERNAL_TIP }.get(lang));
+                hot.add(names.inner, action(), tip);
+                hot.add(brect, action(), tip);
             }
         });
     });
@@ -605,6 +616,32 @@ mod tests {
             assert!(t.shapes.border > 0.0, "{preset:?} : trait nul");
             let gap = (lum(t.border().color) - lum(t.colors.bg2)).abs();
             assert!(gap >= 6.0, "{preset:?} : trait indistinct du fond du message ({gap})");
+        }
+    }
+
+    /// Le nom et le bouton d'une carte de fichier enregistrent le fichier au lieu de l'ouvrir dans le navigateur.
+    #[test]
+    fn file_card_zones_download_instead_of_opening() {
+        let ctx = egui::Context::default();
+        let t = crate::theme::Preset::Sombre.tokens();
+        let a = Attachment { id: 1, name: "rapport.pdf".into(), url: "https://cdn.discordapp.com/attachments/1/2/rapport.pdf".into(), size: 5000, ..Attachment::default() };
+        let mut kinds = Vec::new();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 400.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut hot = Hot::default();
+            file_card(ui, &t, Lang::Fr, true, &a, &mut hot);
+            kinds = hot.zones.iter().map(|z| match &z.1 {
+                Action::Download { url, name } => (*url == a.url && *name == "rapport.pdf", false),
+                Action::Open(_) => (false, true),
+                _ => (false, false),
+            }).collect();
+        });
+        out.textures_delta.clear();
+        assert_eq!(kinds.len(), 2, "le nom et le bouton");
+        if super::super::image_ops::CAN_SAVE {
+            assert!(kinds.iter().all(|k| k.0), "Action::Download attendue : {kinds:?}");
+        } else {
+            assert!(kinds.iter().all(|k| k.1), "hors Windows : l'ouverture d'avant");
         }
     }
 

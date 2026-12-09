@@ -192,6 +192,7 @@ pub fn install(hwnd: isize, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
         return false;
     }
     PREVIOUS.store(previous, Ordering::SeqCst);
+    super::badge::register_message();
     if frameless(window) {
         ACTIVE.store(true, Ordering::SeqCst);
         keep_client_size(window);
@@ -205,6 +206,13 @@ fn frameless(window: HWND) -> bool {
     // SAFETY: `window` est vivante ; les deux RECT sont sur la pile, vivants pendant les appels.
     let ok = unsafe { GetWindowRect(window, &mut outer).is_ok() && GetClientRect(window, &mut inner).is_ok() };
     ok && inner.right - inner.left == outer.right - outer.left && inner.bottom - inner.top == outer.bottom - outer.top
+}
+
+/// La fenêtre principale doublée, si elle l'est (pastille de la barre des
+/// tâches, premier plan lu par le crochet des raccourcis).
+pub fn window() -> Option<HWND> {
+    let hwnd = WINDOW.load(Ordering::SeqCst);
+    (hwnd != 0).then_some(HWND(hwnd as *mut core::ffi::c_void))
 }
 
 /// Une fenêtre est doublée : la barre intégrée peut être mise en service.
@@ -302,6 +310,8 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: L
     // option de pointeur de fonction de cette signature.
     let next = |msg, wparam, lparam| unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(previous), window, msg, wparam, lparam) };
     follow_monitor(window, msg);
+    // Explorateur redémarré : le bouton est refait, la pastille posée est perdue.
+    super::badge::note_message(msg);
     if !ACTIVE.load(Ordering::SeqCst) {
         return next(msg, wparam, lparam);
     }

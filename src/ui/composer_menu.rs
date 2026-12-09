@@ -27,6 +27,31 @@ pub(super) fn take_long_pastes(events: &mut Vec<egui::Event>, room: usize) -> Ve
     out
 }
 
+/// Ce que le geste de collage de cette image demande ([`paste_plan`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PastePlan {
+    /// Lire la liste de fichiers du presse-papiers maintenant.
+    pub read: bool,
+    /// Un collage de ce geste est déjà traité (valeur à garder pour l'image suivante).
+    pub handled: bool,
+}
+
+/// Quand lire les fichiers du presse-papiers : à chaque événement de collage
+/// (texte ou image), et au relâchement de Ctrl+V si l'enfoncement n'a produit
+/// aucun événement (un fichier copié dans l'Explorateur n'en produit pas).
+/// Une seule lecture par geste : `handled` (collage vu à l'enfoncement) empêche
+/// la lecture du relâchement. Il retombe au relâchement et dès que Ctrl est levé,
+/// pour qu'un « Coller » du menu ne bloque pas le geste suivant. `focus` : la
+/// saisie (ou rien) a le clavier ; sinon aucune lecture.
+pub(super) fn paste_plan(events: &[egui::Event], focus: bool, handled: bool, ctrl: bool) -> PastePlan {
+    if !focus {
+        return PastePlan::default();
+    }
+    let pasted = events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+    let released = events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt));
+    PastePlan { read: pasted || (released && !handled), handled: (handled || pasted) && ctrl && !released }
+}
+
 /// Sélection de la saisie (caractères, début ≤ fin), gardée d'une image à
 /// l'autre : le clic droit qui ouvre le menu peut déplacer le curseur.
 #[derive(Clone, Copy, Default)]
@@ -104,7 +129,11 @@ impl App {
                 // que le champ (ou la conversion en fichier) reçoit à l'image suivante.
                 let (a, b) = kept.filter(|(_, b)| *b <= len).unwrap_or((len, len));
                 set(&mut state, a, b);
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                // Fichiers copiés dans l'Explorateur : joints, rien n'est collé dans le champ.
+                let files = self.store.channel.is_some_and(|cid| self.paste_clipboard_files(cid));
+                if !files {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
             }
             (Edit::SelectAll, _) => set(&mut state, 0, len),
             _ => {}
@@ -136,6 +165,47 @@ mod tests {
         assert_eq!(take_long_pastes(&mut events, 10), vec!["é".repeat(11)]);
         assert_eq!(events, vec![egui::Event::Paste("court".into()), egui::Event::Copy]);
         assert!(take_long_pastes(&mut events, 5).is_empty(), "juste à la limite : reste du texte");
+    }
+
+    fn v_up(modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn release_of_ctrl_v_without_a_paste_event_reads_once() {
+        let plan = paste_plan(&[v_up(egui::Modifiers::COMMAND)], true, false, true);
+        assert_eq!(plan, PastePlan { read: true, handled: false });
+        // Sans Ctrl, avec Maj ou avec Alt : pas un collage.
+        for m in [egui::Modifiers::NONE, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Modifiers::COMMAND | egui::Modifiers::ALT] {
+            assert!(!paste_plan(&[v_up(m)], true, false, true).read, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_then_the_release_of_the_same_gesture_read_once() {
+        let down = paste_plan(&[egui::Event::Paste("x".into())], true, false, true);
+        assert_eq!(down, PastePlan { read: true, handled: true });
+        let up = paste_plan(&[v_up(egui::Modifiers::COMMAND)], true, down.handled, true);
+        assert_eq!(up, PastePlan { read: false, handled: false }, "le relâchement ne relit pas, le geste est fini");
+        // Collage d'une image : même chose.
+        let image = egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::example()));
+        assert!(paste_plan(&[image], true, false, true).read);
+        // Collage et relâchement dans la même image : une lecture.
+        assert_eq!(paste_plan(&[egui::Event::Paste("x".into()), v_up(egui::Modifiers::COMMAND)], true, false, true), PastePlan { read: true, handled: false });
+    }
+
+    /// Un « Coller » du menu (sans Ctrl tenu) ne laisse pas de drapeau qui bloquerait le geste suivant.
+    #[test]
+    fn a_menu_paste_leaves_no_stale_flag() {
+        let menu = paste_plan(&[egui::Event::Paste("x".into())], true, false, false);
+        assert_eq!(menu, PastePlan { read: true, handled: false });
+        assert!(paste_plan(&[v_up(egui::Modifiers::COMMAND)], true, menu.handled, true).read);
+    }
+
+    /// Un autre champ a le clavier : rien n'est lu.
+    #[test]
+    fn nothing_is_read_when_another_field_has_the_keyboard() {
+        assert_eq!(paste_plan(&[egui::Event::Paste("x".into()), v_up(egui::Modifiers::COMMAND)], false, false, true), PastePlan::default());
     }
 
     #[test]

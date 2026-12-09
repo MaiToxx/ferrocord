@@ -528,3 +528,133 @@ async fn unauthorized_send_is_fatal() {
         .await;
     assert_eq!(s.client.effects, vec![bad_token()]);
 }
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
+    r.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+}
+
+#[tokio::test]
+async fn rest_history_page_in_gzip_is_read() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    let base = 5000000000000001000;
+    let body = gzip(full_page(base).to_string().as_bytes());
+    s.http.on("GET", &messages_path(GENERAL), [Response::bytes(200, body, "application/json").header("content-encoding", "gzip")]);
+    s.client.store.select_channel(GENERAL);
+    s.client.flush();
+    let r = s.http.next_request().await;
+    let accept = header(&r, "accept-encoding").unwrap_or_default();
+    assert!(accept.contains("gzip") && accept.contains("deflate"), "{accept:?}");
+    s.client.until("première page", |e| matches!(e, Event::History { before: None, .. })).await;
+    assert_eq!(s.client.store.chans[&GENERAL].msgs.len(), 50);
+}
+
+#[tokio::test]
+async fn rest_answer_in_deflate_is_read() {
+    use std::io::Write;
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(full_page(5000000000000001000).to_string().as_bytes()).unwrap();
+    let body = e.finish().unwrap();
+    s.http.on("GET", &messages_path(GENERAL), [Response::bytes(200, body, "application/json").header("content-encoding", "deflate")]);
+    s.client.store.select_channel(GENERAL);
+    s.client.flush();
+    s.client.until("première page", |e| matches!(e, Event::History { before: None, .. })).await;
+    assert_eq!(s.client.store.chans[&GENERAL].msgs.len(), 50);
+}
+
+#[tokio::test]
+async fn rest_answer_without_encoding_still_read() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    s.http.on("GET", &messages_path(GENERAL), [Response::ok(full_page(5000000000000001000))]);
+    s.client.store.select_channel(GENERAL);
+    s.client.flush();
+    s.client.until("première page", |e| matches!(e, Event::History { before: None, .. })).await;
+    assert_eq!(s.client.store.chans[&GENERAL].msgs.len(), 50);
+}
+
+#[tokio::test]
+async fn rest_gzip_bomb_is_cut_after_decompression() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    let body = gzip(&vec![b' '; 17 << 20]);
+    assert!(body.len() < 1 << 20, "corps compressé : {}", body.len());
+    s.http.on("GET", &messages_path(GENERAL), [Response::bytes(200, body, "application/json").header("content-encoding", "gzip")]);
+    s.client.store.select_channel(GENERAL);
+    s.client.flush();
+    s.client.until("erreur d'historique", |e| matches!(e, Event::HistoryError { .. })).await;
+    assert_eq!(s.client.store.chans[&GENERAL].error, Some(Problem::Http(200)));
+}
+
+#[tokio::test]
+async fn rest_corrupt_gzip_fails_cleanly() {
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    s.http.on("GET", &messages_path(GENERAL), [Response::bytes(200, b"pas du gzip du tout".to_vec(), "application/json").header("content-encoding", "gzip")]);
+    s.client.store.select_channel(GENERAL);
+    s.client.flush();
+    s.client.until("erreur d'historique", |e| matches!(e, Event::HistoryError { .. })).await;
+    let lectures = s.http.requests().iter().filter(|r| r.method == "GET" && r.path.contains("/messages")).count();
+    assert_eq!(lectures, 3, "une lecture est retentée deux fois");
+
+    s.http.on("POST", &messages_path(GENERAL), [Response::bytes(200, b"pas du gzip du tout".to_vec(), "application/json").header("content-encoding", "gzip")]);
+    s.client.post(GENERAL, "peut-être");
+    s.client.until("issue inconnue", |e| matches!(e, Event::SendUnconfirmed { .. })).await;
+    let posts = s.http.requests().iter().filter(|r| r.method == "POST").count();
+    assert_eq!(posts, 1, "une écriture n'est jamais renvoyée");
+    assert_eq!(unsent(&s, GENERAL), vec![("peut-être".into(), UnsentState::Unconfirmed)]);
+}
+
+/// Mesure hors ligne (lot L124) : taille d'une page de 100 messages brute, en gzip
+/// et en zlib, puis cycles de décompression par page, en moyenne sur 1 000 pages,
+/// face à l'analyse JSON. À lancer avec les dépendances optimisées :
+/// `cargo test --offline --test e2e -- --ignored --nocapture rest_decompression_cost`.
+#[test]
+#[ignore]
+fn rest_decompression_cost() {
+    use std::io::{Read, Write};
+    let template = fixture("rest_history")[0].clone();
+    let page: Vec<Value> = (0..100u64)
+        .rev()
+        .map(|i| {
+            let mut m = template.clone();
+            m["id"] = json!((5000000000000001000u64 + i).to_string());
+            m
+        })
+        .collect();
+    let raw = json!(page).to_string().into_bytes();
+    let gz = gzip(&raw);
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&raw).unwrap();
+    let zl = z.finish().unwrap();
+    println!("brut {} o, gzip {} o, zlib {} o", raw.len(), gz.len(), zl.len());
+
+    const N: u64 = 1000;
+    let mut out = Vec::with_capacity(raw.len());
+    let mesure = |f: &mut dyn FnMut()| {
+        f();
+        let t = ferrocord::voice::sante::cycles();
+        for _ in 0..N {
+            f();
+        }
+        (ferrocord::voice::sante::cycles() - t) / N
+    };
+    let c_gz = mesure(&mut || {
+        out.clear();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut out).unwrap();
+    });
+    let c_zl = mesure(&mut || {
+        out.clear();
+        flate2::read::ZlibDecoder::new(&zl[..]).read_to_end(&mut out).unwrap();
+    });
+    assert_eq!(out, raw);
+    let c_json = mesure(&mut || {
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 100);
+    });
+    println!("cycles par page : gzip {c_gz}, zlib {c_zl}, analyse JSON {c_json}");
+}

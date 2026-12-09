@@ -85,6 +85,9 @@ pub enum Problem {
     Blocked { retry_ms: i64 },
     /// Connexion refusée par Discord (codes 4010 à 4014).
     Refused { code: u16 },
+    /// Trois fermetures de protocole de suite (4001, 4002 ou 4005, dernier code) : la connexion
+    /// est arrêtée pour ne pas répéter le paquet fautif.
+    ProtocolLoop { code: u16 },
     /// READY illisible ; détail technique.
     ReadyUnreadable(String),
     /// Exclusion temporaire jusqu'à cette heure (ms Unix).

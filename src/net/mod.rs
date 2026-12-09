@@ -75,6 +75,7 @@ pub use shop::decode_shop;
 mod inventory;
 pub use inventory::decode_entitlements;
 mod discovery;
+mod guild_profile;
 pub use discovery::{decode_discoverable, decode_discovery_categories};
 mod summaries;
 pub use summaries::decode_summaries;
@@ -495,6 +496,9 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     // Premier événement : le magasin adopte les tables de cette connexion.
     out.send(Event::PeopleHub(out.people.clone()));
     let http = crate::platform::http_builder()
+        // Réponses de l'API compressées (L124) ; `MAX_BODY` porte sur le corps décompressé.
+        .gzip(true)
+        .deflate(true)
         .user_agent(who.user_agent())
         // Une variable HTTP(S)_PROXY ne doit pas détourner les requêtes qui
         // portent le jeton. Les proxys ne sont pas pris en charge pour l'instant.

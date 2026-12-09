@@ -221,6 +221,80 @@ async fn fetch_limits_and_refusals() {
     assert_eq!(http.requests().len(), before);
 }
 
+/// Pièce jointe enregistrée en flux : 3 Mio écrits à l'identique ; plafond refusé (annoncé ou en cours
+/// de route) sans rien laisser sur le disque ; hôte hors CDN refusé sans requête.
+#[tokio::test]
+async fn attachments_are_streamed_to_a_file() {
+    use std::sync::atomic::AtomicBool;
+    let http = FakeHttp::start().await;
+    let cdn = Cdn::new(http.cdn(), CdnHosts::Loopback, Limits { max_bytes: 100_000, timeout: Duration::from_secs(5) });
+    let url = |p: &str| format!("{}{p}", http.cdn());
+    let body: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    http.on("GET", "/cdn/grand.bin", [Response::bytes(200, body.clone(), "application/octet-stream")]);
+    http.on("GET", "/cdn/annonce.bin", [Response::bytes(200, vec![0; 200_000], "application/octet-stream")]);
+    http.on("GET", "/cdn/flot.bin", [Response::streamed(5 << 20)]);
+    http.on("GET", "/cdn/absent.bin", [Response::bytes(404, Vec::new(), "text/plain")]);
+    let cancel = AtomicBool::new(false);
+    // Plus grand que la borne des images (100 ko ici) : le plafond des fichiers est à part.
+    let mut got = Vec::new();
+    assert_eq!(cdn.fetch_to(&url("/grand.bin"), 4 << 20, &cancel, |c: &[u8]| { got.extend_from_slice(c); Ok(()) }).await, Ok(body.len() as u64));
+    assert!(got == body, "contenu différent");
+    // Longueur annoncée au-dessus du plafond : refus, rien écrit.
+    let mut got = Vec::new();
+    assert!(matches!(cdn.fetch_to(&url("/annonce.bin"), 100_000, &cancel, |c: &[u8]| { got.extend_from_slice(c); Ok(()) }).await, Err(FetchError::Refused(_))));
+    assert!(got.is_empty(), "aucun octet écrit sur une longueur annoncée trop grande");
+    // Sans longueur annoncée : arrêt dès que le plafond est franchi.
+    let mut got = Vec::new();
+    assert!(matches!(cdn.fetch_to(&url("/flot.bin"), 1 << 20, &cancel, |c: &[u8]| { got.extend_from_slice(c); Ok(()) }).await, Err(FetchError::Refused(_))));
+    assert!(got.len() <= (1 << 20) + (1 << 18), "{} octets écrits au-delà du plafond", got.len());
+    assert_eq!(cdn.fetch_to(&url("/absent.bin"), 1 << 20, &cancel, |_: &[u8]| Ok(())).await, Err(FetchError::NotFound));
+    // Hôte hors du CDN : refusé sans requête.
+    let before = http.requests().len();
+    for bad in ["http://localhost:1/x.bin", "https://exemple.invalid/x.bin"] {
+        assert!(matches!(cdn.fetch_to(bad, 1 << 20, &cancel, |_: &[u8]| Ok(())).await, Err(FetchError::Refused(_))), "{bad}");
+    }
+    assert_eq!(http.requests().len(), before);
+    // Annulé : arrêt au premier morceau.
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(cdn.fetch_to(&url("/grand.bin"), 4 << 20, &cancel, |_: &[u8]| Ok(())).await, Err(FetchError::Refused(_))));
+}
+
+/// `Images::download_to` : le fichier n'existe qu'une fois complet (renommé), et un échec en cours de
+/// route ne laisse ni fichier ni partiel ; un fichier existant est remplacé seulement par un fichier entier.
+#[tokio::test]
+async fn a_downloaded_attachment_appears_whole_or_not_at_all() {
+    use std::sync::atomic::AtomicBool;
+    let http = FakeHttp::start().await;
+    let body: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 249) as u8).collect();
+    http.on("GET", "/cdn/ok.bin", [Response::bytes(200, body.clone(), "application/octet-stream")]);
+    http.on("GET", "/cdn/flot.bin", [Response::streamed(5 << 20)]);
+    let images = start_images(&http, None);
+    let dir = temp_dir("telechargement");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let dest = dir.join("sortie.bin");
+    let run = |path: &str, dest: PathBuf, max: u64| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(images.download_to(format!("{}{path}", http.cdn()), dest, max, Arc::new(AtomicBool::new(false)), move |r| {
+            let _ = tx.send(r);
+        }));
+        rx
+    };
+    // Écrit entier, sans partiel.
+    assert_eq!(within("téléchargement", run("/ok.bin", dest.clone(), 4 << 20)).await.unwrap_or_else(|e| panic!("{e}")), Ok(body.len() as u64));
+    assert!(std::fs::read(&dest).is_ok_and(|b| b == body));
+    assert!(!dir.join("sortie.bin.ferrocord-partiel").exists());
+    // Plafond franchi en cours de route : erreur, ancien fichier intact, partiel supprimé.
+    let got = within("téléchargement refusé", run("/flot.bin", dest.clone(), 1 << 20)).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(got, Err(FetchError::Refused(_))), "{got:?}");
+    assert!(std::fs::read(&dest).is_ok_and(|b| b == body), "l'ancien fichier doit rester intact");
+    assert!(!dir.join("sortie.bin.ferrocord-partiel").exists(), "partiel supprimé");
+    // Nouveau fichier : jamais créé par un échec.
+    let other = dir.join("autre.bin");
+    let got = within("téléchargement refusé", run("/flot.bin", other.clone(), 1 << 20)).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(got.is_err() && !other.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Images hostiles servies par le CDN : échec propre, sans panique, et
 /// l'adresse n'est pas redemandée.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

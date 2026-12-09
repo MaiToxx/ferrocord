@@ -20,6 +20,23 @@ use eframe::egui::{self, Id};
 pub(super) enum Op {
     Copy,
     Save,
+    /// Fichier joint (pas une image) : boîte « Enregistrer sous », puis téléchargement en flux.
+    Download,
+}
+
+/// Fichier joint plus gros : refusé (au-dessus de la limite d'envoi de Discord).
+const MAX_ATTACHMENT: u64 = 512 << 20;
+
+/// Destination choisie dans la boîte « Enregistrer sous » : le téléchargement peut partir.
+#[derive(Clone, Debug)]
+struct Chosen {
+    url: String,
+    name: String,
+    path: std::path::PathBuf,
+}
+
+fn chosen() -> Id {
+    Id::unique("images-destinations")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +50,8 @@ struct Ask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Done {
     Ok(Text),
+    /// Texte déjà composé (nom du fichier compris).
+    Said(String),
     Failed(String),
 }
 
@@ -88,10 +107,8 @@ pub(super) fn menu(ui: &mut egui::Ui, t: &Tokens, src: &ViewSrc<'_>) {
 /// Nom de fichier proposé : celui de l'image, sans rien qui sorte du dossier
 /// choisi ; l'extension vient du contenu si le nom n'en a pas.
 pub(super) fn file_name(name: &str, bytes: &[u8]) -> String {
-    let last = name.split(['?', '#']).next().unwrap_or(name).rsplit(['/', '\\']).next().unwrap_or("");
-    let clean: String = last.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')).take(120).collect();
-    let clean = clean.trim_matches(['.', ' ']).to_string();
-    let base = if clean.is_empty() { "image".to_string() } else { clean };
+    // Noms réservés de Windows (`CON.png`…) écartés avant l'extension : `_CON.png`.
+    let base = crate::platform::save::safe_file_name(name, "image");
     let ext = match image::guess_format(bytes) {
         Ok(image::ImageFormat::Png) => "png",
         Ok(image::ImageFormat::Jpeg) => "jpg",
@@ -142,6 +159,56 @@ fn decode_unguarded(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
+/// Clic droit sur un fichier joint : enregistrer, copier le lien, ouvrir le lien.
+pub(super) fn file_menu(ui: &mut egui::Ui, t: &Tokens, url: &str, name: &str) {
+    let lang = crate::i18n::language();
+    if CAN_SAVE && super::menu::item(ui, t, mt::FILE_SAVE.get(lang), Some(Icon::Download), false).clicked() {
+        ask(ui.ctx(), Op::Download, url, name);
+    }
+    if super::menu::item(ui, t, mt::COPY_LINK.get(lang), Some(Icon::Link), false).clicked() {
+        ui.ctx().copy_text(url.to_string());
+    }
+    if super::menu::item(ui, t, mt::OPEN_LINK.get(lang), Some(Icon::ArrowRight), false).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+/// Raison d'un téléchargement de fichier manqué, en clair.
+fn why_file(e: crate::net::cdn::FetchError, lang: crate::i18n::Lang) -> String {
+    use crate::net::cdn::FetchError as E;
+    match e {
+        E::NotFound => mt::FILE_UNAVAILABLE.get(lang).to_string(),
+        E::Refused(s) | E::Network(s) => match s.as_str() {
+            "fichier trop gros" => mt::FILE_TOO_BIG.get(lang).to_string(),
+            "annulé" => mt::FILE_CANCELLED.get(lang).to_string(),
+            "flux interrompu" => mt::FILE_STREAM_CUT.get(lang).to_string(),
+            "adresse de fichier refusée" => mt::FILE_ADDRESS_REFUSED.get(lang).to_string(),
+            "écriture interrompue" => mt::FILE_WRITE_CUT.get(lang).to_string(),
+            _ => s,
+        },
+        E::RateLimited(_) => "HTTP 429".to_string(),
+    }
+}
+
+/// Boîte « Enregistrer sous » du fichier joint, dans son propre fil (elle bloque) ; la destination
+/// choisie revient par la mémoire d'egui. Rien n'est écrit ni téléchargé sans ce geste.
+#[cfg(windows)]
+fn pick_destination(ctx: egui::Context, url: String, name: String) {
+    let spawned = std::thread::Builder::new().name("ferrocord-telecharger".into()).spawn(move || {
+        let lang = crate::i18n::language();
+        let suggested = crate::platform::save::safe_file_name(&name, "fichier");
+        let Some(path) = crate::platform::save::ask_save_path(mt::FILE_SAVE.get(lang), &suggested) else { return };
+        // Le nom cité dans les avis est celui choisi dans la boîte (le fichier a pu être renommé).
+        let name = path.file_name().map_or(suggested, |n| n.to_string_lossy().into_owned());
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Chosen>>(chosen()).push(Chosen { url, name, path }));
+        ctx.request_repaint();
+    });
+    drop(spawned);
+}
+
+#[cfg(not(windows))]
+fn pick_destination(_: egui::Context, _: String, _: String) {}
+
 /// Raison d'un téléchargement manqué, en clair.
 fn why(e: crate::net::cdn::FetchError, lang: crate::i18n::Lang) -> String {
     use crate::net::cdn::FetchError as E;
@@ -157,8 +224,9 @@ fn save(ctx: egui::Context, name: String, bytes: Vec<u8>) {
     // La boîte de dialogue bloque : dans son propre fil.
     let spawned = std::thread::Builder::new().name("ferrocord-enregistrer".into()).spawn(move || {
         let lang = crate::i18n::language();
-        let Some(path) = rfd::FileDialog::new().set_title(mt::SAVE_IMAGE.get(lang)).set_file_name(file_name(&name, &bytes)).save_file() else { return };
-        match std::fs::write(&path, &bytes) {
+        let Some(path) = crate::platform::save::ask_save_path(mt::SAVE_IMAGE.get(lang), &file_name(&name, &bytes)) else { return };
+        // Fichier voisin renommé à la fin : un arrêt en cours ne laisse pas une image tronquée.
+        match crate::platform::save::write_new_or_replace(&path, |f| std::io::Write::write_all(f, &bytes)) {
             Ok(()) => done(&ctx, Done::Ok(mt::IMAGE_SAVED)),
             Err(e) => done(&ctx, Done::Failed(mf::image_failed(lang, e.kind()))),
         }
@@ -173,11 +241,34 @@ impl App {
     /// Demandes de l'image qui vient d'être dessinée, résultats des précédentes.
     pub(super) fn image_ops_tick(&mut self, ctx: &egui::Context) {
         let (asked, finished) = ctx.data_mut(|d| (d.remove_temp::<Vec<Ask>>(asks()).unwrap_or_default(), d.remove_temp::<Vec<Done>>(dones()).unwrap_or_default()));
+        // Destinations choisies pour des fichiers joints : le téléchargement part maintenant.
+        for c in ctx.data_mut(|d| d.remove_temp::<Vec<Chosen>>(chosen()).unwrap_or_default()) {
+            let (cx, name) = (ctx.clone(), c.name.clone());
+            let lang = crate::i18n::language();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = self.images.download_to(c.url, c.path, MAX_ATTACHMENT, cancel, move |got| {
+                let lang = crate::i18n::language();
+                done(&cx, match got {
+                    Ok(_) => Done::Said(mf::download_saved(lang, &name)),
+                    Err(e) => Done::Failed(mf::download_failed(lang, &name, why_file(e, lang))),
+                });
+            });
+            if started {
+                self.notify(mf::download_started(lang, &c.name));
+            } else {
+                self.notify(mf::download_failed(lang, &c.name, mt::FILE_UNAVAILABLE.get(lang)));
+            }
+        }
         for a in asked {
+            if a.op == Op::Download {
+                pick_destination(ctx.clone(), a.url, a.name);
+                continue;
+            }
             let c = ctx.clone();
             let started = self.images.fetch_raw(a.url, move |got| {
                 let lang = crate::i18n::language();
                 match (got, a.op) {
+                    (Ok(_), Op::Download) => {}
                     (Err(e), _) => done(&c, Done::Failed(mf::image_failed(lang, why(e, lang)))),
                     (Ok(bytes), Op::Save) => save(c, a.name, bytes),
                     (Ok(bytes), Op::Copy) => match decode(&bytes) {
@@ -196,6 +287,7 @@ impl App {
         for d in finished {
             match d {
                 Done::Ok(text) => self.notify(text),
+                Done::Said(text) => self.notify(text),
                 Done::Failed(why) => self.notify(why),
             }
         }
@@ -238,6 +330,10 @@ mod tests {
         assert_eq!(file_name("a<b>:c|d?.gif", &p), "abcd.png");
         assert_eq!(file_name("", &p), "image.png");
         assert_eq!(file_name("...", b"rien"), "image");
+        // Noms réservés de Windows : écartés, extension comprise.
+        assert_eq!(file_name("CON.png", &p), "_CON.png");
+        assert_eq!(file_name("nul", &p), "_nul.png");
+        assert_eq!(file_name("COM1", b"rien"), "_COM1");
         assert_eq!(file_name("notes.txt", &p), "notes.txt.png", "extension d'image d'après le contenu");
     }
 

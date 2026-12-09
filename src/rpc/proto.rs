@@ -26,6 +26,10 @@ const CLOSE_VERSION: u64 = 4004;
 /// WebSocket pour « données refusées »).
 const CLOSE_PROTOCOL: u64 = 1003;
 
+/// Corps de trame qui fait paniquer `handle` dans les tests.
+#[cfg(test)]
+pub(crate) const PANIC_TRIGGER: &str = "{\"panique-de-test\":true}";
+
 /// Trame reçue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -120,6 +124,10 @@ impl Proto {
     }
 
     pub fn handle(&mut self, f: &Frame) -> Outcome {
+        #[cfg(test)]
+        if f.body == PANIC_TRIGGER.as_bytes() {
+            panic!("décodeur de test");
+        }
         match (f.op, self.app_id) {
             (OP_HANDSHAKE, None) => self.handshake(&f.body),
             (OP_HANDSHAKE, Some(_)) => closing(CLOSE_PROTOCOL, "Already connected"),

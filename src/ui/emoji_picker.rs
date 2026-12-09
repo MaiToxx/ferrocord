@@ -327,7 +327,14 @@ pub(super) struct Sources<'a> {
     stamp: u64,
     /// Emojis donnés d'avance (essais, aperçu) quand il n'y a pas de magasin.
     fixed: World,
-    pub stickers: Vec<&'a GuildSticker>,
+    /// Autocollants envoyables, par serveur (celui du salon d'abord).
+    pub stickers: Vec<(&'a model::Guild, Vec<&'a GuildSticker>)>,
+    /// Autocollants des autres serveurs, grisés : Nitro ou permission manquants.
+    pub locked_stickers: Vec<(&'a model::Guild, Vec<&'a GuildSticker>)>,
+    /// Onglet « Autocollants » : toujours dans la saisie, jamais pour une réaction.
+    pub sticker_tab: bool,
+    /// Les verrouillés le sont par la permission (Nitro présent), pas par l'abonnement.
+    pub sticker_permission: bool,
     /// Favoris et fréquence du compte.
     pub frecency: &'a Frecency,
     /// Onglet GIF (saisie seulement).
@@ -342,6 +349,17 @@ impl<'a> Sources<'a> {
     /// `composer` : sélecteur de la saisie (onglets GIF et Autocollants) ;
     /// sinon celui d'une réaction (emojis seuls, super réaction avec Nitro).
     pub(super) fn of(store: &'a Store, channel: u64, composer: bool) -> Self {
+        Self::build(store, channel, composer, composer)
+    }
+
+    /// Comme [`Sources::of`] pour la saisie, mais les autocollants verrouillés
+    /// (parcours de tous les serveurs) ne se calculent que si `locked` : seul
+    /// l'onglet Autocollants les montre.
+    pub(super) fn of_composer(store: &'a Store, channel: u64, locked: bool) -> Self {
+        Self::build(store, channel, true, locked)
+    }
+
+    fn build(store: &'a Store, channel: u64, composer: bool, locked: bool) -> Self {
         let sounds = store.voice.me.filter(|_| composer).map(|me| {
             let guild = store.voice_room(me.channel_id).map(|r| r.guild_id);
             SoundsView {
@@ -358,6 +376,9 @@ impl<'a> Sources<'a> {
             stamp: store.picker_stamp(channel),
             fixed: World::default(),
             stickers: if composer { store.picker_stickers(channel) } else { Vec::new() },
+            locked_stickers: if locked { store.locked_stickers(channel) } else { Vec::new() },
+            sticker_tab: composer,
+            sticker_permission: store.has_nitro(),
             frecency: &store.gifs.frecency,
             gifs: composer.then_some(&store.gifs),
             super_ok: !composer && store.has_full_nitro(),
@@ -626,7 +647,7 @@ pub(super) fn body(ui: &mut egui::Ui, t: &Tokens, lang: Lang, st: &mut EmojiUi, 
     let calque = t.calque();
     let tabs: Vec<(Tab, Text)> = [
         (Tab::Gifs, gt::TAB_GIFS, src.gifs.is_some()),
-        (Tab::Stickers, et::TAB_STICKERS, !src.stickers.is_empty()),
+        (Tab::Stickers, et::TAB_STICKERS, src.sticker_tab),
         (Tab::Emojis, et::TAB_EMOJIS, true),
         (Tab::Sounds, crate::i18n::table::lotv::t::SOUNDS_TAB, src.sounds.is_some()),
     ]
@@ -1172,13 +1193,31 @@ fn emoji_sections(ui: &mut egui::Ui, t: &Tokens, lang: Lang, st: &mut EmojiUi, q
     chosen
 }
 
+/// Une ligne de la grille des autocollants : l'en-tête d'un serveur ou une rangée de cases.
+#[derive(Clone, Copy)]
+enum StickerLine {
+    Head(usize),
+    /// Section, rang du premier autocollant de la rangée.
+    Row(usize, usize),
+}
+
+/// Autocollants du sélecteur : une section par serveur (envoyables d'abord, puis
+/// ceux des autres serveurs grisés), sans pli. Une case verrouillée explique
+/// pourquoi au survol et ne se choisit pas ; Entrée prend le premier envoyable.
 fn sticker_grid(ui: &mut egui::Ui, t: &Tokens, lang: Lang, query: &str, src: &Sources, enter: bool, height: f32) -> Option<Choice> {
     let q = query.trim().to_lowercase();
-    let list: Vec<&GuildSticker> = src.stickers.iter().copied().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
-    if enter && let Some(s) = list.first() {
+    let keep = |s: &&GuildSticker| q.is_empty() || s.name.to_lowercase().contains(&q);
+    let sections: Vec<(&str, Vec<&GuildSticker>, bool)> = src
+        .stickers
+        .iter()
+        .map(|(g, l)| (g.name.as_str(), l.iter().copied().filter(keep).collect::<Vec<_>>(), false))
+        .chain(src.locked_stickers.iter().map(|(g, l)| (g.name.as_str(), l.iter().copied().filter(keep).collect::<Vec<_>>(), true)))
+        .filter(|(_, l, _)| !l.is_empty())
+        .collect();
+    if enter && let Some(s) = sections.iter().filter(|(_, _, locked)| !locked).find_map(|(_, l, _)| l.first()) {
         return Some(Choice { pick: Pick::Sticker(s.item()), keep_open: false, burst: false });
     }
-    if list.is_empty() {
+    if sections.is_empty() {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, et::NO_STICKERS.get(lang), egui::FontId::proportional(t.typography.body), t.colors.muted);
         return None;
@@ -1187,26 +1226,70 @@ fn sticker_grid(ui: &mut egui::Ui, t: &Tokens, lang: Lang, query: &str, src: &So
     // Quatre autocollants par rangée au moins, la largeur partagée entre eux.
     let cols = (((width - t.spacing.item_x) / (t.markdown.sticker * STICKER_CELL + t.spacing.item_x)).floor() as usize).max(1);
     let cell = ((width - t.spacing.item_x) / cols as f32).floor();
-    let rows = list.len().div_ceil(cols);
+    let head = head_height(t);
+    let calque = t.calque();
+    // Mise en page : hauteurs cumulées des en-têtes et des rangées.
+    let mut lines: Vec<(f32, StickerLine)> = Vec::new();
+    let mut total = 0.0;
+    for (si, (_, list, _)) in sections.iter().enumerate() {
+        lines.push((total, StickerLine::Head(si)));
+        total += head;
+        for r in 0..list.len().div_ceil(cols) {
+            lines.push((total, StickerLine::Row(si, r * cols)));
+            total += cell;
+        }
+    }
     let mut chosen = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        egui::ScrollArea::vertical().id_salt("grille-autocollants").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_rows(ui, cell, rows, |ui, range| {
-            for r in range {
-                ui.horizontal(|ui| {
-                    for s in list.iter().skip(r * cols).take(cols) {
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), Sense::click());
-                        if resp.hovered() || resp.has_focus() {
-                            // Autocollants : la couleur du survol des cases, sans l'arrondi (leur forme est celle de l'image).
-                            ui.painter().rect_filled(rect, t.r_row(), t.picker_cell_hover().0);
-                        }
-                        super::stickers::paint(ui, t, rect.shrink(t.spacing.item_x / 2.0), &s.item());
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &s.name));
-                        if resp.on_hover_text(&s.name).clicked() {
-                            chosen = Some(Choice { pick: Pick::Sticker(s.item()), keep_open: false, burst: false });
+        egui::ScrollArea::vertical().id_salt("grille-autocollants").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+            let (full, _) = ui.allocate_exact_size(egui::vec2(width, total.max(height)), Sense::hover());
+            let origin = full.min;
+            for (top, line) in &lines {
+                let h = if matches!(line, StickerLine::Head(_)) { head } else { cell };
+                if top + h < view.min.y || *top > view.max.y {
+                    continue;
+                }
+                match *line {
+                    StickerLine::Head(si) => {
+                        let (name, _, locked) = &sections[si];
+                        let rect = Rect::from_min_size(origin + egui::vec2(0.0, *top), egui::vec2(width, head));
+                        let color = if *locked { t.colors.muted } else { t.colors.text };
+                        let title = if calque { (*name).to_string() } else { name.to_uppercase() };
+                        let font = super::fonts::demi_font(if calque { CALQUE_FONT } else { t.typography.small });
+                        let galley = ui.painter().layout_no_wrap(title, font, color);
+                        let clip = Rect::from_min_max(rect.min, egui::pos2(rect.left() + galley.size().x.min(width * 0.9) + t.spacing.item_x, rect.bottom()));
+                        ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).galley(egui::pos2(rect.left() + t.spacing.item_x / 2.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                    }
+                    StickerLine::Row(si, first) => {
+                        let (_, list, locked) = &sections[si];
+                        for (k, s) in list.iter().skip(first).take(cols).enumerate() {
+                            let rect = Rect::from_min_size(origin + egui::vec2(k as f32 * cell, *top), egui::vec2(cell, cell));
+                            let id = ui.scope_id().with((si, first + k));
+                            let inner = rect.shrink(t.spacing.item_x / 2.0);
+                            if *locked {
+                                // Nitro ou permission manquants : grisé, expliqué au survol, sans effet au clic.
+                                let resp = ui.interact(rect, id, Sense::focusable_noninteractive());
+                                super::stickers::paint(ui, t, inner, &s.item());
+                                ui.painter().rect_filled(rect, 0.0, t.colors.bg2.gamma_multiply(0.65));
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, false, &s.name));
+                                let tip = if src.sticker_permission { crate::i18n::table::ff::t::STICKER_LOCKED_PERM_TIP } else { crate::i18n::table::ff::t::STICKER_LOCKED_TIP };
+                                resp.on_hover_text(tip.get(lang));
+                                continue;
+                            }
+                            let resp = ui.interact(rect, id, Sense::click());
+                            if resp.hovered() || resp.has_focus() {
+                                // Autocollants : la couleur du survol des cases, sans l'arrondi (leur forme est celle de l'image).
+                                ui.painter().rect_filled(rect, t.r_row(), t.picker_cell_hover().0);
+                            }
+                            super::stickers::paint(ui, t, inner, &s.item());
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &s.name));
+                            if resp.on_hover_text(&s.name).clicked() {
+                                chosen = Some(Choice { pick: Pick::Sticker(s.item()), keep_open: false, burst: false });
+                            }
                         }
                     }
-                });
+                }
             }
         });
     });
@@ -1243,7 +1326,7 @@ mod tests {
     use crate::state::frecency::synthetic;
 
     fn sources<'a>(frecency: &'a Frecency, servers: &[(&model::Guild, Vec<&model::Emoji>)]) -> Sources<'a> {
-        Sources { store: None, channel: 0, stamp: 0, fixed: World::from_refs(servers, &[]), stickers: Vec::new(), frecency, gifs: None, super_ok: false, sounds: None }
+        Sources { store: None, channel: 0, stamp: 0, fixed: World::from_refs(servers, &[]), stickers: Vec::new(), locked_stickers: Vec::new(), sticker_tab: false, sticker_permission: false, frecency, gifs: None, super_ok: false, sounds: None }
     }
 
     fn world(servers: &[(&model::Guild, Vec<&model::Emoji>)]) -> World {

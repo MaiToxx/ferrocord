@@ -93,7 +93,7 @@ const ATTEMPTS: u32 = 3;
 const TRANSIENT_RETRIES: u32 = 2;
 const RETRY_BASE: Duration = Duration::from_millis(500);
 const RETRY_CAP: Duration = Duration::from_secs(4);
-/// Taille maximale lue d'une réponse de l'API (la plus grosse attendue, une
+/// Taille DÉCOMPRESSÉE maximale lue d'une réponse de l'API (la plus grosse attendue, une
 /// page de 100 messages avec leurs intégrations, pèse quelques centaines de Kio).
 const MAX_BODY: usize = 16 << 20;
 /// Ouverture d'une connexion HTTP : au-delà, échec (et non 30 s d'attente).
@@ -1041,6 +1041,10 @@ pub(super) async fn command_task(
             // Effets de profil et quêtes (lot ND), après un geste.
             Cmd::Discovery(c) => {
                 tasks.spawn(super::discovery::run(ctx.clone(), c));
+            }
+            // Carte d'un tag de serveur (lot L117), après un clic.
+            Cmd::GuildProfile(c) => {
+                tasks.spawn(super::guild_profile::run(ctx.clone(), c));
             }
             Cmd::Summaries(c) => {
                 tasks.spawn(super::summaries::run(ctx.clone(), c));

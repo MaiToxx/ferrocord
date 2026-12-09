@@ -49,6 +49,18 @@ pub(super) struct UploadUi {
     /// Dépôts avec Maj sur une ligne : fichiers encore en préparation, par
     /// salon ; le dernier prêt, le plateau du salon part.
     direct: HashMap<u64, usize>,
+    /// Ctrl+V : un collage a déjà été traité à l'enfoncement, le relâchement de V
+    /// ne relit pas le presse-papiers (remis à zéro au relâchement ou Ctrl levé).
+    paste_handled: bool,
+    /// Essais : fichiers que « lit » le presse-papiers (jamais le vrai).
+    #[cfg(test)]
+    pub(super) fake_clipboard: Option<crate::platform::clipboard_files::Copied>,
+    /// Essais : lectures du presse-papiers demandées.
+    #[cfg(test)]
+    pub(super) clip_reads: usize,
+    /// Essais : boîtes « Ouvrir » demandées (aucune n'est ouverte).
+    #[cfg(test)]
+    pub(super) picks: usize,
 }
 
 impl UploadUi {
@@ -289,6 +301,15 @@ impl App {
         }
         // Collée dans la saisie, ou nulle part ailleurs (pas dans un autre champ).
         let free = ui.memory(|m| m.focused().is_none_or(|f| f == composer));
+        // Fichiers copiés dans l'Explorateur : ni texte ni image, donc aucun événement
+        // de collage de leur part ; Ctrl+V est vu aussi à son relâchement. Limite
+        // connue : Ctrl relâché avant V ne déclenche rien, refaire Ctrl+V.
+        let plan = ui.input(|i| super::composer_menu::paste_plan(&i.events, free, self.uploads.paste_handled, i.modifiers.command));
+        self.uploads.paste_handled = plan.handled;
+        if plan.read && self.paste_clipboard_files(cid) {
+            // Le chemin que le presse-papiers offre aussi en texte ne s'insère pas.
+            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))));
+        }
         let pasted: Vec<Arc<egui::ColorImage>> = if free {
             ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect())
         } else {
@@ -324,15 +345,58 @@ impl App {
         if !Attach::CAN_PICK || self.uploads.attach.as_ref().is_some_and(Attach::picking) {
             return;
         }
-        #[cfg(windows)]
+        // Essais : on compte la demande, la vraie boîte ne s'ouvre jamais.
+        #[cfg(test)]
+        {
+            self.uploads.picks += 1;
+            let _ = cid;
+        }
+        #[cfg(all(windows, not(test)))]
         {
             let tip = tx::ATTACH.get(self.lang);
             self.attach().pick(cid, tip);
         }
-        #[cfg(not(windows))]
+        #[cfg(all(not(windows), not(test)))]
         let _ = cid;
     }
 
+
+    /// Fichiers actuellement copiés dans l'Explorateur (liste vide : aucun).
+    /// Essais : la liste fausse de `fake_clipboard`, le vrai presse-papiers n'est jamais lu.
+    #[cfg(test)]
+    fn clipboard_files(&mut self) -> crate::platform::clipboard_files::Copied {
+        self.uploads.clip_reads += 1;
+        self.uploads.fake_clipboard.clone().unwrap_or_default()
+    }
+
+    #[cfg(not(test))]
+    fn clipboard_files(&mut self) -> crate::platform::clipboard_files::Copied {
+        crate::platform::clipboard_files::files_on_clipboard()
+    }
+
+    /// Lit le presse-papiers et joint les fichiers qu'il offre (Ctrl+V, « Coller »).
+    /// `true` s'il en offrait : le texte ou l'image du même presse-papiers n'est
+    /// alors pas collé. Plus de dix fichiers : rien n'est joint, le plateau plein
+    /// est annoncé ; les dossiers et les chemins refusés sont signalés.
+    pub(super) fn paste_clipboard_files(&mut self, cid: u64) -> bool {
+        let copied = self.clipboard_files();
+        if !copied.any() {
+            return false;
+        }
+        if copied.too_many {
+            self.notify(tx::TOO_MANY.get(self.lang).to_string());
+            return true;
+        }
+        // Dossiers et chemins refusés : les deux notes, l'une après l'autre.
+        if copied.folders {
+            self.notify(tx::FOLDERS_SKIPPED.get(self.lang).to_string());
+        }
+        if copied.refused {
+            self.notify(tx::PATHS_REFUSED.get(self.lang).to_string());
+        }
+        self.attach().add_paths(cid, copied.paths);
+        true
+    }
 
     /// Rangée des pièces jointes du salon, dans la carte de saisie, au-dessus du
     /// champ. `true` si elle est dessinée (l'appelant trace alors le filet dessous).

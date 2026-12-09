@@ -13,6 +13,7 @@
 //! échoué : le tout reste linéaire.
 
 use super::{Doc, Mention, Resolve, Span, SpanKind, Style, TimeStyle};
+use crate::state::chat_link::{self, ChatLink};
 
 /// Longueur maximale d'une balise `<…>` (mention, horodatage, adresse).
 const MAX_TAG: usize = 2048;
@@ -48,6 +49,8 @@ enum Node {
     Styled(Kind, Vec<Node>, u8),
     Code(String),
     Link { url: String, label: Vec<Node> },
+    /// Adresse de salon ou de message en pastille (lot L117) : adresse d'origine, destination, texte.
+    ChatLink { url: String, target: ChatLink, text: String },
     Mention(Mention, String),
     /// Secondes, texte, et pour `R` l'instant (ms) où le texte change.
     Time(i64, String, Option<i64>),
@@ -206,7 +209,7 @@ impl Inline<'_, '_> {
             if self.in_link || inner.len() <= "https://".len() {
                 return None;
             }
-            Node::Link { url: inner.to_string(), label: vec![Node::Text(inner.to_string())] }
+            self.bare_link(inner)
         } else if let Some(id) = inner.strip_prefix("@&").and_then(id) {
             let (name, color) = self.r.role(id);
             Node::Mention(Mention::Role { id, color }, format!("@{name}"))
@@ -338,8 +341,21 @@ impl Inline<'_, '_> {
             return None;
         }
         let url = &rest[..end];
-        self.push(Node::Link { url: url.to_string(), label: vec![Node::Text(url.to_string())] });
+        let node = self.bare_link(url);
+        self.push(node);
         Some(i + end)
+    }
+
+    /// Adresse nue ou entre chevrons : pastille si c'est une adresse de salon ou de message que
+    /// le résolveur sait nommer (lot L117), sinon lien ordinaire.
+    fn bare_link(&self, url: &str) -> Node {
+        if !self.in_link
+            && let Some(target) = chat_link::parse(url)
+            && let Some(text) = self.r.chat_link(&target)
+        {
+            return Node::ChatLink { url: url.to_string(), target, text };
+        }
+        Node::Link { url: url.to_string(), label: vec![Node::Text(url.to_string())] }
     }
 
     fn everyone(&mut self, i: usize) -> Option<usize> {
@@ -476,6 +492,11 @@ fn flatten(nodes: Vec<Node>, style: Style, link: Option<u32>, doc: &mut Doc, out
                 let idx = doc.links.len() as u32;
                 doc.links.push(url);
                 flatten(label, style, Some(idx), doc, out);
+            }
+            Node::ChatLink { url, target, text } => {
+                let idx = doc.links.len() as u32;
+                doc.links.push(url);
+                push(out, text, style, SpanKind::Mention(Mention::ChatLink { target, link: idx }));
             }
             Node::Mention(m, t) => push(out, t, style, SpanKind::Mention(m)),
             Node::Time(secs, t, refresh) => {

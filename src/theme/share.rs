@@ -178,19 +178,32 @@ pub fn export(p: &Package, lang: Lang) -> String {
     out
 }
 
-/// Lit un fichier `.ferrotheme`. Ne panique sur aucune entrée.
+/// Lit un fichier `.ferrotheme`. Ne panique sur aucune entrée : toute l'analyse (garde de
+/// profondeur et message d'erreur compris) passe sous `panics::contain`, et une panique de
+/// l'analyseur TOML (tiers) devient un refus ordinaire.
 pub fn parse(bytes: &[u8], lang: Lang) -> Result<Package, ShareError> {
+    crate::panics::contain(|| parse_unguarded(bytes, lang)).unwrap_or_else(|| Err(ShareError::Theme(crate::i18n::t::THEME_SYNTAX.get(lang).into())))
+}
+
+/// Texte qui fait paniquer l'analyse dans les tests.
+#[cfg(test)]
+pub(crate) const PANIC_TRIGGER: &str = "# panique-de-partage";
+
+fn parse_unguarded(bytes: &[u8], lang: Lang) -> Result<Package, ShareError> {
     if bytes.len() > FILE_MAX {
         return Err(ShareError::TooBig);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| ShareError::NotText)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    #[cfg(test)]
+    if text == PANIC_TRIGGER {
+        panic!("analyseur de test");
+    }
     if too_deep(text) {
         return Err(ShareError::NotATheme);
     }
     let theme_error = |lang| ShareError::Theme(parse_skipping(text, lang, &OURS).err().map(|e| e.to_string()).unwrap_or_else(|| crate::i18n::t::THEME_SYNTAX.get(lang).into()));
-    // Une panique de l'analyseur TOML (tiers) devient un refus ordinaire.
-    let (name, author, look, image) = crate::panics::contain(|| read_ours(text)).unwrap_or(Err(Ours::Syntax)).map_err(|e| match e {
+    let (name, author, look, image) = read_ours(text).map_err(|e| match e {
         Ours::Syntax => theme_error(lang),
         Ours::Refused(e) => e,
     })?;
@@ -343,6 +356,11 @@ mod tests {
     use eframe::egui::Color32;
 
     const FR: Lang = Lang::Fr;
+
+    #[test]
+    fn a_panicking_parser_is_a_plain_refusal() {
+        assert!(matches!(parse(PANIC_TRIGGER.as_bytes(), FR), Err(ShareError::Theme(_))));
+    }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let mut out = Vec::new();

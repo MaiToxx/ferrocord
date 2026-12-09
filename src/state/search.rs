@@ -762,17 +762,7 @@ impl Search {
 /// Lien d'un message dans le client web (`https://discord.com/channels/…`) :
 /// (serveur, salon, message), serveur `None` pour `@me`.
 pub fn message_link(url: &str) -> Option<(Option<u64>, u64, u64)> {
-    let rest = ["https://discord.com/channels/", "https://ptb.discord.com/channels/", "https://canary.discord.com/channels/", "https://discordapp.com/channels/"]
-        .iter()
-        .find_map(|p| url.strip_prefix(p))?;
-    let mut parts = rest.trim_end_matches('/').split('/');
-    let guild = match parts.next()? {
-        "@me" => None,
-        g => Some(g.parse().ok()?),
-    };
-    let channel = parts.next()?.parse().ok()?;
-    let message = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some((guild, channel, message))
+    super::chat_link::parse(url).and_then(|l| Some((l.guild, l.channel, l.message?)))
 }
 
 #[cfg(test)]
@@ -947,6 +937,7 @@ mod tests {
         assert_eq!(message_link("https://discord.com/channels/1/2/3"), Some((Some(1), 2, 3)));
         assert_eq!(message_link("https://discord.com/channels/@me/2/3/"), Some((None, 2, 3)));
         assert_eq!(message_link("https://canary.discord.com/channels/1/2/3"), Some((Some(1), 2, 3)));
+        assert_eq!(message_link("https://www.discord.com/channels/1/2/3?x=1"), Some((Some(1), 2, 3)));
         for bad in ["https://discord.com/channels/1/2", "https://discord.com/channels/1/2/3/4", "https://evil.tld/channels/1/2/3", "https://discord.com.evil.tld/channels/1/2/3", "https://discord.com/channels/x/2/3"] {
             assert_eq!(message_link(bad), None, "{bad}");
         }

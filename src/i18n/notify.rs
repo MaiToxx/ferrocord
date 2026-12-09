@@ -19,9 +19,9 @@ pub mod t {
         VOLUME_TIP = "De 0 à 100", "From 0 to 100";
         TEST_SOUND = "Écouter", "Listen";
         BADGE = "Pastille", "Badge";
-        BADGE_TIP = "Nombre de mentions non lues dans le titre de la fenêtre et sur l'icône de la zone de notification\u{a0}; la fenêtre clignote dans la barre des tâches à chaque mention.", "Unread mention count in the window title and on the notification area icon; the window flashes in the taskbar on each mention.";
+        BADGE_TIP = "Nombre de mentions non lues dans le titre de la fenêtre, sur l'icône de la zone de notification et sur le bouton de la barre des tâches\u{a0}; la fenêtre clignote dans la barre des tâches à chaque mention.", "Unread mention count in the window title, on the notification area icon and on the taskbar button; the window flashes in the taskbar on each mention.";
         TRAY = "Icône dans la zone de notification", "Notification area icon";
-        TRAY_TIP = "Près de l'horloge\u{a0}: afficher ou masquer la fenêtre, statut, redémarrer, quitter.", "Next to the clock: show or hide the window, status, restart, quit.";
+        TRAY_TIP = "Près de l'horloge\u{a0}: afficher ou masquer la fenêtre, micro, sourdine, déconnexion, statut, redémarrer, quitter. L'icône change pendant un appel.", "Next to the clock: show or hide the window, mute, deafen, disconnect, status, restart, quit. The icon changes during a call.";
         CLOSE_TO_TRAY = "Fermer dans la zone de notification", "Close to the notification area";
         CLOSE_TO_TRAY_TIP = "La croix de la fenêtre la masque au lieu de quitter\u{a0}; «\u{a0}Quitter\u{a0}» dans le menu de l'icône ferme Ferrocord.", "The window's close button hides it instead of quitting; “Quit” in the icon's menu closes Ferrocord.";
         TRAY_SHOW = "Afficher Ferrocord", "Show Ferrocord";
@@ -29,6 +29,14 @@ pub mod t {
         TRAY_STATUS = "Statut", "Status";
         TRAY_RESTART = "Redémarrer Ferrocord", "Restart Ferrocord";
         TRAY_QUIT = "Quitter Ferrocord", "Quit Ferrocord";
+        // Commandes vocales du menu de l'icône (lot L118).
+        TRAY_MUTE = "Couper le micro", "Mute";
+        TRAY_DEAFEN = "Mettre en sourdine", "Deafen";
+        TRAY_LEAVE = "Se déconnecter", "Disconnect";
+        // Infobulle de l'icône pendant un appel.
+        TRAY_IN_CALL = "En appel", "In call";
+        TRAY_MUTED = "micro coupé", "muted";
+        TRAY_DEAFENED = "sourdine", "deafened";
         // Canal des notifications d'Android (réglages du système).
         CHANNEL_MESSAGES = "Messages", "Messages";
         ATTACHMENT = "Pièce jointe", "Attachment";
@@ -42,6 +50,7 @@ pub mod f {
     use super::super::super::{fill::fill, Lang};
 
     templates! {
+        tray_call(channel) = "En appel\u{a0}: {channel}", "In call: {channel}";
         save_failed(reason) = "Réglages de bureau non enregistrés\u{a0}: {reason}", "Desktop settings not saved: {reason}";
     }
 }

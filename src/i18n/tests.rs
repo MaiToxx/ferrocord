@@ -61,6 +61,9 @@ pub(crate) fn every_string() -> Vec<(String, Lang, &'static str)> {
             out.push((format!("nd::p::{k} (singulier)"), lang, v[l][0]));
             out.push((format!("nd::p::{k} (pluriel)"), lang, v[l][1]));
         }
+        for (k, v) in table::tagcard::t::ALL {
+            out.push((format!("tagcard::t::{k}"), lang, v.get(lang)));
+        }
         for (k, v) in table::lotv::t::ALL {
             out.push((format!("lotv::t::{k}"), lang, v.get(lang)));
         }

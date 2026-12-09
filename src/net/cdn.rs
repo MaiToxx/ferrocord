@@ -492,6 +492,52 @@ impl Cdn {
         self.get_bounded(url, max).await
     }
 
+    /// Télécharge `url` (qui doit passer [`CdnHosts::check`]) morceau par morceau vers `write`
+    /// (un fichier, à la demande de l'utilisateur : pièce jointe), sans jamais tenir plus d'un
+    /// morceau en mémoire. Même client que [`Cdn::fetch`] (ni jeton, ni témoin, ni redirection) et
+    /// mêmes statuts. Refus au-delà de `max` octets (`Content-Length` d'abord, puis en cours de
+    /// route) ; `cancel` vrai : arrêt au morceau suivant. Le délai du client (20 s) borne une image,
+    /// pas un fichier : ici, c'est l'absence de morceau pendant ce délai qui coupe. Rend la taille écrite.
+    pub async fn fetch_to(&self, url: &str, max: u64, cancel: &std::sync::atomic::AtomicBool, mut write: impl FnMut(&[u8]) -> std::io::Result<()>) -> Result<u64, FetchError> {
+        use std::sync::atomic::Ordering;
+        /// Durée totale au plus d'un téléchargement de fichier.
+        const TOTAL: Duration = Duration::from_secs(6 * 3600);
+        let Some(url) = self.hosts.check(url) else { return Err(FetchError::Refused("adresse de fichier refusée".into())) };
+        let stall = self.limits.timeout;
+        let mut resp = self.http.get(url).timeout(TOTAL).send().await.map_err(|e| FetchError::Network(e.without_url().to_string()))?;
+        let status = resp.status().as_u16();
+        match status {
+            200 => {}
+            403 | 404 | 410 => return Err(FetchError::NotFound),
+            429 => {
+                let value = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+                return Err(FetchError::RateLimited(retry_after(value, std::time::SystemTime::now())));
+            }
+            408 | 500..=599 => return Err(FetchError::Network(format!("HTTP {status}"))),
+            _ => return Err(FetchError::Refused(format!("HTTP {status}"))),
+        }
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err(FetchError::Refused("fichier trop gros".into()));
+        }
+        let mut done = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FetchError::Refused("annulé".into()));
+            }
+            let chunk = match tokio::time::timeout(stall, resp.chunk()).await {
+                Ok(c) => c.map_err(|e| FetchError::Network(e.without_url().to_string()))?,
+                Err(_) => return Err(FetchError::Network("flux interrompu".into())),
+            };
+            let Some(chunk) = chunk else { break };
+            done += chunk.len() as u64;
+            if done > max {
+                return Err(FetchError::Refused("fichier trop gros".into()));
+            }
+            write(&chunk).map_err(|e| FetchError::Network(format!("écriture : {}", e.kind())))?;
+        }
+        Ok(done)
+    }
+
     async fn get_bounded(&self, url: String, max: usize) -> Result<Vec<u8>, FetchError> {
         let mut resp = self.http.get(url).send().await.map_err(|e| FetchError::Network(e.without_url().to_string()))?;
         let status = resp.status().as_u16();

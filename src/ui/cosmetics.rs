@@ -238,7 +238,7 @@ pub(super) fn author_name(ui: &mut egui::Ui, t: &Tokens, images: Option<&Images>
         super::emoji::label_job(ui, name_job(name, font, NameColors::default(), t.colors.bg2, rest), false).rect
     };
     if let (Some(tag), Some(images)) = (worn.look.tag(), images) {
-        tag_ui(ui, images, t, &tag);
+        tag_ui(ui, images, t, &tag, true);
     }
     rect
 }
@@ -642,12 +642,19 @@ impl TagChip {
     }
 }
 
-/// Tag de serveur posé dans le flux (à côté d'un nom).
-pub(super) fn tag_ui(ui: &mut egui::Ui, images: &Images, t: &Tokens, tag: &GuildTag) {
+/// Tag de serveur posé dans le flux (à côté d'un nom). `clickable` : un clic ouvre la carte du
+/// serveur (curseur main et fond légèrement éclairci au survol) ; faux dans l'extrait d'une réponse,
+/// dont le clic va au message cité.
+pub(super) fn tag_ui(ui: &mut egui::Ui, images: &Images, t: &Tokens, tag: &GuildTag, clickable: bool) {
     let chip = TagChip::new(ui, t, tag, t.colors.text);
-    let (rect, resp) = ui.allocate_exact_size(chip.size, Sense::hover());
-    chip.paint(ui, images, t, rect, t.colors.bg3);
+    let (rect, resp) = ui.allocate_exact_size(chip.size, if clickable { Sense::click() } else { Sense::hover() });
+    let resp = if clickable { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let fill = if clickable && resp.hovered() { t.colors.bg3.lerp_to_gamma(t.colors.text, 0.12) } else { t.colors.bg3 };
+    chip.paint(ui, images, t, rect, fill);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tag.text()));
+    if clickable && resp.clicked() {
+        super::tag_card::open(ui.ctx(), *tag, rect);
+    }
 }
 
 /// Couleurs de thème d'un profil : dégradé du fond et jetons lisibles dessus.

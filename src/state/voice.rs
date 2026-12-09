@@ -209,12 +209,29 @@ pub enum VoiceCmd {
     Moderate { guild_id: u64, user_id: u64, action: VoiceMod, reason: Option<String> },
 }
 
-// Les volumes sont bornés et finis (`clamp_volume`) : l'égalité est réflexive.
+// Les volumes sont bornés et finis (`clamp_volume` pour les réglages généraux,
+// `volume_gain` pour `SetUserVolume`, dans [0 ; 2]) : l'égalité est réflexive.
 impl Eq for VoiceCmd {}
 
 /// Volume borné à [0, 2] ; une valeur non finie vaut 1.
 pub fn clamp_volume(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 }
+}
+
+// Adapté de Serein (crates/discord-voice/src/limiter.rs, `gain`), © 2026 Serein contributors, MIT OR Apache-2.0, repris sous MIT.
+/// Facteur d'amplitude d'un volume de 0 à 200 % : de 0 à 100 %, de -50 dB à
+/// 0 dB ; de 100 à 200 %, jusqu'à +6 dB. 0 coupe ; 100 vaut exactement 1
+/// (le moteur oublie alors la préférence, sans dépendre d'un arrondi).
+pub fn volume_gain(percent: u16) -> f32 {
+    if percent == 0 {
+        return 0.0;
+    }
+    if percent == 100 {
+        return 1.0;
+    }
+    let p = f32::from(percent.min(200));
+    let db = if p > 100.0 { (p - 100.0) / 100.0 * 6.0 } else { p / 100.0 * 50.0 - 50.0 };
+    10f32.powf(db / 20.0)
 }
 
 /// Réseau (et connexion vocale, lot V7) -> magasin.
@@ -1197,7 +1214,7 @@ impl Store {
     }
 
     pub fn voice_user(&mut self, user_id: u64, u: UserVoice) {
-        self.push_command(Cmd::Voice(VoiceCmd::SetUserVolume(user_id, clamp_volume(f32::from(u.volume) / 100.0))));
+        self.push_command(Cmd::Voice(VoiceCmd::SetUserVolume(user_id, volume_gain(u.volume))));
         self.push_command(Cmd::Voice(VoiceCmd::SetUserMuted(user_id, u.muted)));
     }
 
@@ -1828,6 +1845,21 @@ mod tests {
         assert_eq!(p.users.len(), MAX_USER_PREFS);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
         assert_eq!(clamp_volume(3.0), 2.0);
+    }
+
+    #[test]
+    fn volume_curve_follows_decibels() {
+        assert_eq!(volume_gain(0), 0.0);
+        assert_eq!(volume_gain(100), 1.0);
+        assert!((volume_gain(200) - 1.995).abs() < 0.001);
+        assert!((volume_gain(50) - 0.0562).abs() < 0.0001);
+        assert_eq!(volume_gain(u16::MAX), volume_gain(200));
+        let mut prev = 0.0;
+        for p in 1..=200 {
+            let g = volume_gain(p);
+            assert!(g > prev && g <= 2.0, "{p}");
+            prev = g;
+        }
     }
 
     #[test]

@@ -409,7 +409,7 @@ impl App {
                         self.apps_button(ui, &t);
                         let b = self.emoji_button(ui, &t);
                         // Autocollants et GIF à gauche de l'emoji, comme Discord (lot G).
-                        self.sticker_button(ui, &t, cid);
+                        self.sticker_button(ui, &t);
                         self.gif_button(ui, &t);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                             // Client : le texte est à 64 du bord de la carte, 20 après la cible du « + ».
@@ -664,6 +664,17 @@ impl App {
         egui::Rect::from_min_max(row.min, egui::pos2(at.x - t.spacing.item_x, row.bottom()))
     }
 
+    /// Le texte avec ses émoticônes converties si le réglage « Convertir les
+    /// émoticônes » est lu et actif. Réglages pas encore reçus ou illisibles :
+    /// aucune conversion (on ne réécrit pas le texte sans savoir si c'est voulu).
+    pub(super) fn convert_emoticons(&self, text: String) -> String {
+        if self.store.account.bool(crate::state::usersettings::schema::Key::ConvertEmoticons) == Some(true) {
+            crate::state::emoticons::convert(&text)
+        } else {
+            text
+        }
+    }
+
     /// Envoie le message en cours, ou explique pourquoi il ne part pas (le
     /// texte reste alors dans le champ).
     pub(super) fn submit(&mut self) {
@@ -683,6 +694,9 @@ impl App {
         if crate::state::builtin::send_opts(&text).text.is_empty() && !files {
             return;
         }
+        // Émoticônes converties (réglage synchronisé) : seulement ce qui part, avant
+        // la limite de longueur qui porte sur le texte envoyé.
+        let text = self.convert_emoticons(text);
         if text.chars().count() > MESSAGE_MAX {
             self.notify(tx::MESSAGE_TOO_LONG);
             return;
@@ -977,6 +991,8 @@ mod tests {
     struct Harness {
         app: App,
         time: f64,
+        /// Modificateurs tenus pendant les images (Ctrl pour les gestes de collage).
+        mods: egui::Modifiers,
     }
 
     impl Harness {
@@ -991,11 +1007,15 @@ mod tests {
             let images = crate::images::Images::disabled(ctx.clone());
             let mut app = App::with_context(ctx, super::super::tests::offline_boot(Box::new(Offline), store, images));
             app.theme = Tokens::default();
-            Harness { app, time: 0.0 }
+            Harness { app, time: 0.0, mods: egui::Modifiers::NONE }
         }
 
-        fn frame(&mut self, events: Vec<egui::Event>) {
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             let ctx = self.app.ctx.clone();
+            let mut events = events;
+            if self.mods != egui::Modifiers::NONE {
+                events.insert(0, egui::Event::ModifiersChanged(self.mods));
+            }
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
                 time: Some(self.time),
@@ -1005,6 +1025,7 @@ mod tests {
             self.time += 1.0 / 60.0;
             let mut out = ctx.run_ui(input, |ui| self.app.main_ui(ui));
             out.textures_delta.clear();
+            out
         }
 
         fn key(&mut self, key: Key, shift: bool) {
@@ -1405,5 +1426,298 @@ mod tests {
         i.events = vec![key(false)];
         assert!(take_plain_key(&mut i, Key::Enter));
         assert!(i.events.is_empty());
+    }
+
+    // ------------------------------------------------------------ lot L116 : saisie
+
+    /// Réglages synchronisés lus (`Some`, avec « Convertir les émoticônes » à `on`) ou pas encore reçus (`None`).
+    fn convert_setting(h: &mut Harness, on: Option<bool>) {
+        use crate::state::usersettings::schema::{Key as SKey, SValue};
+        use crate::state::usersettings::AccountEvent;
+        let Some(on) = on else { return };
+        h.app.store.apply(Event::Account(AccountEvent::Proto { bytes: Some(Vec::new()), partial: false }));
+        if !on {
+            h.app.store.account.write(SKey::ConvertEmoticons, SValue::Bool(false)).expect("écriture du réglage");
+        }
+    }
+
+    /// Ce qui part quand on envoie `draft` avec ce réglage.
+    fn sent_text(setting: Option<bool>, draft: &str) -> String {
+        let mut h = Harness::new();
+        convert_setting(&mut h, setting);
+        h.app.set_composer_text(draft);
+        h.frame(Vec::new());
+        h.key(Key::Enter, false);
+        h.sent().iter().filter_map(content).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn emoticons_are_converted_on_send_when_the_setting_is_on() {
+        assert_eq!(sent_text(Some(true), "bonjour :)"), "bonjour \u{1f642}");
+        assert_eq!(sent_text(Some(true), "à demain ;) <3"), "à demain \u{1f609} \u{2764}\u{fe0f}");
+    }
+
+    #[test]
+    fn emoticons_stay_as_typed_when_off_unread_or_in_code() {
+        assert_eq!(sent_text(Some(false), "bonjour :)"), "bonjour :)");
+        assert_eq!(sent_text(None, "bonjour :)"), "bonjour :)", "réglages pas encore reçus : on ne réécrit rien");
+        assert_eq!(sent_text(Some(true), "`:)`"), "`:)`");
+        assert_eq!(sent_text(Some(true), "```\n:)\n```"), "```\n:)\n```");
+    }
+
+    #[test]
+    fn conversion_keeps_the_builtin_command_text() {
+        assert_eq!(sent_text(Some(true), "/shrug :)"), "\u{1f642} ¯\\\\_(\u{30c4})\\_/¯");
+    }
+
+    /// Un message à moi dans `CHAN` : `content` est son texte.
+    fn own_message(h: &mut Harness, content: &str) {
+        use crate::state::model::Message;
+        let m = Message {
+            id: 5,
+            channel_id: CHAN,
+            guild_id: Some(GUILD),
+            author_id: ME,
+            author: "Moi".into(),
+            author_avatar: crate::state::model::Avatar::default_for(ME),
+            content: content.into(),
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            mentions: Vec::new(),
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        };
+        h.app.store.apply(Event::History { channel_id: CHAN, before: None, messages: vec![m] });
+        h.app.store.take_commands();
+    }
+
+    fn edit_with(setting: Option<bool>, original: &str, edited: &str) -> Vec<Cmd> {
+        use super::super::msg_actions::{Action, EditDraft};
+        let mut h = Harness::new();
+        convert_setting(&mut h, setting);
+        own_message(&mut h, original);
+        h.app.actions.edit = Some(EditDraft { channel_id: CHAN, message_id: 5, text: edited.into(), focus: false });
+        h.app.apply_action(CHAN, Action::SaveEdit);
+        h.app.store.take_commands()
+    }
+
+    #[test]
+    fn edited_text_is_converted_and_an_unchanged_one_sends_nothing() {
+        use crate::state::social::SocialCmd;
+        let sent = edit_with(Some(true), "a :)", "b :)");
+        assert!(matches!(&sent[..], [Cmd::Social(SocialCmd::Edit { content, .. })] if content == "b \u{1f642}"), "{sent:?}");
+        assert!(edit_with(Some(true), "a :)", "a :)").is_empty(), "texte resté identique : rien ne part");
+        let sent = edit_with(Some(false), "a :)", "b :)");
+        assert!(matches!(&sent[..], [Cmd::Social(SocialCmd::Edit { content, .. })] if content == "b :)"), "{sent:?}");
+    }
+
+    fn press(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    /// Un clic sur « + » ouvre le menu ; un double-clic demande le choix de fichiers, une fois,
+    /// et laisse le menu fermé. Les temps sont donnés : le délai du double-clic ne dépend pas de la machine.
+    #[cfg(windows)]
+    #[test]
+    fn double_click_on_plus_chooses_files_and_leaves_the_menu_closed() {
+        use crate::ui::tests::frame_with;
+        let mut app = crate::ui::keys::tests::app();
+        let (_, at) = row(&mut app, crate::i18n::table::ff::t::PLUS_TIP.get(Lang::Fr));
+        let open = |app: &App| egui::Popup::is_id_open(&app.ctx, super::super::composer_plus::menu_id());
+        let mut time = 1000.0;
+        let mut step = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.02;
+            frame_with(app, |raw| {
+                raw.time = Some(time);
+                raw.events = events;
+            });
+        };
+        step(&mut app, vec![egui::Event::PointerMoved(at)]);
+        step(&mut app, vec![press(at, true)]);
+        step(&mut app, vec![press(at, false)]);
+        step(&mut app, Vec::new());
+        assert!(open(&app), "un clic ouvre le menu");
+        assert_eq!(app.uploads.picks, 0);
+        step(&mut app, vec![press(at, true)]);
+        step(&mut app, vec![press(at, false)]);
+        step(&mut app, Vec::new());
+        assert_eq!(app.uploads.picks, 1, "le double-clic demande le choix de fichiers");
+        assert!(!open(&app), "le menu ne reste pas ouvert derrière");
+    }
+
+    /// Dans un MP, le bouton des autocollants et l'onglet du sélecteur sont là.
+    #[test]
+    fn sticker_button_and_tab_exist_in_a_direct_message() {
+        use crate::ui::tests::{find, frame};
+        let mut app = crate::ui::keys::tests::app();
+        app.store.select_dms();
+        click_row(&mut app, "Alice");
+        assert_eq!(app.store.channel, Some(50));
+        let out = frame(&mut app, Vec::new());
+        let button = find(&out, crate::i18n::table::gifs::t::OPEN_STICKERS.get(Lang::Fr)).expect("bouton des autocollants dans un MP");
+        let at = button.center();
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        frame(&mut app, Vec::new());
+        let out = frame(&mut app, Vec::new());
+        assert!(find(&out, crate::i18n::table::emoji::t::TAB_STICKERS.get(Lang::Fr)).is_some(), "l'onglet des autocollants existe, même sans aucun autocollant");
+    }
+
+    /// Sans Nitro, la case d'un autocollant d'un autre serveur est grisée et ne produit aucun envoi ;
+    /// celle d'un autocollant du salon part.
+    #[test]
+    fn a_locked_sticker_cannot_be_picked() {
+        use crate::state::emoji::{GuildSticker, StickerEvent, StickerFormat};
+        use crate::state::social::{SendKind, SocialCmd};
+        use crate::state::usersettings::{AccountEvent, Profile};
+        let mut h = Harness::new();
+        h.app.ctx.enable_accesskit();
+        let st = |id: u64, name: &str| GuildSticker { id, name: name.into(), format: StickerFormat::Png, available: true, tags: String::new() };
+        h.app.store.guilds.push(Guild::new(8, "Beta".into(), Vec::new()));
+        h.app.store.apply(Event::Stickers(StickerEvent::Guild { guild_id: GUILD, stickers: vec![st(71, "Libre")] }));
+        h.app.store.apply(Event::Stickers(StickerEvent::Guild { guild_id: 8, stickers: vec![st(70, "Verrou")] }));
+        h.app.store.apply(Event::Account(AccountEvent::Profile(Ok(Profile { premium: 0, ..Default::default() }))));
+        h.app.open_sticker_picker();
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        let out = h.frame(Vec::new());
+        let center = |label: &str| crate::ui::tests::find(&out, label).unwrap_or_else(|| panic!("« {label} » absent")).center();
+        let (locked, free) = (center("Verrou"), center("Libre"));
+        h.app.store.take_commands();
+        h.frame(vec![egui::Event::PointerMoved(locked), press(locked, true)]);
+        h.frame(vec![press(locked, false)]);
+        h.frame(Vec::new());
+        let sent = h.app.store.take_commands();
+        assert!(!sent.iter().any(|c| matches!(c, Cmd::Social(SocialCmd::Send { kind: SendKind::Sticker { .. }, .. }))), "{sent:?}");
+        h.frame(vec![egui::Event::PointerMoved(free), press(free, true)]);
+        h.frame(vec![press(free, false)]);
+        h.frame(Vec::new());
+        let sent = h.app.store.take_commands();
+        assert!(sent.iter().any(|c| matches!(c, Cmd::Social(SocialCmd::Send { kind: SendKind::Sticker { sticker_id: 71 }, .. }))), "{sent:?}");
+    }
+
+    // ---- Fichiers copiés dans l'Explorateur (Ctrl+V)
+
+    fn ctrl_v_up() -> egui::Event {
+        egui::Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND }
+    }
+
+    /// Deux petits fichiers dans un dossier temporaire à part (un par essai).
+    fn two_files(tag: &str) -> Vec<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("ferrocord-l116-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        ["a.txt", "b.txt"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, n.as_bytes()).expect("fichier temporaire");
+                p
+            })
+            .collect()
+    }
+
+    /// Un Harness dont le presse-papiers « contient » `copied`, Ctrl tenu.
+    fn clipboard_harness(copied: Option<crate::platform::clipboard_files::Copied>) -> Harness {
+        let mut h = Harness::new();
+        h.app.uploads.fake_clipboard = copied;
+        h.mods = egui::Modifiers::COMMAND;
+        h.app.set_composer_text("");
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h
+    }
+
+    fn wait_for_files(h: &mut Harness, count: usize) -> Vec<String> {
+        let t = Instant::now();
+        while h.app.attachment_names().len() < count && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+            h.frame(Vec::new());
+        }
+        h.app.attachment_names()
+    }
+
+    fn toast_text(h: &Harness) -> Option<String> {
+        h.app.toast.as_ref().map(|t| t.text.to_string())
+    }
+
+    /// Fichiers copiés dans l'Explorateur : aucun événement de collage, seul le relâchement de V se voit.
+    #[test]
+    fn ctrl_v_release_without_a_paste_event_joins_the_copied_files() {
+        let copied = crate::platform::clipboard_files::Copied { paths: two_files("relache"), ..Default::default() };
+        let mut h = clipboard_harness(Some(copied));
+        h.frame(vec![ctrl_v_up()]);
+        assert_eq!(h.app.uploads.clip_reads, 1, "une seule lecture du presse-papiers");
+        let mut names = wait_for_files(&mut h, 2);
+        names.sort();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+        // Un relâchement de V sans Ctrl : pas un collage.
+        h.mods = egui::Modifiers::NONE;
+        h.frame(vec![egui::Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(h.app.uploads.clip_reads, 1);
+    }
+
+    /// Le geste complet : le collage de l'enfoncement lit une fois, le relâchement ne relit pas,
+    /// et le chemin offert en texte n'entre pas dans le champ.
+    #[test]
+    fn one_gesture_reads_the_clipboard_once_and_the_path_text_is_not_pasted() {
+        let copied = crate::platform::clipboard_files::Copied { paths: two_files("geste"), ..Default::default() };
+        let mut h = clipboard_harness(Some(copied));
+        h.frame(vec![egui::Event::Paste("C:\\dossier\\a.txt".into())]);
+        h.frame(vec![ctrl_v_up()]);
+        h.frame(Vec::new());
+        assert_eq!(h.app.uploads.clip_reads, 1);
+        assert_eq!(wait_for_files(&mut h, 2).len(), 2);
+        assert_eq!(h.app.composer_text(), "", "le chemin n'est pas collé");
+        // Le geste suivant lit de nouveau.
+        h.frame(vec![ctrl_v_up()]);
+        assert_eq!(h.app.uploads.clip_reads, 2);
+    }
+
+    /// Pas de fichier copié : le texte collé suit son chemin.
+    #[test]
+    fn a_paste_without_files_inserts_the_text() {
+        let mut h = clipboard_harness(None);
+        h.frame(vec![egui::Event::Paste("bonjour".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.app.uploads.clip_reads, 1);
+        assert_eq!(h.app.composer_text(), "bonjour");
+        assert!(h.app.attachment_names().is_empty());
+    }
+
+    /// Plus de dix fichiers : rien n'est joint, le message du plateau plein est montré.
+    #[test]
+    fn more_than_ten_copied_files_join_nothing() {
+        let copied = crate::platform::clipboard_files::Copied { too_many: true, ..Default::default() };
+        let mut h = clipboard_harness(Some(copied));
+        h.frame(vec![ctrl_v_up()]);
+        std::thread::sleep(Duration::from_millis(100));
+        h.frame(Vec::new());
+        assert!(h.app.attachment_names().is_empty());
+        assert_eq!(toast_text(&h).as_deref(), Some(crate::i18n::table::upload::t::TOO_MANY.get(h.app.lang)));
+    }
+
+    /// Un dossier copié est ignoré avec une note ; le fichier voisin est joint.
+    #[test]
+    fn a_copied_folder_is_skipped_with_a_note() {
+        let paths = two_files("dossier");
+        let copied = crate::platform::clipboard_files::Copied { paths: paths[..1].to_vec(), folders: true, ..Default::default() };
+        let mut h = clipboard_harness(Some(copied));
+        h.frame(vec![ctrl_v_up()]);
+        assert_eq!(toast_text(&h).as_deref(), Some(crate::i18n::table::upload::t::FOLDERS_SKIPPED.get(h.app.lang)));
+        assert_eq!(wait_for_files(&mut h, 1), ["a.txt"]);
+    }
+
+    /// « Coller » du menu : les fichiers trouvés sont joints (et signalés à l'appelant pour qu'il ne demande pas le texte).
+    #[test]
+    fn the_menu_paste_joins_files_before_asking_for_text() {
+        let copied = crate::platform::clipboard_files::Copied { paths: two_files("menu"), ..Default::default() };
+        let mut h = clipboard_harness(Some(copied));
+        assert!(h.app.paste_clipboard_files(CHAN));
+        assert_eq!(wait_for_files(&mut h, 2).len(), 2);
+        h.app.uploads.fake_clipboard = None;
+        assert!(!h.app.paste_clipboard_files(CHAN), "rien de copié : le texte suit");
     }
 }

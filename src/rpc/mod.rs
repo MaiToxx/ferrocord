@@ -38,6 +38,8 @@ mod proto;
 mod pipe;
 
 pub use conn::session;
+#[doc(hidden)]
+pub use proto::Proto;
 pub use proto::{activity_json, encode, Frame, OP_CLOSE, OP_FRAME, OP_HANDSHAKE, OP_PING, OP_PONG};
 
 use crate::state::rpc::RpcEvent;

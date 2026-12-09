@@ -377,6 +377,10 @@ impl Store {
             self.select_channel(c);
             return true;
         }
+        if self.offline_shown().is_some() {
+            self.relations.notify(RelationsNotice::NotConnected);
+            return false;
+        }
         self.relations.opening = Some(user_id);
         self.outbox.push(Cmd::Relations(RelationsCmd::OpenDm { user_id }));
         false
@@ -384,6 +388,12 @@ impl Store {
 
     /// Écriture demandée par l'utilisateur (un clic, confirmé s'il le faut).
     pub fn relations_write(&mut self, cmd: RelationsCmd) {
+        // Instantané de démarrage affiché : ce que la page montre n'est pas encore
+        // ce que Discord sait, rien n'est écrit dessus (lot L121).
+        if self.offline_shown().is_some() {
+            self.relations.notify(RelationsNotice::NotConnected);
+            return;
+        }
         self.outbox.push(Cmd::Relations(cmd));
     }
 }

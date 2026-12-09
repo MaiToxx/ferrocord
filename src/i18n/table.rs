@@ -335,6 +335,7 @@ pub mod f {
         network(error) = "Réseau\u{a0}: {error}", "Network: {error}";
         http_status(status) = "Erreur HTTP {status}", "HTTP error {status}";
         refused(code) = "Connexion refusée par Discord (code {code}).", "Connection refused by Discord (code {code}).";
+        protocol_loop(code) = "Discord a refusé trois fois de suite un paquet de Ferrocord (code {code}). La connexion est arrêtée pour ne pas répéter l'erreur\u{a0}; rouvrez le compte pour repartir d'une session neuve.", "Discord rejected a Ferrocord packet three times in a row (code {code}). The connection was stopped so the error does not repeat; reopen the account to start a fresh session.";
         ready_unreadable(error) = "READY illisible\u{a0}: {error}", "Unreadable READY: {error}";
         blocked(time) = "Discord limite temporairement cette connexion, nouvel essai à {time}", "Discord is temporarily limiting this connection, retrying at {time}";
         timeout_reason(until) = "exclusion temporaire {until}", "timed out {until}";
@@ -567,6 +568,9 @@ pub mod perso;
 /// Fonctions non documentées : effets de profil, quêtes, Orbes (lot ND).
 #[path = "nd.rs"]
 pub mod nd;
+/// Liens de salon en pastilles et carte du tag de serveur (lot L117).
+#[path = "tagcard.rs"]
+pub mod tagcard;
 /// Manques fonctionnels de la vérification finale (lot FF).
 #[path = "ff.rs"]
 pub mod ff;

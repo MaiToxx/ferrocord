@@ -136,7 +136,7 @@ essais s'il manque. Aucune option ne permet de s'en passer.
    |---|---|
    | `Ferrocord-<version>-x64.exe` | l'installeur et l'application, en un fichier |
    | `Ferrocord-<version>-x64.exe.deflate` | le même exécutable compressé (deflate brut, niveau 9) : c'est ce que téléchargent les mises à jour, environ un tiers à la moitié des octets |
-   | `ferrocord-manifeste.json` | manifeste signé (Ed25519) : version, canal, adresses, tailles et SHA-256 (de l'exécutable décompressé) de l'exécutable, notes courtes |
+   | `ferrocord-manifeste.json` | manifeste signé (Ed25519) : version, canal, adresses, tailles et SHA-256 (de l'exécutable décompressé) de l'exécutable, notes courtes et historique signé des notes des versions précédentes (au plus 20 versions de 1 500 caractères : qui saute plusieurs versions les voit toutes dans Paramètres, Ferrocord, puis dans le bandeau après l'installation). `publier.ps1` le reprend du manifeste de la version précédente s'il est dans `dist\`, sinon des étiquettes git |
    | `SHA256SUMS` | empreintes des trois fichiers ci-dessus, au format de `sha256sum` |
    | `NOTES.md` | notes de version : `git log` depuis la dernière étiquette (à relire, elles seront publiques) |
 

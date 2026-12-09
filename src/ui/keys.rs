@@ -588,7 +588,7 @@ impl App {
                 if let Some(c) = s.channel.filter(|c| s.send_block(*c).is_none()) {
                     match a {
                         Action::Upload => self.pick_attachment(c),
-                        _ => self.picker_shortcut(c, a == Action::Gifs),
+                        _ => self.picker_shortcut(a == Action::Gifs),
                     }
                 }
             }

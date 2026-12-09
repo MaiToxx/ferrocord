@@ -8,9 +8,8 @@
 //! `HKCU\Software\Classes\AppUserModelId\Ferrocord` (DisplayName, IconUri),
 //! écrite une fois, au premier toast seulement.
 
+use super::tray_menu::{menu_rows, tooltip, Row};
 use super::{icon, xml, DeskEvent, Desktop, TrayState, STATUSES};
-use crate::i18n::table::notify::{p as np, t as nt};
-use crate::i18n::table::social::t as so;
 use crate::images::{decode, disk::Disk, DiskConfig, Source};
 use crate::net::Wake;
 use crate::state::model::ImageRef;
@@ -129,6 +128,11 @@ impl Desktop for Desk {
         }
     }
 
+    fn badge(&mut self, count: u32, color: [u8; 3], label: &str) {
+        // Sur le fil de l'interface, celui qui a initialisé COM.
+        crate::platform::badge::set_overlay(count, color, label);
+    }
+
     fn poll(&mut self) -> Vec<DeskEvent> {
         self.events.try_iter().collect()
     }
@@ -150,6 +154,10 @@ fn install_handlers(tx: mpsc::Sender<DeskEvent>, wake: Wake) {
             "hide" => DeskEvent::TrayHide,
             "restart" => DeskEvent::TrayRestart,
             "quit" => DeskEvent::TrayQuit,
+            // Commandes vocales : aucune ne montre la fenêtre.
+            "voice:mute" => DeskEvent::TrayMute,
+            "voice:deaf" => DeskEvent::TrayDeafen,
+            "voice:leave" => DeskEvent::TrayLeave,
             id => match STATUSES.iter().find(|s| id.strip_prefix("status:") == Some(**s)) {
                 Some(s) => DeskEvent::TrayStatus(s),
                 None => return,
@@ -160,64 +168,97 @@ fn install_handlers(tx: mpsc::Sender<DeskEvent>, wake: Wake) {
     }));
 }
 
-struct Tray {
-    icon: TrayIcon,
-    state: TrayState,
+/// Ce qui fait l'image de l'icône : repère vocal, mentions ou non, couleurs.
+type IconKey = (icon::Look, bool, [u8; 3], [u8; 3], [u8; 3], [u8; 3]);
+
+fn icon_key(state: &TrayState) -> IconKey {
+    (state.look(), state.mentions > 0, state.accent, state.badge, state.online, state.danger)
 }
 
-fn tray_icon(state: &TrayState) -> Option<tray_icon::Icon> {
-    let badge = (state.mentions > 0).then_some(state.badge);
-    tray_icon::Icon::from_rgba(icon::rgba(icon::TRAY_SIDE, state.accent, badge), icon::TRAY_SIDE, icon::TRAY_SIDE).ok()
-}
+/// Images d'icône déjà faites : changer d'état ne refait pas les pixels déjà
+/// dessinés (les repères vocaux reviennent sans cesse).
+#[derive(Default)]
+struct Icons(Vec<(IconKey, tray_icon::Icon)>);
 
-fn tooltip(state: &TrayState) -> String {
-    match state.mentions {
-        0 => crate::state::notify::APP_NAME.to_string(),
-        n => format!("{} — {}", crate::state::notify::APP_NAME, np::unread_mentions(state.lang, u64::from(n))),
+/// Images gardées, au plus : cinq repères, avec et sans mentions.
+const ICONS_KEPT: usize = 10;
+
+impl Icons {
+    fn get(&mut self, key: IconKey) -> Option<tray_icon::Icon> {
+        if let Some(i) = self.0.iter().position(|(k, _)| *k == key) {
+            // Le plus récemment servi passe en dernier.
+            let hit = self.0.remove(i);
+            let icon = hit.1.clone();
+            self.0.push(hit);
+            return Some(icon);
+        }
+        let (look, mention, accent, badge, online, danger) = key;
+        let pixels = icon::rgba_look(icon::TRAY_SIDE, accent, mention.then_some(badge), look, icon::Marks { online, danger });
+        let made = tray_icon::Icon::from_rgba(pixels, icon::TRAY_SIDE, icon::TRAY_SIDE).ok()?;
+        if self.0.len() >= ICONS_KEPT {
+            self.0.remove(0);
+        }
+        self.0.push((key, made.clone()));
+        Some(made)
     }
 }
 
+struct Tray {
+    icon: TrayIcon,
+    state: TrayState,
+    icons: Icons,
+}
+
 fn menu(state: &TrayState) -> Option<Menu> {
-    let lang = state.lang;
-    let toggle = if state.window_shown { MenuItem::with_id("hide", nt::TRAY_HIDE.get(lang), true, None) } else { MenuItem::with_id("show", nt::TRAY_SHOW.get(lang), true, None) };
-    let names = [so::STATUS_ONLINE, so::STATUS_IDLE, so::STATUS_DND, crate::i18n::table::s::t::STATUS_INVISIBLE];
-    let known = state.status.is_some();
-    let items: Vec<CheckMenuItem> = STATUSES
-        .iter()
-        .zip(names)
-        .map(|(s, name)| CheckMenuItem::with_id(format!("status:{s}"), name.get(lang), known, state.status.as_deref() == Some(*s), None))
-        .collect();
-    let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i as &dyn IsMenuItem).collect();
-    let status = Submenu::with_items(nt::TRAY_STATUS.get(lang), known, &refs).ok()?;
-    let restart = MenuItem::with_id("restart", nt::TRAY_RESTART.get(lang), true, None);
-    let quit = MenuItem::with_id("quit", nt::TRAY_QUIT.get(lang), true, None);
-    Menu::with_items(&[&toggle, &status, &PredefinedMenuItem::separator(), &restart, &quit]).ok()
+    let menu = Menu::new();
+    for row in menu_rows(state) {
+        match &row {
+            Row::Item { id, label, enabled } => menu.append(&MenuItem::with_id(*id, *label, *enabled, None)).ok()?,
+            Row::Check { id, label, checked, enabled } => menu.append(&CheckMenuItem::with_id(id.as_str(), *label, *enabled, *checked, None)).ok()?,
+            Row::Separator => menu.append(&PredefinedMenuItem::separator()).ok()?,
+            Row::Status { label, enabled, items } => {
+                let checks: Vec<CheckMenuItem> = items
+                    .iter()
+                    .filter_map(|r| match r {
+                        Row::Check { id, label, checked, enabled } => Some(CheckMenuItem::with_id(id.as_str(), *label, *enabled, *checked, None)),
+                        _ => None,
+                    })
+                    .collect();
+                let refs: Vec<&dyn IsMenuItem> = checks.iter().map(|i| i as &dyn IsMenuItem).collect();
+                menu.append(&Submenu::with_items(*label, *enabled, &refs).ok()?).ok()?;
+            }
+        }
+    }
+    Some(menu)
 }
 
 impl Tray {
     fn new(state: &TrayState) -> Option<Tray> {
+        let mut icons = Icons::default();
         let mut b = TrayIconBuilder::new().with_tooltip(tooltip(state)).with_menu_on_left_click(false);
-        if let Some(i) = tray_icon(state) {
+        if let Some(i) = icons.get(icon_key(state)) {
             b = b.with_icon(i);
         }
         if let Some(m) = menu(state) {
             b = b.with_menu(Box::new(m));
         }
-        Some(Tray { icon: b.build().ok()?, state: state.clone() })
+        Some(Tray { icon: b.build().ok()?, state: state.clone(), icons })
     }
 
+    /// Ne touche à l'icône, à l'infobulle et au menu que si ce qu'ils montrent change.
     fn update(&mut self, state: &TrayState) {
         let old = &self.state;
         if old == state {
             return;
         }
-        if (old.mentions > 0) != (state.mentions > 0) || old.accent != state.accent || old.badge != state.badge {
-            let _ = self.icon.set_icon(tray_icon(state));
+        if icon_key(old) != icon_key(state) {
+            let _ = self.icon.set_icon(self.icons.get(icon_key(state)));
         }
-        if old.mentions != state.mentions || old.lang != state.lang {
-            let _ = self.icon.set_tooltip(Some(tooltip(state)));
+        let new_tip = tooltip(state);
+        if tooltip(old) != new_tip {
+            let _ = self.icon.set_tooltip(Some(new_tip));
         }
-        if old.window_shown != state.window_shown || old.status != state.status || old.lang != state.lang {
+        if super::tray_menu::menu_changed(old, state) {
             self.icon.set_menu(menu(state).map(|m| Box::new(m) as Box<dyn tray_icon::menu::ContextMenu>));
         }
         self.state = state.clone();

@@ -46,7 +46,7 @@ fn plus_icon(ui: &mut egui::Ui, t: &crate::theme::Tokens, tip: &str) -> egui::Re
     crate::ui::widgets::tip(resp, t, tip)
 }
 
-fn menu_id() -> Id {
+pub(super) fn menu_id() -> Id {
     Id::unique("ferrocord.saisie.plus")
 }
 
@@ -84,7 +84,19 @@ impl App {
         let entries = self.plus_entries(cid);
         let resp = plus_icon(ui, &t, ft::PLUS_TIP.get(lang));
         let mut picked = None;
-        egui::Popup::menu(&resp).id(menu_id()).show(|ui| {
+        // Double-clic : le choix de fichiers direct, le menu reste fermé (le premier
+        // clic l'avait ouvert). Sans entrée « fichier » (pas de boîte de choix) :
+        // le clic bascule le menu, comme toujours.
+        let direct = resp.double_clicked() && entries.contains(&Plus::File);
+        let set = if direct {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            resp.clicked().then_some(egui::SetOpenCommand::Toggle)
+        };
+        if direct {
+            picked = Some(Plus::File);
+        }
+        egui::Popup::menu(&resp).id(menu_id()).open_memory(set).show(|ui| {
             for e in &entries {
                 let (text, icon) = match e {
                     Plus::File => (ft::PLUS_FILE, Icon::File),

@@ -128,6 +128,15 @@ message est affiché et le jeton est gardé.
   au-delà) est refusé avant l'envoi et compté. Sur une fermeture 4002, le
   journal technique note les six derniers envois (opération et taille, jamais
   le contenu, ni les opérations 2 et 6).
+- Fermetures 4001 (opcode inconnu), 4002 (charge illisible) et 4005 (déjà
+  identifié) : un de nos paquets est fautif, et le renvoyer en boucle
+  répéterait la faute. Les deux premières suivent la reprise ordinaire
+  (même session, recul et gigue) ; la troisième de suite arrête la connexion
+  (écran de connexion, message nommant le code ; rouvrir le compte repart
+  d'une session neuve). Seule une session qui a tenu (30 fois la base de
+  reconnexion) remet le compte à zéro : une reprise acceptée puis refermée
+  aussitôt, ou une coupure réseau entre deux fermetures, ne prouve rien. Les
+  fermetures 4003 et 4000 ne comptent pas.
 
 **Reconnexion à la demande.** Le bouton « Reconnecter maintenant » de la
 bannière de connexion, ou un message envoyé pendant que la session n'est pas
@@ -1540,8 +1549,9 @@ Une valeur de `local.toml` l'emporte sur le rafraîchissement.
 - `X-Debug-Options` : documenté comme facultatif, valeur du client non établie.
 - `X-Installation-ID`, `X-Context-Properties`, `X-Fingerprint` : non établis
   pour une session connectée, ou propres à chaque action.
-- `Accept-Encoding`, `Priority`, extension `permessage-deflate` du
-  WebSocket : Ferrocord ne sait pas décoder ce qu'ils annoncent.
+- `Priority`, extension `permessage-deflate` du WebSocket : Ferrocord ne sait
+  pas décoder ce qu'ils annoncent. (`Accept-Encoding` est envoyé par le client
+  REST, voir « Limites connues ».)
 
 ### Limites connues : ce qui peut encore distinguer Ferrocord
 
@@ -1549,6 +1559,8 @@ Une valeur de `local.toml` l'emporte sur le rafraîchissement.
   (Chromium parle HTTP/2 ou HTTP/3, avec son ordre d'en-têtes et ses
   réglages) : non corrigeable simplement, non tenté.
 - Ordre et casse des en-têtes HTTP, décidés par reqwest.
+- `Accept-Encoding: gzip, deflate` seulement, sans `br` ni `zstd` que le client
+  officiel annonce aussi (client REST ; les autres clients HTTP n'en envoient pas).
 - Champs de l'Identify absents (ci-dessus), `large_threshold` : 50, passerelle
   en `v=10` avec `zlib-stream`.
 - **Comportement** : le client officiel envoie des événements d'analyse, des

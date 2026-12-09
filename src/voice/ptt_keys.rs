@@ -181,8 +181,18 @@ pub fn mouse_step(t: &Target, held: bool, down: bool, mods: impl FnOnce() -> Mod
     down && (held || mods_ok_lazy(t, mods))
 }
 
-/// Les trois raccourcis tenus : appui-pour-parler (principal et second), puis appui-pour-couper.
+/// Les trois raccourcis du vocal : appui-pour-parler (principal et second), puis appui-pour-couper.
 pub type Targets = [Option<Target>; 3];
+
+/// Les deux bascules globales de l'interface (lot L118) : « Couper le micro »,
+/// « Couper le casque », sur une touche seule ou un bouton de souris.
+pub type Toggles = [Option<Target>; 2];
+
+/// Les cinq cases du crochet : les trois du vocal, puis les deux bascules.
+pub type Slots = [Option<Target>; 5];
+
+/// Cases du vocal dans [`Slots`] ; les suivantes sont les bascules.
+pub const VOICE_SLOTS: usize = 3;
 
 /// Âge (ms) en dessous duquel un appui n'est jamais jugé périmé : Windows
 /// appelle le crochet AVANT de mettre à jour l'état asynchrone de la touche,
@@ -217,6 +227,24 @@ pub fn filter(t: &Target, msg: u32, vk: u32, held: bool, mods: impl FnOnce() -> 
         WM_KEYUP | WM_SYSKEYUP => Some(false),
         _ => None,
     }
+}
+
+/// Ce que devient une bascule globale pour un événement du crochet : le nouvel
+/// état « tenu » (comme [`filter`]) et si un front d'appui est à signaler à
+/// l'interface. Un front par appui : la répétition automatique tient `was` et
+/// n'en donne aucun. Aucun front non plus si la fenêtre de Ferrocord a le
+/// clavier (`focused`, lu seulement à l'enfoncement) : le raccourci local de
+/// `keys.toml` fait déjà l'action ; l'état « tenu » est mis à jour malgré tout.
+pub fn toggle_front(t: &Target, msg: u32, vk: u32, was: bool, focused: impl FnOnce() -> bool, mods: impl FnOnce() -> Mods) -> (Option<bool>, bool) {
+    let state = filter(t, msg, vk, was, mods);
+    let fire = state == Some(true) && !was && !focused();
+    (state, fire)
+}
+
+/// La minuterie anti-blocage du crochet n'a de raison de tourner que si une
+/// case est tenue : hors de là, le fil du crochet dort sans se réveiller.
+pub fn watchdog_needed(pressed: impl IntoIterator<Item = bool>) -> bool {
+    pressed.into_iter().any(|p| p)
 }
 
 #[cfg(test)]
@@ -345,5 +373,98 @@ mod tests {
         assert_eq!(oem_name("Copy", |_| true), None);
         assert_eq!(vk_of_ptt("Oem65"), None);
         assert_eq!(vk_of_ptt("Oem9999"), None);
+    }
+
+    fn toggle_m() -> Target {
+        Target { vk: 0x4D, ctrl: false, alt: false, shift: false }
+    }
+
+    /// Rejoue une suite (message, code) sur une bascule et rend le nombre de fronts.
+    fn replay(t: &Target, events: &[(u32, u32)], focused: bool) -> u32 {
+        let (mut was, mut fronts) = (false, 0);
+        for &(msg, vk) in events {
+            let (state, fire) = toggle_front(t, msg, vk, was, || focused, Mods::default);
+            if let Some(p) = state {
+                was = p;
+            }
+            fronts += u32::from(fire);
+        }
+        fronts
+    }
+
+    #[test]
+    fn a_held_toggle_key_with_repeats_gives_one_front() {
+        let t = toggle_m();
+        let held = [(WM_KEYDOWN, 0x4D), (WM_KEYDOWN, 0x4D), (WM_KEYDOWN, 0x4D), (WM_KEYDOWN, 0x4D)];
+        assert_eq!(replay(&t, &held, false), 1);
+        // Une autre touche entre-temps ne change rien.
+        assert_eq!(replay(&t, &[(WM_KEYDOWN, 0x4D), (WM_KEYDOWN, 0x41), (WM_KEYUP, 0x41), (WM_KEYDOWN, 0x4D)], false), 1);
+    }
+
+    #[test]
+    fn releasing_then_pressing_again_gives_a_second_front() {
+        let t = toggle_m();
+        let ev = [(WM_KEYDOWN, 0x4D), (WM_KEYDOWN, 0x4D), (WM_KEYUP, 0x4D), (WM_KEYDOWN, 0x4D)];
+        assert_eq!(replay(&t, &ev, false), 2);
+    }
+
+    #[test]
+    fn no_front_with_the_window_in_front_but_the_key_is_still_tracked() {
+        let t = toggle_m();
+        assert_eq!(replay(&t, &[(WM_KEYDOWN, 0x4D), (WM_KEYUP, 0x4D), (WM_KEYDOWN, 0x4D)], true), 0);
+        // L'état « tenu » est mis à jour : la répétition ne devient pas un front en perdant le focus.
+        let (state, fire) = toggle_front(&t, WM_KEYDOWN, 0x4D, false, || true, Mods::default);
+        assert_eq!((state, fire), (Some(true), false));
+        let (state, fire) = toggle_front(&t, WM_KEYDOWN, 0x4D, true, || false, Mods::default);
+        assert_eq!((state, fire), (Some(true), false));
+        // Le premier plan n'est lu qu'à l'enfoncement.
+        let never = || -> bool { panic!("premier plan lu hors enfoncement") };
+        assert_eq!(toggle_front(&t, WM_KEYUP, 0x4D, true, never, Mods::default), (Some(false), false));
+        assert_eq!(toggle_front(&t, WM_KEYDOWN, 0x4D, true, never, Mods::default), (Some(true), false));
+        assert_eq!(toggle_front(&t, WM_KEYDOWN, 0x41, false, never, Mods::default), (None, false));
+    }
+
+    #[test]
+    fn the_watchdog_runs_only_while_a_slot_is_held() {
+        assert!(!watchdog_needed([false; 5]));
+        assert!(!watchdog_needed(std::iter::empty()));
+        assert!(watchdog_needed([false, false, false, true, false]));
+        assert!(watchdog_needed([true; 5]));
+    }
+
+    /// Mesure du lot (sans fenêtre) : cycles du fil par frappe pour les cinq cases remplies, sur
+    /// 10 000 frappes simulées (appui puis relâchement, surtout d'autres touches). « Avant » :
+    /// le filtre seul sur les cinq cases (ce que faisait le rappel) ; « après » : le filtre
+    /// pour les trois cases du vocal et `toggle_front` pour les deux bascules. À la main :
+    /// `cargo test --lib ptt_keys::tests::measure_cycles_per_keystroke -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn measure_cycles_per_keystroke() {
+        use std::hint::black_box;
+        let slots: Vec<Target> = [0x56, 0x42, 0x4E, 0x4D, 0x4C].into_iter().map(|vk| Target { vk, ctrl: false, alt: false, shift: false }).collect();
+        // Frappes : 26 lettres, appui puis relâchement ; de temps en temps une des touches choisies.
+        let events: Vec<(u32, u32)> = (0..10_000u32).map(|i| (if i % 2 == 0 { WM_KEYDOWN } else { WM_KEYUP }, 0x41 + (i / 2) % 26)).collect();
+        let pass = |after: bool| {
+            let mut held = [false; 5];
+            let mut sink = 0u32;
+            for &(msg, vk) in &events {
+                for (i, t) in slots.iter().enumerate() {
+                    let (state, fire) = if after && i >= VOICE_SLOTS { toggle_front(t, msg, vk, held[i], || false, Mods::default) } else { (filter(t, msg, vk, held[i], Mods::default), false) };
+                    if let Some(p) = state {
+                        held[i] = p;
+                    }
+                    sink += u32::from(fire);
+                }
+            }
+            black_box(sink);
+        };
+        let best = |after: bool| (0..15).map(|_| {
+            let c0 = crate::voice::sante::cycles();
+            pass(black_box(after));
+            crate::voice::sante::cycles() - c0
+        }).min().unwrap_or(0);
+        let (avant, apres) = (best(false), best(true));
+        println!("5 cases, 10 000 frappes : avant {} cycles par frappe, apres {} cycles par frappe", avant / 10_000, apres / 10_000);
     }
 }

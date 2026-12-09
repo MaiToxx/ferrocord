@@ -305,7 +305,7 @@ pub(super) fn reply_header(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Op
                     let color = super::cosmetics::author_color(ui.ctx(), t, *author_id, &worn).gamma_multiply(t.reply_name_opacity());
                     super::emoji::label_job(ui, egui::text::LayoutJob::simple_singleline(f::reply_author(lang, author), font, color), false);
                     if let (Some(tag), Some(images)) = (worn.look.tag(), images) {
-                        super::cosmetics::tag_ui(ui, images, t, &tag);
+                        super::cosmetics::tag_ui(ui, images, t, &tag, false);
                     }
                     // Extrait mis en forme avec le message (une ligne), sinon son texte simple.
                     let ink = t.reply_ink(k);
@@ -981,7 +981,7 @@ impl App {
         self.reaction_picker(ui);
     }
 
-    fn apply_action(&mut self, cid: u64, action: Action) {
+    pub(super) fn apply_action(&mut self, cid: u64, action: Action) {
         match action {
             Action::Mention(id) => {
                 if let Some((user, name)) = self.store.find_message(cid, id).map(|m| (m.author_id, m.author.clone())) {
@@ -1019,7 +1019,7 @@ impl App {
                 if e.text.trim().is_empty() {
                     // Comme Discord : un message vidé propose sa suppression.
                     self.actions.confirm_delete = Some((cid, e.message_id));
-                } else if !unchanged && !self.store.edit_message(cid, e.message_id, e.text.clone()) {
+                } else if !unchanged && !self.store.edit_message(cid, e.message_id, self.convert_emoticons(e.text.clone())) {
                     if e.text.chars().count() > crate::state::store::social::MAX_CONTENT {
                         self.notify(crate::i18n::t::MESSAGE_TOO_LONG);
                     }

@@ -52,7 +52,7 @@ pub fn skip_default(mut options: eframe::NativeOptions) -> eframe::NativeOptions
 /// puis masque d'un bit par pixel (1 : transparent) pour les vieux lecteurs.
 /// C'est le contenu d'une entrée de `.ico` comme d'une ressource `RT_ICON`.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn dib(side: u32, rgba: &[u8]) -> Vec<u8> {
+pub(crate) fn dib(side: u32, rgba: &[u8]) -> Vec<u8> {
     let mask_row = side.div_ceil(32) as usize * 4;
     let pixels = (side * side * 4) as usize;
     let mut out = Vec::with_capacity(40 + pixels + mask_row * side as usize);

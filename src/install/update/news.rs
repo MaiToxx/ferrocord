@@ -9,11 +9,23 @@
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "nouveautes.txt";
-/// Borne de lecture : les notes d'un manifeste font 2 000 caractères au plus.
-const MAX_BYTES: u64 = 16 * 1024;
+/// Borne de lecture : les notes cumulées d'un manifeste (20 versions de 1 500 caractères) tiennent dans 64 Kio.
+const MAX_BYTES: u64 = 64 * 1024;
 
 fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
+}
+
+/// Notes à garder pour qui passe de `installed` à la version du manifeste : les notes seules
+/// quand une seule version est concernée, sinon chaque version avec son titre
+/// (« Version x.y.z »), de la plus récente à la plus ancienne.
+pub fn cumulative(m: &super::Manifest, installed: super::Version, lang: crate::i18n::Lang) -> String {
+    let all = m.notes_since(installed);
+    if let [(_, only)] = all.as_slice() {
+        return only.trim().to_string();
+    }
+    let parts: Vec<String> = all.iter().map(|(v, n)| format!("{}\n{}", crate::i18n::table::install::f::notes_heading(lang, v), n.trim()).trim_end().to_string()).collect();
+    parts.join("\n\n")
 }
 
 /// Garde les notes de `version`. Un échec d'écriture est sans conséquence :
@@ -82,6 +94,30 @@ mod tests {
         assert_eq!(pending(&dir, "1.2.3").as_deref(), Some("- Une chose\n- Une autre"));
         clear(&dir);
         assert_eq!(pending(&dir, "1.2.3"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn manifest(history: &[(super::super::Version, &str)]) -> super::super::Manifest {
+        super::super::Manifest { version: super::super::Version(0, 1, 84), url: String::new(), sha256: [0; 32], size: 1, notes: "- neuf".into(), history: history.iter().map(|(v, n)| (*v, n.to_string())).collect(), deflate: None }
+    }
+
+    #[test]
+    fn cumulative_notes_are_kept_and_given_back_at_launch() {
+        use super::super::Version;
+        let dir = temp("cumul");
+        let m = manifest(&[(Version(0, 1, 83), "- a"), (Version(0, 1, 82), "- b"), (Version(0, 1, 80), "- vieux")]);
+        let text = cumulative(&m, Version(0, 1, 81), crate::i18n::Lang::Fr);
+        assert_eq!(text, "Version 0.1.84\n- neuf\n\nVersion 0.1.83\n- a\n\nVersion 0.1.82\n- b");
+        save(&dir, "0.1.84", &text);
+        assert_eq!(pending(&dir, "0.1.84").as_deref(), Some(text.as_str()), "rendues au lancement de la nouvelle version");
+        // Une seule version concernée : les notes seules, sans titre.
+        assert_eq!(cumulative(&m, Version(0, 1, 83), crate::i18n::Lang::Fr), "- neuf");
+        // Les notes cumulées au plafond d'un manifeste tiennent dans la borne de lecture.
+        let big = "é".repeat(1500);
+        let many: Vec<(Version, &str)> = (0..20).map(|i| (Version(0, 1, 83 - i), big.as_str())).collect();
+        let text = cumulative(&manifest(&many), Version(0, 0, 0), crate::i18n::Lang::En);
+        save(&dir, "0.1.84", &text);
+        assert!(load(&dir).is_some(), "{} octets", text.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

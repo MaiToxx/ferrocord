@@ -45,7 +45,7 @@ pub mod t {
         PTT_CLEAR = "Retirer", "Remove";
         PTT_RELEASE = "Délai de relâchement", "Release delay";
         GLOBAL_KEYS = "Micro, casque et appels depuis toute application", "Mute, deafen and calls from any application";
-        GLOBAL_KEYS_TIP = "Les raccourcis «\u{a0}Couper le micro\u{a0}» et «\u{a0}Couper le casque\u{a0}» marchent aussi quand Ferrocord n'est pas au premier plan. Pendant qu'un appel sonne, «\u{a0}Répondre\u{a0}» et «\u{a0}Refuser\u{a0}» aussi. Ces combinaisons ne sont alors plus transmises aux autres applications.", "The Mute and Deafen shortcuts also work when Ferrocord is in the background. While a call is ringing, so do Answer and Decline. Those key combinations are then no longer passed to other applications.";
+        GLOBAL_KEYS_TIP = "Les raccourcis «\u{a0}Couper le micro\u{a0}» et «\u{a0}Couper le casque\u{a0}» marchent aussi quand Ferrocord n'est pas au premier plan. Pendant qu'un appel sonne, «\u{a0}Répondre\u{a0}» et «\u{a0}Refuser\u{a0}» aussi. Seules les combinaisons avec Ctrl, Alt ou une touche de fonction sont alors retirées aux autres applications\u{a0}; une touche seule ou un bouton de souris reste transmis.", "The Mute and Deafen shortcuts also work when Ferrocord is in the background. While a call is ringing, so do Answer and Decline. Only combinations with Ctrl, Alt or a function key are then taken away from other applications; a single key or a mouse button is still passed on.";
         EXTRA_CODECS = "Recevoir la vidéo en VP9 et AV1 (expérimental)", "Receive VP9 and AV1 video (experimental)";
         EXTRA_CODECS_TIP = "Annonce aux appels et aux directs que cet ordinateur décode aussi VP9 et AV1, avec les extensions vidéo de Windows. Les autres peuvent alors envoyer une image plus nette à débit égal. Vaut à partir du prochain appel. À couper si une vidéo reste noire.", "Tells calls and streams that this computer also decodes VP9 and AV1, using the Windows video extensions. Others can then send a sharper picture at the same bitrate. Applies from the next call. Turn it off if a video stays black.";
         EXTRA_CODECS_NONE = "Windows n'a ni les «\u{a0}Extensions vidéo VP9\u{a0}» ni l'«\u{a0}Extension vidéo AV1\u{a0}» (Microsoft Store)\u{a0}: seuls H.264 et VP8 seront reçus.", "Windows has neither the VP9 Video Extensions nor the AV1 Video Extension (Microsoft Store): only H.264 and VP8 will be received.";
@@ -94,7 +94,9 @@ pub mod f {
     templates! {
         default_named(name) = "Par défaut (Windows)\u{a0}: {name}", "Default (Windows): {name}";
         unplugged(name) = "{name} (débranché)", "{name} (unplugged)";
-        global_unsuitable(action) = "«\u{a0}{action}\u{a0}» reste limité à la fenêtre\u{a0}: son raccourci doit comporter Ctrl ou Alt, ou être une touche de fonction.", "“{action}” stays limited to the window: its shortcut needs Ctrl or Alt, or must be a function key.";
+        global_unsuitable(action) = "«\u{a0}{action}\u{a0}» reste limité à la fenêtre\u{a0}: aucune touche valable n'est réglée pour ce raccourci.", "“{action}” stays limited to the window: no usable key is set for this shortcut.";
+        global_passive(action) = "«\u{a0}{action}\u{a0}»\u{a0}: touche seule, elle reste transmise aux autres applications et agit aussi avec Ctrl, Alt ou Maj en plus.", "“{action}”: single key, it is still passed on to other applications and also acts with Ctrl, Alt or Shift held.";
+        global_mouse(action) = "«\u{a0}{action}\u{a0}»\u{a0}: les boutons de souris agissent pendant un appel.", "“{action}”: mouse buttons act during a call.";
         global_refused(action) = "«\u{a0}{action}\u{a0}» reste limité à la fenêtre\u{a0}: une autre application utilise déjà ce raccourci.", "“{action}” stays limited to the window: another application already uses this shortcut.";
         db(n) = "{n}\u{a0}dB", "{n} dB";
         ms(n) = "{n}\u{a0}ms", "{n} ms";

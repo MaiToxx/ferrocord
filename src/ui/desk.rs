@@ -9,14 +9,48 @@
 
 use super::settings::{note, section, toggle};
 use super::App;
-use crate::desk::{DeskEvent, Desktop, TrayState};
+use crate::desk::{tray_channel, DeskEvent, Desktop, TrayState, TrayVoice};
 use crate::i18n::table::notify::{f as nf, t as nt};
 use crate::state::model::Message;
 use crate::state::notify::{self, DeskPrefs, Kind, Mentions, Throttle};
 use crate::state::usersettings::schema::{Key, SValue};
 use crate::theme::Tokens;
 use eframe::egui::{self, ViewportCommand};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Après la dernière parole entendue, l'icône de la zone de notification garde
+/// l'anneau « je parle » ce temps-là : « parle » bascule plusieurs fois par
+/// seconde (silences entre les syllabes), l'icône ne doit pas clignoter.
+pub(super) const SPEAK_HOLD: Duration = Duration::from_millis(300);
+/// Écart minimal entre deux mises à jour de l'icône dues à la seule parole.
+pub(super) const TRAY_SPEECH_EVERY: Duration = Duration::from_millis(150);
+
+/// « Je parle », lissé pour l'icône : passe à vrai tout de suite, ne revient à
+/// faux qu'après [`SPEAK_HOLD`] sans parole.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SpeakHold {
+    shown: bool,
+    heard: Option<Instant>,
+}
+
+impl SpeakHold {
+    /// Valeur montrée à l'instant `now`, `speaking` étant l'état brut.
+    pub(super) fn step(&mut self, speaking: bool, now: Instant) -> bool {
+        if speaking {
+            self.heard = Some(now);
+            self.shown = true;
+        } else if self.shown && self.heard.is_none_or(|h| now.saturating_duration_since(h) >= SPEAK_HOLD) {
+            self.shown = false;
+        }
+        self.shown
+    }
+
+    /// Temps restant avant le retour à « en appel » (pour réveiller l'interface à ce moment-là).
+    fn pending(&self, now: Instant) -> Option<Duration> {
+        let heard = self.heard.filter(|_| self.shown)?;
+        Some(SPEAK_HOLD.saturating_sub(now.saturating_duration_since(heard)))
+    }
+}
 
 /// Fenêtre masquée depuis ce temps : textures d'images et mises en page rendues
 /// (choix de Ferrocord, à mesurer : docs/mesures.md, § Arrière-plan).
@@ -45,6 +79,14 @@ pub(super) struct DeskUi {
     mentions: Mentions,
     title: Option<String>,
     tray: Option<TrayState>,
+    /// « Je parle » lissé pour l'icône, et l'instant de la dernière mise à jour de l'icône.
+    speak: SpeakHold,
+    tray_pushed: Option<Instant>,
+    /// Dernière pastille posée sur le bouton de la barre des tâches (compte, couleur) ;
+    /// zéro au départ : rien n'est posé tant qu'il n'y a pas de mention.
+    badge: Option<(u32, [u8; 3])>,
+    /// Rouge des aplats déjà calculé, avec les jetons dont il vient.
+    danger: Option<([egui::Color32; 3], [u8; 3])>,
     /// « Quitter » demandé : la fermeture n'est plus interceptée.
     quitting: bool,
     /// Fenêtre masquée dans la zone de notification.
@@ -82,6 +124,10 @@ impl Default for DeskUi {
             mentions: Mentions::default(),
             title: None,
             tray: None,
+            speak: SpeakHold::default(),
+            tray_pushed: None,
+            badge: Some((0, [0; 3])),
+            danger: None,
             quitting: false,
             hidden: false,
             away_since: None,
@@ -366,6 +412,11 @@ impl App {
 
     /// À chaque passage de logique : nouvelles du bureau, fermeture, titre, icône.
     pub(super) fn desk_tick(&mut self) {
+        self.desk_tick_at(Instant::now());
+    }
+
+    /// [`Self::desk_tick`] à l'instant `now` (temps simulé des essais).
+    fn desk_tick_at(&mut self, now: Instant) {
         for e in self.desk.backend.poll() {
             match e {
                 DeskEvent::Prefs(p) => {
@@ -408,6 +459,11 @@ impl App {
                     self.desk.quitting = true;
                     self.ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+                // Commandes vocales du menu de l'icône : les mêmes gestes que le panneau
+                // de l'appel, sans jamais montrer la fenêtre.
+                DeskEvent::TrayMute => self.voice_toggle_mute(),
+                DeskEvent::TrayDeafen => self.voice_toggle_deaf(),
+                DeskEvent::TrayLeave => self.store.voice_leave(),
                 DeskEvent::Blocked(b) => self.desk.blocked = b,
             }
         }
@@ -434,6 +490,8 @@ impl App {
             Some(SValue::Str(s)) if self.online() => Some(s.clone()),
             _ => None,
         };
+        let danger = self.desk_badge(count);
+        let voice = self.tray_voice(now);
         let state = TrayState {
             visible: prefs.tray,
             mentions: count,
@@ -442,13 +500,102 @@ impl App {
             status,
             accent: rgb(self.theme.colors.accent),
             badge: rgb(self.theme.colors.danger),
+            voice,
+            self_mute: self.store.voice.self_mute,
+            self_deaf: self.store.voice.self_deaf,
+            online: rgb(self.theme.colors.online),
+            danger,
         };
-        if self.desk.tray.as_ref() != Some(&state) {
+        if let Some(prev) = self.desk.tray.as_ref()
+            && prev != &state
+            && let Some(wait) = self.speech_only_wait(prev, &state, now)
+        {
+            // Seule la parole a changé, trop tôt après la dernière mise à jour : plus tard.
+            self.ctx.request_repaint_after(wait);
+        } else if self.desk.tray.as_ref() != Some(&state) {
+            self.desk.tray_pushed = Some(now);
             self.desk.backend.tray(&state);
             self.desk.tray = Some(state);
         }
+        // Retour à « en appel » après le silence : réveil à l'échéance (rien au repos, hors parole).
+        if let Some(wait) = self.desk.speak.pending(now) {
+            self.ctx.request_repaint_after(wait);
+        }
         // Demande d'ami, événement qui commence, appel sortant (lot FF).
         self.sounds_tick();
+    }
+
+    /// L'appel en cours tel que l'icône le montre (`None` hors appel) : sourdine
+    /// (par moi ou par le serveur), micro coupé (moi, serveur, auditeur de
+    /// conférence), « je parle » lissé par [`SpeakHold`].
+    fn tray_voice(&mut self, now: Instant) -> Option<TrayVoice> {
+        let v = &self.store.voice;
+        let Some(my) = v.me else {
+            self.desk.speak = SpeakHold::default();
+            return None;
+        };
+        let me = self.store.me.as_ref().map(|m| m.id);
+        let state = me.and_then(|m| v.state(m));
+        let deafened = v.self_deaf || state.is_some_and(|s| s.deaf);
+        let muted = deafened || v.self_mute || state.is_some_and(|s| s.mute) || me.is_some_and(|m| v.listen_only(m));
+        let raw = me.is_some_and(|m| v.speaking.contains(&m));
+        let name = match my.guild_id {
+            Some(_) => v.channel(my.channel_id).map_or("", |c| c.name.as_str()),
+            None => self.store.dms.iter().find(|d| d.id == my.channel_id).map_or("", |d| super::words::dm_name(self.lang, &d.name)),
+        };
+        // Le nom n'est refait que s'il change : par image, seul un compte de références est pris
+        // (`Arc<str>`), aucune chaîne n'est allouée.
+        let channel = match self.desk.tray.as_ref().and_then(|t| t.voice.as_ref()) {
+            Some(prev) if name.chars().filter(|c| !c.is_control()).take(64).eq(prev.channel.chars()) => prev.channel.clone(),
+            _ => tray_channel(name),
+        };
+        let speaking = self.desk.speak.step(raw && !muted, now);
+        Some(TrayVoice { muted, deafened, speaking, channel })
+    }
+
+    /// Pastille du bouton de la barre des tâches : posée seulement quand le compte
+    /// affiché change (ou que l'Explorateur a refait le bouton), jamais à chaque
+    /// image. Rend le rouge des aplats, que le repère « micro coupé » reprend.
+    fn desk_badge(&mut self, count: u32) -> [u8; 3] {
+        let danger = self.desk_danger();
+        let last = if crate::platform::badge::take_recreated() { None } else { self.desk.badge };
+        // Une pastille vide n'est pas reposée pour une autre couleur ni après un bouton refait.
+        let same = match last {
+            Some((n, c)) => n == count && (count == 0 || c == danger),
+            None => count == 0,
+        };
+        if !same {
+            let label = if count == 0 { String::new() } else { crate::i18n::table::notify::p::unread_mentions(self.lang, u64::from(count)) };
+            self.desk.backend.badge(count, danger, &label);
+        }
+        self.desk.badge = Some((count, danger));
+        danger
+    }
+
+    /// Rouge des aplats (`danger_fill`) pour la pastille et le repère « micro coupé » :
+    /// le calcul assombrit le jeton par paliers, il n'est refait que si ses jetons changent.
+    fn desk_danger(&mut self) -> [u8; 3] {
+        let c = &self.theme.colors;
+        let key = [c.danger, c.danger_bg, c.on_accent];
+        match self.desk.danger {
+            Some((k, fill)) if k == key => fill,
+            _ => {
+                let fill = rgb(self.theme.danger_fill());
+                self.desk.danger = Some((key, fill));
+                fill
+            }
+        }
+    }
+
+    /// Si `new` ne diffère de `prev` que par « je parle » et que la dernière mise à
+    /// jour de l'icône est trop récente : le temps à attendre.
+    fn speech_only_wait(&self, prev: &TrayState, new: &TrayState, now: Instant) -> Option<Duration> {
+        let (a, b) = (prev.voice.as_ref()?, new.voice.as_ref()?);
+        if a.speaking == b.speaking || (TrayState { voice: Some(TrayVoice { speaking: a.speaking, ..b.clone() }), ..new.clone() }) != *prev {
+            return None;
+        }
+        let since = now.saturating_duration_since(self.desk.tray_pushed?);
+        TRAY_SPEECH_EVERY.checked_sub(since).filter(|d| !d.is_zero())
     }
 
     /// Section « Bureau » de la page Notifications (sans session aussi).
@@ -577,5 +724,257 @@ mod tests {
         }
         assert_eq!(d.toasted.len(), TOASTED_MAX);
         assert_eq!(d.toasted[0].0, 6, "les plus anciens sont partis");
+    }
+
+    // --- Menu, icône et pastille pendant un appel (lot L118) ---
+
+    use crate::desk::icon::Look;
+    use crate::state::model::{Dm, User};
+    use crate::state::voice::{MyVoice, VoiceCmd, VoiceEvent, VoiceState};
+    use crate::state::{Cmd, Event, Store};
+    use std::sync::{Arc, Mutex};
+
+    /// Fond de l'application : note les commandes envoyées.
+    struct Log(Arc<Mutex<Vec<Cmd>>>);
+
+    impl super::super::Backend for Log {
+        fn set_wake(&mut self, _: crate::net::Wake) {}
+        fn connect(&mut self, _: crate::account::Token) {}
+        fn disconnect(&mut self) {}
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn send(&mut self, cmds: Vec<Cmd>) {
+            if let Ok(mut v) = self.0.lock() {
+                v.extend(cmds);
+            }
+        }
+    }
+
+    const ME: u64 = 1;
+    const MP: u64 = 50;
+
+    /// Application sans fenêtre, bureau enregistré, un MP de « Alice Fictive ».
+    fn app(r: &Recorder) -> (super::App, Arc<Mutex<Vec<Cmd>>>) {
+        let ctx = egui::Context::default();
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut store = Store::new();
+        store.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: Vec::new(), dms: vec![Dm::new(MP, "Alice Fictive".into(), 5)] });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut app = super::super::App::with_context(ctx, super::super::tests::offline_boot(Box::new(Log(log.clone())), store, images));
+        app.attach_desktop(Box::new(r.clone()));
+        super::super::tests::frame(&mut app, Vec::new());
+        (app, log)
+    }
+
+    fn last_tray(r: &Recorder) -> TrayState {
+        r.calls().into_iter().rev().find_map(|c| if let Call::Tray(s) = c { Some(s) } else { None }).expect("état de l'icône posé")
+    }
+
+    fn frame(app: &mut super::super::App) {
+        super::super::tests::frame(app, Vec::new());
+    }
+
+    fn call(app: &mut super::super::App) {
+        app.store.voice.me = Some(MyVoice { guild_id: None, channel_id: MP });
+    }
+
+    fn state_of(app: &mut super::super::App, f: impl FnOnce(&mut VoiceState)) {
+        let mut s = VoiceState { user_id: ME, guild_id: None, channel_id: MP, ..Default::default() };
+        f(&mut s);
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ME, state: Some(s), session_id: None }));
+    }
+
+    /// L'état de l'icône suit l'appel : hors appel, rien ; en appel, le salon ; muet par le
+    /// serveur, auditeur de conférence, sourdine : le bon repère, par priorité.
+    #[test]
+    fn the_tray_state_follows_the_call() {
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        let out = last_tray(&r);
+        assert_eq!((out.voice.clone(), out.look()), (None, Look::Idle), "hors appel : l'icône d'avant");
+        call(&mut app);
+        frame(&mut app);
+        let s = last_tray(&r);
+        assert_eq!(s.look(), Look::InCall);
+        assert_eq!(s.voice.as_ref().map(|v| &*v.channel), Some("Alice Fictive"));
+        // Le serveur me rend muet.
+        state_of(&mut app, |s| s.mute = true);
+        frame(&mut app);
+        assert_eq!(last_tray(&r).look(), Look::Muted);
+        // Auditeur de conférence : compté muet.
+        state_of(&mut app, |s| s.suppress = true);
+        frame(&mut app);
+        assert_eq!(last_tray(&r).look(), Look::Muted);
+        // Rien de tout cela : en appel.
+        state_of(&mut app, |_| {});
+        frame(&mut app);
+        assert_eq!(last_tray(&r).look(), Look::InCall);
+        // Sourdine et muet : sourdine l'emporte.
+        app.store.voice_set_mute(true);
+        app.store.voice_set_deaf(true);
+        frame(&mut app);
+        let s = last_tray(&r);
+        assert_eq!(s.look(), Look::Deafened);
+        assert!(s.self_mute && s.self_deaf, "cases du menu");
+        // Sourdine du serveur.
+        app.store.voice_set_deaf(false);
+        app.store.voice_set_mute(false);
+        state_of(&mut app, |s| s.deaf = true);
+        frame(&mut app);
+        assert_eq!(last_tray(&r).look(), Look::Deafened);
+        // Appel fini : l'icône d'avant.
+        app.store.voice.me = None;
+        frame(&mut app);
+        assert_eq!(last_tray(&r).voice, None);
+    }
+
+    /// « Je parle » : tout de suite, puis l'anneau reste 300 ms après la dernière parole.
+    #[test]
+    fn speech_is_smoothed_for_the_icon() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut h = SpeakHold::default();
+        assert!(!h.step(false, at(0)));
+        assert!(h.step(true, at(0)), "tout de suite");
+        assert!(h.step(false, at(100)), "100 ms de silence : encore « parle »");
+        assert!(h.step(true, at(150)));
+        assert!(h.step(false, at(400)), "250 ms après la dernière parole");
+        assert!(!h.step(false, at(450)), "300 ms de silence : retour à « en appel »");
+        // Le réveil est demandé à l'échéance, pas avant ni après.
+        assert!(h.step(true, at(500)));
+        assert_eq!(h.pending(at(500)), Some(SPEAK_HOLD));
+        assert_eq!(h.pending(at(700)), Some(Duration::from_millis(100)));
+        assert!(!h.step(false, at(800)));
+        assert_eq!(h.pending(at(900)), None);
+    }
+
+    /// Au plus une mise à jour de l'icône toutes les 150 ms pour la seule parole ; tout autre
+    /// changement passe tout de suite.
+    #[test]
+    fn speech_only_updates_are_spaced() {
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        call(&mut app);
+        frame(&mut app);
+        let quiet = last_tray(&r);
+        let talking = TrayState { voice: quiet.voice.clone().map(|v| TrayVoice { speaking: true, ..v }), ..quiet.clone() };
+        let now = Instant::now();
+        app.desk.tray_pushed = Some(now);
+        let wait = app.speech_only_wait(&quiet, &talking, now + Duration::from_millis(50));
+        assert_eq!(wait, Some(Duration::from_millis(100)));
+        assert_eq!(app.speech_only_wait(&quiet, &talking, now + Duration::from_millis(150)), None, "150 ms écoulées");
+        // Un autre changement en même temps (micro coupé) : aucun délai.
+        let muted = TrayState { voice: talking.voice.clone().map(|v| TrayVoice { muted: true, ..v }), ..quiet.clone() };
+        assert_eq!(app.speech_only_wait(&quiet, &muted, now + Duration::from_millis(50)), None);
+        let mentions = TrayState { mentions: 2, ..talking };
+        assert_eq!(app.speech_only_wait(&quiet, &mentions, now + Duration::from_millis(50)), None);
+    }
+
+    /// Les commandes du menu : micro et sourdine s'inversent, quitter l'appel part comme le bouton du
+    /// panneau, et aucune ne montre la fenêtre.
+    #[test]
+    fn the_icon_menu_commands_never_show_the_window() {
+        let r = Recorder::default();
+        let (mut app, log) = app(&r);
+        app.desk.hidden = true;
+        assert!(!app.store.voice.self_mute);
+        r.push(DeskEvent::TrayMute);
+        frame(&mut app);
+        assert!(app.store.voice.self_mute, "micro coupé");
+        assert!(app.desk.hidden, "la fenêtre reste masquée");
+        r.push(DeskEvent::TrayMute);
+        frame(&mut app);
+        assert!(!app.store.voice.self_mute, "micro rétabli");
+        r.push(DeskEvent::TrayDeafen);
+        frame(&mut app);
+        assert!(app.store.voice.self_deaf && app.store.voice.self_mute, "la sourdine rend muet");
+        assert!(app.desk.hidden);
+        // Hors appel, « Se déconnecter » ne fait rien.
+        log.lock().unwrap().clear();
+        r.push(DeskEvent::TrayLeave);
+        frame(&mut app);
+        assert!(!log.lock().unwrap().iter().any(|c| matches!(c, Cmd::Voice(VoiceCmd::Leave))));
+        // En appel : la commande de départ part.
+        call(&mut app);
+        r.push(DeskEvent::TrayLeave);
+        frame(&mut app);
+        assert!(log.lock().unwrap().iter().any(|c| matches!(c, Cmd::Voice(VoiceCmd::Leave))), "commande de départ");
+        assert!(app.store.voice.me.is_none());
+        assert!(app.desk.hidden, "la fenêtre est restée masquée");
+    }
+
+    fn badges(r: &Recorder) -> Vec<u32> {
+        r.calls().into_iter().filter_map(|c| if let Call::Badge(n) = c { Some(n) } else { None }).collect()
+    }
+
+    /// 60 images au même compte : un seul appel à la pastille ; un compte qui change : un appel ;
+    /// compte nul : l'icône est retirée une fois, pas à chaque image.
+    /// Mesure du lot (sans fenêtre, temps simulé) : 60 s d'appel, parole par rafales
+    /// (0,2 s à 1,2 s, silences de 0,1 s à 1 s), une image toutes les 16 ms. Les appels à
+    /// `tray` ne passent jamais 7 par seconde. À la main : `cargo test --lib
+    /// ui::desk::tests::measure_tray_updates -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_tray_updates() {
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        call(&mut app);
+        let t0 = Instant::now();
+        let before = r.calls().iter().filter(|c| matches!(c, Call::Tray(_))).count();
+        // Congruentiel linéaire : mêmes rafales à chaque lancement.
+        let mut seed = 12345u64;
+        let mut rnd = |lo: u64, hi: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (seed >> 33) % (hi - lo + 1)
+        };
+        let (mut speaking, mut flip_at) = (false, 0u64);
+        let mut per_second = [0usize; 60];
+        let mut frames = 0;
+        let mut ms = 0u64;
+        while ms < 60_000 {
+            if ms >= flip_at {
+                speaking = !speaking;
+                flip_at = ms + if speaking { rnd(200, 1200) } else { rnd(100, 1000) };
+                if speaking {
+                    app.store.voice.speaking.insert(ME);
+                } else {
+                    app.store.voice.speaking.remove(&ME);
+                }
+            }
+            let n = r.calls().iter().filter(|c| matches!(c, Call::Tray(_))).count();
+            app.desk_tick_at(t0 + Duration::from_millis(ms));
+            per_second[(ms / 1000) as usize] += r.calls().iter().filter(|c| matches!(c, Call::Tray(_))).count() - n;
+            frames += 1;
+            ms += 16;
+        }
+        let total = r.calls().iter().filter(|c| matches!(c, Call::Tray(_))).count() - before;
+        let worst = per_second.iter().max().copied().unwrap_or(0);
+        println!("{frames} images, {total} appels à tray en 60 s, au plus {worst} par seconde");
+        assert!(worst <= 7, "{worst} appels dans une seconde");
+    }
+
+    #[test]
+    fn the_taskbar_badge_is_posed_only_when_the_count_changes() {
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        for _ in 0..60 {
+            app.desk_badge(0);
+        }
+        assert!(badges(&r).is_empty(), "rien à retirer au départ");
+        for _ in 0..60 {
+            app.desk_badge(3);
+        }
+        assert_eq!(badges(&r), [3], "un seul appel pour soixante images");
+        app.desk_badge(4);
+        assert_eq!(badges(&r), [3, 4]);
+        // Réglage « Pastille » coupé : le compte affiché est 0, posé une fois.
+        for _ in 0..60 {
+            app.desk_badge(0);
+        }
+        assert_eq!(badges(&r), [3, 4, 0]);
     }
 }

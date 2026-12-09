@@ -19,6 +19,8 @@ pub(super) enum Page {
     Glyphs,
     /// Polices de nom (`fonts::NAMES`).
     NameFonts,
+    /// Icônes de la zone de notification par état vocal, et pastille de la barre des tâches (lot L118).
+    TrayIcons,
 }
 
 /// État de la planche : ce que ses réglages d'essai valent.
@@ -41,6 +43,49 @@ impl Gallery {
     }
 }
 
+/// Les cinq repères de l'icône de la zone de notification, avec et sans mentions,
+/// à 16, 24 et 32 pixels ; puis la pastille de la barre des tâches (1, 9, « 9+ »)
+/// sur fond clair et sombre.
+fn tray_board(ui: &mut egui::Ui, t: &crate::theme::Tokens) {
+    use crate::desk::icon::{self, Look, Marks};
+    let c = &t.colors;
+    let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+    let marks = Marks { online: rgb(c.online), danger: rgb(t.danger_fill()) };
+    let texture = |ui: &egui::Ui, name: String, side: u32, px: &[u8]| ui.ctx().load_texture(name, egui::ColorImage::from_rgba_unmultiplied([side as usize; 2], px), egui::TextureOptions::NEAREST);
+    let sizes = [16u32, 24, 32];
+    for (backdrop, name) in [(egui::Color32::from_gray(30), "sombre"), (egui::Color32::from_gray(238), "clair")] {
+        ui.add_space(t.spacing.item_x);
+        ui.label(RichText::new(format!("Zone de notification, fond {name}")).family(fonts::demi()).color(c.text_strong));
+        egui::Grid::new(("zone", name)).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
+            for look in [Look::Idle, Look::InCall, Look::Speaking, Look::Muted, Look::Deafened] {
+                ui.label(format!("{look:?}"));
+                for mention in [false, true] {
+                    for side in sizes {
+                        let px = icon::rgba_look(side, rgb(c.accent), mention.then_some(rgb(c.danger)), look, marks);
+                        let tex = texture(ui, format!("zone-{name}-{look:?}-{mention}-{side}"), side, &px);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side as f32 + 8.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, backdrop);
+                        ui.painter().image(tex.id(), egui::Rect::from_center_size(rect.center(), Vec2::splat(side as f32)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        // Pastille du bouton de la barre des tâches : une icône de 16 pixels posée sur le bouton.
+        ui.add_space(t.spacing.item_x);
+        ui.horizontal(|ui| {
+            ui.label("Pastille");
+            for count in [1u32, 9, 10] {
+                let px = icon::overlay_pixels(count, rgb(t.danger_fill()));
+                let tex = texture(ui, format!("pastille-{name}-{count}"), icon::OVERLAY_SIDE, &px);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(icon::OVERLAY_SIDE as f32 + 16.0), Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, backdrop);
+                ui.painter().image(tex.id(), egui::Rect::from_center_size(rect.center(), Vec2::splat(icon::OVERLAY_SIDE as f32)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+        });
+    }
+}
+
 impl App {
     /// Ouvre la planche `page` (`icones`, `composants`, `fenetre`, `glyphes`, `polices-nom`) à la place
     /// de l'interface. `false` : page inconnue.
@@ -51,6 +96,7 @@ impl App {
             "fenetre" => Page::Modal,
             "glyphes" => Page::Glyphs,
             "polices-nom" => Page::NameFonts,
+            "icones-zone" => Page::TrayIcons,
             _ => return false,
         };
         self.gallery = Some(Gallery::new(page));
@@ -71,6 +117,7 @@ impl App {
             match g.page {
                 Page::Glyphs => fonts::samples_ui(ui, t),
                 Page::NameFonts => super::cosmetics::fonts_board(ui, t),
+                Page::TrayIcons => tray_board(ui, t),
                 Page::Icons => {
                     // Chaque icône à la taille des jetons puis en grand, son nom de code dessous.
                     let big = (1.5 * t.typography.icon).round();

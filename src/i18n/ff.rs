@@ -145,6 +145,10 @@ pub mod t {
         EMOJI_LOCKED = "Réservé à Nitro", "Nitro only";
         EMOJI_LOCKED_TIP = "Sans Nitro, cet emoji ne s'utilise que sur son serveur.", "Without Nitro, this emoji can only be used in its own server.";
 
+        // Autocollants des autres serveurs, verrouillés (lot L116).
+        STICKER_LOCKED_TIP = "Sans Nitro, cet autocollant ne s'utilise que sur son serveur.", "Without Nitro, this sticker can only be used in its own server.";
+        STICKER_LOCKED_PERM_TIP = "La permission d'utiliser des autocollants externes manque dans ce salon.", "The permission to use external stickers is missing in this channel.";
+
         // Groupes : icône, lien d'invitation, transfert de propriété (F20).
         GROUP_ICON = "Changer l'icône", "Change Icon";
         GROUP_ICON_UNREADABLE = "Cette image n'a pas pu être lue.", "This image could not be read.";

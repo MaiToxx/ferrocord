@@ -23,6 +23,8 @@ pub mod t {
         CANCELLING = "Annulation…", "Cancelling…";
         WAITING = "En attente…", "Waiting…";
         TOO_MANY = "Un message compte au plus 10 fichiers.", "A message can have at most 10 files.";
+        FOLDERS_SKIPPED = "Les dossiers ne peuvent pas être joints.", "Folders can't be attached.";
+        PATHS_REFUSED = "Un chemin trop long ou incomplet n'a pas été joint.", "A path that is too long or incomplete was not attached.";
         CHECKING_LIMIT = "Lecture de votre limite d'envoi auprès de Discord\u{a0}: réessayez dans un instant.", "Checking your upload limit with Discord: try again in a moment.";
         BUSY = "Trop d'envois en cours\u{a0}: attendez la fin de l'un d'eux.", "Too many uploads in progress: wait for one to finish.";
         BLOCKED = "Vous ne pouvez pas envoyer de fichiers ici.", "You can't send files here.";

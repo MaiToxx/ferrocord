@@ -231,13 +231,13 @@ fn update_from_detection_to_confirmed_relaunch() {
         let lower = head.to_lowercase();
         assert!(head.starts_with("GET "), "{head}");
         assert!(lower.contains(&format!("user-agent: ferrocord/{}\r\n", env!("CARGO_PKG_VERSION"))), "{head}");
-        for banned in ["authorization", "cookie", "x-super-properties", "x-discord", "discord", "x-fingerprint", "referer", "?"] {
+        for banned in ["authorization", "cookie", "x-super-properties", "x-discord", "discord", "x-fingerprint", "referer", "accept-encoding", "?"] {
             assert!(!lower.contains(banned), "« {banned} » dans {head}");
         }
         // Rien que les en-têtes ordinaires d'un client HTTP.
         for line in lower.lines().skip(1).filter(|l| !l.is_empty()) {
             let name = line.split(':').next().unwrap();
-            assert!(["host", "user-agent", "accept", "accept-encoding"].contains(&name), "en-tête inattendu : {line}");
+            assert!(["host", "user-agent", "accept"].contains(&name), "en-tête inattendu : {line}");
         }
     }
     drop(s);
@@ -270,6 +270,36 @@ fn update_from_detection_to_confirmed_relaunch() {
 /// du lancement attend un serveur qui ne répond pas : fermer Ferrocord
 /// pendant cette attente ne doit pas la faire passer pour une version qui
 /// n'a pas démarré.
+/// Notes de plusieurs versions : publication avec historique → manifeste lu par le fil d'installation
+/// → notes de chaque version sautée (de la plus récente à la plus ancienne) → notes cumulées gardées au
+/// téléchargement → rendues au lancement de la nouvelle version.
+#[test]
+fn skipped_versions_notes_reach_the_banner() {
+    use super::manifest::payload_json_history;
+    let (srv, k, home) = (Server::start(), keypair(), Home::new("historique"));
+    let v2 = binary(2);
+    let file = super::source::binary_name("9.1.0");
+    let history = [("9.0.5", "- cinq"), ("9.0.4", "- quatre"), ("9.0.2", "- deux"), ("0.9.0", "- trop vieux")];
+    let payload = payload_json_history("stable", "9.1.0", &srv.url(&format!("/m/f/releases/download/v9.1.0/{file}")), &sha(&v2), v2.len() as u64, "- neuf", &history);
+    srv.route("/m/f/releases/latest/download/ferrocord-manifeste.json", Reply::Body(sign(&k, &payload)));
+    srv.route("/m/f/releases/download/v9.1.0/Ferrocord-9.1.0-x64.exe", Reply::Body(v2.clone()));
+    let latest = srv.url("/m/f/releases/latest/download/ferrocord-manifeste.json");
+
+    // Installé : 9.0.3, donc 9.0.4, 9.0.5 et 9.1.0 sont nouvelles.
+    let installed = Version(9, 0, 3);
+    let mut s = home.service(public(&k), &latest, installed, MIN_GAP);
+    s.configure_updates(String::new());
+    let m = available(settle(&mut s));
+    let seen: Vec<String> = m.notes_since(installed).iter().map(|(v, n)| format!("{v} {n}")).collect();
+    assert_eq!(seen, ["9.1.0 - neuf", "9.0.5 - cinq", "9.0.4 - quatre"]);
+
+    // Au clic : les notes cumulées sont gardées, puis rendues au lancement de 9.1.0.
+    let dir = home.dir.join("notes");
+    let text = super::news::cumulative(&m, installed, crate::i18n::Lang::Fr);
+    super::news::save(&dir, "9.1.0", &text);
+    assert_eq!(super::news::pending(&dir, "9.1.0").as_deref(), Some("Version 9.1.0\n- neuf\n\nVersion 9.0.5\n- cinq\n\nVersion 9.0.4\n- quatre"));
+}
+
 #[test]
 fn confirmation_does_not_wait_for_a_silent_server() {
     let (k, home) = (keypair(), Home::new("muet"));
@@ -286,7 +316,7 @@ fn confirmation_does_not_wait_for_a_silent_server() {
     // La version 2 vient de remplacer la 1 : elle démarre à l'essai.
     let l = home.layout();
     std::fs::write(home.dir.join(swap::NEW), b"version 2").unwrap();
-    swap::stage(&l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha(b"version 2"), size: 9, notes: String::new(), deflate: None }).unwrap();
+    swap::stage(&l, &Manifest { version: Version(2, 0, 0), url: String::new(), sha256: sha(b"version 2"), size: 9, notes: String::new(), deflate: None, history: Vec::new() }).unwrap();
     assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Relaunch);
     assert_eq!(swap::startup(&l).unwrap(), swap::Startup::Continue);
     let mut s = home.service(public(&k), &silent, Version(2, 0, 0), Duration::ZERO);
@@ -353,7 +383,7 @@ fn bad_signature_other_channel_and_older_versions_are_refused() {
         assert_eq!(settle(&mut s), Status::UpToDate { refused: None }, "{path} : pas de retour en arrière");
     }
     // Même demandée de force, une version plus ancienne n'est pas téléchargée.
-    s.download(Manifest { version: Version(0, 9, 9), url: url.clone(), sha256: sha(&exe), size: exe.len() as u64, notes: String::new(), deflate: None });
+    s.download(Manifest { version: Version(0, 9, 9), url: url.clone(), sha256: sha(&exe), size: exe.len() as u64, notes: String::new(), deflate: None, history: Vec::new() });
     assert!(failure(settle(&mut s)).contains("plus ancienne"));
     assert!(!srv.paths().iter().any(|p| p == "/f.exe"), "l'exécutable n'a jamais été demandé");
     drop(s);

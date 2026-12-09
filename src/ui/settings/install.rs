@@ -76,10 +76,26 @@ impl App {
             Some(Status::Failed(why)) => f::failed(lang, why),
         };
         ui.label(RichText::new(line).color(t.colors.text));
-        if let Some(Status::Available(m)) = &status
-            && !m.notes.is_empty()
-        {
-            note(ui, t, &m.notes);
+        if let Some(Status::Available(m)) = &status {
+            let all = m.notes_since(crate::install::update::Version::current());
+            if let [(_, only)] = all.as_slice() {
+                // Une seule version : rendu d'avant.
+                if !only.is_empty() {
+                    note(ui, t, only);
+                }
+            } else {
+                // Plusieurs versions sautées : un titre et les notes de chacune, dans une zone
+                // défilante de hauteur bornée.
+                egui::ScrollArea::vertical().id_salt("notes_cumulees").max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (v, notes) in &all {
+                        ui.label(RichText::new(f::notes_heading(lang, v)).strong().color(t.colors.text));
+                        if !notes.is_empty() {
+                            note(ui, t, notes);
+                        }
+                        ui.add_space(t.spacing.item_y);
+                    }
+                });
+            }
         }
         // Le bouton de l'étape en cours (chaque étape suit un clic).
         let label = match &status {

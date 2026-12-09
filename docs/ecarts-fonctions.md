@@ -41,6 +41,8 @@ lancé pour cet audit.
 | Mise en forme : gras, italique, souligné, barré, titres, listes, citations, spoilers, code coloré, sous-texte `-#`, liens masqués, dates `<t:…>` | fait | `state/markdown/`, `ui/markdown.rs` |
 | Soulignement et barré tracés à la ligne de base, d'après les tables de la police (dans les messages et l'aperçu de la saisie) | fait | `ui/line_metrics.rs`, `ui/markdown.rs` |
 | Coloration du code : 24 langages (HTML, XML, PHP, Ruby, YAML, Dart, Zig…), 13 classes de couleur déduites des jetons du thème | fait | `state/markdown/highlight.rs`, `state/markdown/syntax.rs`, `theme/chat.rs` |
+| Lien vers un salon ou un message du client web : pastille (`#salon`, `#salon › 💬`, nom du serveur pour un autre serveur, `#salon inconnu` pour un salon caché ou introuvable), ouvert dans Ferrocord au clic ; le lien masqué garde son texte et s'ouvre aussi dans Ferrocord | fait | `state/chat_link.rs`, `ui/markdown.rs` (lot L117) |
+| Clic sur le tag de serveur d'un auteur ou d'un profil : carte du serveur (icône, nom, tag, membres, en ligne, « Aller au serveur » si membre), une demande par clic, gardée cinq minutes | fait | `ui/tag_card.rs`, `state/guild_profile.rs` (lot L117) ; pas de bouton « Rejoindre » |
 | Clic sur un emoji du fil : carte avec l'image, `:nom:` et la source (serveur rejoint, emoji par défaut ou serveur inconnu) ; Échap ou clic ailleurs la ferme | fait | `ui/emoji_card.rs` |
 | Recherche : calendrier sous `avant:`, `apres:` et `pendant:` (clic ou Entrée insère `AAAA-MM-JJ`, Haut et Bas d'une semaine, Alt+Gauche et Alt+Droite d'un jour, Page précédente et suivante d'un mois) | fait | `ui/search_dates.rs`, `ui/search.rs` |
 | Défilement au clic du milieu sur la liste des messages (repère rond, zone morte, vitesse croissante selon la courbe de Chromium, démarrage refusé sous une autre fenêtre ou sur un lien, arrêt par Échap, molette, clic ou perte du focus) ; inactif si le bouton du milieu sert d'appui-pour-parler | fait | `ui/scroll.rs`, `ui/chat.rs` |
@@ -63,8 +65,12 @@ lancé pour cet audit.
 | Messages `@silent` (drapeau `SUPPRESS_NOTIFICATIONS`) | absent | le drapeau n'est ni lu, ni posé à l'envoi (`@silent`), ni signalé |
 | Texte collé trop long converti en fichier `message.txt` | absent | seule l'erreur `MESSAGE_TOO_LONG` existe |
 | Pièces jointes : glisser-déposer, coller une image, progression, spoiler, texte alternatif, renommer | fait | `ui/upload.rs`, `src/attach.rs` |
+| Fichiers copiés dans l'Explorateur, collés par Ctrl+V ou « Coller » du clic droit | fait | `platform/clipboard_files.rs` (dix fichiers au plus, dossiers ignorés avec une note) ; Ctrl+V est vu aussi à son relâchement, Ctrl relâché avant V ne déclenche rien : refaire Ctrl+V |
+| Double-clic sur « + » : choix de fichiers direct | fait | `ui/composer_plus.rs` |
+| Réglage « Convertir les émoticônes » (`:)` → 🙂, `<3` → ❤️…) | fait | `state/emoticons.rs`, appliqué à l'envoi et à la modification (le brouillon n'est pas réécrit pendant la frappe) |
 | Images, GIF, WebP, APNG animés, visionneuse | fait | `ui/attachments.rs`, `ui/viewer.rs` |
 | Visionneuse : zoom, copier l'image, enregistrer l'image, ouvrir dans le navigateur | fait | `ui/viewer.rs`, `ui/image_ops.rs` (lot VID) |
+| Fichier joint (pas une image) : « Télécharger » ouvre la boîte « Enregistrer sous » (nom sûr pour Windows, `CON.png` devient `_CON.png`), télécharge en flux dans un fichier voisin renommé à la fin ; clic droit : enregistrer, copier le lien, ouvrir le lien | fait | `ui/attachments.rs`, `ui/image_ops.rs`, `platform/save.rs`, `net/cdn.rs` (`fetch_to`) (audit 2, lot L122) |
 | Menu contextuel d'une image (copier l'image, enregistrer, copier le lien, ouvrir le lien) | fait | clic droit sur une image du fil, et menu du message (`ui/image_ops.rs`, lot VID) |
 | **Lecture des vidéos et des sons dans le fil** (lecteur intégré, volume, plein écran) | **fait** | lecteur intégré `ui/player.rs` (MP4, MOV, WebM, audio ; volume, position, plein écran ; lot VID) ; plafond de taille ; non essayé sur un vrai fichier du compte |
 | Lecteurs intégrés des liens (YouTube, Twitch, Spotify…) | écarté | pages web : il faudrait un navigateur embarqué (plan, chapitre 5) ; vignette et lien suffisent |
@@ -209,6 +215,7 @@ lancé pour cet audit.
 | Fonction | État | Détail |
 |---|---|---|
 | Onglets Emojis et Autocollants, recherche, récents, sections par serveur, catégories Unicode, teinte de peau | fait | `ui/emoji_picker.rs`, `ui/stickers.rs` |
+| Autocollants de tous les serveurs : bouton et onglet toujours présents (MP compris), sections par serveur, ceux d'ailleurs grisés sans Nitro ou sans la permission d'utiliser des autocollants externes | fait | `state/emoji/usable.rs` (`picker_stickers`, `locked_stickers`) ; les paquets d'autocollants standard de Discord ne sont pas proposés |
 | Onglet GIF | **fait** | lot G |
 | Onglet Sons (en vocal) | partiel | bouton d'onglet « Sons » qui ouvre la fenêtre du tableau ; pas de grille dans le sélecteur |
 | Emojis favoris, emojis les plus utilisés (fréquence), synchronisés avec le compte | partiel | favoris synchronisés (lot G) ; « fréquents » lus mais jamais écrits : l'usage fait dans Ferrocord ne les met pas à jour |

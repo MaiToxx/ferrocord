@@ -133,6 +133,7 @@ fn leaves_picker_alone(ev: &Event) -> bool {
         | Event::Calls(_)
         | Event::Upload(_)
         | Event::Search(_)
+        | Event::GuildProfile(_)
         | Event::Inbox(_)
         | Event::Polls(_)
         | Event::Interactions(_)
@@ -720,6 +721,8 @@ pub struct Store {
     pub verification: super::verification::Verification,
     pub summaries: super::summaries::Summaries,
     pub discovery: super::discovery::Discovery,
+    /// Profils de serveur de la carte d'un tag (lot L117).
+    pub guild_profiles: super::guild_profile::GuildProfiles,
     /// Quêtes et solde d'Orbes (lot ND, `state::quests`).
     pub quests: super::quests::Quests,
     /// Défi de vérification en attente de la personne, un seul (lot L106).
@@ -830,7 +833,7 @@ impl Store {
         part!(
             guilds, dms, chans, unread, mentioned, mention_counts, outbox, access, chan_guild, unread_index, unread_from, unsent, sending, social, typing, last_sent, people, members, account, relations, reads, uploads, threads,
             stickers, servers, search, inbox, interactions, polls, invites, announce, guild_admin, chan_admin, roles_admin, moderation, events, community, expressions, voice, calls, stage, video, stream, activity, gifs, effects,
-            tags, widgets, shop, inventory, suggestions, saved, safety_hub, appdir, verification, summaries, discovery, quests,
+            tags, widgets, shop, inventory, suggestions, saved, safety_hub, appdir, verification, summaries, discovery, guild_profiles, quests,
         );
     }
 
@@ -907,6 +910,7 @@ impl Store {
         self.verification.clear();
         self.summaries.clear();
         self.discovery.clear();
+        self.guild_profiles.clear();
         self.quests.clear();
         self.offline = Default::default();
     }
@@ -942,6 +946,11 @@ impl Store {
             Event::AccountRestricted(on) => self.account_restricted = on,
             Event::Garde { genre, n } => self.relations.notify(super::relations::RelationsNotice::Rafale { genre, n }),
             Event::PeopleHub(hub) => {
+                // Instantané de démarrage affiché : ses présences et ses rôles passent dans la table de la connexion (lot L121).
+                if self.offline.user.is_some() && !hub.same(&self.people) {
+                    let seeds = self.people.lock().take_seeds();
+                    hub.lock().absorb_seeds(seeds);
+                }
                 self.people = hub;
                 self.keep_friend_presences();
             }
@@ -1528,6 +1537,7 @@ impl Store {
             Event::Verification(e) => self.apply_verification(e),
             Event::Summaries(e) => self.apply_summaries(e),
             Event::Discovery(e) => self.apply_discovery(e),
+            Event::GuildProfile(e) => self.apply_guild_profile(e),
             Event::Quests(e) => self.apply_quests(e),
             Event::Challenge(e) => self.apply_challenge(e),
         }

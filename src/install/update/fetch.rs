@@ -66,6 +66,9 @@ pub fn client() -> Result<reqwest::Client, String> {
         }
     });
     reqwest::Client::builder()
+        // Le plafond se lit sur `Content-Length`, absent d'une réponse décompressée.
+        .no_gzip()
+        .no_deflate()
         .user_agent(concat!("Ferrocord/", env!("CARGO_PKG_VERSION")))
         .redirect(policy)
         // L'adresse d'où l'on vient n'est pas redite à l'hôte où l'on est renvoyé.
