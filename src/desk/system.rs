@@ -148,6 +148,7 @@ fn install_handlers(tx: mpsc::Sender<DeskEvent>, wake: Wake) {
         let ev = match e.id.as_ref() {
             "show" => DeskEvent::TrayShow,
             "hide" => DeskEvent::TrayHide,
+            "restart" => DeskEvent::TrayRestart,
             "quit" => DeskEvent::TrayQuit,
             id => match STATUSES.iter().find(|s| id.strip_prefix("status:") == Some(**s)) {
                 Some(s) => DeskEvent::TrayStatus(s),
@@ -188,8 +189,9 @@ fn menu(state: &TrayState) -> Option<Menu> {
         .collect();
     let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i as &dyn IsMenuItem).collect();
     let status = Submenu::with_items(nt::TRAY_STATUS.get(lang), known, &refs).ok()?;
+    let restart = MenuItem::with_id("restart", nt::TRAY_RESTART.get(lang), true, None);
     let quit = MenuItem::with_id("quit", nt::TRAY_QUIT.get(lang), true, None);
-    Menu::with_items(&[&toggle, &status, &PredefinedMenuItem::separator(), &quit]).ok()
+    Menu::with_items(&[&toggle, &status, &PredefinedMenuItem::separator(), &restart, &quit]).ok()
 }
 
 impl Tray {

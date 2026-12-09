@@ -316,6 +316,13 @@ impl App {
                     }
                     self.flush_commands();
                 }
+                // Même fermeture que « Quitter » ; la sortie du programme relance
+                // l'exécutable en cours (mécanisme de « Redémarrer pour mettre à jour »).
+                DeskEvent::TrayRestart => {
+                    crate::install::request_restart();
+                    self.desk.quitting = true;
+                    self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 DeskEvent::TrayQuit => {
                     self.desk.quitting = true;
                     self.ctx.send_viewport_cmd(ViewportCommand::Close);
