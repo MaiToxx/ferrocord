@@ -1,7 +1,10 @@
 //! Sons d'interface de Ferrocord : sonneries, micro et casque, arrivées et
 //! départs du vocal, notifications. Ce sont des sons D'ORIGINE, fabriqués par
-//! le petit synthétiseur de [`synth`] : rien n'est embarqué, téléchargé, ni
-//! repris d'un autre logiciel.
+//! le petit synthétiseur de [`synth`] : rien n'est embarqué ni repris d'un
+//! autre logiciel. Ils servent de repli : si l'utilisateur le veut (réglage
+//! « Sons de Discord », actif par défaut), les sons de Discord, téléchargés
+//! sur son PC à l'usage ([`discord`]), passent avant eux ; ils ne sont jamais
+//! livrés avec Ferrocord.
 //!
 //! Une seule famille : la gamme pentatonique de ré majeur (ré mi fa♯ la si),
 //! le même timbre de base plus ou moins feutré, la même petite réverbération,
@@ -13,6 +16,7 @@
 //! Format commun : 48 kHz, stéréo, 16 bits ; début et fin à zéro (aucun
 //! clic), crête à −6 dBFS au plus.
 
+pub mod discord;
 pub mod perso;
 pub mod synth;
 
@@ -123,6 +127,15 @@ pub fn recette(kind: Kind) -> Recette {
         },
         // Appel sortant : deux notes lentes, deux fois, puis un long silence.
         Kind::CallOut => Recette { notes: const { &[n(0.0, LA3, 0.30, 0.50), n(0.32, RE4, 0.35, 0.60), n(1.10, LA3, 0.30, 0.50), n(1.42, RE4, 0.35, 0.60)] }, duree: 3.0, passe_bas: 3000.0, reverb: (0.18, 0.5), fondu: 0.3, niveau: -5.0, ..COURT },
+        // Message du salon que je regarde : la tierce du message, une seule note, plus brève et plus discrète.
+        Kind::CurrentChannel => Recette { notes: const { &[n(0.0, FA4, 0.07, 0.10)] }, duree: 0.3, reverb: (0.10, 0.15), fondu: 0.05, niveau: -5.0, ..COURT },
+        // Ma caméra s'allume : une quinte qui monte, claire.
+        Kind::CameraOn => Recette { notes: const { &[n(0.0, RE4, 0.08, 0.10), n(0.08, LA4, 0.2, 0.34)] }, timbre: CLAIR, duree: 0.55, passe_bas: 5000.0, niveau: -2.0, ..COURT },
+        // Un spectateur rejoint mon direct : deux notes qui montent vers la tierce haute.
+        Kind::ViewerJoin => Recette { notes: const { &[n(0.0, LA3, 0.08, 0.10), n(0.09, FA4, 0.2, 0.36)] }, duree: 0.6, niveau: -2.0, ..COURT },
+        // Appuyer-pour-parler : un tic très bref et feutré, plus haut à l'appui, plus bas au relâchement.
+        Kind::PttStart => Recette { notes: const { &[n(0.0, LA4, 0.035, 0.045)] }, timbre: FEUTRE, duree: 0.14, passe_bas: 2800.0, reverb: (0.05, 0.08), fondu: 0.03, niveau: -4.0, ..COURT },
+        Kind::PttStop => Recette { notes: const { &[n(0.0, RE4, 0.035, 0.045)] }, timbre: FEUTRE, duree: 0.14, passe_bas: 2800.0, reverb: (0.05, 0.08), fondu: 0.03, niveau: -4.0, ..COURT },
     }
 }
 
@@ -142,6 +155,27 @@ pub fn rendre(r: &Recette) -> Vec<f32> {
         buf.extend_from_within(..cycle);
     }
     buf
+}
+
+/// Écart entre deux sonneries d'un appel, selon l'origine du son joué (lot
+/// L115). Les fichiers de Discord se répètent comme chez Serein : l'appel
+/// entrant toutes les 6 s, le sortant toutes les 3 s ; le son de Ferrocord garde
+/// son rythme (4 s, la durée de ses deux cycles, et 3 s). `discord` : le
+/// réglage « Sons de Discord » est actif et le fichier est téléchargé (voir
+/// [`discord::disponible`]) sans qu'un fichier personnel ne le remplace.
+pub fn cadence_sonnerie(kind: Kind, discord: bool) -> std::time::Duration {
+    let secondes = match (kind, discord) {
+        (Kind::Ring, true) => 6,
+        (Kind::Ring, false) => 4,
+        _ => 3,
+    };
+    std::time::Duration::from_secs(secondes)
+}
+
+/// La sonnerie `kind` vient-elle du fichier de Discord ? Vrai si le réglage
+/// est actif, le fichier est présent et aucun fichier personnel ne passe avant.
+pub fn sonnerie_de_discord(kind: Kind, actif: bool) -> bool {
+    actif && discord::disponible(kind) && perso::dossier().is_none_or(|d| perso::chercher(&d, kind).is_none())
 }
 
 /// Son intégré de `kind`, en 16 bits (48 kHz, stéréo entrelacée).

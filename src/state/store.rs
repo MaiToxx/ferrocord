@@ -233,6 +233,20 @@ impl ChanState {
         self.viewing
     }
 
+    /// Le bas du salon est à l'écran : le dernier message gardé est affiché et
+    /// aucun plus récent n'attend d'être rechargé. Un salon chargé et encore
+    /// vide compte aussi (son premier message arrive sous les yeux). Sert au
+    /// son « message dans le salon ouvert » (lot L115).
+    pub fn at_latest(&self) -> bool {
+        if self.newer {
+            return false;
+        }
+        match self.msgs.back() {
+            Some(last) => self.viewing.is_some_and(|(_, shown)| shown >= last.id),
+            None => self.loaded,
+        }
+    }
+
     /// Insère en gardant l'ordre croissant des identifiants (l'arrivée peut
     /// être légèrement désordonnée).
     fn insert_sorted(&mut self, m: Message) {

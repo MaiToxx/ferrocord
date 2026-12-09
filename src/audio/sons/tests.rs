@@ -50,6 +50,7 @@ fn plage(kind: Kind) -> (f32, f32) {
         Kind::VoiceMute | Kind::VoiceUnmute => (0.12, 0.26),
         Kind::VoiceDeafen | Kind::VoiceUndeafen => (0.2, 0.4),
         Kind::Reaction => (0.1, 0.3),
+        Kind::PttStart | Kind::PttStop => (0.1, 0.2),
         Kind::Ring => (4.0, 4.0),
         Kind::CallOut => (3.0, 3.0),
         _ => (0.3, 1.5),
@@ -340,6 +341,142 @@ fn la_banque_prefere_le_fichier_personnel_valide() {
 
     // Sans dossier : sons intégrés.
     assert!(!Banque::new(None).son(Kind::Mention).perso);
+}
+
+/// MP3 d'essai fabriqué à la main : des trames MPEG-1 couche III de silence
+/// (128 kb/s, 44,1 kHz, stéréo), `trames` fois. Ce ne sont PAS des octets d'un son
+/// de Discord : un en-tête et des zéros.
+fn mp3_silencieux(trames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..trames {
+        out.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        out.extend(std::iter::repeat_n(0u8, 413));
+    }
+    out
+}
+
+#[test]
+fn le_decodeur_lit_le_mp3_d_essai() {
+    let pcm = perso::decoder(mp3_silencieux(12), "mp3").expect("les trames de silence se décodent");
+    assert!(secondes(&pcm) > 0.2, "{}", secondes(&pcm));
+    assert!(pcm.iter().all(|s| *s == 0), "silence");
+}
+
+/// Lot L115 : personnel d'abord, puis Discord (réglage actif), puis synthétisé.
+#[test]
+fn la_banque_suit_l_ordre_personnel_discord_synthetise() {
+    let perso_dir = Dossier::new("ordre-perso");
+    let discord_dir = Dossier::new("ordre-discord");
+    let fichier = discord::entree(Kind::VoiceMute).unwrap().fichier;
+    let integre = super::integre(Kind::VoiceMute);
+    let mut b = Banque::new(Some(perso_dir.0.clone())).avec_discord(Some(discord_dir.0.clone()), true);
+
+    // Rien de téléchargé : le son de Ferrocord.
+    let s = b.son(Kind::VoiceMute);
+    assert!(!s.perso && !s.discord);
+    assert_eq!(&*s.pcm, &integre[..]);
+
+    // Fichier de Discord téléchargé : pris au son suivant, sans relancer.
+    std::fs::write(discord_dir.0.join(fichier), mp3_silencieux(12)).unwrap();
+    let d = b.son(Kind::VoiceMute);
+    assert!(d.discord && !d.perso);
+    assert_ne!(&*d.pcm, &integre[..]);
+    assert!(std::sync::Arc::ptr_eq(&d.wav, &b.son(Kind::VoiceMute).wav), "gardé en mémoire");
+    assert!(!b.son(Kind::VoiceUnmute).discord, "un son sans fichier reste synthétisé");
+
+    // Fichier personnel valide : il passe avant celui de Discord.
+    std::fs::write(perso_dir.0.join("mute.wav"), wav_test(22_050, 1, 0.2)).unwrap();
+    let p = b.son(Kind::VoiceMute);
+    assert!(p.perso && !p.discord);
+
+    // Personnel illisible : Discord reprend la main (et non le son de Ferrocord).
+    std::fs::write(perso_dir.0.join("mute.wav"), b"n'importe quoi").unwrap();
+    let apres = b.son(Kind::VoiceMute);
+    assert!(apres.discord && !apres.perso);
+    std::fs::remove_file(perso_dir.0.join("mute.wav")).unwrap();
+
+    // Réglage coupé : le son de Ferrocord, sans rien effacer.
+    b.set_discord(false);
+    let coupe = b.son(Kind::VoiceMute);
+    assert!(!coupe.discord && !coupe.perso);
+    assert_eq!(&*coupe.pcm, &integre[..]);
+    assert!(discord_dir.0.join(fichier).exists(), "couper le réglage n'efface rien");
+    b.set_discord(true);
+    assert!(b.son(Kind::VoiceMute).discord, "réactivé : le fichier est repris");
+
+    // Fichier de Discord abîmé : le son de Ferrocord, sans planter.
+    std::fs::write(discord_dir.0.join(fichier), b"pas un mp3").unwrap();
+    let abime = b.son(Kind::VoiceMute);
+    assert!(!abime.discord && !abime.perso);
+    assert_eq!(&*abime.pcm, &integre[..]);
+
+    // Sans dossier de Discord ni réglage : jamais de son de Discord.
+    assert!(!Banque::new(None).son(Kind::VoiceMute).discord);
+    assert!(!Banque::new(Some(perso_dir.0.clone())).son(Kind::VoiceMute).discord);
+    // Fichier trop gros pour un son de Discord : ignoré.
+    std::fs::write(discord_dir.0.join(fichier), vec![0u8; discord::TAILLE_MAX + 1]).unwrap();
+    assert!(!b.son(Kind::VoiceMute).discord);
+}
+
+/// Lot L115 : la table des sons de Discord.
+#[test]
+fn la_table_des_sons_de_discord_est_complete_et_bien_formee() {
+    use crate::net::cdn::CdnHosts;
+    assert_eq!(discord::TABLE.len(), 16);
+    let mut kinds = std::collections::HashSet::new();
+    let mut fichiers = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for e in discord::TABLE {
+        assert!(kinds.insert(e.kind) && fichiers.insert(e.fichier) && ids.insert(e.id), "{} en double", e.fichier);
+        // Adresse acceptée par la règle de l'hôte, et seulement elle : discord.com exactement, /assets/…mp3.
+        let url = e.url(discord::HOTE);
+        assert_eq!(CdnHosts::Discord.check(&url).as_deref(), Some(url.as_str()), "{url}");
+        assert!(url.starts_with("https://discord.com/assets/") && url.ends_with(".mp3"), "{url}");
+        assert_eq!(e.sha256.len(), 64, "{}", e.fichier);
+        assert!(e.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", e.fichier);
+        assert!(!e.id.is_empty() && e.id.bytes().all(|b| b.is_ascii_hexdigit()), "{}", e.id);
+        assert!(e.fichier.ends_with(".mp3") && e.fichier.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), "{}", e.fichier);
+        assert_eq!(discord::entree(e.kind), Some(&e));
+    }
+    // Les seize sons voulus.
+    for fichier in [
+        "message", "current-channel", "incoming-ring", "outgoing-ring", "mute", "unmute", "deafen", "undeafen", "camera-on", "screen-share-on", "screen-share-off", "user-join", "user-leave", "viewer-join", "ptt-start", "ptt-stop",
+    ] {
+        assert!(fichiers.contains(format!("{fichier}.mp3").as_str()), "{fichier}");
+    }
+    // L'hôte est exactement discord.com : ni sous-domaine, ni chemin voisin, ni paramètre.
+    for mauvais in [
+        "https://cdn.discord.com/assets/3ed22d14f3c30bc4.mp3",
+        "https://discord.com.evil.tld/assets/3ed22d14f3c30bc4.mp3",
+        "http://discord.com/assets/3ed22d14f3c30bc4.mp3",
+        "https://discord.com:8443/assets/3ed22d14f3c30bc4.mp3",
+        "https://discord.com/assets/3ed22d14f3c30bc4.exe",
+        "https://discord.com/assets/3ed22d14f3c30bc4.mp3?x=1",
+        "https://discord.com/assets/../api/v10/users/@me",
+        "https://discord.com/assets/.mp3",
+        "https://discord.com/api/v10/gateway",
+        "https://discord.com/assets/zz.mp3",
+        "https://user@discord.com/assets/3ed22d14f3c30bc4.mp3",
+    ] {
+        assert!(CdnHosts::Discord.check(mauvais).is_none(), "{mauvais}");
+    }
+    // Chaque événement de la table a bien un nom de fichier personnel, et la table n'invente pas d'événement.
+    assert!(discord::TABLE.iter().all(|e| Kind::ALL.contains(&e.kind)));
+}
+
+/// Lot L115 : les sonneries de Discord se répètent à leur rythme (6 s, 3 s), celles de Ferrocord au leur.
+#[test]
+fn les_sonneries_gardent_leur_cadence_selon_l_origine() {
+    use std::time::Duration;
+    assert_eq!(cadence_sonnerie(Kind::Ring, true), Duration::from_secs(6));
+    assert_eq!(cadence_sonnerie(Kind::CallOut, true), Duration::from_secs(3));
+    assert_eq!(cadence_sonnerie(Kind::Ring, false), Duration::from_secs(4));
+    assert_eq!(cadence_sonnerie(Kind::CallOut, false), Duration::from_secs(3));
+    // Le son de Ferrocord tient dans son rythme : quatre secondes, trois secondes.
+    assert_eq!(recette(Kind::Ring).duree_totale(), 4.0);
+    assert_eq!(recette(Kind::CallOut).duree_totale(), 3.0);
+    // Aucun fichier téléchargé dans cette séance d'essai : jamais le rythme de Discord.
+    assert!(!sonnerie_de_discord(Kind::CallOut, false));
 }
 
 #[test]

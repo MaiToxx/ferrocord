@@ -90,6 +90,8 @@ pub(super) struct Pending {
     message: u64,
     ping: bool,
     alert: Option<notify::Alert>,
+    /// Son d'un message du salon ouvert, sans notification (lot L115).
+    cue: Option<Kind>,
 }
 
 impl Pending {
@@ -177,13 +179,22 @@ impl App {
         let facts = notify::facts(&self.store, m, self.window_focused());
         let ping = facts.author != facts.me && (m.guild_id.is_none() || notify::pings(&self.store.account.notifs, &facts));
         let alert = notify::alert(&self.store, m, self.window_focused(), self.lang, self.h24());
-        Pending { channel: m.channel_id, message: m.id, ping, alert }
+        // Salon ouvert, fenêtre au premier plan, bas du salon à l'écran : pas de
+        // notification, mais le son discret du client officiel.
+        let latest = self.store.chans.get(&m.channel_id).is_some_and(|cs| cs.at_latest());
+        let cue = notify::open_channel_cue(&self.store.account.notifs, &facts, latest);
+        Pending { channel: m.channel_id, message: m.id, ping, alert, cue }
     }
 
     /// Après : mention comptée (si le magasin a marqué le salon), notification, son, clignotement.
     pub(super) fn desk_after(&mut self, p: Pending) {
         if p.ping && self.store.mentioned().contains(&p.channel) {
             self.desk.mentions.add(p.channel);
+        }
+        if let Some(kind) = p.cue
+            && self.desk.throttle.allow(p.channel, Instant::now())
+        {
+            self.voice_sound(kind);
         }
         let Some(a) = p.alert else { return };
         self.desk.note_toast(p.channel, p.message);

@@ -22,8 +22,7 @@ use crate::theme::{icons::Icon, Tokens};
 use eframe::egui::{self, pos2, Color32, Id, Painter, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::time::{Duration, Instant};
 
-/// Écart entre deux sonneries, et durée maximale de la sonnerie locale.
-const RING_EVERY: Duration = Duration::from_secs(4);
+/// Durée maximale de la sonnerie locale ; l'écart entre deux sonneries vient de `ring_every`.
 const RING_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -149,6 +148,7 @@ impl App {
     /// À chaque image : sonnerie des appels entrants, messages d'échec du lot.
     pub(super) fn calls_tick(&mut self) {
         let now = Instant::now();
+        let every = self.ring_every(Kind::Ring);
         let rings = self.store.incoming_calls();
         let fresh = rings.iter().copied().find(|c| !self.calls_ui.ringing.contains(c));
         if rings.is_empty() {
@@ -160,7 +160,7 @@ impl App {
             self.desk_ring(Some(&alert));
         } else if let (Some(start), Some(last)) = (self.calls_ui.ring_started, self.calls_ui.last_ring)
             && now.duration_since(start) < RING_MAX
-            && now.duration_since(last) >= RING_EVERY
+            && now.duration_since(last) >= every
         {
             self.calls_ui.last_ring = Some(now);
             self.desk_ring(None);
@@ -168,7 +168,7 @@ impl App {
         if let (Some(start), Some(last)) = (self.calls_ui.ring_started, self.calls_ui.last_ring)
             && now.duration_since(start) < RING_MAX
         {
-            self.ctx.request_repaint_after(RING_EVERY.saturating_sub(now.duration_since(last)));
+            self.ctx.request_repaint_after(every.saturating_sub(now.duration_since(last)));
         }
         self.calls_ui.ringing = rings;
         let h24 = self.h24();

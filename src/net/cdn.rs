@@ -3,7 +3,9 @@
 //! Le CDN n'a jamais besoin du jeton : le client HTTP d'ici est distinct de
 //! celui de l'API, sans en-tête `Authorization`, sans cookies, sans proxy,
 //! sans suivre les redirections, et ne contacte que les domaines du CDN de
-//! Discord (vérifiés avant chaque requête par [`CdnHosts::check`]).
+//! Discord (vérifiés avant chaque requête par [`CdnHosts::check`]). Seule
+//! exception : les sons de l'application, que le client officiel sert depuis
+//! `discord.com/assets/…mp3` (voir [`is_discord_sound`]).
 
 use crate::state::model::ImageRef;
 use std::time::Duration;
@@ -36,7 +38,8 @@ pub fn accepted_size(px: u32, fine: bool) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CdnHosts {
     /// `https://cdn.discordapp.com` et `https://media.discordapp.net`, sans
-    /// identifiants, port explicite ni fragment.
+    /// identifiants, port explicite ni fragment ; et les sons de l'application
+    /// (`https://discord.com/assets/<empreinte>.mp3`, lot L115).
     Discord,
     /// Tests seulement : `http://127.0.0.1` (tout port).
     Loopback,
@@ -57,7 +60,7 @@ impl CdnHosts {
             CdnHosts::Discord => {
                 u.scheme() == "https"
                     && u.port().is_none()
-                    && (u.domain().is_some_and(|h| h == "cdn.discordapp.com" || h == "media.discordapp.net" || is_external_proxy(h)) || is_twemoji(&u) || is_gif_media(&u))
+                    && (u.domain().is_some_and(|h| h == "cdn.discordapp.com" || h == "media.discordapp.net" || is_external_proxy(h)) || is_twemoji(&u) || is_gif_media(&u) || is_discord_sound(&u))
             }
             CdnHosts::Loopback => u.scheme() == "http" && u.host_str() == Some("127.0.0.1"),
         };
@@ -75,6 +78,16 @@ fn is_twemoji(u: &reqwest::Url) -> bool {
     u.domain() == Some("cdn.jsdelivr.net")
         && u.query().is_none()
         && u.path().strip_prefix("/gh/jdecked/twemoji@16.0.1/assets/72x72/").and_then(|f| f.strip_suffix(".png")).is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+/// Son de l'application hébergé par Discord (lot L115) : l'hôte exactement
+/// `discord.com` (ni sous-domaine, ni autre domaine), le chemin
+/// `/assets/<empreinte hexadécimale>.mp3`, sans paramètres. Le client
+/// officiel va chercher ses sons au même endroit.
+pub fn is_discord_sound(u: &reqwest::Url) -> bool {
+    u.domain() == Some("discord.com")
+        && u.query().is_none()
+        && u.path().strip_prefix("/assets/").and_then(|f| f.strip_suffix(".mp3")).is_some_and(|f| !f.is_empty() && f.len() <= 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Médias du sélecteur de GIF (lot G) : les réponses de `/gifs/*` désignent
@@ -448,6 +461,12 @@ impl Cdn {
     /// Télécharge `url` (qui doit passer [`CdnHosts::check`]). Aucune
     /// donnée d'identification n'est envoyée.
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        self.fetch_within(url, self.limits.max_bytes).await
+    }
+
+    /// Comme [`Cdn::fetch`], avec une réponse bornée à `max` octets au plus
+    /// (jamais plus que la borne du client).
+    pub async fn fetch_within(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         let Some(url) = self.hosts.check(url) else { return Err(FetchError::Refused("adresse d'image refusée".into())) };
         let mut resp = self.http.get(url).send().await.map_err(|e| FetchError::Network(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
@@ -461,7 +480,7 @@ impl Cdn {
             408 | 500..=599 =>return Err(FetchError::Network(format!("HTTP {status}"))),
             _ => return Err(FetchError::Refused(format!("HTTP {status}"))),
         }
-        let max = self.limits.max_bytes;
+        let max = max.min(self.limits.max_bytes);
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(FetchError::Refused("image trop grosse".into()));
         }

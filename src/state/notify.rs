@@ -71,12 +71,24 @@ pub enum Kind {
     /// l'arrivée et le départ de quelqu'un d'autre.
     VoiceConnect,
     VoiceDisconnect,
+    /// Message arrivé dans le salon que je regarde (fenêtre au premier plan,
+    /// bas du salon à l'écran) : un son plus discret que « Message », qui ne
+    /// s'accompagne d'aucune notification (lot L115, repris de Serein).
+    CurrentChannel,
+    /// J'allume ma caméra dans un appel (lot L115).
+    CameraOn,
+    /// Quelqu'un se met à regarder mon direct (lot L115).
+    ViewerJoin,
+    /// Appuyer-pour-parler : la touche est enfoncée, relâchée (lot L115).
+    PttStart,
+    PttStop,
 }
 
 impl Kind {
     /// Tous les sons, dans l'ordre de la page « Sons ».
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 23] = [
         Kind::Message,
+        Kind::CurrentChannel,
         Kind::Mention,
         Kind::VoiceDeafen,
         Kind::VoiceUndeafen,
@@ -86,10 +98,14 @@ impl Kind {
         Kind::VoiceLeave,
         Kind::VoiceConnect,
         Kind::VoiceDisconnect,
+        Kind::CameraOn,
+        Kind::PttStart,
+        Kind::PttStop,
         Kind::CallOut,
         Kind::Ring,
         Kind::StreamStart,
         Kind::StreamStop,
+        Kind::ViewerJoin,
         Kind::FriendRequest,
         Kind::EventStart,
         Kind::Reaction,
@@ -117,6 +133,11 @@ impl Kind {
             Kind::Reminder => 15,
             Kind::VoiceConnect => 16,
             Kind::VoiceDisconnect => 17,
+            Kind::CurrentChannel => 18,
+            Kind::CameraOn => 19,
+            Kind::ViewerJoin => 20,
+            Kind::PttStart => 21,
+            Kind::PttStop => 22,
         }
     }
 }
@@ -199,6 +220,46 @@ pub fn decide(n: &Notifs, f: &Facts) -> Option<Kind> {
         Level::All | Level::Inherit => Some(if ping { Kind::Mention } else { Kind::Message }),
         Level::Mentions => ping.then_some(Kind::Mention),
         Level::Nothing => None,
+    }
+}
+
+/// Son d'un message arrivé dans le salon que je regarde (lot L115). Le
+/// client officiel joue alors un son à part, plus discret, au lieu de la
+/// notification : seulement si la fenêtre est au premier plan **et** que le
+/// bas du salon est à l'écran (`latest`) ; sinon le message passe en silence,
+/// comme avant. Toutes les autres règles de [`decide`] restent : ni mon propre
+/// message, ni une personne bloquée, ni « Ne pas déranger », ni un salon muet,
+/// ni un niveau « rien ». Logique reprise de Serein (`notification_runtime.rs`,
+/// choix de `current-channel`), adaptée aux règles de Ferrocord.
+pub fn open_channel_cue(n: &Notifs, f: &Facts, latest: bool) -> Option<Kind> {
+    if !f.viewing || !latest {
+        return None;
+    }
+    decide(n, &Facts { viewing: false, ..f.clone() }).map(|_| Kind::CurrentChannel)
+}
+
+/// Appuyer-pour-parler : un son à l'enfoncement, un au relâchement, jamais
+/// de répétition tant que la touche reste tenue (lot L115). Repris de
+/// `PttCues` de Serein (`notification_runtime.rs`), adapté à [`Kind`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PttCues {
+    active: bool,
+}
+
+impl PttCues {
+    /// `mode` : le mode appuyer-pour-parler est choisi ; `in_call` : un appel
+    /// ou un salon vocal est en cours ; `held` : la touche est tenue. Sans
+    /// session d'appuyer-pour-parler vivante, l'état est remis à zéro sans
+    /// bruit : finir l'appel ou changer de mode pendant l'appui n'est pas un
+    /// relâchement, et une touche déjà tenue avant que l'appel soit vivant
+    /// ne sonne qu'à l'instant où il l'est.
+    pub fn update(&mut self, mode: bool, in_call: bool, held: bool) -> Option<Kind> {
+        if !(mode && in_call) {
+            self.active = false;
+            return None;
+        }
+        let before = std::mem::replace(&mut self.active, held);
+        (before != held).then_some(if held { Kind::PttStart } else { Kind::PttStop })
     }
 }
 
@@ -290,7 +351,7 @@ impl Alert {
             Kind::Message => self.body = xt::TOAST_HIDDEN.get(lang).to_string(),
             // Sonnerie et sons du vocal : leur texte ne cite aucun message.
             Kind::VoiceJoin | Kind::VoiceLeave | Kind::VoiceMute | Kind::VoiceUnmute | Kind::Ring => {}
-            Kind::VoiceDeafen | Kind::VoiceUndeafen | Kind::CallOut | Kind::StreamStart | Kind::StreamStop | Kind::FriendRequest | Kind::EventStart | Kind::Reaction | Kind::Reminder | Kind::VoiceConnect | Kind::VoiceDisconnect => {}
+            Kind::VoiceDeafen | Kind::VoiceUndeafen | Kind::CallOut | Kind::StreamStart | Kind::StreamStop | Kind::FriendRequest | Kind::EventStart | Kind::Reaction | Kind::Reminder | Kind::VoiceConnect | Kind::VoiceDisconnect | Kind::CurrentChannel | Kind::CameraOn | Kind::ViewerJoin | Kind::PttStart | Kind::PttStop => {}
         }
         self
     }
@@ -486,11 +547,14 @@ pub struct DeskPrefs {
     pub preview: bool,
     /// Sons coupés un par un (bits de [`Kind::bit`]) ; 0 : tous joués.
     pub muted_sounds: u32,
+    /// Sons de Discord téléchargés sur ce PC, préférés aux sons de Ferrocord
+    /// (lot L115) ; actif par défaut. Les couper n'efface rien.
+    pub discord_sounds: bool,
 }
 
 impl Default for DeskPrefs {
     fn default() -> Self {
-        DeskPrefs { toasts: true, sounds: true, volume: 60, badge: true, tray: true, close_to_tray: true, preview: true, muted_sounds: 0 }
+        DeskPrefs { toasts: true, sounds: true, volume: 60, badge: true, tray: true, close_to_tray: true, preview: true, muted_sounds: 0, discord_sounds: true }
     }
 }
 
@@ -504,6 +568,7 @@ const K_TRAY: &str = "zone_de_notification";
 const K_CLOSE: &str = "croix_dans_la_zone";
 const K_PREVIEW: &str = "texte_du_message";
 const K_MUTED: &str = "sons_coupes";
+const K_DISCORD: &str = "sons_de_discord";
 
 impl DeskPrefs {
     /// Ce son est-il joué (sons activés, volume non nul, son pas coupé) ?
@@ -514,8 +579,8 @@ impl DeskPrefs {
     /// Texte de `notify.toml`.
     pub fn to_toml(&self) -> String {
         format!(
-            "# Notifications de bureau de Ferrocord (réglages de cet ordinateur).\n{K_TOASTS} = {}\n{K_SOUNDS} = {}\n{K_VOLUME} = {}\n{K_BADGE} = {}\n{K_TRAY} = {}\n{K_CLOSE} = {}\n{K_PREVIEW} = {}\n{K_MUTED} = {}\n",
-            self.toasts, self.sounds, self.volume, self.badge, self.tray, self.close_to_tray, self.preview, self.muted_sounds
+            "# Notifications de bureau de Ferrocord (réglages de cet ordinateur).\n{K_TOASTS} = {}\n{K_SOUNDS} = {}\n{K_VOLUME} = {}\n{K_BADGE} = {}\n{K_TRAY} = {}\n{K_CLOSE} = {}\n{K_PREVIEW} = {}\n{K_MUTED} = {}\n{K_DISCORD} = {}\n",
+            self.toasts, self.sounds, self.volume, self.badge, self.tray, self.close_to_tray, self.preview, self.muted_sounds, self.discord_sounds
         )
     }
 
@@ -539,6 +604,7 @@ impl DeskPrefs {
                 K_TRAY => flag(&mut p.tray),
                 K_CLOSE => flag(&mut p.close_to_tray),
                 K_PREVIEW => flag(&mut p.preview),
+                K_DISCORD => flag(&mut p.discord_sounds),
                 K_VOLUME => {
                     if let Some(i) = v.as_integer()
                         && let Ok(n) = i64::from_str_radix(i.as_str(), i.radix())
@@ -721,7 +787,7 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_tolerate_bad_values() {
-        let p = DeskPrefs { toasts: false, sounds: true, volume: 35, badge: false, tray: false, close_to_tray: true, preview: false, muted_sounds: 1 << 9 };
+        let p = DeskPrefs { toasts: false, sounds: true, volume: 35, badge: false, tray: false, close_to_tray: true, preview: false, muted_sounds: 1 << 9, discord_sounds: false };
         assert_eq!(DeskPrefs::parse(&p.to_toml()), Ok(p));
         assert_eq!(DeskPrefs::parse(""), Ok(DeskPrefs::default()));
         let odd = DeskPrefs::parse("sons = \"oui\"\nvolume = 400\ninconnu = 1\nnotifications = false").unwrap();
@@ -729,6 +795,78 @@ mod tests {
         assert_eq!(DeskPrefs::parse("volume = -3").unwrap().volume, 0);
         assert!(DeskPrefs::parse("sons = ").is_err());
         assert!(DeskPrefs::default().close_to_tray, "activé par défaut, comme Discord");
+    }
+
+    /// Lot L115 : « Sons de Discord » est actif par défaut, se relit, et un fichier
+    /// d'avant ce réglage le garde actif.
+    #[test]
+    fn discord_sounds_are_on_by_default_and_round_trip() {
+        assert!(DeskPrefs::default().discord_sounds);
+        assert!(DeskPrefs::parse("volume = 50").unwrap().discord_sounds, "fichier d'avant le réglage");
+        assert!(!DeskPrefs::parse("sons_de_discord = false").unwrap().discord_sounds);
+        let off = DeskPrefs { discord_sounds: false, ..DeskPrefs::default() };
+        assert_eq!(DeskPrefs::parse(&off.to_toml()), Ok(off));
+        assert!(DeskPrefs::parse(&DeskPrefs::default().to_toml()).unwrap().discord_sounds);
+        assert!(DeskPrefs::parse("sons_de_discord = \"non\"").unwrap().discord_sounds, "valeur illisible : le défaut");
+    }
+
+    /// Lot L115 : les bits des sons sont distincts et tiennent dans le fichier.
+    #[test]
+    fn every_sound_has_its_own_bit() {
+        let all = Kind::ALL.iter().fold(0u32, |m, k| {
+            assert_eq!(m & k.bit(), 0, "{k:?} en double");
+            m | k.bit()
+        });
+        assert_eq!(all.count_ones() as usize, Kind::ALL.len());
+        // Les bits écrits dans `notify.toml` avant ce lot ne bougent pas.
+        assert_eq!((Kind::Message.bit(), Kind::Reminder.bit(), Kind::VoiceDisconnect.bit()), (1, 1 << 15, 1 << 17));
+    }
+
+    /// Lot L115 : choix entre le son « salon ouvert » et le son de message.
+    #[test]
+    fn open_channel_cue_only_when_looking_at_the_bottom_of_the_open_channel() {
+        let n = notifs(Level::All);
+        let open = Facts { viewing: true, ..f() };
+        assert_eq!(open_channel_cue(&n, &open, true), Some(Kind::CurrentChannel));
+        assert_eq!(open_channel_cue(&n, &open, false), None, "on lit plus haut : silence, comme avant");
+        assert_eq!(open_channel_cue(&n, &f(), true), None, "autre salon ou fenêtre en arrière-plan : le son de message habituel");
+        assert_eq!(decide(&n, &f()), Some(Kind::Message));
+        // Mêmes règles que pour une notification.
+        assert_eq!(open_channel_cue(&n, &Facts { author: ME, ..open.clone() }, true), None, "mon message");
+        assert_eq!(open_channel_cue(&n, &Facts { blocked: true, ..open.clone() }, true), None, "bloqué ou @silent");
+        assert_eq!(open_channel_cue(&n, &Facts { dnd: true, ..open.clone() }, true), None, "Ne pas déranger");
+        assert_eq!(open_channel_cue(&notifs(Level::Nothing), &open, true), None, "niveau « rien »");
+        assert_eq!(open_channel_cue(&notifs(Level::Mentions), &open, true), None, "mentions seulement, sans mention");
+        assert_eq!(open_channel_cue(&notifs(Level::Mentions), &Facts { mentions_me: true, ..open }, true), Some(Kind::CurrentChannel));
+    }
+
+    /// Lot L115 (repris des essais de `PttCues` de Serein) : un son par appui et par
+    /// relâchement, aucun pendant la répétition de la touche.
+    #[test]
+    fn push_to_talk_cues_fire_once_per_press_and_release() {
+        let mut cues = PttCues::default();
+        assert_eq!(cues.update(true, true, false), None);
+        assert_eq!(cues.update(true, true, true), Some(Kind::PttStart));
+        for _ in 0..50 {
+            assert_eq!(cues.update(true, true, true), None, "touche tenue : pas de répétition");
+        }
+        assert_eq!(cues.update(true, true, false), Some(Kind::PttStop));
+        assert_eq!(cues.update(true, true, false), None);
+        // Finir l'appel pendant l'appui, ou quitter le mode, n'est pas un relâchement.
+        assert_eq!(cues.update(true, true, true), Some(Kind::PttStart));
+        assert_eq!(cues.update(true, false, true), None, "appel fini");
+        assert_eq!(cues.update(true, true, false), None);
+        // Touche tenue avant que l'appel soit vivant : silence, puis début à l'instant où il l'est.
+        assert_eq!(cues.update(true, false, true), None);
+        assert_eq!(cues.update(true, false, true), None);
+        assert_eq!(cues.update(true, true, true), Some(Kind::PttStart));
+        assert_eq!(cues.update(true, true, true), None);
+        assert_eq!(cues.update(true, true, false), Some(Kind::PttStop));
+        // Changement de mode pendant l'appui.
+        assert_eq!(cues.update(true, true, true), Some(Kind::PttStart));
+        assert_eq!(cues.update(false, true, true), None, "mode changé");
+        assert_eq!(cues.update(false, true, false), None);
+        assert_eq!(cues.update(true, true, false), None, "retour au mode, touche relâchée : rien");
     }
 
     fn store() -> Store {

@@ -109,6 +109,7 @@ Sur Android : jeton chiffré par une clé du Keystore d'Android (fichier dans le
 Le code et les libellés de ce qui suit existent et sont couverts par les tests hors ligne. « Fait » veut dire « branché » : ces fonctions n'ont pas été vérifiées une à une sur un vrai compte, et la liste de ce qui reste à essayer est au chapitre 5 de `docs/ecarts-restants.md`.
 
 - Vocal, appels, vidéo et partage d'écran (H.264 et VP8 ; VP9 et AV1 en réception, réglage expérimental coupé par défaut)
+- Sons d'interface : ceux de Discord si tu le veux (réglage « Sons de Discord », actif par défaut), sinon ceux de Ferrocord, ou tes propres fichiers. Les sons de Discord sont téléchargés depuis Discord sur ton PC, jamais fournis avec Ferrocord (`docs/sons.md`)
 - Réactions, réponses, modification de ses messages, envoi de fichiers, sondages
 - Fils et forums (liste, galerie, étiquettes, création de publication)
 - Liste des membres, statuts en ligne, statut personnalisé, indicateur « en train d'écrire »
@@ -220,7 +221,7 @@ cargo run --example preview -- --set mise_en_page.avatar_shape=carres --set mise
 | `src/account/` | Jeton enveloppé (jamais affiché), coffre à jetons (Gestionnaire d'identifiants de Windows ; en mémoire pour les tests et l'aperçu), migration de l'ancien fichier, fil des comptes. |
 | `src/settings.rs` | Réglages persistants (`settings.toml`) : comptes connus, dernier salon par compte, fenêtre, panneau Apparence. Même mécanisme que `theme.toml`. |
 | `src/theme/` | Jetons d'apparence, préréglages, lecture/écriture de `theme.toml` et surveillance du fichier dans un fil à part. |
-| `src/desk/` | Bureau de Windows : notifications (toasts WinRT), lecture des sons d'interface (fabriqués par `src/audio/sons/`), icône de la zone de notification, `notify.toml`. Fil à part bloqué sur sa file ; la décision de notifier est dans `src/state/notify.rs`. |
+| `src/desk/` | Bureau de Windows : notifications (toasts WinRT), lecture des sons d'interface (fabriqués par `src/audio/sons/`, ou ceux de Discord téléchargés sur le PC), icône de la zone de notification, `notify.toml`. Fil à part bloqué sur sa file ; la décision de notifier est dans `src/state/notify.rs`. |
 | `src/ui/` | Interface egui, un module par zone (rail, salons, discussion, connexion, fenêtre Paramètres). Lit le magasin et parle au réseau par le trait `ui::Backend`. Quelques accès directs au disque restent (polices, export, domaines de confiance) et aux utilitaires de `net::cdn`. |
 | `src/audio/`, `src/video/` | Moteur audio (périphériques, traitement, sons) ; capture d'écran et de caméra (Media Foundation, et DirectShow pour les caméras virtuelles qu'il est seul à déclarer), codecs H.264 et VP8 (Media Foundation, OpenH264 en repli), lecteur de fichiers. |
 | `src/images/` | Téléchargement, décodage et cache des images (PNG, JPEG, WebP, GIF, SVG, Lottie). |

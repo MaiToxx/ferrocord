@@ -47,6 +47,8 @@ pub(super) struct VoiceUi {
     confirm: Option<menu::Confirm>,
     /// Appui-pour-parler enfoncé à l'image précédente.
     ptt: bool,
+    /// Sons de début et de fin d'appui (lot L115).
+    ptt_cues: crate::state::notify::PttCues,
     /// Boutons de souris tenus d'après les événements (milieu, latéral 1, latéral 2) : jamais lus
     /// dans l'état du pointeur d'egui, que la perte du focus ne vide pas.
     mouse_held: [bool; 3],
@@ -78,6 +80,7 @@ impl Default for VoiceUi {
             codes_asked: false,
             confirm: None,
             ptt: false,
+            ptt_cues: Default::default(),
             mouse_held: [false; 3],
             heard: None,
             touched: false,
@@ -98,6 +101,10 @@ struct Heard {
     deaf: bool,
     /// Personnes de mon salon qui diffusent un direct (moi compris).
     streams: Vec<u64>,
+    /// Ma caméra est allumée.
+    camera: bool,
+    /// Mon propre direct (sa clé) et ses spectateurs, s'il y en a un.
+    viewers: Option<(String, Vec<u64>)>,
 }
 
 /// Geste fait dans la liste ou un menu, appliqué après le dessin.
@@ -352,6 +359,11 @@ impl App {
             self.voice.ptt = down;
             self.store.voice_set_ptt(down);
         }
+        // Un son à l'appui, un au relâchement : rien quand l'appel finit ou que le mode change pendant l'appui.
+        let in_call = self.store.voice.me.is_some();
+        if let Some(cue) = self.voice.ptt_cues.update(ptt_mode, in_call, self.voice.ptt) {
+            self.voice_sound(cue);
+        }
     }
 
     /// Arrivée dans un salon ou déplacement : le moteur reçoit les réglages
@@ -361,7 +373,9 @@ impl App {
         let my_id = self.store.me.as_ref().map(|m| m.id);
         let people: Vec<u64> = v.me.map(|m| v.members(m.channel_id).map(|s| s.user_id).filter(|u| Some(*u) != my_id).collect()).unwrap_or_default();
         let streams: Vec<u64> = v.me.map(|m| v.members(m.channel_id).filter(|s| s.self_stream).map(|s| s.user_id).collect()).unwrap_or_default();
-        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams };
+        let camera = self.store.video.camera;
+        let viewers = self.store.video.share.as_ref().map(|sh| (sh.key.clone(), self.store.stream.viewers(&sh.key).iter().copied().filter(|u| Some(*u) != my_id).collect::<Vec<u64>>()));
+        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams, camera, viewers };
         let Some(before) = self.voice.heard.replace(now.clone()) else { return };
         if before == now {
             return;
@@ -388,6 +402,18 @@ impl App {
                 sound = Some(Kind::StreamStart);
             } else if before.streams.iter().any(|u| !now.streams.contains(u) && (now.people.contains(u) || Some(*u) == my_id)) {
                 sound = Some(Kind::StreamStop);
+            }
+        }
+        // Ma caméra s'allume ; quelqu'un se met à regarder mon direct (lot L115).
+        if before.me == now.me && now.me.is_some() {
+            if !before.camera && now.camera {
+                sound = Some(Kind::CameraOn);
+            }
+            if let (Some((key_before, seen)), Some((key_now, watching))) = (&before.viewers, &now.viewers)
+                && key_before == key_now
+                && watching.iter().any(|u| !seen.contains(u))
+            {
+                sound = Some(Kind::ViewerJoin);
             }
         }
         if before.deaf != now.deaf {
