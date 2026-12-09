@@ -78,11 +78,20 @@ fn is_twemoji(u: &reqwest::Url) -> bool {
 }
 
 /// Médias du sélecteur de GIF (lot G) : les réponses de `/gifs/*` désignent
-/// des fichiers de `media.tenor.com`, que le client officiel télécharge lui
-/// aussi directement (aucun proxy de Discord ne les sert sans signature).
-/// Aucun jeton n'y part ; seuls des fichiers image sans paramètres sont acceptés.
+/// des fichiers du fournisseur de GIF de Discord, KLIPY (`static.klipy.com`,
+/// `static1…`, `static2…`) et, pour les anciens favoris, Tenor
+/// (`media.tenor.com`). Le client officiel les télécharge lui aussi
+/// directement (aucun proxy de Discord ne les sert sans signature). Aucun
+/// jeton n'y part ; seuls des fichiers image sans paramètres sont acceptés.
+/// Liste des hôtes d'après Serein (`crates/model/src/gifs.rs`).
 pub fn is_gif_media(u: &reqwest::Url) -> bool {
-    u.domain() == Some("media.tenor.com") && u.query().is_none() && [".gif", ".webp", ".png"].iter().any(|ext| u.path().ends_with(ext))
+    let Some(host) = u.domain() else { return false };
+    let exts: &[&str] = match host {
+        "media.tenor.com" => &[".gif", ".webp", ".png"],
+        "static.klipy.com" | "static1.klipy.com" | "static2.klipy.com" => &[".gif", ".webp", ".png", ".jpg", ".jpeg"],
+        _ => return false,
+    };
+    u.query().is_none() && exts.iter().any(|ext| u.path().ends_with(ext))
 }
 
 /// Proxy des images externes des embeds (`images-ext-1.discordapp.net`,
@@ -744,6 +753,11 @@ pub(crate) mod tests {
         let g = "https://media.tenor.com/synthetique01AAAAM/chat.gif";
         assert!(ok(Discord, g));
         assert_eq!(media_url(g, 64, 64), g, "jamais de paramètres ajoutés");
+        // KLIPY, le fournisseur actuel de Discord.
+        for k in ["https://static.klipy.com/ii/synthetique/a1.gif", "https://static1.klipy.com/ii/synthetique/a1.webp", "https://static2.klipy.com/c/joie.jpg"] {
+            assert!(ok(Discord, k), "{k} devrait être acceptée");
+            assert_eq!(media_url(k, 64, 64), k, "jamais de paramètres ajoutés");
+        }
         for bad in [
             "http://media.tenor.com/a/b.gif",
             "https://media.tenor.com/a/b.gif?x=1",
@@ -752,6 +766,11 @@ pub(crate) mod tests {
             "https://tenor.com/view/x.gif",
             "https://media.tenor.com.evil.tld/a/b.gif",
             "https://u@media.tenor.com/a/b.gif",
+            "https://static.klipy.com/a/b.mp4",
+            "https://static.klipy.com/a/b.gif?x=1",
+            "https://klipy.com/gifs/x.gif",
+            "https://static3.klipy.com/a/b.gif",
+            "https://static.klipy.com.evil.tld/a/b.gif",
         ] {
             assert!(!ok(Discord, bad), "{bad} devrait être refusée");
         }

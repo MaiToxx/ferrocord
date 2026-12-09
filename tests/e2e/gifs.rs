@@ -36,7 +36,7 @@ async fn gif_picker_categories_typed_search_trending_and_selection() {
     s.client.flush();
     let mut seen = [s.http.next_request().await, s.http.next_request().await];
     seen.sort_by(|a, b| a.path.cmp(&b.path));
-    assert_eq!(seen[0].path, "/api/v10/gifs/trending?media_format=tinygif&locale=fr");
+    assert_eq!(seen[0].path, "/api/v10/gifs/trending?media_format=tinygif&provider=klipy&locale=fr");
     assert_eq!(seen[1].path, FRECENCY);
     seen.iter().for_each(no_official_headers);
     s.client.until("catégories", |e| matches!(e, Event::Gifs(GifEvent::Categories(_)))).await;
@@ -56,7 +56,7 @@ async fn gif_picker_categories_typed_search_trending_and_selection() {
     assert!(s.client.store.gifs_tick(t0 + Duration::from_secs(9), "fr").is_none());
     s.client.flush();
     let r = s.http.next_request().await;
-    assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/api/v10/gifs/search?q=chat+%26+chien&media_format=tinygif&limit=50&locale=fr"));
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/api/v10/gifs/search?q=chat+%26+chien&media_format=tinygif&provider=klipy&limit=50&locale=fr"));
     no_official_headers(&r);
     s.client.until("résultats", |e| matches!(e, Event::Gifs(GifEvent::Results { .. }))).await;
     assert_eq!(s.client.store.gifs.view, View::Search("chat & chien".into()));
@@ -82,7 +82,7 @@ async fn gif_picker_categories_typed_search_trending_and_selection() {
     s.client.store.gifs_trending("en-US");
     s.client.flush();
     let r = s.http.next_request().await;
-    assert_eq!(r.path, "/api/v10/gifs/trending-gifs?media_format=tinygif&limit=50&locale=en-US");
+    assert_eq!(r.path, "/api/v10/gifs/trending-gifs?media_format=tinygif&provider=klipy&limit=50&locale=en-US");
     s.client.until("échec", |e| matches!(e, Event::Gifs(GifEvent::Results { gifs: Err(_), .. }))).await;
     assert!(s.client.store.gifs.error.is_some() && !s.client.store.gifs.loading);
 }

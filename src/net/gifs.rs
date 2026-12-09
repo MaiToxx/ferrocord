@@ -25,6 +25,9 @@
 //! `BURST`) ; « Delete Own Reaction » : `DELETE
 //! …/reactions/{emoji}/{reaction_type}/@me`.
 //!
+//! Paramètre `provider=klipy` : Discord sert ses GIF par KLIPY
+//! (`static.klipy.com`) et non plus par Tenor ; Serein le demande aussi.
+//!
 //! Chaque requête suit un geste (la recherche à la frappe attend un silence
 //! du clavier, `state::gifs`) et passe par `api` (limiteur commun) ; aucun
 //! en-tête propre au client officiel. Un compte bot n'appelle rien.
@@ -47,6 +50,9 @@ const FRECENCY: u8 = 2;
 const FRECENCY_PATH: &str = "/users/@me/settings-proto/2";
 /// Longueur maximale d'une adresse ou d'un nom reçus.
 const MAX_TEXT: usize = 512;
+/// Fournisseur de GIF demandé, comme le client officiel aujourd'hui (Discord
+/// est passé de Tenor à KLIPY) ; repris de Serein.
+const PROVIDER: &str = "klipy";
 /// GIF et catégories lus au plus dans une réponse.
 const MAX_ITEMS: usize = 500;
 
@@ -60,6 +66,8 @@ struct RawGif {
     src: Option<String>,
     #[serde(default)]
     gif_src: Option<String>,
+    #[serde(default)]
+    preview: Option<String>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -90,7 +98,11 @@ fn web_url(s: Option<String>) -> Option<String> {
 fn gif_of(v: serde_json::Value) -> Option<Gif> {
     let g: RawGif = serde_json::from_value(v).ok()?;
     let url = web_url(g.url)?;
-    let src = web_url(g.src)?;
+    // Image de la tuile : le petit rendu demandé (`tinygif`) ; s'il n'est pas
+    // une image (KLIPY rend parfois une vidéo), le WebP de `gif_src`, puis
+    // l'aperçu (souvent lourd chez KLIPY). D'après Serein.
+    let image = |s: &Option<String>, exts: &[&str]| web_url(s.clone()).filter(|s| exts.iter().any(|e| s.ends_with(e)));
+    let src = image(&g.src, &[".gif", ".webp", ".png"]).or_else(|| image(&g.gif_src, &[".webp", ".gif"])).or_else(|| image(&g.preview, &[".gif", ".webp", ".png", ".jpg", ".jpeg"]))?;
     let id = g.id.unwrap_or_default().chars().take(64).collect();
     Some(Gif { id, url, src, gif_src: web_url(g.gif_src).unwrap_or_default(), width: g.width.unwrap_or(0), height: g.height.unwrap_or(0) })
 }
@@ -187,7 +199,7 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: GifCmd) {
     }
     let ev = match cmd {
         GifCmd::Categories { locale } => {
-            let Some(url) = gifs_url(root, "/gifs/trending", &[("media_format", MEDIA_FORMAT), ("locale", locale)]) else { return };
+            let Some(url) = gifs_url(root, "/gifs/trending", &[("media_format", MEDIA_FORMAT), ("provider", PROVIDER), ("locale", locale)]) else { return };
             match call(route("GET /gifs/trending", 0), Method::GET, url, None).await.map(|b| decode_gif_trending(&b)) {
                 Ok(Some((categories, now))) => gifs(GifEvent::Categories(Ok((categories, now.into_iter().next().map(|g| g.src))))),
                 Ok(None) => gifs(GifEvent::Categories(Err(Problem::Api(String::new())))),
@@ -195,11 +207,11 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: GifCmd) {
             }
         }
         GifCmd::Trending { round, locale } => {
-            let Some(url) = gifs_url(root, "/gifs/trending-gifs", &[("media_format", MEDIA_FORMAT), ("limit", &limit), ("locale", locale)]) else { return };
+            let Some(url) = gifs_url(root, "/gifs/trending-gifs", &[("media_format", MEDIA_FORMAT), ("provider", PROVIDER), ("limit", &limit), ("locale", locale)]) else { return };
             results(round, call(route("GET /gifs/trending-gifs", 0), Method::GET, url, None).await)
         }
         GifCmd::Search { round, query, locale } => {
-            let Some(url) = gifs_url(root, "/gifs/search", &[("q", &query), ("media_format", MEDIA_FORMAT), ("limit", &limit), ("locale", locale)]) else { return };
+            let Some(url) = gifs_url(root, "/gifs/search", &[("q", &query), ("media_format", MEDIA_FORMAT), ("provider", PROVIDER), ("limit", &limit), ("locale", locale)]) else { return };
             results(round, call(route("GET /gifs/search", 0), Method::GET, url, None).await)
         }
         GifCmd::Select { id, query } => {
@@ -276,6 +288,20 @@ mod tests {
         assert_eq!(gifs.len(), 1);
         assert!(decode_gif_trending("[]").is_none());
         assert_eq!(decode_gif_trending("{}"), Some((Vec::new(), Vec::new())));
+    }
+
+    #[test]
+    fn klipy_tiles_fall_back_to_a_real_image() {
+        let one = |v: serde_json::Value| gif_of(v).map(|g| g.src);
+        let base = |src: &str, gif_src: &str, preview: &str| json!({ "id": "1", "url": "https://klipy.com/gifs/synthetique-1", "src": src, "gif_src": gif_src, "preview": preview });
+        // Petit rendu en GIF : gardé.
+        assert_eq!(one(base("https://static.klipy.com/a/t.gif", "https://static.klipy.com/a/g.webp", "https://static.klipy.com/a/p.gif")).as_deref(), Some("https://static.klipy.com/a/t.gif"));
+        // Petit rendu en vidéo : le WebP de gif_src.
+        assert_eq!(one(base("https://static.klipy.com/a/t.mp4", "https://static.klipy.com/a/g.webp", "https://static.klipy.com/a/p.gif")).as_deref(), Some("https://static.klipy.com/a/g.webp"));
+        // Ni l'un ni l'autre : l'aperçu.
+        assert_eq!(one(base("https://static.klipy.com/a/t.mp4", "https://static.klipy.com/a/g.mp4", "https://static.klipy.com/a/p.jpg")).as_deref(), Some("https://static.klipy.com/a/p.jpg"));
+        // Aucune image : écarté.
+        assert_eq!(one(base("https://static.klipy.com/a/t.mp4", "", "")), None);
     }
 
     #[test]
