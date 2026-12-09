@@ -11,7 +11,7 @@
 use crate::audio::clip::Pcm;
 use crate::audio::dsp::{DspSettings, VoiceChain};
 use super::recorder::{RecMsg, RecTx};
-use crate::audio::engine::{Capture, Gate, MicTap, PeerTap, Playback, SILENCE};
+use crate::audio::engine::{Capture, Gate, MicTap, PeerTap, Playback, DEFAULT_BITRATE, SILENCE};
 use crate::audio::io::{ring::Ring, AudioError, CaptureFn, PlaybackFn, Streams};
 use crate::audio::Processor;
 use crate::i18n::table::audio::{f as af, t as at};
@@ -118,6 +118,14 @@ pub(super) struct Shared {
     auto: AtomicBool,
     threshold: AtomicU32,
     ptt: AtomicBool,
+    /// Appui-pour-couper tenu : ferme la porte comme le muet, sans rien annoncer.
+    ptm: AtomicBool,
+    /// Le salon exige l'appui-pour-parler : la détection de la voix n'ouvre rien.
+    force_ptt: AtomicBool,
+    /// Son partagé d'un direct : les touches du micro (appui-pour-couper) ne le touchent pas.
+    share: AtomicBool,
+    /// Débit voulu de l'encodeur (b/s).
+    bitrate: AtomicU32,
     release_ms: AtomicU32,
     dsp: AtomicU16,
     /// Égaliseur des voix (`audio::dsp::eq::pack`).
@@ -145,6 +153,10 @@ impl Shared {
             auto: AtomicBool::new(true),
             threshold: AtomicU32::new(0),
             ptt: AtomicBool::new(ptt),
+            ptm: AtomicBool::new(false),
+            force_ptt: AtomicBool::new(false),
+            share: AtomicBool::new(false),
+            bitrate: AtomicU32::new(DEFAULT_BITRATE),
             release_ms: AtomicU32::new(0),
             dsp: AtomicU16::new(0),
             eq: AtomicU32::new(0),
@@ -162,6 +174,9 @@ impl Shared {
         self.muted.store(s.muted, Relaxed);
         self.deafened.store(s.deafened, Relaxed);
         self.voice_mode.store(p.mode == InputMode::Voice, Relaxed);
+        self.force_ptt.store(s.force_ptt, Relaxed);
+        self.share.store(s.share, Relaxed);
+        self.bitrate.store(if s.bitrate == 0 { DEFAULT_BITRATE } else { s.bitrate }, Relaxed);
         self.auto.store(p.auto_threshold, Relaxed);
         self.threshold.store(f32::from(p.threshold_db).to_bits(), Relaxed);
         let dsp = p.dsp().with(s.extras);
@@ -169,6 +184,10 @@ impl Shared {
         self.release_ms.store(u32::from(p.ptt_release_ms) + dsp.voice_delay_ms(), Relaxed);
         self.dsp.store(dsp.bits(), Relaxed);
         self.eq.store(crate::audio::dsp::eq::pack(s.extras.eq), Relaxed);
+    }
+
+    pub(super) fn set_ptm(&self, down: bool) {
+        self.ptm.store(down, Relaxed);
     }
 
     pub(super) fn set_ptt(&self, down: bool) {
@@ -258,12 +277,29 @@ impl Processor for Tunable {
             self.bits = b;
             self.chain.set_settings(DspSettings::from_bits(b));
         }
+        // Le volume d'entrée passe après l'écho, dans la chaîne (voir `VoiceChain`).
+        self.chain.set_input_gain(load(&self.shared.input_gain));
         self.chain.process(mono, far_end)
     }
 
     fn idle(&mut self, far_end: &[f32]) {
         self.chain.idle(far_end);
     }
+
+    fn reset(&mut self) {
+        Processor::reset(&mut self.chain);
+    }
+}
+
+/// Surplus de son joué jeté d'un coup par la référence d'écho au-delà duquel
+/// elle est jugée rompue (un arrêt du fil de lecture, un périphérique rouvert) :
+/// 100 ms. Les rattrapages d'horloge courants jettent quelques échantillons.
+const FAR_JUMP: usize = 4_800;
+
+/// Le traitement du micro doit repartir de zéro : surplus jeté d'un coup par
+/// la référence d'écho, `before` échantillons en attente avant la prise.
+fn far_broke(before: usize, keep: usize, frame: usize) -> bool {
+    before.saturating_sub(keep.max(frame)) > FAR_JUMP
 }
 
 /// Rappel de capture.
@@ -280,11 +316,16 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
     let mut buf = vec![0.0f32; CAP_CHUNK];
     let mut rec_seen = 0u32;
     let mut last_call: Option<std::time::Instant> = None;
+    let mut reopened = crate::audio::io::StreamWatch::new();
     let s = shared;
     Box::new(move |mono: &[f32]| {
         let started = std::time::Instant::now();
         if let Some(t) = last_call.replace(started) {
             SANTE.ecart_rappel(started.saturating_duration_since(t));
+        }
+        // Capture ou lecture rouverte (autre casque) : l'écho appris ne vaut plus.
+        if reopened.poll() {
+            eng.reset();
         }
         if let Some(tx) = s.rec_changed(&mut rec_seen) {
             eng.set_tap(tx.map(|tx| {
@@ -298,7 +339,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
         if down {
             release_left = s.release_ms.load(Relaxed) as usize * RATE_PER_MS;
         }
-        let want = if s.voice_mode.load(Relaxed) {
+        let want = if s.voice_mode.load(Relaxed) && !s.force_ptt.load(Relaxed) {
             Gate::Voice { auto: s.auto.load(Relaxed), threshold_db: load(&s.threshold) }
         } else {
             Gate::PushToTalk { pressed: down || release_left > 0 }
@@ -307,20 +348,32 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
             gate = want;
             eng.set_gate(gate);
         }
-        let m = s.muted.load(Relaxed);
+        // Appui-pour-couper tenu (fenêtre ou crochet global) : la porte se ferme comme au muet.
+        // Seulement pour le micro de l'appel : le son partagé d'un direct part toujours.
+        let m = s.muted.load(Relaxed) || (!s.share.load(Relaxed) && (s.ptm.load(Relaxed) || super::ptt_hook::mute_pressed()));
         if m != muted {
             muted = m;
             eng.set_muted(m);
         }
-        let gain = load(&s.input_gain);
+        eng.set_bitrate(s.bitrate.load(Relaxed));
+        // Volume à zéro : la trame brute est nulle (micro traité comme coupé) ;
+        // sinon le volume est appliqué par la chaîne, après l'écho.
+        let silenced = load(&s.input_gain) == 0.0;
         for chunk in mono.chunks(CAP_CHUNK) {
-            let b = &mut buf[..chunk.len()];
-            for (d, x) in b.iter_mut().zip(chunk) {
-                *d = x * gain;
-            }
+            let b: &[f32] = if silenced {
+                buf[..chunk.len()].fill(0.0);
+                &buf[..chunk.len()]
+            } else {
+                chunk
+            };
+            let mut broke = false;
             let frames = eng.push_with(b, |f| {
+                broke |= far_broke(far.len(), FAR_KEEP, f.len());
                 far.pop_frame(FAR_KEEP, f);
             });
+            if broke {
+                eng.reset_processing();
+            }
             for f in frames {
                 // Les silences de fin partent avec l'arrêt de l'émission (connexion vocale).
                 if f.as_slice() != SILENCE {
@@ -483,6 +536,28 @@ impl Media {
         (Media { streams, play: tx }, err)
     }
 
+    /// Écoute seule pendant un appel (aucun droit de parler) : la sortie est
+    /// ouverte, le micro ni choisi ni ouvert (l'indicateur de confidentialité de
+    /// Windows reste éteint). « Qui parle » et les volumes par personne
+    /// marchent comme en appel complet.
+    pub(super) fn open_listen(backend: &dyn AudioBackend, prefs: &AudioPrefs, shared: Arc<Shared>, up: tmpsc::UnboundedSender<AudioUp>, users: &HashMap<u64, (f32, bool)>) -> (Media, Option<AudioError>) {
+        let (tx, rx) = mpsc::channel();
+        for (u, (v, m)) in users {
+            let _ = tx.send(PlayMsg::Volume(*u, *v));
+            let _ = tx.send(PlayMsg::Muted(*u, *m));
+        }
+        let playback = playback_fn(shared, rx, up, None);
+        let output = prefs.output_device.clone();
+        let (streams, err) = match backend.open_output(output.as_deref(), playback) {
+            Ok(s) => {
+                let err = s.take_error();
+                (Some(s), err)
+            }
+            Err(e) => (None, Some(e)),
+        };
+        (Media { streams, play: tx }, err)
+    }
+
     /// Sortie seule, hors appel (son d'un direct regardé, sons courts) : le
     /// micro n'est pas ouvert. Peut prendre une seconde.
     pub(super) fn open_output(backend: &dyn AudioBackend, prefs: &AudioPrefs, shared: Arc<Shared>) -> (Media, Option<AudioError>) {
@@ -531,6 +606,15 @@ mod tests {
     use super::*;
     use crate::audio::engine::{Engine, FRAME};
     use crate::voice::Settings;
+
+    /// La référence d'écho n'est dite rompue que par un gros surplus jeté d'un coup.
+    #[test]
+    fn the_echo_reference_breaks_only_on_a_big_discard() {
+        assert!(!far_broke(FAR_KEEP, FAR_KEEP, 960), "pile l'âge visé");
+        assert!(!far_broke(FAR_KEEP + 480, FAR_KEEP, 960), "un rattrapage d'horloge");
+        assert!(!far_broke(100, FAR_KEEP, 960), "référence qui manque");
+        assert!(far_broke(FAR_KEEP + 5_000, FAR_KEEP, 960), "lecture figée puis reprise");
+    }
 
     #[test]
     fn open_retries_are_spaced_2_5_10() {
@@ -589,7 +673,7 @@ mod tests {
     fn settings(f: impl FnOnce(&mut AudioPrefs)) -> Settings {
         let mut prefs = AudioPrefs { noise_suppression: false, echo_cancellation: false, auto_gain: false, auto_threshold: false, threshold_db: -40, ..Default::default() };
         f(&mut prefs);
-        Settings { muted: false, deafened: false, prefs, extras: Default::default() }
+        Settings { prefs, ..Default::default() }
     }
 
     struct Rig {
@@ -688,6 +772,104 @@ mod tests {
         assert_eq!(release(0, true), 100);
         assert_eq!(release(3, true), 150);
         assert_eq!(release(3, false), 100, "étage coupé : pas de retard");
+    }
+
+    /// Salon sans détection de la voix : même en mode « voix », la porte exige la touche.
+    #[test]
+    fn a_room_without_vad_forces_the_push_to_talk_gate() {
+        let base = settings(|p| p.ptt_release_ms = 100);
+        assert_eq!(base.prefs.mode, InputMode::Voice);
+        let s = Settings { force_ptt: true, ..base };
+        let mut r = rig(&s);
+        (r.cap)(&sine(FRAME * 5, 0.5));
+        assert!(drain(&mut r).is_empty(), "touche relâchée : rien n'est émis malgré la voix");
+        r.shared.set_ptt(true);
+        (r.cap)(&sine(FRAME * 2, 0.5));
+        assert_eq!(drain(&mut r).iter().filter(|c| matches!(c, VoiceCtl::Opus(_))).count(), 2, "touche tenue : émis");
+        r.shared.set_ptt(false);
+        // Délai de relâchement respecté : encore quelques trames, puis l'arrêt.
+        let mut opus = 0;
+        let mut stopped = false;
+        for _ in 0..20 {
+            (r.cap)(&sine(FRAME / 2, 0.5));
+            for c in drain(&mut r) {
+                match c {
+                    VoiceCtl::Opus(_) => opus += 1,
+                    VoiceCtl::Speaking(false) => stopped = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!((4..=6).contains(&opus), "{opus}");
+        assert!(stopped);
+        // Le salon redevient permissif : la détection de la voix reprend.
+        r.shared.set(&Settings { force_ptt: false, ..settings(|p| p.ptt_release_ms = 100) });
+        (r.cap)(&sine(FRAME * 5, 0.5));
+        assert!(!drain(&mut r).is_empty());
+    }
+
+    /// Appui-pour-couper : tenu, aucune trame en détection de la voix ; relâché,
+    /// l'émission reprend ; rien d'autre que des trames et la fin d'émission ne part.
+    #[test]
+    fn push_to_mute_closes_the_gate_while_held() {
+        let mut r = rig(&settings(|_| {}));
+        (r.cap)(&sine(FRAME * 3, 0.5));
+        assert_eq!(drain(&mut r).iter().filter(|c| matches!(c, VoiceCtl::Opus(_))).count(), 3);
+        r.shared.set_ptm(true);
+        (r.cap)(&sine(FRAME * 30, 0.5));
+        let held = drain(&mut r);
+        assert!(held.iter().all(|c| !matches!(c, VoiceCtl::Opus(_))), "aucune trame tant que la touche est tenue");
+        assert!(held.iter().all(|c| matches!(c, VoiceCtl::Speaking(false))), "ni op 4 ni autre message : {held:?}");
+        r.shared.set_ptm(false);
+        (r.cap)(&sine(FRAME * 3, 0.5));
+        assert!(drain(&mut r).iter().any(|c| matches!(c, VoiceCtl::Opus(_))), "relâchée : émission reprise");
+    }
+
+    /// Son partagé d'un direct : l'appui-pour-couper tenu ne coupe rien.
+    #[test]
+    fn push_to_mute_does_not_touch_the_shared_sound() {
+        let mut r = rig(&Settings { share: true, ..settings(|p| p.mode = InputMode::PushToTalk) });
+        r.shared.set_ptt(true);
+        r.shared.set_ptm(true);
+        (r.cap)(&sine(FRAME * 5, 0.5));
+        assert_eq!(drain(&mut r).iter().filter(|c| matches!(c, VoiceCtl::Opus(_))).count(), 5, "les trames partent malgré la touche");
+    }
+
+    /// Le débit change entre deux trames sans recréer l'encodeur : à 8 kb/s les
+    /// paquets sont bien plus petits qu'à 128 kb/s, sur le même bruit.
+    #[test]
+    fn the_rooms_bitrate_changes_the_packet_size_in_the_same_call() {
+        fn noise(n: usize, seed: &mut u32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.8
+                })
+                .collect()
+        }
+        fn mean_len(r: &mut Rig, seed: &mut u32) -> f32 {
+            (r.cap)(&noise(FRAME * 60, seed));
+            let sizes: Vec<usize> = drain(r).into_iter().filter_map(|c| if let VoiceCtl::Opus(f) = c { Some(f.len()) } else { None }).collect();
+            assert!(sizes.len() > 50, "{}", sizes.len());
+            // Les premières trames suivent encore l'ancien débit.
+            sizes[10..].iter().sum::<usize>() as f32 / (sizes.len() - 10) as f32
+        }
+        let mut seed = 7;
+        let mut r = rig(&Settings { bitrate: 8_000, ..settings(|_| {}) });
+        let low = mean_len(&mut r, &mut seed);
+        r.shared.set(&Settings { bitrate: 128_000, ..settings(|_| {}) });
+        let high = mean_len(&mut r, &mut seed);
+        assert!(high > low * 3.0, "8 kb/s : {low} o par trame, 128 kb/s : {high} o");
+        assert!(low < 40.0, "{low}");
+    }
+
+    /// Sans débit annoncé (0), l'encodeur garde les 64 kb/s d'avant.
+    #[test]
+    fn an_unknown_bitrate_means_the_default() {
+        let sh = Shared::new(&settings(|_| {}), false);
+        assert_eq!(sh.bitrate.load(Relaxed), DEFAULT_BITRATE);
+        sh.set(&Settings { bitrate: 96_000, ..settings(|_| {}) });
+        assert_eq!(sh.bitrate.load(Relaxed), 96_000);
     }
 
     #[test]

@@ -60,6 +60,8 @@ impl Store {
         if let Some(m) = cs.live.iter_mut().find(|m| m.id == id) {
             m.meta.trace.get_or_insert_with(Default::default).gone_ms = Some(at_ms);
         }
+        // Réactions retirées, trace posée : le compteur d'octets suit.
+        cs.recount();
     }
 
     /// Version précédente d'un message qui va être modifié (avant
@@ -75,6 +77,7 @@ impl Store {
         if let Some(m) = cs.live.iter_mut().find(|m| m.id == id) {
             push(m, v);
         }
+        cs.recount();
     }
 
     /// Déplie ou replie les versions précédentes du message.
@@ -110,6 +113,7 @@ impl Store {
         }
         if changed {
             cs.rev.bump();
+            cs.recount();
         }
         let ghosts = journal.ghosts(channel_id);
         if ghosts.is_empty() {
@@ -135,6 +139,7 @@ impl Store {
                 Err(_) => cs.insert_sorted(g.message()),
             }
         }
+        cs.recount();
     }
 
     /// Retire du magasin tout ce qui vient du journal (journal effacé,
@@ -148,6 +153,7 @@ impl Store {
             for m in cs.msgs.iter_mut().chain(cs.live.iter_mut()) {
                 changed |= m.meta.trace.take().is_some();
             }
+            cs.recount();
             if changed {
                 cs.rev.bump();
             }
@@ -202,7 +208,7 @@ mod tests {
         assert!(cs.msgs[1].meta.is_gone() && cs.rev != rev);
 
         s.journal_push_version(C, 12, &Version { at_ms: 6000, text: "trois".into() });
-        s.apply(Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into() });
+        s.apply(Event::MessageUpdate { channel_id: C, id: 12, content: "trois !".into(), edited: Some(1) });
         let m = &s.chans[&C].msgs[2];
         assert_eq!(m.content, "trois !");
         assert_eq!(m.meta.trace.as_ref().map(|t| t.versions[0].text.as_str()), Some("trois"));

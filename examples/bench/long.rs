@@ -73,6 +73,12 @@ const THREAD_GROWTH_MAX: i64 = 2;
 /// attente, 20 salons de messages). Mesuré : voir `docs/mesures.md`.
 const HEAP_END_MAX: usize = 40 << 20;
 
+/// Passe « gros messages » : paquets et paquets par image (textes de 16 Kio, dix embeds).
+const HEAVY_PACKETS: usize = 1_200;
+const HEAVY_PER_FRAME: usize = 60;
+/// Octets de messages comptés au plus par le magasin : tous les salons ensemble, plus le salon affiché.
+const COUNTED_MAX: usize = ferrocord::state::store::MAX_CACHED_BYTES + ferrocord::state::store::MAX_CHAN_BYTES;
+
 pub struct LongCfg {
     /// Salons visités par tour (500 pour la mesure de référence).
     pub visits: usize,
@@ -104,6 +110,8 @@ enum Step {
     Warm,
     Visits,
     Events,
+    /// Passe « gros messages » : textes de 16 Kio et dix embeds, pour mettre à l'épreuve la borne en octets.
+    Heavy,
     Reconnect,
     Rest,
     Done,
@@ -122,6 +130,8 @@ struct Sample {
     egui_textures: (usize, usize),
     store: usize,
     channels_kept: usize,
+    /// Octets de messages comptés par le magasin (`cached_bytes`).
+    counted: usize,
     messages_kept: usize,
     handles: Option<i64>,
     threads: Option<i64>,
@@ -137,7 +147,7 @@ impl Sample {
             "mises_en_page": { "nombre": self.layouts.0, "mo": mo(self.layouts.1 as u64) },
             "textures_des_images": { "nombre": self.images.0, "mo": mo(self.images.1 as u64), "en_attente": self.images.2 },
             "textures_egui": { "nombre": self.egui_textures.0, "mo": mo(self.egui_textures.1 as u64) },
-            "magasin_estime_mo": mo(self.store as u64), "salons_gardes": self.channels_kept, "messages_gardes": self.messages_kept,
+            "magasin_estime_mo": mo(self.store as u64), "magasin_compte_mo": mo(self.counted as u64), "salons_gardes": self.channels_kept, "messages_gardes": self.messages_kept,
             "handles": self.handles, "fils": self.threads,
         })
     }
@@ -199,6 +209,12 @@ struct LongApp {
     event_ms: Vec<f64>,
     last_step: Step,
     closing: bool,
+    /// Première borne du magasin non tenue (`Store::check_bounds`), avec l'étape.
+    violation: Option<String>,
+    /// Pointe des octets comptés par le magasin, pendant la passe ordinaire puis la passe « gros messages ».
+    peak_counted: (usize, usize),
+    /// Après la déconnexion du magasin : plus aucun octet compté, plus aucun salon, bornes tenues.
+    rendered_at_disconnect: Option<bool>,
 }
 
 fn home() -> (u64, u64) {
@@ -247,6 +263,32 @@ impl LongApp {
         if let Ok(mut q) = self.inject.lock() {
             q.push(Event::Activity(ferrocord::state::activity::ActivityEvent::Detectable(Arc::new(index))));
         }
+    }
+
+    /// Paquet numéro `k` de la passe « gros messages » : un message de 16 Kio avec
+    /// dix embeds, dans le salon affiché, un salon déjà visité ou un salon jamais ouvert.
+    fn heavy_packet(&mut self, k: usize) {
+        let id = self.fresh();
+        let (guild, channel) = match k % 3 {
+            0 => home(),
+            1 => self.visited.get(k % self.visited.len().max(1)).copied().unwrap_or_else(home),
+            _ => {
+                let g = 1 + k % 90;
+                (compte::guild_id(g), compte::channel_id(g, 40 + k % 5))
+            }
+        };
+        let user = 2_000_000_000_000_000_000 + (k as u64).wrapping_mul(7919) % PEOPLE;
+        let embeds: Vec<Value> = (0..10).map(|e| json!({ "type": "rich", "title": format!("embed {e}"), "description": "d".repeat(400), "fields": [{ "name": "champ", "value": "v".repeat(100), "inline": true }] })).collect();
+        let d = json!({
+            "id": id.to_string(), "channel_id": channel.to_string(), "guild_id": guild.to_string(),
+            "author": { "id": user.to_string(), "username": format!("robot_{}", user % PEOPLE), "global_name": "Robot" },
+            "member": { "roles": [], "nick": null, "joined_at": "2021-03-04T10:11:12.000000+00:00" },
+            "content": "g".repeat(16 << 10), "type": 0, "mentions": [], "mention_roles": [], "mention_everyone": false,
+            "attachments": [], "embeds": embeds, "pinned": false, "flags": 0, "timestamp": "2026-01-01T00:00:00.000000+00:00",
+        })
+        .to_string();
+        self.dispatch("MESSAGE_CREATE", &d);
+        self.packets_total += 1;
     }
 
     /// Paquet numéro `k` des deux heures d'événements.
@@ -344,6 +386,7 @@ impl LongApp {
             images: (img.textures, img.bytes, img.pending),
             egui_textures,
             store: store_size(store),
+            counted: store.cached_bytes(),
             channels_kept: store.chans.len(),
             messages_kept: store.chans.values().map(|c| c.msgs.len()).sum(),
             handles,
@@ -357,6 +400,19 @@ impl LongApp {
     /// « passerelle » font pendant cette image.
     fn drive(&mut self, ctx: &egui::Context) {
         self.frames += 1;
+        // Les bornes du magasin, toutes les huit images (le contrôle recompte les octets de chaque message).
+        if self.violation.is_none()
+            && self.frames.is_multiple_of(8)
+            && let Err(e) = self.app.store().check_bounds()
+        {
+            self.violation = Some(format!("{:?}, image {}, tour {} : {e}", self.step, self.frames, self.lap + 1));
+        }
+        let counted = self.app.store().cached_bytes();
+        match self.step {
+            Step::Start | Step::Warm => {}
+            Step::Heavy => self.peak_counted.1 = self.peak_counted.1.max(counted),
+            _ => self.peak_counted.0 = self.peak_counted.0.max(counted),
+        }
         match self.step {
             Step::Start => {
                 self.connect();
@@ -400,12 +456,27 @@ impl LongApp {
                 }
                 for _ in 0..PER_FRAME {
                     if self.sent >= PACKETS {
-                        self.enter(Step::Reconnect);
+                        self.enter(Step::Heavy);
                         return;
                     }
                     let k = self.sent;
                     self.sent += 1;
                     self.packet(k);
+                }
+            }
+            Step::Heavy => {
+                if self.frames == 1 {
+                    let (g, c) = home();
+                    self.app.show_channel(Some(g), c);
+                }
+                for _ in 0..HEAVY_PER_FRAME {
+                    if self.sent >= HEAVY_PACKETS {
+                        self.enter(Step::Reconnect);
+                        return;
+                    }
+                    let k = self.sent;
+                    self.sent += 1;
+                    self.heavy_packet(k);
                 }
             }
             Step::Reconnect => {
@@ -441,6 +512,10 @@ impl LongApp {
                         self.epoch = alloc::mark();
                     }
                     if self.lap >= LAPS {
+                        // Déconnexion : tout doit être rendu.
+                        self.app.clear_store();
+                        let store = self.app.store();
+                        self.rendered_at_disconnect = Some(store.cached_bytes() == 0 && store.chans.is_empty() && store.check_bounds().is_ok());
                         self.step = Step::Done;
                     } else {
                         self.enter(Step::Visits);
@@ -468,7 +543,7 @@ impl LongApp {
         let handles = a.handles.zip(b.handles).map(|(x, y)| y - x);
         let threads = a.threads.zip(b.threads).map(|(x, y)| y - x);
         let verdict = |ok: bool| if ok { "tenu" } else { "non tenu" };
-        let ok = [heap <= HEAP_GROWTH_MAX, private <= PRIVATE_GROWTH_MAX, handles.is_none_or(|h| h <= HANDLE_GROWTH_MAX), threads.is_none_or(|t| t <= THREAD_GROWTH_MAX), b.heap.bytes <= HEAP_END_MAX];
+        let ok = [heap <= HEAP_GROWTH_MAX, private <= PRIVATE_GROWTH_MAX, handles.is_none_or(|h| h <= HANDLE_GROWTH_MAX), threads.is_none_or(|t| t <= THREAD_GROWTH_MAX), b.heap.bytes <= HEAP_END_MAX, self.violation.is_none(), self.peak_counted.0.max(self.peak_counted.1) <= COUNTED_MAX, self.rendered_at_disconnect == Some(true)];
         let signed = |v: i64| (v as f64 / 1_048_576.0 * 10.0).round() / 10.0;
         let report = json!({
             "scenario": { "tours": LAPS, "salons_visites_par_tour": self.cfg.visits, "salons_visites": self.visit, "paquets_par_tour": PACKETS, "paquets": self.packets_total, "reconnexions_par_tour": RECONNECTS, "ready_complets": self.ready_total },
@@ -482,6 +557,9 @@ impl LongApp {
                 "handles_stables": { "verdict": verdict(ok[2]), "croissance": handles, "seuil": HANDLE_GROWTH_MAX },
                 "fils_stables": { "verdict": verdict(ok[3]), "croissance": threads, "seuil": THREAD_GROWTH_MAX },
                 "tas_vivant_a_la_fin": { "verdict": verdict(ok[4]), "mo": mo(b.heap.bytes as u64), "seuil_mo": mo(HEAP_END_MAX as u64) },
+                "bornes_du_magasin": { "verdict": verdict(ok[5]), "premiere_violation": self.violation },
+                "octets_comptes_plafonnes": { "verdict": verdict(ok[6]), "pointe_passe_ordinaire_mo": mo(self.peak_counted.0 as u64), "pointe_passe_gros_messages_mo": mo(self.peak_counted.1 as u64), "seuil_mo": mo(COUNTED_MAX as u64) },
+                "tout_rendu_a_la_deconnexion": { "verdict": verdict(ok[7]) },
             },
         });
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -640,6 +718,9 @@ pub fn run(cfg: LongCfg) -> eframe::Result {
                 event_ms: Vec::new(),
                 last_step: Step::Start,
                 closing: false,
+                violation: None,
+                peak_counted: (0, 0),
+                rendered_at_disconnect: None,
             }))
         }),
     )

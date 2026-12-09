@@ -90,6 +90,15 @@ impl Agc {
     }
 }
 
+/// Écrêtage doux d'une trame sur place : ce qui précède l'encodeur quand le
+/// gain automatique est coupé (il limite lui-même la trame sinon). Identité
+/// sous le genou, puis arrondi : libopus ne reçoit jamais de crête plate.
+pub fn limit_frame(x: &mut [f32]) {
+    for s in x {
+        *s = soft_limit(*s);
+    }
+}
+
 /// Limiteur doux : identité sous `KNEE`, puis tend vers 1 sans l'atteindre.
 fn soft_limit(s: f32) -> f32 {
     let a = s.abs();
@@ -197,6 +206,15 @@ mod tests {
             }
         }
         assert!(agc.gain_db() > 15.0, "{}", agc.gain_db());
+    }
+
+    #[test]
+    fn limit_frame_never_reaches_full_scale_and_keeps_quiet_samples() {
+        let mut x = [0.2, -0.5, 0.9, 1.5, -3.0, 200.0];
+        limit_frame(&mut x);
+        assert_eq!(&x[..3], &[0.2, -0.5, 0.9]);
+        assert!(x[3] > 0.9 && x[3] < 1.0 && x[4] < -0.9 && x[4] > -1.0 && x[5] <= CEILING);
+        assert!(x[3] <= x[5], "croissant");
     }
 
     #[test]

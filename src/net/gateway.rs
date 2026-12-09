@@ -1462,7 +1462,12 @@ pub(super) fn dispatch(kind: &str, d: &str, hosts: ResumeHosts, resume: &mut Opt
             if let Ok(m) = serde_json::from_str::<RawMessageUpdate>(d) {
                 let (channel_id, id) = (m.channel_id, m.id);
                 if let Some(content) = m.content {
-                    out.send(Event::MessageUpdate { channel_id, id, content });
+                    // Modifié par son auteur seulement si l'horodatage est une valeur.
+                    let edited = match m.edited_timestamp {
+                        super::raw::Patch::Value(ms) => Some(ms),
+                        _ => None,
+                    };
+                    out.send(Event::MessageUpdate { channel_id, id, content, edited });
                 }
                 let attachments = m.attachments.map(super::media::attachments);
                 let embeds = m.embeds.map(super::media::embeds);
@@ -1861,6 +1866,21 @@ mod tests {
     /// MESSAGE_UPDATE complet, comme Discord l'envoie quand il ajoute l'aperçu d'un lien.
     fn full_update(channel: u64, id: u64) -> String {
         format!(r#"{{ "id": "{id}", "channel_id": "{channel}", "guild_id": "7", "content": "https://exemple.invalid/a", "pinned": false, "flags": 0, "attachments": [], "embeds": [{{ "type": "link", "title": "Aperçu" }}], "edited_timestamp": null }}"#)
+    }
+
+    /// Un MESSAGE_UPDATE sans modification de l'auteur (aperçu de lien :
+    /// `edited_timestamp` nul ou absent) ne dit pas « modifié » ; avec une date, si.
+    #[test]
+    fn only_a_dated_update_is_an_edit() {
+        let (out, rx, _) = out();
+        let (mut resume, mut me) = (None, Some(1));
+        let mut edited = |d: &str| {
+            dispatch("MESSAGE_UPDATE", d, ResumeHosts::Discord, &mut resume, &mut me, &out);
+            rx.try_iter().find_map(|e| if let Event::MessageUpdate { edited, .. } = e { Some(edited) } else { None })
+        };
+        assert_eq!(edited(&full_update(10, 5)), Some(None));
+        assert_eq!(edited(r#"{ "id": "5", "channel_id": "10", "content": "a" }"#), Some(None));
+        assert_eq!(edited(r#"{ "id": "5", "channel_id": "10", "content": "a", "edited_timestamp": "2024-01-01T00:00:00+00:00" }"#), Some(Some(1_704_067_200_000)));
     }
 
     /// Mesure du 15 novembre 2026 : chaque MESSAGE_UPDATE d'un salon qui n'est

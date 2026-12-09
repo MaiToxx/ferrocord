@@ -26,6 +26,12 @@ impl App {
         &self.store
     }
 
+    /// Déconnexion du magasin, comme la fin d'une session : tout ce qui vient du
+    /// compte est rendu (le banc d'usage prolongé vérifie qu'il ne reste rien).
+    pub fn clear_store(&mut self) {
+        self.store.clear();
+    }
+
     /// État du pipeline d'images (fin du préchauffage du banc).
     pub fn image_stats(&self) -> Stats {
         self.images.stats()

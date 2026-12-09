@@ -6,7 +6,7 @@
 
 use super::ring::Ring;
 use super::{inputs, open, outputs, Streams};
-use crate::audio::dsp::level::{VoiceGate, FLOOR_DB};
+use crate::audio::dsp::level::{fade_in, fade_out, VoiceGate, FLOOR_DB};
 use crate::audio::dsp::{DspSettings, VoiceChain};
 use crate::audio::Processor;
 use crate::state::audio_prefs::{AudioEvent, AudioService, InputMode, Meter, AudioPrefs};
@@ -108,6 +108,8 @@ fn loopback(shared: Arc<Shared>, prefs: &AudioPrefs) -> (super::CaptureFn, super
     let mut frame = vec![0.0f32; FRAME];
     let mut far = vec![0.0f32; FRAME];
     let mut filled = 0;
+    let mut reopened = super::StreamWatch::new();
+    let mut was_open = false;
     let s = shared.clone();
     let capture = move |mono: &[f32]| {
         for x in mono {
@@ -117,12 +119,16 @@ fn loopback(shared: Arc<Shared>, prefs: &AudioPrefs) -> (super::CaptureFn, super
                 continue;
             }
             filled = 0;
-            let gain = Shared::load(&s.input_gain);
-            frame.iter_mut().for_each(|v| *v *= gain);
             let bits = s.dsp.load(Relaxed);
             if bits != dsp {
                 dsp = bits;
                 chain.set_settings(DspSettings::from_bits(bits));
+            }
+            // Le volume d'entrée passe dans la chaîne, après l'écho, comme en appel.
+            chain.set_input_gain(Shared::load(&s.input_gain));
+            if reopened.poll() {
+                gate.reset();
+                Processor::reset(&mut chain);
             }
             played.pop_frame(FAR_KEEP, &mut far);
             // Même ordre que l'appel (`audio::engine::Capture`) : traitement,
@@ -137,9 +143,18 @@ fn loopback(shared: Arc<Shared>, prefs: &AudioPrefs) -> (super::CaptureFn, super
             s.level.store(level.to_bits(), Relaxed);
             s.gate_threshold.store(gate.threshold().to_bits(), Relaxed);
             s.open.store(open, Relaxed);
-            if !open {
-                frame.iter_mut().for_each(|v| *v = 0.0);
+            // Mêmes transitions qu'en appel : fondu à l'ouverture, trame qui
+            // s'éteint à la fermeture, puis silence.
+            if open && !was_open {
+                fade_in(&mut frame);
+            } else if !open {
+                if was_open {
+                    fade_out(&mut frame);
+                } else {
+                    frame.iter_mut().for_each(|v| *v = 0.0);
+                }
             }
+            was_open = open;
             to_ear.push(&frame);
         }
     };
@@ -267,5 +282,80 @@ mod tests {
             playback(&mut out);
         }
         assert!(out.iter().all(|v| *v == 0.0));
+    }
+
+    /// Le test du micro et l'appel donnent la même trame pour la même entrée :
+    /// volume d'entrée après l'écho, écrêtage doux avant la sortie.
+    #[test]
+    fn the_mic_test_gives_the_frame_the_call_chain_gives() {
+        let prefs = AudioPrefs { noise_suppression: false, echo_cancellation: true, auto_gain: false, auto_threshold: false, threshold_db: -60, input_volume: 200, output_volume: 100, ..Default::default() };
+        let shared = Arc::new(Shared::new(&prefs));
+        let (mut capture, mut playback) = loopback(shared, &prefs);
+        let tone: Vec<f32> = (0..FRAME).map(|i| 0.7 * (i as f32 * 0.1).sin()).collect();
+        capture(&tone);
+        let mut out = vec![0.0f32; 2 * FRAME];
+        playback(&mut out);
+        let mut chain = VoiceChain::new(prefs.dsp().with(crate::audio::dsp::Extras::current()));
+        chain.set_input_gain(prefs.input_gain());
+        let mut expected = tone.clone();
+        chain.process(&mut expected, &vec![0.0f32; FRAME]);
+        // La porte s'ouvre sur cette première trame : fondu d'entrée, comme en appel.
+        fade_in(&mut expected);
+        assert!(expected.iter().all(|v| v.abs() < 1.0));
+        for (i, e) in expected.iter().enumerate() {
+            assert_eq!(out[2 * i], *e, "échantillon {i}");
+        }
+    }
+
+    /// À la fermeture, le test du micro rend la trame de fermeture en fondu
+    /// (le signal encore présent multiplié par une rampe qui descend à zéro),
+    /// puis le silence : ni marche ni mise à zéro brutale.
+    #[test]
+    fn the_mic_test_fades_out_when_the_gate_closes() {
+        let prefs = AudioPrefs { noise_suppression: false, echo_cancellation: false, auto_gain: false, auto_threshold: false, threshold_db: -40, output_volume: 100, ..Default::default() };
+        let shared = Arc::new(Shared::new(&prefs));
+        let (mut capture, mut playback) = loopback(shared.clone(), &prefs);
+        // Chaîne de référence, alimentée trame par trame comme celle du test.
+        let mut chain = VoiceChain::new(prefs.dsp().with(crate::audio::dsp::Extras::current()));
+        chain.set_input_gain(prefs.input_gain());
+        let far = vec![0.0f32; FRAME];
+        let mut closing: Option<(Vec<f32>, Vec<f32>)> = None;
+        let mut after: Vec<f32> = Vec::new();
+        // Ton fort (4 trames), puis un ton continu sous le seuil de fermeture
+        // (environ -63 dB) : la porte se ferme sur une trame qui porte encore
+        // du signal, et l'ancienne mise à zéro brutale ne passerait pas.
+        for k in 0..80usize {
+            let amp = if k < 4 { 0.5 } else { 1e-3 };
+            let input: Vec<f32> = (0..FRAME).map(|i| amp * (((k * FRAME + i) as f32) * 0.1).sin()).collect();
+            let mut processed = input.clone();
+            chain.process(&mut processed, &far);
+            capture(&input);
+            let mut o = vec![0.0f32; 2 * FRAME];
+            playback(&mut o);
+            let mono: Vec<f32> = o.chunks(2).map(|f| f[0]).collect();
+            if k == 0 {
+                // Ouverture : fondu d'entrée.
+                let mut expected = processed.clone();
+                fade_in(&mut expected);
+                assert_eq!(mono, expected, "trame d'ouverture");
+            }
+            if closing.is_some() {
+                after.extend(&mono);
+            } else if !shared.open.load(Relaxed) {
+                closing = Some((processed, mono));
+            }
+        }
+        let (processed, out) = closing.expect("la porte doit se fermer");
+        assert!(processed[0].abs() > 1e-4, "la trame de fermeture porte encore du signal");
+        let mut expected = processed.clone();
+        fade_out(&mut expected);
+        assert_eq!(out, expected, "trame de fermeture en fondu");
+        // Le fondu part du signal et finit à zéro, sans marche.
+        assert_eq!(out[0], processed[0]);
+        assert!(out[out.len() - 1].abs() < 1e-5);
+        let step = out.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(step < 0.01, "marche de {step}");
+        // Ensuite : silence.
+        assert!(!after.is_empty() && after.iter().all(|v| *v == 0.0));
     }
 }

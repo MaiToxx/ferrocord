@@ -253,6 +253,8 @@ Multipliés par le réglage « arrondi » :
 
 Les avatars sont ronds (ou carrés arrondis, réglage).
 
+Images jointes : tant qu'une image charge, la case montre un aperçu flou fait de l'empreinte ThumbHash que Discord joint (pas pour un spoiler ni un contenu sensible : aplat uni) ; la bande d'un profil sans bannière prend la couleur dominante de l'avatar, pas sa moyenne.
+
 ### Élévation
 
 | Niveau | Ce qui s'y trouve | Rendu |

@@ -319,7 +319,7 @@ impl App {
         for (a, c) in self.nav.bindings.iter() {
             // Gestes sur un message sélectionné, appui-pour-parler : sans objet ici.
             // « Paramètres » : avec les pages des paramètres, plus bas.
-            if a.on_message() || matches!(a, Action::PushToTalk | Action::PushToTalk2) || a == Action::Settings || (a.on_ring() && !ringing) {
+            if a.on_message() || a.is_hold() || a == Action::Settings || (a.on_ring() && !ringing) {
                 continue;
             }
             let group = match a {

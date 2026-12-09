@@ -1192,7 +1192,7 @@ impl Bench {
                 let due = (start.elapsed().as_secs_f64() * UPDATE_RATE) as usize;
                 while k < due {
                     let (id, content) = targets[k % targets.len()].clone();
-                    let e = Event::MessageUpdate { channel_id: cid, id, content };
+                    let e = Event::MessageUpdate { channel_id: cid, id, content, edited: Some(1) };
                     let verdict = interest.verdict(&e);
                     if verdict != ferrocord::state::interest::Verdict::Drop
                         && let Ok(mut q) = inject.lock()

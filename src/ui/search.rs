@@ -9,6 +9,7 @@
 
 use super::message::message_ui_acts;
 use super::msg_actions::{Action, Acts, ActionsUi, Hit};
+use super::search_dates as cal;
 use super::util::{icon_button, inline_icon};
 use super::vlist::Geometry;
 use super::{words, App};
@@ -79,9 +80,11 @@ pub(super) struct SearchUi {
     /// Compte pour lequel cet état vaut.
     me: Option<u64>,
     /// En-tête serré : la loupe a été cliquée, le champ se déplie et prend le clavier.
-    expand: bool,
+    pub(super) expand: bool,
     /// Recherches récentes de la session (F16), la plus récente en premier.
     recent: Vec<String>,
+    /// Calendrier des filtres de date.
+    pub(super) cal: cal::Cal,
 }
 
 /// Recherches récentes gardées au plus.
@@ -281,6 +284,14 @@ impl App {
         ok
     }
 
+    /// Aperçu : le champ de recherche tapé jusqu'à `text`, déplié et au clavier, sans lancer la
+    /// recherche (propositions et calendrier sous le jeton en cours).
+    pub fn preview_search_typing(&mut self, text: &str) {
+        self.search.text = text.to_string();
+        self.search.expand = true;
+        self.ctx.request_repaint();
+    }
+
     pub(super) fn run_search(&mut self) -> bool {
         // Mode « Local » : cherché sur place.
         if self.local_search_wanted() {
@@ -387,7 +398,11 @@ impl App {
             st.last_text.clone_from(&st.text);
             st.selected = None;
             st.hidden = false;
+            st.cal.reset();
         }
+        // Calendrier : sous les propositions quand le mot en cours est une date (avant, après, pendant).
+        let date_head = if focused && !st.hidden && !local { date_head(&st.text, lang) } else { None };
+        let today_date = chrono::Local::now().date_naive();
         let (sugs, pre) = if focused && !st.hidden {
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             let mut names = self.store.search_names(scope);
@@ -404,9 +419,19 @@ impl App {
             st.selected = Some(0);
         }
         let (mut chosen, mut run, mut blur) = (None, false, false);
+        let mut date_pick: Option<chrono::NaiveDate> = None;
+        // Valeur du filtre de date en cours de frappe (« 2024-03-10 » de « rdv avant:2024-03-10 »).
+        let date_value = date_head.as_ref().map(|_| date_value(&st.text));
         if focused {
             ui.input_mut(|i| {
-                if !sugs.is_empty() {
+                if date_head.is_some() {
+                    if let Some(step) = cal::keys(i) {
+                        let day = step.apply(st.cal.key_day(date_value.as_deref().unwrap_or(""), today_date));
+                        let day = cal::clamp(day, today_date);
+                        st.cal.cursor = Some(day);
+                        st.cal.month = Some(cal::first_of_month(day));
+                    }
+                } else if !sugs.is_empty() {
                     let n = sugs.len();
                     if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                         st.selected = Some(st.selected.map_or(0, |k| (k + 1) % n));
@@ -420,12 +445,13 @@ impl App {
                 }
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     match st.selected.filter(|_| !sugs.is_empty()) {
+                        _ if date_head.is_some() && st.cal.cursor.is_some() => date_pick = st.cal.cursor,
                         Some(k) => chosen = Some(k),
                         None => run = true,
                     }
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
-                    if sugs.is_empty() {
+                    if sugs.is_empty() && date_head.is_none() {
                         blur = true;
                     } else {
                         st.hidden = true;
@@ -460,8 +486,8 @@ impl App {
         let resp = field.add(edit).on_hover_text(t::SEARCH_TIP.get(lang)).with_new_rect(frame);
         // Recherches récentes (F16) : sous les filtres, tant que le champ est vide.
         let recent: Vec<String> = if focused && !st.hidden && st.text.trim().is_empty() && !local { st.recent.clone() } else { Vec::new() };
-        let (mut rerun, mut forget) = (None, false);
-        if focused && !sugs.is_empty() {
+        let (mut rerun, mut forget, mut month_moved) = (None, false, false);
+        if focused && (!sugs.is_empty() || date_head.is_some()) {
             let selected = st.selected;
             egui::Area::new(Id::unique("recherche-propositions")).order(egui::Order::Foreground).fixed_pos(resp.rect.left_bottom()).show(ui.ctx(), |ui| {
                 egui::Frame::new().fill(tk.colors.bg3).stroke(tk.border()).corner_radius(tk.r_embed()).inner_margin(tk.embed_margin()).show(ui, |ui| {
@@ -493,22 +519,42 @@ impl App {
                             }
                         }
                     }
+                    if date_head.is_some() {
+                        let mut month = st.cal.shown(date_value.as_deref().unwrap_or(""), today_date);
+                        let key_day = st.cal.cursor;
+                        let (day, moved) = cal::show(ui, &tk, lang, &mut month, key_day, today_date);
+                        if let Some(d) = day {
+                            date_pick = Some(d);
+                        }
+                        month_moved = moved;
+                        st.cal.month = Some(month);
+                    }
                 });
             });
         }
         if forget {
             st.recent.clear();
         }
+        // Le clic sur ‹ ou › retire le clavier au champ (egui le fait à tout clic ailleurs) : sans cela le
+        // calendrier se fermerait à l'image suivante.
+        if month_moved {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         if let Some(text) = rerun {
             st.text = text;
             st.last_text.clone_from(&st.text);
             run = true;
         }
-        if let Some(sg) = chosen.and_then(|k| sugs.get(k)) {
-            st.text.clone_from(&sg.text);
+        let completed = match (date_pick, &date_head) {
+            (Some(d), Some(head)) => Some((cal::completion(head, d), None)),
+            _ => chosen.and_then(|k| sugs.get(k)).map(|sg| (sg.text.clone(), sg.pick.clone())),
+        };
+        if let Some((text, pick)) = completed {
+            st.text = text;
             st.last_text.clone_from(&st.text);
             st.selected = None;
-            if let Some(p) = sg.pick.clone() {
+            st.cal.reset();
+            if let Some(p) = pick {
                 st.remember(p);
             }
             // Curseur au bout du texte complété, le champ garde la main.
@@ -707,6 +753,20 @@ impl App {
     }
 }
 
+/// Début du texte jusqu'à la clé du filtre de date en cours de frappe (`rdv avant:`), si le mot en
+/// cours en est un : le calendrier s'ouvre alors sous le champ.
+fn date_head(text: &str, lang: Lang) -> Option<String> {
+    let tk = s::tokens(text).into_iter().last().filter(|tk| tk.end == text.len())?;
+    let filter = tk.filter.filter(|f| matches!(f, Filter::Before | Filter::After | Filter::During))?;
+    Some(format!("{}{}:", &text[..tk.start], filter.key(lang)))
+}
+
+/// Valeur du dernier mot (« 2024-03-10 » de « rdv avant:2024-03-10 ») : ce que le calendrier lit pour
+/// partir de la date tapée.
+fn date_value(text: &str) -> String {
+    s::tokens(text).pop().map_or_else(String::new, |tk| tk.value)
+}
+
 /// Dernier mot s'il est la valeur d'un filtre en cours de frappe.
 fn typing_value(text: &str) -> Option<Filter> {
     s::tokens(text).last().filter(|tk| tk.end == text.len()).and_then(|tk| tk.filter)
@@ -860,6 +920,36 @@ mod tests {
         assert_eq!(labels(&v), vec!["mentionne:"]);
         assert_eq!(v[0].text, "bonjour mentionne:");
         assert!(suggest("bonjour zz", Lang::Fr, &names(), "x").0.is_empty());
+    }
+
+    #[test]
+    fn date_filters_open_the_calendar_and_others_do_not() {
+        assert_eq!(date_head("rdv avant:", Lang::Fr).as_deref(), Some("rdv avant:"));
+        assert_eq!(date_head("pendant:2024-0", Lang::Fr).as_deref(), Some("pendant:"));
+        assert_eq!(date_head("after:", Lang::En).as_deref(), Some("after:"));
+        assert_eq!(date_head("de:al", Lang::Fr), None);
+        assert_eq!(date_head("avant:2024-01-01 ", Lang::Fr), None, "le mot est fini");
+        assert_eq!(date_head("", Lang::Fr), None);
+        // Le jour cliqué donne un texte que l'analyse accepte.
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let text = cal::completion(&date_head("avant:", Lang::Fr).unwrap(), day);
+        assert_eq!(text, "avant:2024-02-29 ");
+        assert!(s::parse(&text, &names(), 0, Sort::Newest).is_ok());
+    }
+
+    /// Le calendrier part de la date tapée : il lit la valeur du filtre, pas tout le champ.
+    #[test]
+    fn calendar_starts_from_the_typed_filter_value() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let text = "rdv avant:2024-03-10";
+        assert_eq!(date_value(text), "2024-03-10");
+        let value = date_value(text);
+        let cal = cal::Cal::default();
+        assert_eq!(cal.shown(&value, today), chrono::NaiveDate::from_ymd_opt(2024, 3, 1).unwrap());
+        assert_eq!(cal.key_day(&value, today), chrono::NaiveDate::from_ymd_opt(2024, 3, 10).unwrap());
+        // Tout le champ ne donnerait aucune date : le calendrier repartirait d'aujourd'hui.
+        assert_eq!(cal.key_day(text, today), today);
+        assert_eq!(date_value("avant:"), "");
     }
 
     #[test]

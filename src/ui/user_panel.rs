@@ -77,6 +77,12 @@ impl InputProfile {
         }
     }
 
+    /// Le profil à afficher : « Isolation de la voix » n'est vrai que si la
+    /// suppression du bruit agit (WebRTC, ou le plugin RNNoise en repli).
+    pub(super) fn shown(self, noise_works: bool) -> InputProfile {
+        if self == InputProfile::Isolation && !noise_works { InputProfile::Custom } else { self }
+    }
+
     fn label(self, lang: Lang) -> &'static str {
         match self {
             InputProfile::Isolation => pt::PROFILE_ISOLATION.get(lang),
@@ -314,9 +320,11 @@ impl App {
             if input { v.input_device = d } else { v.output_device = d }
         }
         if input {
-            let profile = InputProfile::of(&v);
-            // Suppression de bruit : seulement avec le plugin RNNoise (lot E4 ;
-            // l'étage d'origine a été retiré, 0.1.13).
+            let noise_works = crate::audio::dsp::noise_suppression_works();
+            let profile = InputProfile::of(&v).shown(noise_works);
+            // Suppression de bruit : celle de WebRTC agit toujours ; en repli, il
+            // faut un plugin de suppression de bruit (lot E4 ; l'étage d'origine
+            // a été retiré, 0.1.13).
             let rnn_on = crate::plugins::noise_on();
             sub_line(ui, &t, pt::INPUT_PROFILE.get(lang), profile.label(lang), |ui| {
                 ui.set_min_width(MENU_WIDTH);
@@ -328,6 +336,8 @@ impl App {
                 menu::separator(ui, &t);
                 if rnn_on {
                     menu::check(ui, &t, pt::NOISE_RNN.get(lang), &mut v.noise_suppression);
+                } else if noise_works {
+                    menu::check(ui, &t, at::NOISE.get(lang), &mut v.noise_suppression);
                 }
                 menu::check(ui, &t, at::ECHO.get(lang), &mut v.echo_cancellation);
                 menu::check(ui, &t, at::AGC.get(lang), &mut v.auto_gain);
@@ -401,6 +411,14 @@ mod tests {
         assert_eq!(InputProfile::of(&v), InputProfile::Studio);
         assert_eq!(InputProfile::Studio.label(Lang::Fr), "Studio");
         assert_eq!(InputProfile::Isolation.label(Lang::En), "Voice Isolation");
+    }
+
+    /// « Isolation de la voix » n'est affiché que si la suppression du bruit agit.
+    #[test]
+    fn isolation_needs_a_working_noise_suppression() {
+        assert_eq!(InputProfile::Isolation.shown(true), InputProfile::Isolation);
+        assert_eq!(InputProfile::Isolation.shown(false), InputProfile::Custom);
+        assert_eq!(InputProfile::Studio.shown(false), InputProfile::Studio);
     }
 
     /// Périphérique montré sous le titre : celui de Windows, sinon son nom.

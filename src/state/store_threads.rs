@@ -132,6 +132,7 @@ impl Store {
         {
             m.meta.thread = Some(Box::new(stub));
             cs.rev.bump();
+            cs.recount();
         }
     }
 
@@ -151,6 +152,7 @@ impl Store {
             }
             if changed {
                 cs.rev.bump();
+                cs.recount();
             }
         }
     }
@@ -559,6 +561,21 @@ mod tests {
         assert!(s.create_post(FORUM, "Titre", "texte", vec![99]));
         let cmds = s.take_commands();
         assert!(cmds.contains(&Cmd::Threads(ThreadCmd::CreatePost { forum_id: FORUM, name: "Titre".into(), content: "texte".into(), tags: vec![] })), "étiquette inconnue retirée");
+    }
+
+    /// Un fil ouvert retient son salon parent comme dernier salon du serveur :
+    /// le retour sur le serveur rouvre un salon, jamais le fil.
+    #[test]
+    fn an_open_thread_remembers_its_parent_as_the_last_channel() {
+        let mut s = store(READ);
+        s.apply(Event::Threads(ThreadEvent::Sync { guild_id: G, parents: None, threads: vec![thread(10, TEXT)], joined: vec![10] }));
+        s.select_channel(10);
+        assert_eq!(s.last_in_guild.get(G), Some(TEXT));
+        // Autre « serveur » (messages privés), puis retour.
+        s.select_dms();
+        s.guild = None;
+        assert!(s.select_guild(G));
+        assert_eq!(s.channel, Some(TEXT));
     }
 
     #[test]

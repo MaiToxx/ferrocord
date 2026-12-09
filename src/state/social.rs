@@ -108,6 +108,9 @@ pub struct MessageMeta {
     /// Indicateurs du message (`flags`), pour les reposer tous quand on en
     /// change un (lot M : « Supprimer les intégrations »).
     pub flags: u64,
+    /// Horodatage (ms Unix) de la dernière modification connue (`edited_timestamp`) ;
+    /// 0 : inconnu. Une modification plus ancienne ne remplace pas une plus récente.
+    pub edited_at: i64,
     /// Envoyé avec `/tts` (champ `tts` du message, documenté).
     pub tts: bool,
     /// Journal local (plugin, lot E1) : supprimé chez Discord mais gardé,

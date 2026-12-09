@@ -181,8 +181,8 @@ pub fn mouse_step(t: &Target, held: bool, down: bool, mods: impl FnOnce() -> Mod
     down && (held || mods_ok_lazy(t, mods))
 }
 
-/// Les deux raccourcis d'appui-pour-parler (principal et second).
-pub type Targets = [Option<Target>; 2];
+/// Les trois raccourcis tenus : appui-pour-parler (principal et second), puis appui-pour-couper.
+pub type Targets = [Option<Target>; 3];
 
 /// Âge (ms) en dessous duquel un appui n'est jamais jugé périmé : Windows
 /// appelle le crochet AVANT de mettre à jour l'état asynchrone de la touche,

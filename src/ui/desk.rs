@@ -18,6 +18,10 @@ use crate::theme::Tokens;
 use eframe::egui::{self, ViewportCommand};
 use std::time::Instant;
 
+/// Fenêtre masquée depuis ce temps : textures d'images et mises en page rendues
+/// (choix de Ferrocord, à mesurer : docs/mesures.md, § Arrière-plan).
+pub(super) const AWAY_RELEASE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Bureau muet (tests, aperçu, avant `App::attach_desktop`).
 struct Quiet;
 
@@ -45,6 +49,11 @@ pub(super) struct DeskUi {
     quitting: bool,
     /// Fenêtre masquée dans la zone de notification.
     pub(super) hidden: bool,
+    /// Depuis quand la fenêtre principale est masquée ou réduite, et si ses textures ont été rendues (lot L92).
+    pub(super) away_since: Option<Instant>,
+    pub(super) away_released: bool,
+    /// Fil de la mémoire de travail (Windows, branché avec le vrai bureau).
+    memory: Option<crate::platform::memoire::Guard>,
     /// Un vrai bureau est branché : sans lui, pas d'icône, donc la croix ferme (aperçu, tests).
     attached: bool,
     /// Sons par événement (lot FF) : appel sortant qui sonne.
@@ -75,6 +84,9 @@ impl Default for DeskUi {
             tray: None,
             quitting: false,
             hidden: false,
+            away_since: None,
+            away_released: false,
+            memory: None,
             attached: false,
             watch: Default::default(),
             toasted: Vec::new(),
@@ -145,6 +157,7 @@ impl App {
         self.desk.backend = d;
         self.desk.tray = None;
         self.desk.attached = true;
+        self.desk.memory = crate::platform::memoire::start();
         self.desk_link_mixer();
     }
 
@@ -292,6 +305,63 @@ impl App {
     pub(super) fn hide_window(&mut self) {
         self.desk.hidden = true;
         self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    /// Ferrocord vient de passer en arrière-plan ou d'en revenir (lot L92) :
+    /// « arrière-plan » veut dire fenêtre principale masquée ou réduite, et
+    /// aucune autre fenêtre de Ferrocord à voir (tuile détachée, salon détaché).
+    pub(super) fn away_changed(&mut self, away: bool, now: Instant) {
+        crate::platform::memoire::set_hidden(away);
+        self.desk.away_since = away.then_some(now);
+        self.desk.away_released = false;
+    }
+
+    /// Une autre fenêtre de Ferrocord reste ouverte et vue : tuile vidéo
+    /// détachée ou salon détaché (l'incrustation « qui parle » est tolérée).
+    fn other_windows_shown(&self) -> bool {
+        self.video_ui.detached_shown() || self.has_detached_windows()
+    }
+
+    /// À chaque passage de logique (lot L92) : publie au fil de la mémoire
+    /// de travail l'entrée, la vidéo regardée et l'appel (atomiques, aucun
+    /// réveil), et, en arrière-plan depuis [`AWAY_RELEASE`], rend les textures
+    /// d'images et les mises en page gardées : une fenêtre masquée ne dessine
+    /// plus, la politique des textures n'y tournerait jamais. Tout revient à
+    /// la demande, du cache disque, au retour. Les textures des vidéos
+    /// (tuiles, image dans l'image) n'en font pas partie : elles ne se
+    /// rechargent pas.
+    ///
+    /// Le réveil de l'échéance est reposé à chaque passage tant que la
+    /// libération n'a pas eu lieu : une demande de repeinte plus proche
+    /// (événement de la passerelle) efface la précédente, et egui remet le
+    /// délai à zéro à chaque passe. On ne réarme que jusqu'à l'échéance : pas
+    /// de boucle.
+    pub(super) fn away_tick(&mut self, now: Instant) {
+        use crate::platform::memoire;
+        let away = self.main_hidden && !self.other_windows_shown();
+        if away != self.desk.away_since.is_some() {
+            self.away_changed(away, now);
+        }
+        // Les entrées ne se lisent que fenêtre vue : dans une passe de logique
+        // seule, egui rend les événements de la dernière passe complète.
+        if !self.main_hidden && self.ctx.input(has_user_input) {
+            memoire::note_input();
+        }
+        // Regarder une vidéo (direct, tuile, lecteur du fil) est une activité.
+        if (!self.main_hidden && self.video_ui.watching()) || self.video_ui.detached_shown() || super::player::video_watched(&self.ctx, self.main_hidden) {
+            memoire::note_input();
+        }
+        memoire::set_call(matches!(self.store.voice.conn, crate::state::voice::VoiceConnState::Connected { .. }));
+        if let Some(since) = self.desk.away_since.filter(|_| !self.desk.away_released) {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= AWAY_RELEASE {
+                self.desk.away_released = true;
+                self.images.release_all();
+                super::text_cache::release(&self.ctx);
+            } else {
+                self.ctx.request_repaint_after(AWAY_RELEASE - elapsed + std::time::Duration::from_millis(100));
+            }
+        }
     }
 
     /// À chaque passage de logique : nouvelles du bureau, fermeture, titre, icône.
@@ -442,6 +512,14 @@ impl App {
         // Un interrupteur par son, comme la page « Sons » de Discord (lot FF).
         self.sounds_settings(ui, t);
     }
+}
+
+/// Les événements de cette passe contiennent une entrée de l'utilisateur
+/// (clavier, souris, texte). Commune à la fenêtre principale (`away_tick`) et
+/// aux fenêtres détachées, dont les événements sont rangés dans leur propre
+/// état d'entrée et que la passe de logique de la racine ne lit pas.
+pub(super) fn has_user_input(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Text(_)))
 }
 
 #[cfg(test)]

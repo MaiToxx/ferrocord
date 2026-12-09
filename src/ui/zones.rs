@@ -127,7 +127,11 @@ pub(super) fn begin_frame(ui: &egui::Ui, active: bool) {
     let back = ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6));
     let forward = !back && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6));
     let focused = ctx.memory(|m| m.focused());
-    let at = focused.and_then(|id| ctx.read_response(id)).map(|r| r.rect.center());
+    // Lue seulement quand F6 la demande : `read_response` refait l'interaction du champ qui a le clavier,
+    // et lors d'un relâchement de la souris ailleurs (une proposition ou un jour du calendrier de la
+    // recherche, dessinés plus bas) egui lui retirait le clavier avant que ces éléments soient dessinés :
+    // le clic ne leur arrivait jamais.
+    let at = if back || forward { focused.and_then(|id| ctx.read_response(id)).map(|r| r.rect.center()) } else { None };
     let any_menu = egui::Popup::is_any_open(ctx);
     let refocus = with(ctx, |s| {
         s.seen = std::mem::take(&mut s.drawing);
@@ -267,5 +271,32 @@ mod tests {
             assert_eq!(with_rule(ui, base).top(), 0.0);
         });
         out.textures_delta.clear();
+    }
+
+    /// Un clic ailleurs, pendant que le clavier est dans un champ, ne lui retire pas le clavier avant
+    /// l'image où les éléments cliqués sont dessinés (propositions et calendrier de la recherche).
+    #[test]
+    fn a_click_elsewhere_keeps_the_field_focused_while_the_frame_starts() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("champ-essai");
+        let mut text = String::new();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(400.0, 400.0), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut kept = None;
+        for events in [vec![], vec![], vec![egui::Event::PointerMoved(egui::pos2(400.0, 400.0))], vec![button(true)], vec![button(false)]] {
+            let release = events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                begin_frame(ui, true);
+                if release {
+                    kept = Some(ui.memory(|m| m.has_focus(id)));
+                }
+                ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(kept, Some(true), "le champ garde le clavier jusqu'à ce que les éléments cliqués soient dessinés");
     }
 }

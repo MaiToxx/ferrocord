@@ -201,10 +201,13 @@ impl ChanState {
     /// Modifie un message en mémoire ; la version du cache change s'il est
     /// dans la fenêtre et que `f` dit l'avoir changé.
     fn change(&mut self, id: u64, f: impl FnOnce(&mut Message) -> bool) {
-        if let Some((m, in_window)) = self.message_mut(id)
-            && f(m)
-            && in_window
-        {
+        let Some((m, in_window)) = self.message_mut(id) else { return };
+        let before = m.heap_bytes();
+        let changed = f(m);
+        let after = m.heap_bytes();
+        // Les octets suivent la modification (réaction, épingle, réponse...).
+        self.bytes = self.bytes.saturating_add(after).saturating_sub(before);
+        if changed && in_window {
             self.rev.bump();
         }
     }

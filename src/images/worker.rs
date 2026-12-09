@@ -92,9 +92,10 @@ pub enum Failure {
 pub(super) struct Ticket(#[allow(dead_code)] OwnedSemaphorePermit);
 
 pub(super) enum FromWorker {
-    Ready(Key, ColorImage, Ticket),
+    /// Image prête, avec la couleur dominante calculée ici si c'est un avatar.
+    Ready(Key, ColorImage, Option<[u8; 3]>, Ticket),
     /// Toutes les images d'une animation (clé `anim`).
-    Anim(Key, super::anim::Frames, Ticket),
+    Anim(Key, super::anim::Frames, Option<[u8; 3]>, Ticket),
     Failed(Key, Failure),
     /// Abandonné parce qu'il n'est plus affiché : à redemander s'il revient.
     Cancelled(Key),
@@ -662,7 +663,10 @@ impl Task {
             let src = img.clone();
             let fitted = self.shared.decode(move |probe| {
                 let _busy = Busy::enter(probe);
-                decode::fit(&src, key.fit)
+                decode::fit(&src, key.fit).map(|i| {
+                    let tint = super::tint_of(&key, &i);
+                    (i, tint)
+                })
             });
             let fitted = fitted.await.flatten();
             let still_wanted = {
@@ -678,7 +682,7 @@ impl Task {
                 continue;
             }
             match (fitted, ticket.ticket.take()) {
-                (Some(image), Some(ticket)) => self.reply.send(FromWorker::Ready(key, image, ticket)),
+                (Some((image, tint)), Some(ticket)) => self.reply.send(FromWorker::Ready(key, image, tint, ticket)),
                 _ => self.reply.send(FromWorker::Failed(key, Failure::Permanent)),
             }
         }
@@ -712,10 +716,13 @@ impl Task {
             let (src, max) = (bytes.clone(), self.max_side);
             let frames = self.shared.decode(move |probe| {
                 let _busy = Busy::enter(probe);
-                super::anim::decode_frames(&src, max, key.fit).ok()
+                super::anim::decode_frames(&src, max, key.fit).ok().map(|f| {
+                    let tint = f.first().and_then(|(i, _)| super::tint_of(&key, i));
+                    (f, tint)
+                })
             });
             let frames = frames.await.flatten();
-            let size = frames.as_ref().map_or(0, |f| f.iter().map(|(i, _)| i.size[0] * i.size[1] * 4).sum());
+            let size = frames.as_ref().map_or(0, |f| f.0.iter().map(|(i, _)| i.size[0] * i.size[1] * 4).sum());
             let mut ticket = Held { ticket: if frames.is_some() { self.shared.reserve(size).await } else { None }, probe: &self.shared.probe };
             let still_wanted = {
                 let mut w = lock(&self.waiters);
@@ -729,7 +736,7 @@ impl Task {
                 continue;
             }
             match (frames, ticket.ticket.take()) {
-                (Some(frames), Some(ticket)) => self.reply.send(FromWorker::Anim(key, frames, ticket)),
+                (Some((frames, tint)), Some(ticket)) => self.reply.send(FromWorker::Anim(key, frames, tint, ticket)),
                 _ => self.reply.send(FromWorker::Failed(key, Failure::Permanent)),
             }
         }

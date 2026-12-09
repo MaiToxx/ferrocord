@@ -154,6 +154,15 @@ fn weight(g: &Galley) -> usize {
     size_of::<Galley>() + g.job.text.capacity() + g.job.sections.capacity() * size_of::<egui::text::LayoutSection>() + rows
 }
 
+/// Vide le cache (fenêtre masquée depuis longtemps) : une mise en page
+/// redemandée est refaite, identique.
+pub(super) fn release(ctx: &egui::Context) {
+    let Some(c) = ctx.data(|d| d.get_temp::<Arc<Mutex<Cache>>>(id())) else { return };
+    if let Ok(mut c) = c.lock() {
+        c.clear();
+    }
+}
+
 /// Mises en page gardées et octets qu'elles tiennent (mesures du banc).
 pub(super) fn stats(ctx: &egui::Context) -> (usize, usize) {
     let Some(c) = ctx.data(|d| d.get_temp::<Arc<Mutex<Cache>>>(id())) else { return (0, 0) };
@@ -245,6 +254,23 @@ mod tests {
             layout_within(ui, long(0), one);
         });
         assert_eq!(stats(&ctx), (0, 0));
+    }
+
+    /// Cache vidé : la mise en page redemandée est refaite, identique.
+    #[test]
+    fn release_empties_and_layouts_are_remade() {
+        let ctx = egui::Context::default();
+        let mut a = None;
+        run(&ctx, |ui| a = Some(layout(ui, job("bonjour"))));
+        assert_eq!(len(&ctx), 1);
+        release(&ctx);
+        assert_eq!(stats(&ctx), (0, 0));
+        run(&ctx, |ui| {
+            let b = layout(ui, job("bonjour"));
+            let a = a.as_ref().expect("mise en page");
+            assert_eq!((a.rect, a.rows.len()), (b.rect, b.rows.len()), "identique");
+        });
+        assert_eq!(len(&ctx), 1);
     }
 
     /// Polices changées : les anciennes mises en page ne servent plus.

@@ -32,6 +32,7 @@ mod composer;
 mod desk;
 mod composer_emoji;
 mod emoji;
+mod emoji_card;
 mod emoji_picker;
 // Onglet GIF du sélecteur d'expressions (lot G).
 mod gif_picker;
@@ -60,6 +61,7 @@ mod login;
 mod login_form;
 mod captcha;
 mod bidi;
+mod line_metrics;
 mod markdown;
 mod members;
 mod message;
@@ -107,6 +109,7 @@ mod settings;
 mod reads;
 // Recherche de messages et saut vers un message (lot T12).
 mod search;
+mod search_dates;
 // Distance d'un cran de molette (réglage « Vitesse de défilement »).
 pub mod scroll;
 // Relevé de l'image (géométrie et styles de chaque élément peint), pour le banc de comparaison : l'aperçu seul l'enregistre.
@@ -1296,6 +1299,7 @@ impl App {
     fn window_seen_tick(&mut self) {
         let hidden = self.desk.hidden || self.ctx.input(|i| i.viewport().minimized == Some(true));
         self.set_main_hidden(hidden);
+        self.away_tick(std::time::Instant::now());
     }
 
     fn set_main_hidden(&mut self, hidden: bool) {
@@ -1452,6 +1456,9 @@ impl eframe::App for App {
         }
         self.mobile_input(raw);
         titlebar::reserve(&self.theme, raw);
+        // Défilement au clic du milieu sur la liste des messages (sauf si ce bouton sert d'appui-pour-parler).
+        let ptt_on_middle = [crate::state::keys::Action::PushToTalk, crate::state::keys::Action::PushToTalk2].into_iter().any(|a| self.nav.bindings.get(a).is_some_and(|c| c.key == "Mouse3"));
+        scroll::filter_events(ctx, &mut raw.events, ptt_on_middle);
         // Touche Menu, Maj+F10 : le menu de l'élément qui a le clavier.
         zones::menu_key(ctx, raw);
     }
@@ -1628,7 +1635,9 @@ impl App {
         // Par-dessus le reste, après les zones qui ont pu l'ouvrir à cette image.
         self.profile_ui(ui);
         self.badge_window(ui.ctx());
+        scroll::paint_auto(ui.ctx(), &self.theme);
         self.mentions_ui(ui.ctx());
+        self.emoji_card_ui(ui.ctx());
         // Édition rapide du profil, par-dessus la carte qui l'a ouverte.
         self.profile_editor_ui(ui);
         self.servers_ui(ui);
@@ -2481,6 +2490,62 @@ mod tests {
         h.frame();
         assert!(sink.take(&tile, 0).is_none(), "la première image du retour est prise par la texture");
         assert_eq!(h.app.video_textures(), 1);
+    }
+
+    /// Lot L92 : masquée depuis moins de 30 s, rien n'est rendu ; au-delà, les
+    /// textures et les mises en page partent (une seule fois) ; montrée, l'écran
+    /// se redessine sans erreur et les textures reviennent.
+    #[test]
+    fn a_window_hidden_for_a_while_gives_back_textures_and_layouts() {
+        use std::time::{Duration, Instant};
+        let mut h = harness(crate::theme::Tokens::default());
+        h.settle();
+        let ctx = h.app.ctx.clone();
+        pass(&ctx, |ui| {
+            let mut j = egui::text::LayoutJob::simple("bonjour".into(), egui::FontId::proportional(14.0), egui::Color32::WHITE, 200.0);
+            j.wrap.max_width = 200.0;
+            super::text_cache::layout(ui, j);
+        });
+        assert!(h.app.images.stats().textures > 0 && super::text_cache::stats(&ctx).0 > 0);
+        let t0 = Instant::now();
+        h.app.main_hidden = true;
+        h.app.away_tick(t0);
+        h.app.away_tick(t0 + Duration::from_secs(29));
+        assert!(h.app.images.stats().textures > 0 && super::text_cache::stats(&ctx).0 > 0, "29 s : rien n'est rendu");
+        h.app.away_tick(t0 + Duration::from_secs(31));
+        assert_eq!(h.app.images.stats().textures, 0);
+        assert_eq!(super::text_cache::stats(&ctx), (0, 0));
+        h.app.main_hidden = false;
+        h.app.away_tick(t0 + Duration::from_secs(40));
+        h.settle();
+        assert!(h.app.images.stats().textures > 0, "les textures reviennent au retour");
+    }
+
+    /// Lot L92 : le réveil de l'échéance est reposé à chaque passage tant que la
+    /// libération n'a pas eu lieu, même si une repeinte plus proche a effacé le
+    /// premier ; il ne dépasse jamais l'échéance (pas de boucle).
+    #[test]
+    fn the_release_wakeup_is_renewed_until_it_is_served() {
+        use std::time::{Duration, Instant};
+        let mut h = harness(crate::theme::Tokens::default());
+        h.settle();
+        let ctx = h.app.ctx.clone();
+        // Une passe de logique à l'instant `at` : délai de réveil demandé à egui.
+        let wake = |h: &mut Harness, at: Instant| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| h.app.away_tick(at));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay)
+        };
+        let t0 = Instant::now();
+        h.app.main_hidden = true;
+        wake(&mut h, t0);
+        let d = wake(&mut h, t0 + Duration::from_secs(5));
+        assert!(d <= Duration::from_millis(25_100) && d > Duration::from_secs(24), "réveil à 25,1 s au plus, jamais avant l'échéance : {d:?}");
+        let d = wake(&mut h, t0 + Duration::from_secs(29));
+        assert!(d <= Duration::from_millis(1_100), "{d:?}");
+        wake(&mut h, t0 + Duration::from_secs(31));
+        assert!(h.app.desk.away_released);
+        assert_eq!(wake(&mut h, t0 + Duration::from_secs(32)), Duration::MAX, "libérée : plus aucun réveil");
     }
 
     /// Le passage de logique lit l'état de la fenêtre : cachée dans la zone de notification.

@@ -58,7 +58,7 @@ impl Rig {
             Some(endpoint) => CallWant::Open(CallTarget { guild_id: Some(GUILD), channel_id: CHANNEL, user_id: ME, endpoint, session_id: SESSION, token }),
             None => CallWant::Stop,
         };
-        self.v.sync(&VoiceWant { call, muted: false, deafened: false, audio: &self.prefs });
+        self.v.sync(&VoiceWant { call, muted: false, deafened: false, audio: &self.prefs, force_ptt: false, listen_only: false, bitrate: 64_000 });
     }
 
     async fn until_up(&mut self, what: &str, mut pred: impl FnMut(&VideoUp) -> bool) -> VideoUp {

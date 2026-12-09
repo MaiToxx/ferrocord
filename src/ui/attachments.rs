@@ -214,6 +214,8 @@ pub(super) struct Tile<'a> {
     pub click: Option<Action<'a>>,
     /// Texte alternatif (infobulle).
     pub alt: Option<&'a str>,
+    /// Empreinte ThumbHash : aperçu flou pendant le chargement (ni spoiler ni contenu sensible).
+    pub placeholder: Option<&'a [u8]>,
 }
 
 /// Taille (points) d'une image de `w` × `h` pixels tenant dans `max`, sans
@@ -311,7 +313,25 @@ pub(super) fn attachment_tile(a: &Attachment) -> Tile<'_> {
         play: false,
         click: Some(Action::View(src)),
         alt: a.description.as_deref(),
+        placeholder: a.placeholder.as_deref(),
     }
+}
+
+/// Texture de l'aperçu flou d'une image en attente. Aucun flou pour un spoiler
+/// ou un contenu sensible : il trahirait les couleurs de ce qui est masqué.
+pub(super) fn pending_blur(images: &Images, tile: &Tile<'_>) -> Option<egui::TextureId> {
+    if tile.spoiler || tile.sensitive {
+        return None;
+    }
+    images.blur(tile.image, tile.placeholder?)
+}
+
+/// Aplat d'une image qui n'est pas (encore) montrée : spoiler, contenu sensible,
+/// « au clic » ou attente sans aperçu flou. Cerclé du trait des cartes : en
+/// Clair, le fond des cartes se confond avec celui du message.
+fn flat(p: &egui::Painter, t: &Tokens, rect: Rect, r: egui::CornerRadius, fill: egui::Color32) {
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, t.border(), egui::StrokeKind::Inside);
 }
 
 /// Dessine `tile` dans `rect` (place déjà prise). `cover` : l'image remplit
@@ -334,7 +354,7 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
     let sens = if tile.sensitive { sensitive(ui.ctx()) } else { Sensitive::Show };
     let open = sens != Sensitive::Block && ((t.media_auto() && !tile.spoiler && sens == Sensitive::Show) || is_revealed(ui.ctx(), key));
     if !open {
-        p.rect_filled(rect, r, t.colors.bg3);
+        flat(p, t, rect, r, t.colors.bg3);
         let label = match sens {
             Sensitive::Block => crate::i18n::table::ff::t::SENSITIVE_BLOCKED.get(lang),
             Sensitive::Blur => crate::i18n::table::ff::t::SENSITIVE.get(lang),
@@ -368,7 +388,22 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
             }
         }
         Image::Pending => {
-            p.rect_filled(rect, r, t.card_fill());
+            let blur = pending_blur(images, &tile);
+            if blur.is_none() {
+                flat(p, t, rect, r, t.card_fill());
+            } else {
+                p.rect_filled(rect, r, t.card_fill());
+            }
+            // Aperçu flou d'après l'empreinte reçue, au même cadrage que l'image.
+            if let Some(tex) = blur {
+                let uv = if cover { cover_uv(rect.size(), tile.width, tile.height) } else { Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)) };
+                if veil.is_some() {
+                    // Mode discret : même mosaïque voilée que l'image prête.
+                    super::stealth::mosaic(ui, t, rect, tex, uv);
+                } else {
+                    p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, r, egui::Color32::WHITE).with_texture(tex, uv)));
+                }
+            }
         }
         Image::Failed => {
             p.rect_filled(rect, r, t.card_fill());
@@ -542,6 +577,35 @@ mod tests {
         assert_eq!(fit_box(100_000, 1, max, 20.0), Vec2::new(400.0, 20.0), "côté minimal");
         assert_eq!(fit_box(0, 0, max, 20.0), Vec2::new(300.0, 300.0), "inconnue : place fixe");
         assert_eq!(fit_box(u32::MAX, u32::MAX, Vec2::new(10.0, 10.0), 20.0), Vec2::new(20.0, 20.0));
+    }
+
+    #[test]
+    fn pending_image_with_a_hash_gets_a_blur_but_never_a_spoiler() {
+        const SUNSET: [u8; 21] = [0xd5, 0x07, 0x12, 0x1d, 0x04, 0x67, 0x87, 0x8f, 0x77, 0x57, 0x87, 0x48, 0x87, 0x87, 0x97, 0x87, 0x58, 0x78, 0x90, 0x95, 0x08];
+        let images = Images::disabled(egui::Context::default());
+        let mut a = Attachment { id: 5, name: "a.png".into(), url: "u".into(), placeholder: Some(SUNSET.to_vec().into_boxed_slice()), ..Attachment::default() };
+        assert!(pending_blur(&images, &attachment_tile(&a)).is_some(), "l'aperçu flou remplace l'aplat");
+        a.spoiler = true;
+        assert!(pending_blur(&images, &attachment_tile(&a)).is_none(), "spoiler : aplat");
+        a.spoiler = false;
+        a.explicit = true;
+        assert!(pending_blur(&images, &attachment_tile(&a)).is_none(), "contenu sensible : aplat");
+        a.explicit = false;
+        a.placeholder = None;
+        assert!(pending_blur(&images, &attachment_tile(&a)).is_none(), "sans empreinte : aplat");
+    }
+
+    /// Un aplat d'image reste visible sur le fond du message dans tous les thèmes :
+    /// son trait se distingue du fond du message (jeton `border`, pas une valeur à part).
+    #[test]
+    fn flat_placeholder_outline_stands_out_from_the_message_background() {
+        let lum = |c: egui::Color32| 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        for preset in crate::theme::Preset::ALL {
+            let t = preset.tokens();
+            assert!(t.shapes.border > 0.0, "{preset:?} : trait nul");
+            let gap = (lum(t.border().color) - lum(t.colors.bg2)).abs();
+            assert!(gap >= 6.0, "{preset:?} : trait indistinct du fond du message ({gap})");
+        }
     }
 
     #[test]

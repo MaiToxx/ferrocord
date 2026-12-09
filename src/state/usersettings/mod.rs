@@ -290,6 +290,22 @@ impl AccountState {
         &self.snapshot
     }
 
+    /// Dossiers du rail montrés avant READY (instantané de démarrage) : jamais
+    /// écrits (aucun réglage n'est encore lisible, toute écriture est refusée),
+    /// et remplacés par les réglages lus à READY.
+    pub fn show_startup_folders(&mut self, folders: Vec<Folder>) {
+        if self.proto == ProtoState::Missing && self.snapshot.folders.is_empty() {
+            self.snapshot.folders = folders;
+        }
+    }
+
+    /// Oublie les dossiers de départ (instantané d'un autre compte que celui de READY).
+    pub fn clear_startup_folders(&mut self) {
+        if self.proto == ProtoState::Missing {
+            self.snapshot.folders.clear();
+        }
+    }
+
     /// Valeur d'un réglage synchronisé (`None` : réglages inconnus).
     pub fn value(&self, key: Key) -> Option<&SValue> {
         self.snapshot.values.get(&key)

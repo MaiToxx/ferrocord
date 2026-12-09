@@ -157,6 +157,7 @@ impl Store {
         cs.msgs.retain(|m| m.id != message_id || !m.meta.app.as_ref().is_some_and(|a| a.ephemeral()));
         if cs.msgs.len() != before {
             cs.stamped.remove(&message_id);
+            cs.recount();
             cs.rev.bump();
         }
     }
@@ -174,7 +175,9 @@ impl Store {
         if let InteractionEvent::MessageApp { channel_id, id, app, edited } = e {
             let cs = self.chans.get_mut(&channel_id)?;
             let mut changed = false;
+            let (mut before, mut after) = (0usize, 0usize);
             for slot in cs.msgs.iter_mut().filter(|m| m.id == id) {
+                before += slot.heap_bytes();
                 // Réponse différée enfin donnée : ce n'est pas une modification.
                 let was_loading = slot.meta.app.as_ref().is_some_and(|a| a.loading());
                 if was_loading && !edited {
@@ -186,9 +189,13 @@ impl Store {
                     slot.attachments.retain(|x| !shown.contains(&x.id));
                 }
                 slot.meta.app = app.clone();
+                after += slot.heap_bytes();
                 changed = true;
             }
             if changed {
+                // Le message change sur place (métadonnées, pièces jointes
+                // retirées) : le compteur d'octets suit le delta du message.
+                cs.bytes = cs.bytes.saturating_sub(before) + after;
                 cs.rev.bump();
             }
             return None;

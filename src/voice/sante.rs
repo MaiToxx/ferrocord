@@ -44,6 +44,13 @@ macro_rules! compteurs {
                 if let Some(e) = self.etages.vider() {
                     parts.push(e);
                 }
+                // Le mode du traitement du micro (WebRTC ou repli) et ses mesures
+                // accompagnent une ligne qui serait écrite de toute façon.
+                if !parts.is_empty()
+                    && let Some(m) = crate::audio::dsp::webrtc::resume()
+                {
+                    parts.push(m);
+                }
                 (!parts.is_empty()).then(|| parts.join(", "))
             }
         }
@@ -268,6 +275,11 @@ impl Rapporteur {
     pub fn tick(&mut self, now: Instant, etiquette: &str) {
         if let Some(l) = self.echeance(now, &SANTE) {
             crate::sharelog::line(format_args!("{etiquette} : santé : {l}"));
+        }
+        // Repli du traitement du micro : une ligne, une seule fois par cause
+        // (dite ici, jamais depuis le fil audio).
+        if let Some(c) = crate::audio::dsp::webrtc::cause_a_journaliser() {
+            crate::sharelog::line(format_args!("{etiquette} : {c}"));
         }
     }
 }

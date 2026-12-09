@@ -189,6 +189,12 @@ $extra = @{
     'openh264-sys2' = @('upstream\LICENSE')
 }
 
+# Paquets sans fichier de licence, qui prennent celui d'une autre crate du même projet :
+# sonora-aec3 (0.3.0) n'en a pas ; sonora (BSD-3-Clause) a le sien.
+$borrow = @{
+    'sonora-aec3' = 'sonora'
+}
+
 function Read-Text([string]$path) {
     $t = [IO.File]::ReadAllText($path)
     return ($t -replace "`r`n", "`n").Trim()
@@ -229,7 +235,13 @@ foreach ($id in ($seen.Keys | Sort-Object { $byId[$_].name }, { $byId[$_].versio
         $path = Join-Path $dir $rel
         if (Test-Path -LiteralPath $path) { $ids.Add((Add-Text ("Bibliothèque C incluse ($rel) :`n`n" + (Read-Text $path)))) }
     }
-    if ($files.Count -eq 0) {
+    if ($files.Count -eq 0 -and $borrow.ContainsKey($p.name)) {
+        # Paquet sans fichier de licence : le texte de la crate mère (mêmes auteurs, même licence déclarée).
+        $srcName = $borrow[$p.name]
+        $srcId = $seen.Keys | Where-Object { $byId[$_].name -eq $srcName } | Select-Object -First 1
+        $srcFile = Join-Path (Split-Path -Parent $byId[$srcId].manifest_path) 'LICENSE'
+        $ids.Add((Add-Text ("Texte de la licence de $srcName (le paquet n'en fournit pas de copie ; mêmes auteurs, licence $($p.license)) :`n`n" + (Read-Text $srcFile))))
+    } elseif ($files.Count -eq 0) {
         $license = [string]$p.license
         $done = $false
         foreach ($spdx in @($generic.Keys | Sort-Object)) {

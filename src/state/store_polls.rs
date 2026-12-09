@@ -244,6 +244,7 @@ impl Store {
                     }
                     if changed {
                         cs.rev.bump();
+                        cs.recount();
                     }
                 }
             }

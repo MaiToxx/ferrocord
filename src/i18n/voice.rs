@@ -10,6 +10,9 @@ pub mod t {
         ACT_DEAFEN = "Mettre ou retirer la sourdine", "Toggle deafen";
         ACT_PTT = "Appui pour parler (touche tenue)", "Push to talk (hold)";
         ACT_PTT2 = "Appui pour parler (second raccourci)", "Push to talk (second shortcut)";
+        ACT_PTM = "Appui pour couper le micro (touche tenue)", "Push to mute (hold)";
+        PTT_REQUIRED = "Ce salon demande l'appui-pour-parler", "This channel requires push to talk";
+        PTT_SET_KEY = "Régler une touche", "Set a key";
         MUTE = "Couper le micro", "Mute";
         UNMUTE = "Réactiver le micro", "Unmute";
         DEAFEN = "Mettre en sourdine", "Deafen";

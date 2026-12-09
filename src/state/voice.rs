@@ -40,6 +40,8 @@ pub struct VoiceChannel {
     pub overwrites: Option<Vec<Overwrite>>,
     /// 0 : pas de limite.
     pub user_limit: u32,
+    /// Débit du salon en bits par seconde (0 : inconnu).
+    pub bitrate: u32,
 }
 
 /// État vocal d'une personne (Voice State).
@@ -201,6 +203,8 @@ pub enum VoiceCmd {
     SetUserMuted(u64, bool),
     /// Touche d'appui-pour-parler enfoncée ou relâchée.
     SetPtt(bool),
+    /// Touche d'appui-pour-couper enfoncée ou relâchée (rien à envoyer à Discord).
+    SetPtm(bool),
     /// Modération : `PATCH /guilds/{g}/members/{u}`.
     Moderate { guild_id: u64, user_id: u64, action: VoiceMod, reason: Option<String> },
 }
@@ -541,6 +545,37 @@ impl VoiceStates {
         let Some(my) = self.me else { return false };
         let allowed = my.guild_id.is_none() || self.perms(my.channel_id).is_none_or(|p| p.contains(Permissions::SPEAK));
         allowed && self.states.get(&me).is_none_or(|s| !s.mute && !s.suppress)
+    }
+
+    /// La détection de la voix est permise dans mon salon : appel privé, permissions
+    /// inconnues (Discord tranche) ou permission « Utiliser la détection de la voix ».
+    /// Sinon le salon exige l'appui-pour-parler.
+    pub fn vad_allowed(&self) -> bool {
+        let Some(my) = self.me else { return true };
+        my.guild_id.is_none() || self.perms(my.channel_id).is_none_or(|p| p.contains(Permissions::USE_VAD))
+    }
+
+    /// Écoute seule : permission SPEAK connue et absente, ou auditeur de
+    /// conférence (`suppress`). Le muet du serveur n'en fait pas partie : il
+    /// change souvent et doit rester instantané (le micro reste ouvert).
+    pub fn listen_only(&self, me: u64) -> bool {
+        let Some(my) = self.me else { return false };
+        let no_speak = my.guild_id.is_some() && self.perms(my.channel_id).is_some_and(|p| !p.contains(Permissions::SPEAK));
+        no_speak || self.states.get(&me).is_some_and(|s| s.suppress)
+    }
+
+    /// Débit voulu pour l'encodeur : celui du salon de serveur (8 à 510 kb/s),
+    /// 64 kb/s en appel privé ou s'il est inconnu.
+    pub fn target_bitrate(&self) -> u32 {
+        const DEFAULT: u32 = 64_000;
+        let Some(my) = self.me else { return DEFAULT };
+        if my.guild_id.is_none() {
+            return DEFAULT;
+        }
+        match self.channel(my.channel_id) {
+            Some(c) if c.bitrate > 0 => c.bitrate.clamp(8_000, 510_000),
+            _ => DEFAULT,
+        }
     }
 
     /// Muet choisi par l'utilisateur, hors celui qu'impose la sourdine.
@@ -1153,6 +1188,10 @@ impl Store {
         v.mute_choice = mute;
     }
 
+    pub fn voice_set_ptm(&mut self, pressed: bool) {
+        self.push_command(Cmd::Voice(VoiceCmd::SetPtm(pressed)));
+    }
+
     pub fn voice_set_ptt(&mut self, pressed: bool) {
         self.push_command(Cmd::Voice(VoiceCmd::SetPtt(pressed)));
     }
@@ -1203,7 +1242,7 @@ mod tests {
     const R_MOD: u64 = 201;
 
     fn chan(id: u64, limit: u32, overwrites: Vec<Overwrite>) -> VoiceChannel {
-        VoiceChannel { id, guild_id: G, name: format!("v{id}"), stage: false, position: id as i32, parent: None, overwrites: Some(overwrites), user_limit: limit }
+        VoiceChannel { id, guild_id: G, name: format!("v{id}"), stage: false, position: id as i32, parent: None, overwrites: Some(overwrites), user_limit: limit, bitrate: 0 }
     }
 
     fn state(user_id: u64, channel_id: u64) -> VoiceState {
@@ -1394,6 +1433,86 @@ mod tests {
         // Le geste de l'utilisateur reste possible.
         assert_eq!(s.voice_join(VOC), Ok(()));
         assert_eq!(voice_cmds(&mut s), vec![VoiceCmd::Join { guild_id: Some(G), channel_id: VOC }]);
+    }
+
+    fn allow(p: Permissions) -> Overwrite {
+        Overwrite { id: G, kind: OverwriteKind::Role, allow: p, deny: Permissions::NONE }
+    }
+
+    fn deny(p: Permissions) -> Overwrite {
+        Overwrite { id: G, kind: OverwriteKind::Role, allow: Permissions::NONE, deny: p }
+    }
+
+    fn upsert(s: &mut Store, c: VoiceChannel) {
+        s.apply(Event::Voice(VoiceEvent::ChannelUpsert(c)));
+    }
+
+    #[test]
+    fn vad_is_refused_without_use_vad_and_the_want_forces_push_to_talk() {
+        use crate::state::audio_prefs::AudioPrefs;
+        let audio = AudioPrefs::default();
+        let mut s = store(vec![]);
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        // @everyone de l'essai n'a pas USE_VAD : le salon exige l'appui-pour-parler.
+        assert!(!s.voice.vad_allowed());
+        assert!(s.voice_want(&audio).force_ptt);
+        // Une dérogation qui l'accorde : détection de la voix permise.
+        upsert(&mut s, chan(VOC, 0, vec![allow(Permissions::USE_VAD)]));
+        assert!(s.voice.vad_allowed());
+        assert!(!s.voice_want(&audio).force_ptt);
+        // Permissions inconnues (dérogations illisibles) : Discord tranche, rien n'est forcé.
+        let mut unknown = chan(VOC, 0, vec![]);
+        unknown.overwrites = None;
+        upsert(&mut s, unknown);
+        assert!(s.voice.vad_allowed());
+        // Appel privé : toujours permis.
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: 77 });
+        assert!(s.voice.vad_allowed() && !s.voice_want(&audio).force_ptt);
+    }
+
+    #[test]
+    fn listen_only_follows_speak_and_suppress_but_not_the_server_mute() {
+        use crate::state::audio_prefs::AudioPrefs;
+        let audio = AudioPrefs::default();
+        let mut s = store(vec![]);
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        assert!(!s.voice.listen_only(ME) && !s.voice_want(&audio).listen_only);
+        // SPEAK retiré : écoute seule, micro coupé.
+        upsert(&mut s, chan(VOC, 0, vec![deny(Permissions::SPEAK)]));
+        assert!(s.voice.listen_only(ME));
+        let w = s.voice_want(&audio);
+        assert!(w.listen_only && w.muted);
+        // SPEAK rendu.
+        upsert(&mut s, chan(VOC, 0, vec![]));
+        assert!(!s.voice.listen_only(ME));
+        // Muet du serveur : le micro est coupé mais reste ouvert (instantané).
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(VoiceState { mute: true, ..state(ME, VOC) }), session_id: None }));
+        let w = s.voice_want(&audio);
+        assert!(w.muted && !w.listen_only);
+        // Auditeur de conférence.
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(VoiceState { suppress: true, ..state(ME, VOC) }), session_id: None }));
+        assert!(s.voice_want(&audio).listen_only);
+        // Permissions inconnues : le micro reste ouvert.
+        s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id: ME, state: Some(state(ME, VOC)), session_id: None }));
+        let mut unknown = chan(VOC, 0, vec![]);
+        unknown.overwrites = None;
+        upsert(&mut s, unknown);
+        assert!(!s.voice.listen_only(ME));
+    }
+
+    #[test]
+    fn the_wanted_bitrate_is_the_rooms_clamped_or_64k_in_private_calls() {
+        use crate::state::audio_prefs::AudioPrefs;
+        let audio = AudioPrefs::default();
+        let mut s = store(vec![]);
+        assert_eq!(s.voice_join(VOC), Ok(()));
+        assert_eq!(s.voice_want(&audio).bitrate, 64_000, "débit inconnu");
+        for (given, wanted) in [(96_000, 96_000), (1, 8_000), (384_000, 384_000), (900_000, 510_000)] {
+            upsert(&mut s, VoiceChannel { bitrate: given, ..chan(VOC, 0, vec![]) });
+            assert_eq!(s.voice_want(&audio).bitrate, wanted, "{given}");
+        }
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: 77 });
+        assert_eq!(s.voice_want(&audio).bitrate, 64_000, "appel privé");
     }
 
     #[test]

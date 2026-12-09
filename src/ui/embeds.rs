@@ -114,6 +114,7 @@ fn tile<'a>(e: &'a Embed, msg: u64, index: usize, slot: EmbedSlot, media: &'a Em
         play: video,
         click: if clickable { media_click(e, msg, index, media, image) } else { None },
         alt: None,
+        placeholder: media.placeholder.as_deref(),
     }
 }
 

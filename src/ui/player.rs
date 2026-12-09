@@ -128,6 +128,8 @@ struct Active {
     /// La dernière image a été dessinée dans la fenêtre principale (faux : dans
     /// une discussion détachée, qui reste vue quand les panneaux sont sautés).
     in_root: bool,
+    /// Fenêtre où la dernière image a été dessinée : `drawn` se compte dans son compteur de passes.
+    vp: egui::ViewportId,
 }
 
 /// Demande à l'orchestrateur.
@@ -191,9 +193,20 @@ pub(super) fn progress(ctx: &egui::Context, attachment: u64) -> Option<(bool, u6
     Some((s.phase == Phase::Playing, s.pos_us))
 }
 
+/// Une vidéo (pas un GIF) est en lecture et vue : dessinée à une passe récente
+/// dans la fenêtre principale vue (`main_hidden` faux) ou dans une fenêtre
+/// détachée. Compte comme une activité pour la mémoire de travail.
+pub(super) fn video_watched(ctx: &egui::Context, main_hidden: bool) -> bool {
+    let Some(a) = active(ctx) else { return false };
+    if !a.video || a.gif || a.window_paused || (main_hidden && a.in_root) || a.drawn + 3 < ctx.cumulative_pass_nr_for(a.vp) {
+        return false;
+    }
+    a.handle.as_ref().is_some_and(|h| h.snapshot().phase == Phase::Playing)
+}
+
 /// Pose une lecture toute faite (aperçu, tests) : `handle` figé, sans orchestrateur.
 pub fn preview(ctx: &egui::Context, attachment: u64, handle: Handle, video: bool, full: bool) {
-    let a = Active { id: attachment, handle: Some(handle), tex: None, last: Default::default(), seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
+    let a = Active { id: attachment, handle: Some(handle), tex: None, last: Default::default(), seen: 0, muted: false, volume: 1.0, full, video, gif: false, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true, vp: egui::ViewportId::ROOT };
     ctx.data_mut(|d| d.insert_temp(id(), a));
 }
 
@@ -225,9 +238,24 @@ pub(super) fn window_hidden(ctx: &egui::Context, hidden: bool, keep_full: bool) 
             a.window_paused = false;
         }
         // Rien n'a été dessiné pendant l'absence : la pause « hors de vue » attend.
-        a.drawn = ctx.cumulative_pass_nr();
+        a.drawn = ctx.cumulative_pass_nr_for(a.vp);
     }
     ctx.data_mut(|d| d.insert_temp(id(), a));
+}
+
+/// Une fenêtre détachée vient d'être fermée (croix, Ctrl+W, détachement
+/// désactivé, salon disparu) : egui la retire de ses fenêtres et son compteur
+/// de passes tombe à 0, ce qui ferait croire la lecture vue pour toujours. Une
+/// lecture qui y était dessinée retombe sur le compteur de la racine, où la
+/// pause « hors de vue » et `video_watched` la jugent de nouveau.
+pub(super) fn window_closed(ctx: &egui::Context, vp: egui::ViewportId) {
+    update(ctx, |a| {
+        if a.vp == vp && vp != egui::ViewportId::ROOT {
+            a.vp = egui::ViewportId::ROOT;
+            a.in_root = true;
+            a.drawn = 0;
+        }
+    });
 }
 
 /// La vidéo du lecteur est-elle agrandie à toute la fenêtre ?
@@ -259,7 +287,7 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
                 if let Some(h) = &handle {
                     h.set_volume(volume);
                 }
-                let a = Active { id: attachment, handle, tex: None, last: Default::default(), seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true };
+                let a = Active { id: attachment, handle, tex: None, last: Default::default(), seen: 0, muted: false, volume, full: false, video, gif, drag: None, drawn: ctx.cumulative_pass_nr(), window_paused: false, in_root: true, vp: egui::ViewportId::ROOT };
                 ctx.data_mut(|d| d.insert_temp(id(), a));
             }
             Cmd::Close => {
@@ -288,7 +316,7 @@ pub fn tick(ctx: &egui::Context, link: &mut dyn VoiceLink) {
     }
     let snap = h.snapshot();
     if snap.phase == Phase::Playing {
-        if a.video && !a.full && !h.is_quiet() && ctx.cumulative_pass_nr().saturating_sub(a.drawn) > UNSEEN_PASSES {
+        if a.video && !a.full && !h.is_quiet() && ctx.cumulative_pass_nr_for(a.vp).saturating_sub(a.drawn) > UNSEEN_PASSES {
             h.pause();
         } else if snap.info.video.is_none() {
             ctx.request_repaint_after(AUDIO_TICK);
@@ -549,6 +577,7 @@ pub(super) fn live_tile<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, rect: Rect, c
     update(ui.ctx(), |x| {
         x.drawn = ui.ctx().cumulative_pass_nr();
         x.in_root = in_root;
+        x.vp = ui.ctx().viewport_id();
     });
     let Some(handle) = act.handle.as_ref() else {
         notice(ui, t, rect, mt::PLAYER_NO_DECODER.get(lang));

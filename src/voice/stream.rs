@@ -103,7 +103,7 @@ pub(super) struct StreamStart {
 /// Le son partagé part toujours : pas de porte, pas de traitement de la voix.
 fn share_settings() -> Settings {
     let prefs = AudioPrefs { mode: InputMode::PushToTalk, noise_suppression: false, echo_cancellation: false, auto_gain: false, input_device: None, output_device: None, ..AudioPrefs::default() };
-    Settings { muted: false, deafened: true, prefs, extras: Default::default() }
+    Settings { muted: false, deafened: true, prefs, share: true, ..Default::default() }
 }
 
 /// Ouvre le son de la source partagée sur un fil à part (l'ouverture peut

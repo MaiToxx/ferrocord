@@ -60,6 +60,8 @@ pub mod idle;
 pub mod app_identity;
 // Résolution des minuteries pendant un média (audit 2, lot L90).
 pub mod media_timer;
+// Mémoire de travail rendue en arrière-plan (audit 2, lot L92).
+pub mod memoire;
 // Retour du réseau et sortie de veille (audit 2, lot L06).
 pub mod netwatch;
 // Vue de vérification (captcha) temporaire, WebView2 sous Windows (lot L106).

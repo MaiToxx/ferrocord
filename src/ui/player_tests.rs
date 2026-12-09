@@ -280,3 +280,48 @@ fn a_playback_drawn_in_a_detached_window_stays_seen_when_only_the_panels_are_ski
     window_hidden(&ctx, true, false);
     assert_eq!(gif.sent(), vec!["pause"]);
 }
+
+/// Un lecteur dessiné dans une fenêtre détachée se juge au compteur de passes
+/// de cette fenêtre, pas à celui de la racine.
+#[test]
+fn a_playback_drawn_in_a_detached_window_is_watched_by_that_windows_pass_counter() {
+    let ctx = egui::Context::default();
+    for _ in 0..20 {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(ctx.cumulative_pass_nr() >= 20);
+    preview(&ctx, 7, playing(true, true), true, false);
+    let vp = egui::ViewportId::from_hash_of("detache");
+    update(&ctx, |a| {
+        a.in_root = false;
+        a.vp = vp;
+        a.drawn = ctx.cumulative_pass_nr_for(vp);
+    });
+    assert!(video_watched(&ctx, true), "dessinée dans sa fenêtre à la passe courante : regardée");
+}
+
+/// Fenêtre détachée fermée : egui n'en tient plus de compteur (0). La lecture
+/// retombe sur celui de la racine, n'est plus regardée et se met en pause.
+#[test]
+fn a_playback_in_a_closed_detached_window_is_no_longer_watched_and_gets_paused() {
+    let ctx = egui::Context::default();
+    for _ in 0..20 {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    let h = playing(true, true);
+    let mut link = Link { handle: h.clone(), opened: Vec::new(), gifs: 0, closed: 0 };
+    preview(&ctx, 7, h.clone(), true, false);
+    let closed = egui::ViewportId::from_hash_of("fermee");
+    update(&ctx, |a| {
+        a.in_root = false;
+        a.vp = closed;
+        a.drawn = 5;
+    });
+    // Une autre fenêtre qui se ferme ne touche pas cette lecture.
+    window_closed(&ctx, egui::ViewportId::from_hash_of("autre"));
+    assert!(active(&ctx).is_some_and(|a| a.vp == closed));
+    window_closed(&ctx, closed);
+    assert!(!video_watched(&ctx, false), "fenêtre fermée : plus regardée");
+    idle_ticks(&ctx, &mut link, 1);
+    assert!(h.sent().contains(&"pause"), "figée hors de vue : mise en pause");
+}

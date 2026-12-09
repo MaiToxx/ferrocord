@@ -1404,8 +1404,9 @@ quelques pour cent.
   (l'addition des nombres à virgule n'est pas associative). Écrit en seize
   sommes menées de front (`dsp::echo::dot`) : 0,3 %. L'écho retranché ne
   change qu'à l'arrondi près (mêmes essais d'atténuation et de double
-  parole). Le rééchantillonnage (périphérique qui n'est pas à 48 kHz) est
-  une interpolation cubique : rien à y gagner.
+  parole). Le rééchantillonnage de la lecture (périphérique qui n'est pas à
+  48 kHz) est une interpolation cubique : rien à y gagner. Celui de la
+  capture est polyphasé (voir le lot L89 plus bas).
 - Vocal, chaîne du micro (lot L08). La porte de voix et le vumètre décident
   sur le niveau d'avant le gain automatique (`Processor::process` le rend) ;
   le gain ne monte que sur une trame qui dépasse de 12 dB le bruit de fond
@@ -1426,6 +1427,27 @@ quelques pour cent.
   gigue avance sans décoder (`Peer::skip`), le décodeur repart à neuf à la
   reprise. Tampon de gigue : une pause ne remet plus à zéro le compteur de
   stabilité, le délai redescend entre deux phrases.
+- Vocal, chemin du micro (lot L89). Le volume d'entrée passe après l'écho et
+  le bruit (l'écho voit le signal réel du micro) ; sans gain automatique, un
+  écrêtage doux termine la trame avant l'encodeur (plus de saturation de
+  libopus à 200 %). La porte ferme 3 dB plus bas qu'elle ne s'ouvre et
+  s'ouvre comme se ferme en fondu de 5 ms (240 échantillons) : une dernière
+  trame qui s'éteint part avant les silences de fin. Chaque ouverture ou
+  réouverture d'un flux de capture ou de lecture, et chaque surplus de plus
+  de 100 ms jeté d'un coup par la référence d'écho, remet à zéro l'écho, le
+  gain automatique et le passe-haut (la porte aussi, à la réouverture).
+  Mono de la capture : les canaux qui portent la voix seulement (un canal 30 dB
+  sous le plus fort ou en opposition de phase est écarté, décision toutes les
+  100 ms). Rééchantillonnage de la capture (hors 48 kHz) : sinus cardinal
+  fenêtré de Kaiser polyphasé, 32 passages par zéro de chaque côté, images
+  et repliements à plus de 55 dB sous la voix (essai sur 16, 44,1 et 96 kHz) ;
+  coût de calcul : 64 multiplications-additions par échantillon de sortie à
+  16 et 44,1 kHz (128 à 96 kHz), soit de l'ordre de 3 à 6 millions par
+  seconde, estimé et non chronométré en cycles sur cette machine ; filtres
+  construits à l'ouverture du flux, rien d'alloué par échantillon. Traitement
+  et encodage restent dans le rappel de capture : les rappels longs sont
+  comptés (`rappels_capture_longs`) ; aucun relevé n'a encore justifié un
+  fil à part.
 
 **Lot « textures » (0.1.50) : l'image vidéo n'est plus recopiée sur le fil
 d'interface.** Une fois la conversion ramenée à 0,3 ms, le poste le plus
@@ -1852,6 +1874,136 @@ pendant un partage de 2 min sans spectateur, avant et après.
   2 000 déformations chacune (196 000 au total), soit environ 17 à 22 s en
   profil de débogage sur une machine chargée, dans le budget de 60 s. Aucune
   panique trouvée dans les décodeurs actuels.
+
+### Lot L81 : mémoire des messages bornée en octets, dernier salon, démarrage avec pastilles
+
+- Mémoire : chaque salon garde au plus `MAX_CHAN_BYTES` (4 Mio) de messages et
+  tous les salons ensemble au plus `MAX_CACHED_BYTES` (24 Mio), en plus des
+  500 messages et des 20 salons d'avant. Le compteur d'octets par salon
+  (`ChanState::bytes`, fenêtre et file du retour au présent) additionne
+  `Message::heap_bytes()` (capacités du texte, des pièces jointes, des embeds,
+  des mentions, des réactions, de la réponse et du transfert ; les parties
+  rares comptent leur taille de base) : calculé une fois à l'entrée d'un
+  message et une fois à sa sortie, jamais à l'image. `trim` évince aussi tant
+  que le salon dépasse, sans toucher la partie affichée ; la file du retour au
+  présent cède d'abord (la page fraîche la contient déjà) ; les salons les
+  moins récemment consultés partent tant que la somme dépasse, jamais le
+  salon affiché.
+- `Store::check_bounds()` recalcule les octets de chaque salon, les compare au
+  compteur et vérifie nombre de salons, de messages, d'octets, `live`,
+  `stamped`, `missed` ; seuls les messages affichés et la page qui vient
+  d'arriver peuvent dépasser les bornes. Le banc long l'appelle toutes les huit
+  images, vérifie à la fin qu'une déconnexion rend tout (aucun octet compté,
+  aucun salon, bornes tenues) et ajoute une passe
+  « gros messages » (1 200 messages de 16 Kio avec dix embeds, dans le salon
+  affiché, un salon visité et des salons jamais ouverts) ; trois verdicts
+  s'ajoutent (`bornes_du_magasin`, `octets_comptes_plafonnes`,
+  `tout_rendu_a_la_deconnexion`) et le relevé
+  porte `magasin_compte_mo`.
+- Dernier salon : le clic sur un serveur rouvre le dernier salon consulté
+  dans ce serveur (1 024 serveurs au plus, le moins récent oublié), à
+  condition qu'il existe, ne soit pas caché, ni catégorie, ni forum ; sinon
+  le premier salon visible, comme avant. Un fil retient son salon parent.
+  Rien n'est préchargé : le salon n'est
+  chargé qu'au clic.
+- Démarrage : l'instantané hors ligne passe en version 2 (l'ancien est
+  ignoré) et garde les salons non lus avec leurs mentions, les dossiers du rail
+  et le dernier salon de chaque serveur. Le rail s'affiche avec ses pastilles
+  et ses dossiers avant READY, sans se réorganiser ; READY remplace les
+  pastilles par celles de Discord. Aucun accusé de lecture ne part tant que
+  l'instantané est affiché ; aucun dossier n'est écrit (aucun réglage n'est
+  encore lu).
+- Mesure (9 décembre 2026, `preview --bench-long 500` en `--release`, avant
+  42ef827 et après 12312ba, même machine, une passe chacun) :
+  - mémoire privée au dernier tour : 191,9 Mo avant, 190,3 Mo après (pointe
+    du banc : 191,9 et 190,3 Mo) ; tas vivant final : 27,9 Mo avant, 29,0 Mo
+    après (seuil 40) ; croissance du tas entre le troisième et le dernier
+    tour : 1,7 Mo après (seuil 3) ; handles 417 → 416, fils 24 → 23, stables ;
+  - octets comptés du magasin (`octets_comptes_plafonnes`, nouveau verdict) :
+    pointe de 19,3 Mo dans la passe ordinaire et dans la passe « gros
+    messages », pour un plafond de 28 Mo ; `magasin_compte_mo` vaut 0 aux
+    relevés de fin de tour (un seul salon gardé) ;
+  - verdicts `bornes_du_magasin`, `octets_comptes_plafonnes` et
+    `tout_rendu_a_la_deconnexion` : tenus, comme les cinq autres ;
+  - durée d'une image pendant les visites : médiane 1,52 ms avant et après,
+    p95 2,33 puis 2,26 ms.
+### Lot L103 : annulation d'écho, bruit et gain de WebRTC (sonora)
+
+La chaîne du micro passe par défaut à WebRTC (crate `sonora`, Rust pur,
+BSD-3-Clause) : AEC3, suppression de bruit légère et gain automatique AGC2
+(`audio/dsp/webrtc.rs`). L'ancienne chaîne (passe-haut, filtre NLMS, gain
+maison) reste en repli quand WebRTC ne peut pas être créé ou tombe en panne en
+cours d'appel ; RNNoise (plugin) remplace la suppression de bruit de WebRTC.
+
+- Mesures des essais (`cargo test --lib audio::dsp -- --nocapture`, profil de
+  débogage ; `sonora` est compilée avec `opt-level = 3` même en débogage) :
+  - écho à 80 ms puis à 300 ms : plus de 25 dB retirés sur la quatrième
+    seconde, voix seule gardée à 1 dB près (mesuré : -0,4 dB) ; retard
+    estimé de 300 ms retrouvé à 50 ms près ;
+  - même essai à travers l'anneau de référence (rappels de 480 échantillons
+    gigués de ±5 ms, 100 ppm d'écart d'horloge, âge visé `FAR_KEEP`) : 33 dB
+    retirés en moyenne sur les trois dernières secondes ;
+  - coupure du micro au matériel : sortie nulle, 27 dB d'écho retirés à la
+    reprise (le repli : 48 dB) ;
+  - micro coupé par `idle` (2 s de coupure après 8 s d'appel) : le rendu seul
+    remplit la file de rendu de `sonora` (100 trames, vidée à la capture
+    seulement), qui déborde ; à la reprise l'AEC3 se réaligne et repart de zéro
+    (ERLE de 39,1 dB avant la coupure, 0,2 dB après les cinq trames de reprise).
+    L'écho d'essai étant un bruit blanc pur, le gain retiré (59,6 dB) ne le
+    montrait pas : l'essai exige donc que l'ERLE ne perde pas plus de 3 dB et
+    que le retard estimé ne bouge pas de plus de 10 ms. Solution retenue :
+    `idle` apparie chaque rendu à une capture nulle (sortie jetée), comme la
+    coupure matérielle : pas de remise à zéro de l'AEC3 ; le filtre continue de
+    s'adapter sur la capture nulle, comme à la coupure matérielle. Mesuré avec
+    ce code : atténuation à la reprise de 26,8 dB (le repli : 46,7 dB ; 59,6 dB
+    avec l'ancien code, sans valeur puisque l'écho d'essai est un bruit blanc
+    pur). L'ERLE (39,1 dB) et le retard (76 ms) relevés sont identiques avant
+    et après, mais l'ERLE est figé sur une capture nulle (il ne se met à jour
+    que lorsque le filtre est jugé convergé) : il ne prouve que l'absence de
+    remise à zéro. Coût du micro coupé : 25,5 M de cycles par seconde
+    de son (0,85 % d'un cœur à 3 GHz), celui de la capture de l'AEC3 ;
+  - retard ajouté au micro : 9,0 ms (voix seule, corrélation entrée-sortie) ;
+  - bruit de ventilateur : 6,8 dB de moins au niveau « faible » (13 dB au
+    niveau « moyen »).
+- Arbitrage de la suppression de bruit : le niveau « moyen » (défaut de
+  WebRTC) retirait près de 6 dB à la voix synthétique d'essai ; le niveau
+  « faible » (retenu, `NOISE_LEVEL`) lui retire 2,5 dB sur une voix à syllabes
+  changeantes (5 dB sur la voix à syllabes régulières de l'essai du plugin RNNoise). Le critère de 1 dB ne peut
+  pas être tenu sur une voix synthétique : le modèle de parole de WebRTC la
+  prend en partie pour du bruit. Écoute réelle à faire.
+- Arbitrage du gain automatique : l'AGC2 remplace le gain maison, les deux
+  essais passent avec lui sur une parole synthétique (bruit stationnaire à
+  -45 dBFS pendant 10 s : +0,0 dB ; parole à -40 dBFS : +15,1 dB à la
+  quatrième seconde). Plafond 20 dB, départ à 0 dB. Le gain maison sert quand
+  l'instance de gain manque, et en repli.
+- Processeur, en cycles du fil (`QueryThreadCycleTime`), 10 s d'un appel
+  d'essai, profil de débogage, à 3 GHz supposés : AEC3 seul 22 M de cycles par
+  seconde de son (0,7 % d'un cœur), AEC3 et bruit 24 M (0,8 %), avec l'AGC2
+  33 M (1,1 %, pire trame 1,3 M) ; budget : 3 %. La chaîne maison coûte
+  697 M par seconde en débogage non optimisé : sans mesure de sa version
+  optimisée, aucun rapport n'est tiré de ce chiffre.
+- Reste à mesurer à la main : en appel réel, jeu lancé (`FERROCORD_PERF`,
+  lignes `audio.mcycles.echo`, `bruit` et `gain`), la part d'un cœur du fil de
+  capture, moyenne et pire trame ; le poids de l'exécutable de release (voir
+  le rapport du lot).
+
+### Lot L96 : traits du texte, coloration du code, recherche et carte d'emoji
+
+Mesure (9 décembre 2026, aperçu en `--release`, avant d334a70 et après
+e4b3d8a, salon par défaut de l'aperçu, riche en code, mentions et liens,
+fenêtre de 1000 × 900 sur l'écran secondaire, thème Sombre) : 1 000
+`WM_MOUSEMOVE` postés par seconde pendant 8 s après 6 s de stabilisation,
+cycles du fil d'interface lus par `QueryThreadCycleTime`, convertis à la
+fréquence nominale ; trois passes alternées, en parts d'un cœur :
+
+| | Passe 1 | Passe 2 | Passe 3 | Moyenne |
+|---|---:|---:|---:|---:|
+| Avant | 3,49 % | 3,80 % | 3,56 % | 3,62 % |
+| Après | 3,64 % | 3,58 % | 3,70 % | 3,64 % |
+
+L'écart moyen est de 0,6 %, sous les 2 % permis et dans le bruit d'une passe
+à l'autre (8 % entre deux passes d'avant). L'interruption du souligné autour
+des jambages ne coûte que deux comparaisons par glyphe d'un passage souligné.
 
 ## 2. Le script `tools/mesures.ps1`
 
@@ -2313,6 +2465,7 @@ de trame ne monte pas.
 Relevés : à faire.
 
 
+
 ## Directs regardés : son et image synchronisés (audit 2, lot L112)
 
 Dans un direct regardé, l'image est montrée à l'heure où sort du périphérique le son de même instant
@@ -2348,3 +2501,72 @@ rapports (`rtcp`) et le fil de décodage réel (`voice::video`) ont leurs essais
 - Casque filaire et casque Bluetooth (latence annoncée par le pilote, écart constant à attendre avec le second).
 
 Relevés : à faire.
+
+### Arrière-plan : mémoire rendue (audit 2, lot L92)
+
+Choix de Ferrocord, sans réveil de l'interface au repos :
+
+| Quoi | Seuil |
+|---|---|
+| Arrière-plan (fenêtre principale masquée ou réduite, sans tuile ni salon détaché ouvert) : textures d'images (animations comprises) et mises en page de texte rendues | 30 s |
+| Mémoire de travail réduite (`EmptyWorkingSet`, fil `ferrocord-memoire`, relevé toutes les 10 s) | masquée depuis 60 s, ou premier plan sans entrée depuis 300 s |
+| Nouvelle réduction | seulement si la mémoire de travail a regrossi de plus de 64 Mo au-delà du niveau stable relevé au tour suivant la réduction |
+| En appel | une réduction après 60 s d'appel (sans entrée depuis 10 s), puis sur regrossissement |
+
+Regarder une vidéo (direct, tuile, lecteur du fil) compte comme une entrée. Les seuils sont des choix à confirmer : rien n'est mesuré pour l'instant. Au retour, tout revient du cache disque et se refait à la demande ; les
+textures des vidéos (tuiles, image dans l'image) ne sont pas touchées. La
+mémoire privée engagée ne baisse pas avec la réduction de la mémoire de
+travail : ce sont des pages rendues au système (au jeu), pas de la mémoire
+libérée. À mesurer avec `tools/mesures.ps1` : colonne « Mémoire » fenêtre
+masquée 2 minutes, durée de la première image après le retour, puis
+cycles du fil d'interface (`QueryThreadCycleTime`) sur les 5 premières secondes.
+
+## Débit de la voix réglé sur celui du salon (VBR contrainte)
+
+L'encodeur de la voix suit le débit du salon (8 à 510 kb/s, 64 kb/s en appel
+privé), changé entre deux trames sans recréer l'encodeur, en débit variable
+contraint. Banc hors ligne, à lancer à la main :
+`cargo test --lib debit_reel_de_la_voix -- --ignored --nocapture`
+(`src/audio/engine/codec.rs`). Il encode 30 s de parole mono à 48 kHz et compte
+les octets Opus ; le fichier de parole se donne par la variable
+`FERROCORD_PAROLE_PCM` (PCM 16 bits petit-boutiste, mono, 48 kHz), faute de quoi le
+signal est synthétisé (harmoniques de 100 à 180 Hz sous deux formants qui glissent,
+syllabes à 4 Hz, souffle, phrases de 1,1 s séparées de 0,4 s de silence). Les
+chiffres ci-dessous viennent du signal synthétisé, pas d'une vraie voix : ils
+valent pour le réglage du débit, pas pour la qualité perçue.
+
+| Cible | Sur tout le signal | Sur les trames voisées (919 sur 1 500) | Écart (voix) | Cycles par trame (moyenne) |
+|---|---|---|---|---|
+| 64 kb/s | 51 737 b/s | 63 886 b/s | -0,2 % | 0,62 à 1,03 M |
+| 96 kb/s | 79 970 b/s | 96 703 b/s | +0,7 % | 0,71 à 1,06 M |
+| 128 kb/s | 107 761 b/s | 128 688 b/s | +0,5 % | 0,66 à 1,13 M |
+
+Le débit moyen d'une conversation reste sous la cible : les silences entre
+phrases coûtent peu d'octets, la voix elle-même tient la cible à moins de 1 %
+(l'essai exige ±15 % sur les trames voisées). Le coût d'encodage vaut, mesuré en
+cycles du fil (`QueryThreadCycleTime`, jamais le temps de fil), environ
+0,6 à 1,1 million de cycles par trame de 20 ms (la dispersion vient de la charge de la machine), sans lien net avec le débit entre 64 et
+128 kb/s : le débit du salon ne pèse pas sur le processeur. La pire trame
+(3,1 à 3,7 millions) est la première, qui amorce l'encodeur. Mesuré en profil de
+développement, libopus compilée avec ou sans optimisation donne le même ordre.
+À refaire avec une vraie voix si le débit perçu paraît s'écarter de la cible.
+
+### Lot L95 : aperçu flou ThumbHash des images en attente
+
+- Mesure du coût sur le fil d'interface de `Images::blur` (décodage ThumbHash
+  de 32 × 32 au plus, puis envoi de la texture) : essai `#[ignore]`
+  `images::tests::blur_cost_per_image`, 200 images en attente avec empreinte,
+  en release (`cargo test --offline --release --lib -- --ignored blur_cost --nocapture`),
+  trois passes. Cycles du fil (`QueryThreadCycleTime`), convertis à la fréquence
+  nominale du registre (3 187 MHz) ; temps d'horloge en regard.
+- Premier appel par image nouvelle (décodage et texture) : médiane 176 000
+  cycles (0,055 ms), p95 227 000 à 232 000 (0,071 à 0,073 ms), max 272 000 à
+  275 000 (0,086 ms), sur les trois passes. Horloge : médiane 55 µs, p95 72 µs.
+  Un seul pic d'horloge isolé à 0,71 ms (passe 2, ordonnanceur ; 275 000 cycles
+  seulement).
+- Appels suivants (consultation de la table) : médiane 956 cycles (0,0003 ms),
+  p95 956 à 1 275, max 1 275 à 1 594 (0,0005 ms).
+- Plafond de la spécification (moins de 0,1 ms par image nouvelle, rien quand
+  la texture existe) : tenu ; les commentaires de `MAX_BLURS` et de
+  `Images::blur` restent exacts. Le défilement d'un salon complet avec pointeur
+  simulé n'a pas été mesuré.

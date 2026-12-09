@@ -2,8 +2,8 @@
 //! est affiché avant READY, puis la session neuve le remplace sans vider
 //! l'écran. Module enfant de `store` (salons et permissions sont privés).
 
-use super::{ChanState, Store};
-use crate::state::offline::{Prepared, Shown, Snapshot};
+use super::{ChanState, Store, MAX_LAST_IN_GUILD};
+use crate::state::offline::{Prepared, SFolder, Shown, Snapshot, Startup, MAX_UNREAD};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ impl Store {
             if !self.channel_exists(id) {
                 continue;
             }
-            let cs = ChanState {
+            let mut cs = ChanState {
                 msgs: msgs.into(),
                 loaded: true,
                 more,
@@ -42,6 +42,7 @@ impl Store {
                 last_view: now.checked_sub(Duration::from_micros(i as u64 + 1)),
                 ..Default::default()
             };
+            cs.recount();
             self.chans.insert(id, cs);
         }
         let place = snap.channel.filter(|c| self.channel_exists(*c) && !self.is_hidden(*c));
@@ -59,7 +60,43 @@ impl Store {
                 self.channel = None;
             }
         }
+        // Pastilles, dossiers et derniers salons dès le démarrage (lot L81) : lus
+        // seulement, remplacés à READY. Le salon affiché n'est pas non lu.
+        for (c, n) in snap.unread {
+            if self.channel_exists(c) && self.channel != Some(c) {
+                self.mark_unread(c, n > 0);
+                self.set_mention_count(c, n);
+            }
+        }
+        self.account.show_startup_folders(snap.folders);
+        self.last_in_guild.clear();
+        for (g, c) in snap.last_in_guild.into_iter().take(MAX_LAST_IN_GUILD) {
+            self.last_in_guild.set(g, c);
+        }
         true
+    }
+
+    /// Ce que l'instantané garde en plus des messages (lot L81) : salons non lus et
+    /// leurs mentions (ceux qui en ont d'abord, au plus `MAX_UNREAD`), dossiers de
+    /// serveurs du rail, dernier salon consulté de chaque serveur.
+    pub(crate) fn startup_state(&self) -> Startup {
+        let mut unread: Vec<(u64, u32)> = self.unread.iter().map(|c| (*c, self.mention_count(*c))).collect();
+        unread.sort_unstable_by_key(|(c, n)| (*n == 0, *c));
+        unread.truncate(MAX_UNREAD);
+        let folders = self.account.snapshot().folders.iter().map(|f| SFolder { id: f.id, name: f.name.clone(), color: f.color, guilds: f.guilds.clone() }).collect();
+        (unread, folders, self.last_in_guild.pairs())
+    }
+
+    /// Empreinte de ce que `startup_state` garderait : l'instantané est refait quand elle change.
+    pub(crate) fn startup_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.unread_rev.hash(&mut h);
+        self.last_in_guild.pairs().hash(&mut h);
+        for f in &self.account.snapshot().folders {
+            (f.id, &f.name, f.color, &f.guilds).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Instantané affiché, et pour quel compte (avant READY seulement).
@@ -67,13 +104,31 @@ impl Store {
         self.offline.user
     }
 
-    /// À READY : sans instantané affiché (ou pour un autre compte), les salons
-    /// sont vidés comme avant. Sinon ils restent à l'écran, marqués à
-    /// recharger : la page fraîche les remplace à son arrivée, sans écran vide.
-    pub(super) fn offline_ready(&mut self) {
-        let same = self.offline.user.is_some() && self.offline.user == self.me.as_ref().map(|u| u.id);
+    /// À READY : pour un autre compte, les salons sont vidés. Pour le même
+    /// compte (instantané affiché, ou session précédente qui se rouvre :
+    /// veille, reprise refusée), ils restent à l'écran, marqués à recharger :
+    /// la page fraîche les remplace à son arrivée, sans écran vide, et les
+    /// autres salons gardés gardent leurs messages et leur position.
+    /// `same_account` : le compte de ce READY est celui d'avant.
+    pub(super) fn offline_ready(&mut self, same_account: bool) {
+        // Les pastilles de l'instantané n'étaient qu'une avance : celles de Discord les remplacent.
+        if self.offline.user.is_some() {
+            self.unread.clear();
+            self.mentioned.clear();
+            self.mention_counts.clear();
+            self.unread_index.clear();
+            self.unread_from.clear();
+            self.unread_rev.bump();
+        }
+        let shown = self.offline.user.is_some();
+        let same = same_account;
         self.offline = Shown::default();
         if !same {
+            if shown {
+                // Instantané d'un autre compte : ni ses derniers salons ni ses dossiers ne restent.
+                self.last_in_guild.clear();
+                self.account.clear_startup_folders();
+            }
             self.chans.clear();
             return;
         }
@@ -82,6 +137,20 @@ impl Store {
             .filter(|(_, cs)| !cs.history_denied && !cs.msgs.is_empty())
             .map(|(id, mut cs)| {
                 cs.offline = true;
+                // Les requêtes d'historique ne dépendent pas de la session de la
+                // passerelle : une dernière page déjà en route arrivera encore, et
+                // garde son journal. Sinon (aucune demande, ou un saut dont la page
+                // est abandonnée ici), le salon ouvert redemande sa dernière page
+                // (`ensure_history`).
+                let latest_in_flight = cs.loading && cs.asked_around.is_none();
+                if !latest_in_flight {
+                    cs.loading = false;
+                    cs.since_ask = None;
+                }
+                cs.asked_older = None;
+                cs.asked_newer = None;
+                cs.asked_around = None;
+                cs.skip_present = false;
                 (id, cs)
             })
             .collect();
@@ -95,6 +164,7 @@ mod tests {
     use crate::state::offline::{Capture, Snapshot};
     use crate::state::{Cmd, Event, Store, HISTORY_PAGE};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const ME: u64 = 1_000_000_000_000_000_001;
     const G: u64 = 2_000_000_000_000_000_001;
@@ -152,7 +222,7 @@ mod tests {
         assert_eq!(Snapshot::decode(b"{abime"), None);
         assert_eq!(Snapshot::decode(br#"{"version":99,"me":{"id":1}}"#), None, "autre version : ignorée");
         // Champs inconnus ou absents : sans effet.
-        assert!(Snapshot::decode(br#"{"version":1,"me":{"id":5,"plus":1},"inconnu":[1]}"#).is_some());
+        assert!(Snapshot::decode(br#"{"version":2,"me":{"id":5,"plus":1},"inconnu":[1]}"#).is_some());
     }
 
     /// Deux instantanés séparés par un seul message nouveau ne recopient ni
@@ -265,5 +335,85 @@ mod tests {
         s.apply_offline(Snapshot::capture(&online()).unwrap());
         s.clear();
         assert!(s.me.is_none() && s.chans.is_empty() && s.offline_shown().is_none());
+    }
+
+    /// Un instantané de la version 1 n'est pas lu (rien n'est affiché, aucune erreur).
+    #[test]
+    fn a_version_1_snapshot_is_ignored() {
+        assert_eq!(Snapshot::decode(br#"{"version":1,"me":{"id":5}}"#), None);
+        let s = Store::new();
+        assert!(s.offline_shown().is_none() && s.me.is_none());
+        let v2 = Snapshot::capture(&online()).unwrap();
+        assert_eq!(v2.version, crate::state::offline::VERSION);
+    }
+
+    /// Non-lus, mentions, dossiers et dernier salon survivent au redémarrage, sont
+    /// montrés avant READY, puis remplacés à READY.
+    #[test]
+    fn startup_snapshot_keeps_badges_folders_and_last_channel() {
+        use crate::state::usersettings::schema::Folder;
+        let mut s = online();
+        s.mark_unread(OTHER, true);
+        s.mark_unread(OTHER, true);
+        s.mark_unread(DM, false);
+        s.mark_unread(CHAN, false);
+        let folder = Folder { id: Some(77), name: Some("Mon dossier".into()), color: Some(5), guilds: vec![G] };
+        s.account.show_startup_folders(vec![folder.clone()]);
+        let snap = Snapshot::capture(&s).unwrap();
+        assert_eq!(snap.unread.iter().find(|(c, _)| *c == OTHER), Some(&(OTHER, 2)));
+        assert_eq!(snap.last_in_guild, vec![(G, CHAN)]);
+        let back = Snapshot::decode(&snap.clone().encode()).unwrap();
+        assert_eq!(back, snap);
+
+        let mut t = Store::new();
+        assert!(t.apply_offline(back));
+        assert!(t.unread().contains(&OTHER) && t.unread().contains(&DM));
+        assert!(!t.unread().contains(&CHAN), "le salon affiché n'est pas non lu");
+        assert_eq!(t.mention_count(OTHER), 2);
+        assert_eq!(t.guild_has_unread(&t.guilds[0].clone()), (true, true));
+        assert_eq!(t.account.snapshot().folders, vec![folder]);
+        assert_eq!(t.last_in_guild.get(G), Some(CHAN));
+        // READY : les pastilles de Discord remplacent celles de l'instantané.
+        t.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![guild()], dms: vec![Dm::new(DM, "Bob".into(), 0)] });
+        assert!(t.unread().is_empty() && t.mentioned().is_empty());
+        assert_eq!(t.guild_has_unread(&t.guilds[0].clone()), (false, false));
+        assert_eq!(t.last_in_guild.get(G), Some(CHAN), "le dernier salon reste");
+    }
+
+    /// READY d'un autre compte que celui de l'instantané : ni ses derniers
+    /// salons ni ses dossiers de départ ne restent.
+    #[test]
+    fn another_account_ready_clears_last_channels_and_startup_folders() {
+        use crate::state::usersettings::schema::Folder;
+        let mut s = online();
+        s.account.show_startup_folders(vec![Folder { id: Some(77), name: Some("Mon dossier".into()), color: Some(5), guilds: vec![G] }]);
+        let mut t = Store::new();
+        assert!(t.apply_offline(Snapshot::capture(&s).unwrap()));
+        assert_eq!(t.last_in_guild.get(G), Some(CHAN));
+        assert_eq!(t.account.snapshot().folders.len(), 1);
+        t.apply(Event::Ready { me: User::new(ME + 1, "Autre".into()), guilds: vec![guild()], dms: Vec::new() });
+        assert_eq!(t.last_in_guild.get(G), None);
+        assert!(t.account.snapshot().folders.is_empty());
+    }
+
+    /// Tant que l'instantané est affiché, rien n'est accusé ni écrit.
+    #[test]
+    fn no_ack_while_the_startup_snapshot_is_shown() {
+        let mut s = online();
+        s.mark_unread(OTHER, true);
+        let mut t = Store::new();
+        assert!(t.apply_offline(Snapshot::capture(&s).unwrap()));
+        t.select_channel(OTHER);
+        // États de lecture synchronisés pendant que l'instantané est affiché : seules les gardes retiennent l'accusé.
+        let head = 5 << 22;
+        t.reads.reset(Some(Vec::new()), vec![(OTHER, head), (CHAN, head)]);
+        assert!(t.reads.synced && t.offline_shown().is_some());
+        let now = Instant::now();
+        t.note_reading(OTHER, now);
+        t.note_reading(CHAN, now);
+        assert_eq!(t.flush_acks(now + Duration::from_secs(60)), None);
+        t.mark_read(OTHER);
+        let cmds = t.take_commands();
+        assert!(cmds.iter().all(|c| !matches!(c, Cmd::Relations(_))), "{cmds:?}");
     }
 }

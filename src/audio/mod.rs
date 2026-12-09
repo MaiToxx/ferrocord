@@ -27,4 +27,9 @@ pub trait Processor: Send {
     /// Micro coupé : la trame n'est pas traitée, mais l'historique du son
     /// joué avance, pour que l'annulation d'écho reprenne sans réapprendre.
     fn idle(&mut self, _far_end: &[f32]) {}
+
+    /// Remise à zéro de tout ce que le traitement a appris (écho, gain,
+    /// filtres) : le périphérique a été rouvert, ou la référence d'écho s'est
+    /// rompue.
+    fn reset(&mut self) {}
 }

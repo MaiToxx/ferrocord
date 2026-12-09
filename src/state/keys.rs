@@ -61,11 +61,13 @@ pub enum Action {
     StartCall,
     // Créer un MP de groupe (lot R du groupe 3).
     CreateGroup,
+    // Couper le micro tant que la touche est tenue (fin de liste : ordre de `keys.toml` gardé).
+    PushToMute,
 }
 
 impl Action {
     /// Toutes les actions, dans l'ordre de la page des réglages.
-    pub const ALL: [Action; 42] = [
+    pub const ALL: [Action; 43] = [
         Action::QuickSwitcher,
         Action::Inbox,
         Action::Shortcuts,
@@ -108,6 +110,7 @@ impl Action {
         Action::DeclineCall,
         Action::StartCall,
         Action::CreateGroup,
+        Action::PushToMute,
     ];
 
     /// Nom de l'action dans `keys.toml`.
@@ -155,6 +158,7 @@ impl Action {
             Action::DeclineCall => "appel_refuser",
             Action::StartCall => "appel_demarrer",
             Action::CreateGroup => "creer_groupe",
+            Action::PushToMute => "vocal_appui_pour_couper",
         }
     }
 
@@ -169,6 +173,11 @@ impl Action {
     /// (Échap refuse l'appel au lieu de marquer le salon comme lu).
     pub fn on_ring(self) -> bool {
         matches!(self, Action::AnswerCall | Action::DeclineCall)
+    }
+
+    /// Action qui se lit touche tenue (appui-pour-parler, appui-pour-couper) : jamais un raccourci qui se déclenche.
+    pub fn is_hold(self) -> bool {
+        matches!(self, Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute)
     }
 
     pub fn from_key(k: &str) -> Option<Action> {
@@ -202,7 +211,7 @@ impl Action {
             Action::Members => c(true, false, false, "U"),
             Action::ToggleMute => c(true, false, true, "M"),
             Action::ToggleDeafen => c(true, false, true, "D"),
-            Action::PushToTalk | Action::PushToTalk2 => return None,
+            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute => return None,
             // Comme Discord, message choisi au clavier.
             Action::MsgReply => c(false, false, false, "R"),
             Action::MsgEdit => c(false, false, false, "E"),
@@ -315,6 +324,11 @@ impl Bindings {
     /// Un des raccourcis d'appui-pour-parler est cette touche (ou ce bouton de souris).
     pub fn ptt_uses(&self, key: &str) -> bool {
         [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| self.get(a).is_some_and(|c| c.key == key))
+    }
+
+    /// Le raccourci d'appui-pour-couper est cette touche (ou ce bouton de souris).
+    pub fn mute_uses(&self, key: &str) -> bool {
+        self.get(Action::PushToMute).is_some_and(|c| c.key == key)
     }
 
     pub fn is_default(&self, a: Action) -> bool {

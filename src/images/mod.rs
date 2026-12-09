@@ -20,7 +20,9 @@
 //! depuis `MemoryConfig::idle` est libérée même sous le plafond ; ce
 //! parcours-là n'a lieu qu'une fois par quart de `idle` (au plus toutes les
 //! 10 s), pas à chaque image. Rien ne tourne entre deux images : une fenêtre
-//! au repos ne libère rien, mais ne consomme rien non plus.
+//! au repos ne libère rien, mais ne consomme rien non plus. Une fenêtre
+//! masquée n'en dessinant plus, l'interface appelle [`Images::release_all`]
+//! quand elle l'est depuis 30 s (`ui::desk`).
 //!
 //! Une image en échec réseau est redemandée au premier dessin qui suit la fin
 //! de son délai : aucun réveil n'est programmé pour cela.
@@ -33,6 +35,8 @@ pub mod anim;
 pub mod decode;
 pub mod disk;
 mod lottie;
+pub mod palette;
+pub mod thumbhash;
 mod webm;
 mod worker;
 
@@ -217,20 +221,14 @@ enum Entry {
     Failed { retry_at: Option<Instant>, seen: u64 },
 }
 
-/// Couleurs moyennes d'avatars gardées au plus (au-delà, la table repart de zéro).
+/// Couleurs dominantes d'avatars gardées au plus (au-delà, la table repart de zéro).
 const MAX_TINTS: usize = 2048;
+/// Aperçus flous gardés au plus (au-delà, la table repart de zéro : ils se redécodent en moins de 0,1 ms).
+const MAX_BLURS: usize = 512;
 
-/// Couleur moyenne des pixels opaques de `img` (un pixel sur quelques-uns suffit).
-fn mean_color(img: &egui::ColorImage) -> Option<[u8; 3]> {
-    let step = (img.pixels.len() / 4096).max(1);
-    let (mut sum, mut n) = ([0u64; 3], 0u64);
-    for p in img.pixels.iter().step_by(step).filter(|p| p.a() > 127) {
-        for (s, v) in sum.iter_mut().zip([p.r(), p.g(), p.b()]) {
-            *s += u64::from(v);
-        }
-        n += 1;
-    }
-    (n > 0).then(|| sum.map(|s| (s / n) as u8))
+/// Couleur dominante de `img` si `key` est un avatar (calculée sur le fil de décodage).
+fn tint_of(key: &Key, img: &egui::ColorImage) -> Option<[u8; 3]> {
+    matches!(key.image, ImageRef::Avatar { .. } | ImageRef::MemberAvatar { .. }).then(|| palette::dominant(img)).flatten()
 }
 
 /// Entrées gardées avant qu'on oublie les échecs qui ne sont plus affichés.
@@ -285,9 +283,12 @@ struct Inner {
     deferred: VecDeque<(Key, Arrived, Ticket)>,
     /// Prochaine image due parmi les animations jouées pendant l'image en cours.
     next_wake: Option<Instant>,
-    /// Couleur moyenne des avatars déjà décodés ([`Images::avatar_tint`]) :
-    /// calculée une fois, à l'envoi de la texture.
+    /// Couleur dominante des avatars déjà décodés ([`Images::avatar_tint`]) :
+    /// calculée par le fil de décodage, rangée une fois à l'envoi de la texture.
     tints: HashMap<ImageRef, [u8; 3]>,
+    /// Aperçus flous (ThumbHash) des images en attente, décodés au premier
+    /// dessin ; `None` : empreinte illisible, inutile de la relire.
+    blurs: HashMap<ImageRef, Option<TextureHandle>>,
 }
 
 /// Demande d'une image recadrée ([`Images::get_fill_moving`]) : clé de
@@ -301,8 +302,9 @@ struct FillPlan {
 
 /// Image prête reçue de l'ordonnanceur.
 enum Arrived {
-    Still(egui::ColorImage),
-    Anim(anim::Frames),
+    /// Image et couleur dominante (avatars seulement), calculée par le décodeur.
+    Still(egui::ColorImage, Option<[u8; 3]>),
+    Anim(anim::Frames, Option<[u8; 3]>),
 }
 
 pub struct Images {
@@ -434,6 +436,7 @@ impl Images {
             deferred: VecDeque::new(),
             next_wake: None,
             tints: HashMap::new(),
+            blurs: HashMap::new(),
         };
         Images { ctx, net_back: Arc::new(AtomicBool::new(false)), _net: None, rt: None, source, tx, rx, woken, shared, memory, inner: RefCell::new(inner) }
     }
@@ -758,8 +761,8 @@ impl Images {
             match msg {
                 msg @ (FromWorker::Ready(..) | FromWorker::Anim(..)) => {
                     let (key, img, ticket) = match msg {
-                        FromWorker::Ready(k, i, t) => (k, Arrived::Still(i), t),
-                        FromWorker::Anim(k, f, t) => (k, Arrived::Anim(f), t),
+                        FromWorker::Ready(k, i, c, t) => (k, Arrived::Still(i, c), t),
+                        FromWorker::Anim(k, f, c, t) => (k, Arrived::Anim(f, c), t),
                         _ => continue,
                     };
                     if uploads < self.memory.uploads_per_frame {
@@ -792,11 +795,29 @@ impl Images {
         self.evict(&mut inner, frame.saturating_sub(1));
     }
 
-    /// Couleur moyenne de l'avatar `image`, connue dès qu'une de ses tailles a été
+    /// Couleur dominante de l'avatar `image`, connue dès qu'une de ses tailles a été
     /// décodée : la bande d'un profil sans bannière ni couleur d'accent, comme dans
     /// le client. Ne demande rien : `None` tant que l'avatar n'est pas arrivé.
     pub fn avatar_tint(&self, image: ImageRef) -> Option<egui::Color32> {
         self.inner.borrow().tints.get(&image).map(|[r, g, b]| egui::Color32::from_rgb(*r, *g, *b))
+    }
+
+    /// Aperçu flou de `image` d'après son empreinte ThumbHash `hash`, à peindre
+    /// à la place de l'image pendant son chargement. Décodé au premier appel
+    /// (moins de 0,1 ms), puis la texture est reprise telle quelle ; `None` si
+    /// l'empreinte est illisible. Ne demande rien au réseau ni au disque.
+    pub fn blur(&self, image: ImageRef, hash: &[u8]) -> Option<TextureId> {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(known) = inner.blurs.get(&image) {
+            return known.as_ref().map(TextureHandle::id);
+        }
+        if inner.blurs.len() >= MAX_BLURS {
+            inner.blurs.clear();
+        }
+        let tex = thumbhash::decode(hash).map(|img| self.ctx.load_texture("flou", img, TextureOptions::LINEAR));
+        let id = tex.as_ref().map(TextureHandle::id);
+        inner.blurs.insert(image, tex);
+        id
     }
 
     /// Envoie une image prête au processeur graphique, si elle est encore
@@ -806,12 +827,13 @@ impl Images {
             return false;
         }
         let (frame, now) = (inner.frame, inner.now);
+        // L'image est là : son aperçu flou ne sert plus.
+        inner.blurs.remove(&key.image);
         if matches!(key.image, ImageRef::Avatar { .. } | ImageRef::MemberAvatar { .. }) && !inner.tints.contains_key(&key.image) {
-            let first = match &img {
-                Arrived::Still(i) => Some(i),
-                Arrived::Anim(f) => f.first().map(|(i, _)| i),
+            let tint = match &img {
+                Arrived::Still(_, c) | Arrived::Anim(_, c) => *c,
             };
-            if let Some(tint) = first.and_then(mean_color) {
+            if let Some(tint) = tint {
                 if inner.tints.len() >= MAX_TINTS {
                     inner.tints.clear();
                 }
@@ -819,7 +841,7 @@ impl Images {
             }
         }
         let entry = match img {
-            Arrived::Anim(f) if f.len() > 1 => {
+            Arrived::Anim(f, _) if f.len() > 1 => {
                 let (frames, delays): (Vec<Arc<egui::ColorImage>>, Vec<Duration>) = f.into_iter().map(|(i, d)| (Arc::new(i), d)).unzip();
                 // Images gardées en mémoire, plus celle de la texture.
                 let one = frames[0].size[0] * frames[0].size[1] * 4;
@@ -827,12 +849,12 @@ impl Images {
                 let tex = self.ctx.load_texture("anim", frames[0].clone(), TextureOptions::LINEAR);
                 Entry::Anim { tex, frames, delays, player: anim::Player::new(), bytes, last_frame: frame, last_used: now }
             }
-            Arrived::Anim(f) => {
+            Arrived::Anim(f, _) => {
                 let Some((img, _)) = f.into_iter().next() else { return false };
                 let bytes = img.size[0] * img.size[1] * 4;
                 Entry::Ready { tex: self.ctx.load_texture("image", img, TextureOptions::LINEAR), bytes, last_frame: frame, last_used: now }
             }
-            Arrived::Still(img) => {
+            Arrived::Still(img, _) => {
                 let bytes = img.size[0] * img.size[1] * 4;
                 Entry::Ready { tex: self.ctx.load_texture("image", img, TextureOptions::LINEAR), bytes, last_frame: frame, last_used: now }
             }
@@ -854,6 +876,10 @@ impl Images {
         let (frame, now, idle) = (inner.frame, inner.now, self.memory.idle);
         let squeezed = take_memory_warning();
         let idle = if squeezed { Duration::ZERO } else { idle };
+        if squeezed {
+            // Mémoire serrée : les aperçus flous repartent avec les textures.
+            inner.blurs.clear();
+        }
         if squeezed || now >= inner.next_idle_scan {
             let mut freed = 0;
             inner.entries.retain(|_, e| match e {
@@ -886,6 +912,24 @@ impl Images {
         if let Some(at) = inner.next_wake {
             self.ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
+    }
+
+    /// Libère toutes les textures et animations gardées, affichées ou non :
+    /// ce que fait [`memory_warning`] sans attendre une image (fenêtre
+    /// masquée, qui n'en dessine plus). Les demandes en cours et les échecs
+    /// restent ; ce qui est redemandé revient du cache disque.
+    pub fn release_all(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.entries.retain(|_, e| !matches!(e, Entry::Ready { .. } | Entry::Anim { .. }));
+        // Images décodées qui attendaient leur envoi : jetées avec leur demande,
+        // sinon la prochaine passe de logique les renverrait en textures.
+        let waiting: Vec<Key> = inner.deferred.drain(..).map(|(k, _, _)| k).collect();
+        for k in waiting {
+            if matches!(inner.entries.get(&k), Some(Entry::Pending)) {
+                inner.entries.remove(&k);
+            }
+        }
+        inner.bytes = 0;
     }
 
     /// Au-delà du plafond, libère les textures affichées le moins récemment
@@ -1080,6 +1124,89 @@ mod tests {
 
     fn avatar(i: u64) -> ImageRef {
         ImageRef::Avatar { user_id: i, hash: ImageHash::synthetic(i) }
+    }
+
+    #[test]
+    fn avatar_tint_comes_from_the_decoder_once_the_avatar_arrived() {
+        let b = bench(false, Config::default());
+        assert_eq!(b.images.avatar_tint(avatar(3)), None);
+        frames(&b.images, &[(avatar(3), 32.0)], all_ready);
+        assert!(b.images.avatar_tint(avatar(3)).is_some());
+    }
+
+    /// Empreinte ThumbHash de référence (coucher de soleil en portrait).
+    const SUNSET: [u8; 21] = [0xd5, 0x07, 0x12, 0x1d, 0x04, 0x67, 0x87, 0x8f, 0x77, 0x57, 0x87, 0x48, 0x87, 0x87, 0x97, 0x87, 0x58, 0x78, 0x90, 0x95, 0x08];
+
+    #[test]
+    fn blur_texture_is_decoded_once_and_table_is_bounded() {
+        let images = Images::disabled(egui::Context::default());
+        let first = images.blur(avatar(1), &SUNSET).expect("empreinte valide");
+        assert_eq!(images.blur(avatar(1), &SUNSET), Some(first), "la texture est reprise telle quelle");
+        assert_eq!(images.inner.borrow().blurs.len(), 1);
+        // Empreinte illisible : pas de texture, et on ne la relit pas.
+        assert_eq!(images.blur(avatar(2), &SUNSET[..4]), None);
+        assert_eq!(images.blur(avatar(2), &SUNSET), None);
+        for i in 10..10 + MAX_BLURS as u64 + 5 {
+            images.blur(avatar(i), &SUNSET);
+        }
+        assert!(images.inner.borrow().blurs.len() <= MAX_BLURS);
+    }
+
+    /// Fréquence nominale du processeur (MHz) lue dans le registre, pour convertir des cycles.
+    #[cfg(windows)]
+    fn nominal_mhz() -> Option<f64> {
+        windows_registry::LOCAL_MACHINE.open(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").ok()?.get_u32("~MHz").ok().map(f64::from)
+    }
+
+    #[cfg(not(windows))]
+    fn nominal_mhz() -> Option<f64> {
+        None
+    }
+
+    /// Mesure (docs/mesures.md, lot L95) : coût sur le fil d'interface de `Images::blur` pour
+    /// 200 images en attente avec empreinte, en cycles du fil (`QueryThreadCycleTime`) et en
+    /// temps d'horloge. Premier appel par image (décodage et envoi de la texture), puis appels
+    /// suivants (table seule). À lancer en release :
+    /// `cargo test --release --lib -- --ignored blur_cost --nocapture`.
+    #[test]
+    #[ignore = "mesure : à lancer en release, hors de la suite"]
+    fn blur_cost_per_image() {
+        use crate::voice::sante::cycles;
+        let stats = |name: &str, mut v: Vec<u64>, hz: Option<f64>| {
+            v.sort_unstable();
+            let (med, p95, max) = (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]);
+            let ms = |c: u64| hz.map_or(String::from("?"), |h| format!("{:.4}", c as f64 / h * 1000.0));
+            println!("{name} : médiane {med} cycles ({} ms), p95 {p95} ({} ms), max {max} ({} ms)", ms(med), ms(p95), ms(max));
+        };
+        let hz = nominal_mhz().map(|m| m * 1e6);
+        println!("fréquence nominale : {hz:?} Hz");
+        let images = Images::disabled(egui::Context::default());
+        // Chauffe : table, atlas et allocateur.
+        for i in 0..20u64 {
+            images.blur(avatar(1_000_000 + i), &SUNSET);
+        }
+        let (mut first, mut again, mut first_ns, mut again_ns) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for i in 0..200u64 {
+            let (c0, t0) = (cycles(), Instant::now());
+            let got = images.blur(avatar(i), &SUNSET);
+            let (c1, t1) = (cycles(), t0.elapsed());
+            assert!(got.is_some());
+            first.push(c1 - c0);
+            first_ns.push(t1.as_nanos() as u64);
+        }
+        for i in 0..200u64 {
+            let (c0, t0) = (cycles(), Instant::now());
+            let got = images.blur(avatar(i), &SUNSET);
+            let (c1, t1) = (cycles(), t0.elapsed());
+            assert!(got.is_some());
+            again.push(c1 - c0);
+            again_ns.push(t1.as_nanos() as u64);
+        }
+        stats("premier appel (200 images nouvelles)", first, hz);
+        stats("appels suivants (table seule)", again, hz);
+        // Horloge : en nanosecondes (1 GHz fictif pour réutiliser l'affichage).
+        stats("horloge, premier appel (ns)", first_ns, Some(1e9));
+        stats("horloge, appels suivants (ns)", again_ns, Some(1e9));
     }
 
     /// Attend (sans rien dessiner) que `cond` soit vrai.
@@ -1657,6 +1784,21 @@ mod tests {
         frame(&b.images, &[(avatar(1), 32.0)]);
         assert_eq!(b.images.stats().textures, 1, "seule l'image affichée reste");
         assert!(all_ready(&frame(&b.images, &[(avatar(1), 32.0)])));
+    }
+
+    /// Fenêtre masquée : tout est libéré d'un coup, les octets retombent à
+    /// zéro, et une demande suivante relit le disque (la texture revient).
+    #[test]
+    fn release_all_frees_every_texture_and_they_come_back() {
+        let b = bench(false, Config::default());
+        frames(&b.images, &[(avatar(1), 32.0), (avatar(2), 32.0)], all_ready);
+        assert_eq!(b.images.stats().textures, 2);
+        assert!(b.images.stats().bytes > 0);
+        b.images.release_all();
+        let s = b.images.stats();
+        assert_eq!((s.textures, s.bytes), (0, 0));
+        frames(&b.images, &[(avatar(1), 32.0), (avatar(2), 32.0)], all_ready);
+        assert_eq!(b.images.stats().textures, 2);
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct FakeAudio {
     fail_opens: AtomicUsize,
     /// Ouvertures tentées, réussies ou non.
     pub attempts: AtomicUsize,
+    /// Ouvertures de la sortie seule (appel en écoute seule, sons courts), sans micro.
+    pub output_only: AtomicUsize,
     /// Erreur et rétablissement que les flux ouverts rendent au prochain relevé.
     pending: Mutex<(Option<AudioError>, bool)>,
 }
@@ -86,6 +88,11 @@ impl Drop for Running {
 pub struct Backend(pub Arc<FakeAudio>);
 
 impl AudioBackend for Backend {
+    fn open_output(&self, output: Option<&str>, playback: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
+        self.0.output_only.fetch_add(1, SeqCst);
+        self.open(None, output, Box::new(|_| {}), playback)
+    }
+
     fn open(&self, _input: Option<&str>, _output: Option<&str>, mut capture: CaptureFn, mut playback: PlaybackFn) -> Result<Box<dyn AudioStreams>, AudioError> {
         let dev = self.0.clone();
         dev.attempts.fetch_add(1, SeqCst);
