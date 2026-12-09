@@ -3,7 +3,11 @@
 //! Le CDN n'a jamais besoin du jeton : le client HTTP d'ici est distinct de
 //! celui de l'API, sans en-tête `Authorization`, sans cookies, sans proxy,
 //! sans suivre les redirections, et ne contacte que les domaines du CDN de
-//! Discord (vérifiés avant chaque requête par [`CdnHosts::check`]).
+//! Discord (vérifiés avant chaque requête par [`CdnHosts::check`]). Seule
+//! exception, sur un chemin à part ([`Cdn::fetch_sound`], règle
+//! [`CdnHosts::check_sound`]) : les sons de l'application, que le client
+//! officiel sert depuis `discord.com/assets/…mp3`. Les images ne passent
+//! jamais par là.
 
 use crate::state::model::ImageRef;
 use std::time::Duration;
@@ -75,6 +79,33 @@ fn is_twemoji(u: &reqwest::Url) -> bool {
     u.domain() == Some("cdn.jsdelivr.net")
         && u.query().is_none()
         && u.path().strip_prefix("/gh/jdecked/twemoji@16.0.1/assets/72x72/").and_then(|f| f.strip_suffix(".png")).is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+impl CdnHosts {
+    /// Comme [`CdnHosts::check`], mais pour un son de l'application (lot L115) :
+    /// `https://discord.com/assets/<hexadécimal>.mp3` en production, la boucle
+    /// locale dans les essais. Les images, elles, n'ont jamais cette règle.
+    pub fn check_sound(self, url: &str) -> Option<String> {
+        if self == CdnHosts::Loopback {
+            return self.check(url);
+        }
+        if !url.is_ascii() {
+            return None;
+        }
+        let u = reqwest::Url::parse(url).ok()?;
+        let ok = u.scheme() == "https" && u.port().is_none() && u.username().is_empty() && u.password().is_none() && u.fragment().is_none() && !u.cannot_be_a_base() && is_discord_sound(&u);
+        ok.then(|| u.as_str().to_string())
+    }
+}
+
+/// Son de l'application hébergé par Discord (lot L115) : l'hôte exactement
+/// `discord.com` (ni sous-domaine, ni autre domaine), le chemin
+/// `/assets/<empreinte hexadécimale>.mp3`, sans paramètres. Le client
+/// officiel va chercher ses sons au même endroit.
+pub fn is_discord_sound(u: &reqwest::Url) -> bool {
+    u.domain() == Some("discord.com")
+        && u.query().is_none()
+        && u.path().strip_prefix("/assets/").and_then(|f| f.strip_suffix(".mp3")).is_some_and(|f| !f.is_empty() && f.len() <= 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Médias du sélecteur de GIF (lot G) : les réponses de `/gifs/*` désignent
@@ -449,6 +480,19 @@ impl Cdn {
     /// donnée d'identification n'est envoyée.
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         let Some(url) = self.hosts.check(url) else { return Err(FetchError::Refused("adresse d'image refusée".into())) };
+        self.get_bounded(url, self.limits.max_bytes).await
+    }
+
+    /// Télécharge un son de l'application (lot L115) : l'adresse doit passer
+    /// [`CdnHosts::check_sound`], et la réponse est bornée à `max` octets au
+    /// plus (jamais plus que la borne du client). Même client que les images :
+    /// ni jeton, ni témoin, ni redirection.
+    pub async fn fetch_sound(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
+        let Some(url) = self.hosts.check_sound(url) else { return Err(FetchError::Refused("adresse de son refusée".into())) };
+        self.get_bounded(url, max).await
+    }
+
+    async fn get_bounded(&self, url: String, max: usize) -> Result<Vec<u8>, FetchError> {
         let mut resp = self.http.get(url).send().await.map_err(|e| FetchError::Network(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
         match status {
@@ -461,7 +505,7 @@ impl Cdn {
             408 | 500..=599 =>return Err(FetchError::Network(format!("HTTP {status}"))),
             _ => return Err(FetchError::Refused(format!("HTTP {status}"))),
         }
-        let max = self.limits.max_bytes;
+        let max = max.min(self.limits.max_bytes);
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(FetchError::Refused("image trop grosse".into()));
         }

@@ -68,7 +68,7 @@ impl Desk {
         let (jobs, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         install_handlers(tx.clone(), wake.clone());
-        let worker = Worker { tx, wake, source, images, account: None, disk: None, notifier: None, registered: false, live: VecDeque::new(), players: Vec::new(), sons: Banque::new(crate::audio::sons::perso::dossier()), slot: 0, mixer: None };
+        let worker = Worker { tx, wake, source, images, account: None, disk: None, notifier: None, registered: false, live: VecDeque::new(), players: Vec::new(), sons: Banque::new(crate::audio::sons::perso::dossier()).avec_discord(crate::audio::sons::discord::dossier(), false), slot: 0, mixer: None };
         // Sans fil, les demandes sont perdues sans bruit : l'application reste utilisable.
         let _ = std::thread::Builder::new().name("ferrocord-bureau".into()).spawn(move || worker.run(rx));
         Desk { jobs, events, tray: None, accent: [0, 0, 0] }
@@ -251,9 +251,11 @@ impl Worker {
             match job {
                 Job::Load => {
                     let prefs = super::default_path().map(|p| super::read_prefs(&p)).unwrap_or_default();
+                    self.sons.set_discord(prefs.discord_sounds);
                     self.send(DeskEvent::Prefs(prefs));
                 }
                 Job::Save(p) => {
+                    self.sons.set_discord(p.discord_sounds);
                     if let Some(path) = super::default_path()
                         && let Err(e) = super::write_prefs(&path, &p)
                     {
@@ -357,6 +359,8 @@ impl Worker {
     fn play(&mut self, kind: Kind, volume: u8) -> windows::core::Result<()> {
         // Fabriqué (ou lu dans le dossier de l'utilisateur) ici, hors du fil d'interface.
         let son = self.sons.son(kind);
+        // L'interface règle la cadence des sonneries d'après l'origine du son réellement joué.
+        crate::audio::sons::discord::publier_origine(kind, son.discord);
         let volume01 = f32::from(volume.min(100)) / 100.0;
         // Pendant un appel : mêlé à la sortie de l'appel. Un lecteur de Windows
         // à part coupait le son de l'appel le temps du son (constaté, 0.1.28).

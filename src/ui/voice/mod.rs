@@ -47,6 +47,8 @@ pub(super) struct VoiceUi {
     confirm: Option<menu::Confirm>,
     /// Appui-pour-parler enfoncé à l'image précédente.
     ptt: bool,
+    /// Sons de début et de fin d'appui (lot L115).
+    ptt_cues: crate::state::notify::PttCues,
     /// Boutons de souris tenus d'après les événements (milieu, latéral 1, latéral 2) : jamais lus
     /// dans l'état du pointeur d'egui, que la perte du focus ne vide pas.
     mouse_held: [bool; 3],
@@ -78,6 +80,7 @@ impl Default for VoiceUi {
             codes_asked: false,
             confirm: None,
             ptt: false,
+            ptt_cues: Default::default(),
             mouse_held: [false; 3],
             heard: None,
             touched: false,
@@ -98,6 +101,10 @@ struct Heard {
     deaf: bool,
     /// Personnes de mon salon qui diffusent un direct (moi compris).
     streams: Vec<u64>,
+    /// Ma caméra est allumée.
+    camera: bool,
+    /// Mon propre direct (sa clé) et ses spectateurs, s'il y en a un.
+    viewers: Option<(String, Vec<u64>)>,
 }
 
 /// Geste fait dans la liste ou un menu, appliqué après le dessin.
@@ -352,6 +359,28 @@ impl App {
             self.voice.ptt = down;
             self.store.voice_set_ptt(down);
         }
+        self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
+    }
+
+    /// Son d'appui lu à chaque passe de logique, qui tourne aussi fenêtre
+    /// réduite ou cachée dans la zone de notification (le dessin, lui, non).
+    /// L'état est celui de [`PttCues`] : si le dessin passe aussi, le second
+    /// appel ne voit aucun changement, donc pas de doublon.
+    pub(super) fn ptt_cue_tick(&mut self) {
+        let ptt_mode = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk;
+        self.ptt_cue(ptt_mode, crate::voice::ptt_pressed());
+    }
+
+    /// Un son à l'appui, un au relâchement : rien quand l'appel finit ou que le
+    /// mode change pendant l'appui. `hook` : le crochet clavier global (ou un
+    /// bouton de souris sondé) dit que la touche est tenue ; il compte même
+    /// fenêtre sans focus (en jeu), où `self.voice.ptt` reste faux.
+    pub(super) fn ptt_cue(&mut self, ptt_mode: bool, hook: bool) {
+        let in_call = self.store.voice.me.is_some();
+        let held = self.voice.ptt || (ptt_mode && in_call && hook);
+        if let Some(cue) = self.voice.ptt_cues.update(ptt_mode, in_call, held) {
+            self.voice_sound(cue);
+        }
     }
 
     /// Arrivée dans un salon ou déplacement : le moteur reçoit les réglages
@@ -361,7 +390,9 @@ impl App {
         let my_id = self.store.me.as_ref().map(|m| m.id);
         let people: Vec<u64> = v.me.map(|m| v.members(m.channel_id).map(|s| s.user_id).filter(|u| Some(*u) != my_id).collect()).unwrap_or_default();
         let streams: Vec<u64> = v.me.map(|m| v.members(m.channel_id).filter(|s| s.self_stream).map(|s| s.user_id).collect()).unwrap_or_default();
-        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams };
+        let camera = self.store.video.camera;
+        let viewers = self.store.video.share.as_ref().map(|sh| (sh.key.clone(), self.store.stream.viewers(&sh.key).iter().copied().filter(|u| Some(*u) != my_id).collect::<Vec<u64>>()));
+        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams, camera, viewers };
         let Some(before) = self.voice.heard.replace(now.clone()) else { return };
         if before == now {
             return;
@@ -388,6 +419,18 @@ impl App {
                 sound = Some(Kind::StreamStart);
             } else if before.streams.iter().any(|u| !now.streams.contains(u) && (now.people.contains(u) || Some(*u) == my_id)) {
                 sound = Some(Kind::StreamStop);
+            }
+        }
+        // Ma caméra s'allume ; quelqu'un se met à regarder mon direct (lot L115).
+        if before.me == now.me && now.me.is_some() {
+            if !before.camera && now.camera {
+                sound = Some(Kind::CameraOn);
+            }
+            if let (Some((key_before, seen)), Some((key_now, watching))) = (&before.viewers, &now.viewers)
+                && key_before == key_now
+                && watching.iter().any(|u| !seen.contains(u))
+            {
+                sound = Some(Kind::ViewerJoin);
             }
         }
         if before.deaf != now.deaf {
@@ -483,6 +526,33 @@ mod ptt_tests {
         let cmds = app.store.take_commands();
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, 0.4))), "{cmds:?}");
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    /// Lot L115 : en jeu, la fenêtre n'a pas le focus (`voice.ptt` reste faux) ;
+    /// le crochet global tient la touche, et les sons d'appui partent quand même.
+    #[test]
+    fn ptt_cues_follow_the_global_hook_when_the_window_has_no_focus() {
+        use crate::desk::{Call, Recorder};
+        use crate::state::notify::Kind;
+        let mut app = crate::ui::keys::tests::app();
+        let desk = Recorder::default();
+        app.attach_desktop(Box::new(desk.clone()));
+        let sounds = |d: &Recorder| d.calls().into_iter().filter_map(|c| if let Call::Sound(k, _) = c { Some(k) } else { None }).collect::<Vec<_>>();
+        app.store.voice.me = Some(crate::state::voice::MyVoice { guild_id: None, channel_id: 5 });
+        assert!(!app.voice.ptt, "fenêtre sans focus : la touche n'est pas lue par l'interface");
+        app.ptt_cue(true, false);
+        assert!(sounds(&desk).is_empty());
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk), [Kind::PttStart]);
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk), [Kind::PttStart], "appui tenu : pas de répétition");
+        app.ptt_cue(true, false);
+        assert_eq!(sounds(&desk), [Kind::PttStart, Kind::PttStop]);
+        // Hors du mode appuyer-pour-parler, ou hors appel : le crochet ne compte pas.
+        app.ptt_cue(false, true);
+        app.store.voice.me = None;
+        app.ptt_cue(true, true);
+        assert_eq!(sounds(&desk).len(), 2);
     }
 
     fn side_button(pressed: bool) -> egui::Event {

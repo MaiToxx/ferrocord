@@ -45,7 +45,9 @@ pub mod t {
 
         // Sons par événement (F11).
         SOUNDS_SECTION = "Sons", "Sounds";
-        SOUNDS_TIP = "Un interrupteur par son\u{a0}; le volume et l'interrupteur général sont réglés plus haut. Ce sont les sons de Ferrocord\u{a0}: pour en remplacer un, déposez dans le dossier des sons un fichier .wav, .mp3 ou .ogg qui porte son nom (la liste est dans le dossier).", "One switch per sound; the volume and the main switch are set above. These are Ferrocord's own sounds: to replace one, drop a .wav, .mp3 or .ogg file with its name in the sounds folder (the list is in the folder).";
+        SOUNDS_TIP = "Un interrupteur par son\u{a0}; le volume et l'interrupteur général sont réglés plus haut. Ce sont les sons de Discord (réglage ci-dessous) ou, à défaut, ceux de Ferrocord\u{a0}: pour en remplacer un, déposez dans le dossier des sons un fichier .wav, .mp3 ou .ogg qui porte son nom (la liste est dans le dossier).", "One switch per sound; the volume and the main switch are set above. These are Discord's sounds (setting below) or, failing that, Ferrocord's own: to replace one, drop a .wav, .mp3 or .ogg file with its name in the sounds folder (the list is in the folder).";
+        DISCORD_SOUNDS = "Sons de Discord", "Discord sounds";
+        DISCORD_SOUNDS_TIP = "Téléchargés depuis Discord sur ce PC\u{a0}; les sons de Ferrocord servent si le téléchargement échoue.", "Downloaded from Discord onto this PC; Ferrocord's sounds are used if the download fails.";
         SOUNDS_FOLDER = "Ouvrir le dossier des sons", "Open sounds folder";
         SOUND_CUSTOM = "personnalisé", "custom";
         SOUND_BAD_FILE = "fichier illisible", "unreadable file";
@@ -68,6 +70,11 @@ pub mod t {
         SND_EVENT = "Événement qui commence", "Event Starting";
         SND_REACTION = "Réaction à un de vos messages", "Reaction to Your Message";
         SND_REMINDER = "Rappel d'un message enregistré", "Saved Message Reminder";
+        SND_CURRENT_CHANNEL = "Message dans le salon ouvert", "Message in the Open Channel";
+        SND_CAMERA_ON = "Caméra allumée", "Camera On";
+        SND_VIEWER_JOIN = "Spectateur de votre direct", "Viewer Joined Your Stream";
+        SND_PTT_START = "Appuyer pour parler\u{a0}: début", "Push to Talk: Start";
+        SND_PTT_STOP = "Appuyer pour parler\u{a0}: fin", "Push to Talk: Stop";
         SOMEONE = "Quelqu'un", "Someone";
         REMINDER_TITLE = "Rappel", "Reminder";
         REMINDER_BODY = "Un message enregistré vous attend dans la boîte de réception.", "A saved message is waiting in your inbox.";

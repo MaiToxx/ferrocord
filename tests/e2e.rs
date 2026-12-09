@@ -111,3 +111,6 @@ mod official;
 // Gardes de la passerelle et de l API : READY, restrictions du compte, 401, reconnexion a la demande.
 #[path = "e2e/garde_session.rs"]
 mod garde_session;
+// Sons de Discord téléchargés sur le poste, sur de faux octets (lot L115).
+#[path = "e2e/sons_discord.rs"]
+mod sons_discord;

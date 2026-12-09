@@ -3,12 +3,14 @@
 //! déclenchement de ceux qui ne viennent ni d'un message ni du vocal :
 //! demande d'ami reçue, événement qui commence, appel sortant qui sonne.
 //!
-//! Les sons eux-mêmes sont ceux de Ferrocord (`audio::sons` : fabriqués par
-//! un petit synthétiseur, ou remplacés par un fichier du dossier des sons de
-//! l'utilisateur) : rien n'est embarqué, téléchargé, ni repris de Discord.
+//! Les sons eux-mêmes viennent de `audio::sons` : un fichier du dossier des
+//! sons de l'utilisateur, sinon le son de Discord téléchargé sur ce PC (réglage
+//! « Sons de Discord », lot L115 : jamais fourni avec Ferrocord), sinon le son
+//! fabriqué par le petit synthétiseur de Ferrocord.
 //! Rien ne tourne au repos : tout part d'un événement reçu, sauf la sonnerie
 //! d'un appel sortant, qui se répète tant que l'appel sonne (un réveil toutes
-//! les trois secondes, pendant une minute au plus).
+//! les trois secondes, pendant une minute au plus), et l'unique passe de
+//! téléchargement des sons de Discord, lancée une fois connecté.
 
 use super::settings::{note, section};
 use super::App;
@@ -22,9 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Écart entre deux sonneries d'un appel sortant (la durée du son : il boucle
-/// sur lui-même), et durée au plus.
-const OUT_RING_EVERY: Duration = Duration::from_secs(3);
+/// Durée au plus de la sonnerie d'un appel sortant ; l'écart entre deux
+/// sonneries vient de [`crate::audio::sons::cadence_sonnerie`].
 const OUT_RING_MAX: Duration = Duration::from_secs(60);
 /// Écart entre deux lectures du dossier des sons, page des réglages ouverte.
 const SCAN_EVERY: Duration = Duration::from_secs(2);
@@ -50,6 +51,8 @@ pub(super) struct Watch {
     custom: Arc<Custom>,
     /// Dernière lecture du dossier des sons demandée.
     scanned: Option<Instant>,
+    /// La passe de téléchargement des sons de Discord est partie (une par lancement).
+    discord_asked: bool,
 }
 
 /// Nom d'un son dans la page des réglages.
@@ -73,6 +76,11 @@ pub(super) fn sound_name(k: Kind) -> Text {
         Kind::EventStart => ft::SND_EVENT,
         Kind::Reaction => ft::SND_REACTION,
         Kind::Reminder => ft::SND_REMINDER,
+        Kind::CurrentChannel => ft::SND_CURRENT_CHANNEL,
+        Kind::CameraOn => ft::SND_CAMERA_ON,
+        Kind::ViewerJoin => ft::SND_VIEWER_JOIN,
+        Kind::PttStart => ft::SND_PTT_START,
+        Kind::PttStop => ft::SND_PTT_STOP,
     }
 }
 
@@ -126,6 +134,7 @@ impl App {
             }
         }
         self.reminders_tick();
+        self.discord_sounds_tick();
         // Appel sortant : je suis dans l'appel et quelqu'un d'autre sonne encore.
         let ringing = self.store.calls_ringing_out();
         let now = Instant::now();
@@ -138,18 +147,19 @@ impl App {
             }
             (Some(c), Some((old, start, last))) if c == old => {
                 if now.duration_since(start) < OUT_RING_MAX {
-                    if now.duration_since(last) >= OUT_RING_EVERY {
+                    let every = self.ring_every(Kind::CallOut);
+                    if now.duration_since(last) >= every {
                         self.desk.watch.out_ring = Some((c, start, now));
                         self.voice_sound(Kind::CallOut);
                     }
                     let last = self.desk.watch.out_ring.map_or(now, |r| r.2);
-                    self.ctx.request_repaint_after(OUT_RING_EVERY.saturating_sub(now.duration_since(last)));
+                    self.ctx.request_repaint_after(every.saturating_sub(now.duration_since(last)));
                 }
             }
             (Some(c), _) => {
                 self.desk.watch.out_ring = Some((c, now, now));
                 self.voice_sound(Kind::CallOut);
-                self.ctx.request_repaint_after(OUT_RING_EVERY);
+                self.ctx.request_repaint_after(self.ring_every(Kind::CallOut));
             }
         }
         // Appel entrant décroché, refusé ou manqué : même chose (la sonnerie
@@ -159,6 +169,31 @@ impl App {
             self.desk_silence(Kind::Ring);
         }
         self.desk.watch.in_ring = in_ring;
+    }
+
+    /// Écart entre deux sonneries de `kind` : celui des fichiers de Discord
+    /// quand c'est l'un d'eux qui sonne, celui du son de Ferrocord sinon.
+    pub(super) fn ring_every(&self, kind: Kind) -> Duration {
+        let discord = crate::audio::sons::sonnerie_de_discord(kind, self.desk.prefs.discord_sounds);
+        crate::audio::sons::cadence_sonnerie(kind, discord)
+    }
+
+    /// Une fois connecté, une seule passe de téléchargement des sons de Discord
+    /// (lot L115), en tâche de fond, seulement si le réglage est actif et que le
+    /// bureau branché lit vraiment ces sons (ni aperçu, ni essai, ni Android).
+    /// Rien n'est redemandé avant le lancement suivant, quelle qu'en soit l'issue.
+    fn discord_sounds_tick(&mut self) {
+        if self.desk.watch.discord_asked || !self.desk.prefs.discord_sounds || self.store.me.is_none() || !self.desk_custom_sounds() {
+            return;
+        }
+        self.desk.watch.discord_asked = true;
+        let ctx = self.ctx.clone();
+        self.images.spawn_with_source(move |source| async move {
+            let bilan = crate::audio::sons::discord::passe(source).await;
+            if bilan.ecrits > 0 {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Rappels de messages enregistrés (lot FF2) : notification locale de
@@ -225,6 +260,12 @@ impl App {
             open_sounds_folder();
         }
         self.sounds_scan();
+        // Sons de Discord téléchargés sur ce PC, ou ceux de Ferrocord.
+        let mut prefs = self.desk.prefs;
+        if let Some(v) = super::settings::toggle(ui, ft::DISCORD_SOUNDS.get(lang), ft::DISCORD_SOUNDS_TIP.get(lang), Some(prefs.discord_sounds), true) {
+            prefs.discord_sounds = v;
+            self.desk_save_prefs(prefs);
+        }
         let (good, bad) = (self.desk.watch.custom.good.load(Relaxed), self.desk.watch.custom.bad.load(Relaxed));
         let mut p = self.desk.prefs;
         let mut test = None;
@@ -269,4 +310,29 @@ fn open_sounds_folder() {
             Err(e) => eprintln!("[sons] dossier des sons impossible à créer : {e}"),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::sons::discord::publier_origine;
+
+    /// Lot L115 : la cadence des sonneries suit l'origine du son réellement joué
+    /// (publiée par le fil du bureau), sans toucher au disque. Seul essai à poser
+    /// l'origine des sonneries : cet état est global.
+    #[test]
+    fn ring_cadence_follows_the_origin_of_the_sound_played() {
+        let mut app = crate::ui::keys::tests::app();
+        app.desk.prefs.discord_sounds = true;
+        publier_origine(Kind::Ring, false);
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(4), "son de Ferrocord");
+        publier_origine(Kind::Ring, true);
+        publier_origine(Kind::CallOut, true);
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(6), "fichier de Discord");
+        assert_eq!(app.ring_every(Kind::CallOut), Duration::from_secs(3));
+        app.desk.prefs.discord_sounds = false;
+        assert_eq!(app.ring_every(Kind::Ring), Duration::from_secs(4), "réglage coupé");
+        publier_origine(Kind::Ring, false);
+        publier_origine(Kind::CallOut, false);
+    }
 }

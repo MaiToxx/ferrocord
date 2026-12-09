@@ -12,6 +12,11 @@
 //! - Fichier illisible ou trop gros : le son intégré est joué, une ligne le
 //!   dit dans le journal, rien ne plante.
 //!
+//! Pour chaque événement, trois sources, dans cet ordre (lot L115) : le
+//! fichier personnel ci-dessus ; le son de Discord téléchargé sur ce PC
+//! ([`super::discord`]), si le réglage « Sons de Discord » est actif ; le son
+//! synthétisé de Ferrocord.
+//!
 //! La lecture se fait dans le fil qui joue le son (ou dans celui de la page
 //! des réglages), jamais dans le fil d'interface.
 
@@ -56,6 +61,11 @@ pub fn noms(kind: Kind) -> [&'static str; 2] {
         Kind::EventStart => ["evenement", "event"],
         Kind::Reaction => ["reaction", "reaction"],
         Kind::Reminder => ["rappel", "reminder"],
+        Kind::CurrentChannel => ["salon-ouvert", "current-channel"],
+        Kind::CameraOn => ["camera-allumee", "camera-on"],
+        Kind::ViewerJoin => ["spectateur", "viewer-join"],
+        Kind::PttStart => ["parler-debut", "ptt-start"],
+        Kind::PttStop => ["parler-fin", "ptt-stop"],
     }
 }
 
@@ -77,7 +87,7 @@ pub struct Empreinte {
     pub modifie: Option<SystemTime>,
 }
 
-fn empreinte(chemin: PathBuf) -> Option<Empreinte> {
+pub(super) fn empreinte(chemin: PathBuf) -> Option<Empreinte> {
     let m = std::fs::metadata(&chemin).ok().filter(|m| m.is_file())?;
     Some(Empreinte { chemin, taille: m.len(), modifie: m.modified().ok() })
 }
@@ -252,11 +262,15 @@ pub struct Son {
     pub pcm: Arc<[i16]>,
     /// Il vient du dossier de l'utilisateur.
     pub perso: bool,
+    /// Il vient du fichier de Discord téléchargé (jamais en même temps que `perso`).
+    pub discord: bool,
 }
 
 struct Entree {
     /// Fichier personnel vu à la fabrication (même refusé), ou aucun.
     vu: Option<Empreinte>,
+    /// Fichier de Discord vu à la fabrication (même refusé), ou aucun.
+    discord: Option<Empreinte>,
     son: Son,
 }
 
@@ -265,20 +279,47 @@ struct Entree {
 /// retiré est pris en compte au son suivant.
 pub struct Banque {
     dossier: Option<PathBuf>,
+    /// Dossier des sons de Discord téléchargés, et réglage « Sons de Discord ».
+    discord: Option<PathBuf>,
+    discord_actif: bool,
+    /// Sons de Discord connus, avec leur empreinte : seul un fichier dont le SHA-256 y est inscrit est joué.
+    table: &'static [super::discord::Entree],
     sons: HashMap<Kind, Entree>,
 }
 
 impl Banque {
     /// `dossier` : celui des sons personnels (`None` : sons intégrés seulement).
     pub fn new(dossier: Option<PathBuf>) -> Banque {
-        Banque { dossier, sons: HashMap::new() }
+        Banque { dossier, discord: None, discord_actif: false, table: &super::discord::TABLE, sons: HashMap::new() }
     }
 
-    /// Le son de `kind` : fichier personnel s'il existe et se lit, sinon son intégré.
+    /// Branche les sons de Discord : `dossier` est celui où ils sont téléchargés
+    /// ([`super::discord::dossier`]), `actif` le réglage « Sons de Discord ».
+    pub fn avec_discord(mut self, dossier: Option<PathBuf>, actif: bool) -> Banque {
+        self.discord = dossier;
+        self.discord_actif = actif;
+        self
+    }
+
+    /// Comme [`Banque::avec_discord`], avec une autre table d'empreintes (essais).
+    pub fn avec_table(mut self, table: &'static [super::discord::Entree]) -> Banque {
+        self.table = table;
+        self
+    }
+
+    /// Réglage « Sons de Discord » : pris en compte au son suivant, rien n'est effacé.
+    pub fn set_discord(&mut self, actif: bool) {
+        self.discord_actif = actif;
+    }
+
+    /// Le son de `kind` : fichier personnel s'il existe et se lit, sinon son de
+    /// Discord téléchargé (réglage actif), sinon son intégré.
     pub fn son(&mut self, kind: Kind) -> Son {
         let vu = self.dossier.as_deref().and_then(|d| chercher(d, kind));
+        let disc = if self.discord_actif { self.discord.as_deref().and_then(|d| super::discord::chercher(d, self.table, kind)) } else { None };
         if let Some(e) = self.sons.get(&kind)
             && e.vu == vu
+            && e.discord == disc
         {
             return e.son.clone();
         }
@@ -290,13 +331,26 @@ impl Banque {
                 None
             }
         });
-        let de_perso = perso.is_some();
-        let pcm = perso.unwrap_or_else(|| super::integre(kind));
-        let son = Son { perso: de_perso, wav: synth::wav(&pcm).into(), pcm: pcm.into() };
+        // Le fichier personnel d'abord ; invalide ou absent, celui de Discord ; sinon le son synthétisé.
+        let de_discord = if perso.is_some() {
+            None
+        } else {
+            let sha = self.table.iter().find(|t| t.kind == kind).map_or("", |t| t.sha256);
+            disc.as_ref().and_then(|e| match super::discord::lire_verifie(&e.chemin, sha) {
+                Ok(pcm) => Some(pcm),
+                Err(refus) => {
+                    eprintln!("[sons] son de Discord ignoré ({}) : son intégré joué à la place", refus.mots());
+                    None
+                }
+            })
+        };
+        let (de_perso, de_disc) = (perso.is_some(), de_discord.is_some());
+        let pcm = perso.or(de_discord).unwrap_or_else(|| super::integre(kind));
+        let son = Son { perso: de_perso, discord: de_disc, wav: synth::wav(&pcm).into(), pcm: pcm.into() };
         if self.octets() + son.wav.len() > MEMOIRE_MAX {
             self.sons.clear();
         }
-        self.sons.insert(kind, Entree { vu, son: son.clone() });
+        self.sons.insert(kind, Entree { vu, discord: disc, son: son.clone() });
         son
     }
 

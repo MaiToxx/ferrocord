@@ -29,6 +29,12 @@ pub(crate) fn key_down(vk: u32) -> bool {
     ptt_hook::key_down(vk)
 }
 
+/// Une touche ou un bouton d'appui-pour-parler est tenu, où que soit le focus
+/// (crochet clavier global et boutons de souris sondés par la capture).
+pub(crate) fn ptt_pressed() -> bool {
+    ptt_hook::pressed()
+}
+
 /// Caractère que donne la touche de code `vk` dans la disposition en cours.
 pub(crate) fn vk_char(vk: u32) -> Option<char> {
     ptt_hook::vk_char(vk)
@@ -281,6 +287,8 @@ pub struct Voice {
 impl Voice {
     pub fn new(rt: tokio::runtime::Handle, opts: Options, wake: Wake) -> Self {
         let (up_tx, up_rx) = mpsc::channel();
+        // Les fronts de l'appui-pour-parler réveillent l'interface (son d'appui, fenêtre sans focus).
+        ptt_hook::set_wake(wake.clone());
         Voice {
             rt,
             opts,

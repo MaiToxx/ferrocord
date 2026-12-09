@@ -96,6 +96,16 @@ pub trait Source: Send + Sync + 'static {
         self.media_url(url, width, height)
     }
     fn fetch(&self, url: String) -> FetchFuture;
+    /// Télécharge un son de l'application (lot L115) : adresse vérifiée par
+    /// la règle des sons, réponse de plus de `max` octets refusée. Par défaut,
+    /// la borne est vérifiée après coup ; le CDN la fait respecter pendant la lecture.
+    fn fetch_sound(&self, url: String, max: usize) -> FetchFuture {
+        let job = self.fetch(url);
+        Box::pin(async move {
+            let body = job.await?;
+            if body.len() > max { Err(FetchError::Refused("réponse trop grosse".into())) } else { Ok(body) }
+        })
+    }
     /// Adresse de la version animée de `image` (GIF, WebP animé, WebM d'une
     /// plaque), s'il en existe une ; `None` : l'image est fixe.
     fn anim_url(&self, _image: &ImageRef, _size: u32) -> Option<String> {
@@ -119,6 +129,11 @@ impl Source for Cdn {
     fn fetch(&self, url: String) -> FetchFuture {
         let cdn = self.clone();
         Box::pin(async move { cdn.fetch(&url).await })
+    }
+
+    fn fetch_sound(&self, url: String, max: usize) -> FetchFuture {
+        let cdn = self.clone();
+        Box::pin(async move { cdn.fetch_sound(&url, max).await })
     }
 }
 
@@ -350,6 +365,18 @@ impl Images {
         let Some(rt) = &self.rt else { return false };
         let job = self.source.fetch(url);
         rt.spawn(async move { done(job.await) });
+        true
+    }
+
+    /// Lance une tâche de fond sur le runtime des images, avec la source de
+    /// téléchargement (le client du CDN : sans jeton, hôtes vérifiés). Les
+    /// sons de Discord passent par là (lot L115). `false` : chargement désactivé.
+    pub fn spawn_with_source<Fut>(&self, task: impl FnOnce(Arc<dyn Source>) -> Fut) -> bool
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(rt) = &self.rt else { return false };
+        rt.spawn(task(self.source.clone()));
         true
     }
 

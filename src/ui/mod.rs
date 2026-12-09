@@ -1270,6 +1270,7 @@ impl App {
         self.keys_tick();
         self.global_keys_tick();
         self.deck_tick();
+        self.ptt_cue_tick();
         self.window_seen_tick();
         crate::voice::set_extra_codecs(self.local.prefs.audio.extra_codecs);
         crate::video::capture::sound::set_share_output(self.local.prefs.video.share_output.as_deref());

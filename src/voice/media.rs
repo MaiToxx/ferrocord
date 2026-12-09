@@ -294,7 +294,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
             }));
         }
         // Touche tenue dans la fenêtre, ou n'importe où (crochet clavier global).
-        let down = s.ptt.load(Relaxed) || super::ptt_hook::pressed();
+        let down = s.ptt.load(Relaxed) || super::ptt_hook::poll();
         if down {
             release_left = s.release_ms.load(Relaxed) as usize * RATE_PER_MS;
         }

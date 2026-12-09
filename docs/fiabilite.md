@@ -15,7 +15,9 @@ n'a besoin de l'être.
 Limites tenues : aucune imitation d'empreinte TLS ou HTTP/2, aucun
 contournement de captcha (seule la personne en résout un, dans la fenêtre de
 Ferrocord, lot L106), aucun achat, aucune automatisation, aucune fausse
-télémétrie, aucune requête nouvelle vers Discord. Aucun test ne contacte autre
+télémétrie, aucune requête nouvelle vers Discord (valable pour ce lot-là : le
+lot L115 y ajoute le téléchargement des sons de Discord, depuis
+`discord.com/assets/…mp3`, voir `docs/sons.md`). Aucun test ne contacte autre
 chose que `127.0.0.1`. Rien de ce qui suit n'a été essayé sur un vrai compte.
 
 Forme sur le fil et sources : `docs/passerelle-utilisateur.md`, section
@@ -76,6 +78,7 @@ unitaires, dans le fichier nommé.
 | Passerelle texte, REST | relu dans ce lot : accès par `get`, durées bornées (`ratelimit::seconds`), aucune indexation sur une donnée reçue | décompression et enveloppe JSON d'un paquet sous `panics::contain` (l'état du décompresseur y est écrit, puis jeté avec la connexion) : une panique y devient une reprise de session ; l'application des paquets reste hors de `contain` | e2e `rest::bad_retry_after_values_do_not_break_sending`, `gateway::short_heartbeat_interval_is_a_session_error` ; essai `gateway::tests::a_panicking_pure_decode_becomes_interrupted` |
 | Son téléchargé (décodeur tiers `symphonia`) | une panique du décodeur arrêtait l'application | décodage sous `panics::contain` : son illisible, rien de plus | pas de test propre : aucun fichier connu ne fait paniquer le décodeur ; `panics::tests` éprouve `contain` |
 | Son personnel (MP3, Ogg déposé dans le dossier des sons) | même décodeur, appelé sans `contain` | décodage sous `panics::contain` : le fichier est refusé comme format illisible | `audio::sons::tests::un_decodeur_qui_panique_refuse_le_fichier` |
+| Son de Discord téléchargé (lot L115) | — | `discord.com` exactement et `/assets/<hexadécimal>.mp3` (`net::cdn::is_discord_sound`), réponse bornée à 256 Kio, SHA-256 vérifié avant d'écrire (fichier voisin puis renommage), décodage sous `panics::contain` ; une seule passe par lancement, arrêtée à la première erreur de réseau ou 429 ; ni jeton ni témoin | `tests/e2e/sons_discord.rs`, `audio::sons::tests` |
 | Vidéo WebM jointe (`video::mkv`) | additions sur des tailles et des dates lues dans le fichier (débordement : panique en build de développement) ; analyse hors de `contain` | additions vérifiées ou saturées ; analyse sous `panics::contain` | `video::mkv` (tests existants) |
 | Époque MLS (`epoch + 1`) | débordement possible en build de développement | `wrapping_add` (l'échange échoue ensuite proprement) | `net::voice::dave` (tests existants) |
 | Flux H.264 reçu en appel (`openh264`, code C) | non protégé | **laissé** : une panique Rust n'y est pas le risque, et `contain` ne protège pas d'une faute dans du code C | aucun |
