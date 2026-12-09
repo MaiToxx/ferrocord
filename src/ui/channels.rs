@@ -579,7 +579,7 @@ impl App {
                     }
                 }
                 for (target, row, read, admin) in menus {
-                    row.context_menu(|ui| {
+                    crate::ui::menu::lazy_context_menu(&row, |ui| {
                         // MP : le même menu que son entrée dans le rail (lot U : MP à deux, menu de l'utilisateur).
                         if let ReadItem::Dm(c) = read {
                             if let Some(m) = self.dm_context_menu(ui, c) {
@@ -616,7 +616,7 @@ impl App {
                     if rest.height() > 0.0 {
                         let bg = ui.interact(rest, ui.scope_id().with("fond-salons"), Sense::click());
                         bg.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::i18n::table::a11y::t::CHANNEL_LIST.get(self.lang)));
-                        bg.context_menu(|ui| {
+                        crate::ui::menu::lazy_context_menu(&bg, |ui| {
                             if let Some(p) = self.channel_list_menu(ui, gid) {
                                 admin_pick = Some(p);
                             }

@@ -72,7 +72,7 @@ Importance, pour un utilisateur ordinaire : **A** se remarque tous les jours,
 | F29 | Lanceur d'applications de la zone de saisie ; « rejoindre la partie », « Écouter avec » | M |
 | F30 — débit de la synthèse vocale fait (lot FF2) ; notes de version après une mise à jour faites (0.1.7) | Notes de version dans l'application ; renvois Centre familial et Clips ; débit de la synthèse vocale ; diagnostic et journal vocal | S |
 | F31 | Découverte de serveurs intégrée (aujourd'hui : navigateur) ; statut « traîne » d'un salon vocal ; signalement d'une personne ou d'un serveur (renvoi) | M |
-| F32 | Correcteur orthographique ; barre de mise en forme sur la sélection | XL, M |
+| F32 | Barre de mise en forme sur la sélection | M |
 | F33 | Boutique et inventaire en affichage, cartes de cadeau reçues (`discord.gift`) : à trancher avec l'utilisateur | M |
 | F34 | Linux, macOS (barre de titre intégrée : Windows seulement) | XL |
 

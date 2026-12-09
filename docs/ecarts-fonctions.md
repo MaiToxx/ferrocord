@@ -48,7 +48,7 @@ lancé pour cet audit.
 | Défilement au clic du milieu sur la liste des messages (repère rond, zone morte, vitesse croissante selon la courbe de Chromium, démarrage refusé sous une autre fenêtre ou sur un lien, arrêt par Échap, molette, clic ou perte du focus) ; inactif si le bouton du milieu sert d'appui-pour-parler | fait | `ui/scroll.rs`, `ui/chat.rs` |
 | Aperçu de la mise en forme pendant la frappe (la saisie colore `**gras**`, les mentions deviennent des pastilles) | partiel | emojis rendus en image dans la saisie (`ui/composer_emoji.rs`) ; pas de coloration du gras ni de pastilles de mention |
 | Barre de mise en forme qui apparaît sur une sélection (gras, italique, barré, citation, code, spoiler) | absent | Ctrl+B, Ctrl+I, Ctrl+U existent sur la sélection (`ui/composer.rs`) ; pas de barre flottante |
-| Correcteur orthographique | absent | pas d'équivalent dans egui ; coût élevé |
+| Correcteur orthographique | fait | vague rouge sous les mots inconnus du dictionnaire de Windows, suggestions et « Ajouter au dictionnaire » en tête du menu de la saisie, interrupteur « Vérifier l'orthographe » (menu et Paramètres > Texte et images) ; mots ajoutés gardés par compte sur l'ordinateur (`ui/composer_ortho.rs`, `state/orthographe.rs`, `platform/orthographe.rs`) ; saisie principale seulement |
 | Mentions @membre, @rôle, #salon, @everyone, @here, avec autocomplétion | fait | `ui/complete.rs` |
 | Clic sur une mention : profil, salon, rôle | partiel | mention d'utilisateur : clic gauche carte, clic droit menu ; mentions de salon et de rôle sans action (`ui/markdown.rs`) |
 | Réponses, avec choix de mentionner l'auteur | fait | `MENTION_AUTHOR`, `ui/msg_actions.rs` |
@@ -173,9 +173,10 @@ lancé pour cet audit.
 | Rail, dossiers (nom, couleur), glisser-déposer, rejoindre, quitter, créer, modèles | fait | `ui/rail.rs`, `ui/rail_dnd.rs`, `ui/guild_create.rs` |
 | Découverte de serveurs | fait (consultation) | page « Découvrir des serveurs » (lot ND, `ui/discovery.rs`) : recherche, catégories ; rejoindre par la fenêtre d'invitation ou le navigateur |
 | Menu du serveur (en-tête et clic droit) : inviter, paramètres, marquer comme lu, quitter, notifications, événements, parcourir | fait | — |
-| Menu du serveur : créer un salon, une catégorie, un événement ; modifier son profil de serveur ; masquer les salons muets ; afficher tous les salons ; confidentialité du serveur ; signaler | partiel | création et profil existent ailleurs (clic droit dans la liste, paramètres) ; confidentialité par serveur et signalement absents (masquer les salons muets : **fait**) |
+| Menu du serveur : créer un salon, une catégorie, un événement ; modifier son profil de serveur ; masquer les salons muets ; afficher tous les salons ; signaler | partiel | création et profil existent ailleurs (clic droit dans la liste, paramètres) ; signalement absent (masquer les salons muets : **fait**) |
 | **Replier une catégorie**, état gardé et synchronisé | **fait** | `state/chanlist.rs`, synchronisé par les réglages du compte (lot S) ; synchronisation à vérifier sur le compte |
 | Masquer les salons muets | **fait** | entrée du menu du serveur (`ui/rail.rs`, `state/chanlist.rs`, lot S) |
+| Confidentialité par serveur (messages privés, demandes de messages, activité, rejoindre l'activité) | **fait** | entrée « Paramètres de confidentialité » du menu du serveur, fenêtre à quatre interrupteurs (`ui/server_privacy.rs`, `state/usersettings`) : une écriture par interrupteur, listes de serveurs des réglages synchronisés ; « Demandes de messages » grisé tant que les messages privés du serveur sont refusés |
 | Fenêtre « Inviter des amis » (liste d'amis avec bouton Inviter, lien, réglages du lien) | partiel | création et copie du lien, réglages ; pas de liste d'amis dans la fenêtre ; « Inviter sur le serveur » du menu d'une personne envoie le lien en MP (lot U) |
 | Intégration des nouveaux membres (questions), écran de bienvenue | fait | `ui/welcome.rs`, `ui/guild_settings/onboarding.rs` |
 | Guide du serveur (page d'accueil, tâches, ressources) | absent | — |
@@ -262,7 +263,7 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 | Fil | **fait** | menu de la ligne (`ui/threads.rs`) |
 | Réaction | fait | liste de qui a réagi |
 | Participant vocal | fait | `ui/voice/list.rs` |
-| Lien, image, zone de saisie (couper, copier, coller, orthographe) | partiel | image faite (`ui/attachments.rs`, lot VID) ; lien et zone de saisie : rien |
+| Lien, image, zone de saisie (couper, copier, coller, orthographe) | fait | image (`ui/attachments.rs`), lien et zone de saisie (`ui/composer_menu.rs`, avec le correcteur orthographique) |
 | Fond de la liste des salons | fait | créer un salon, une catégorie |
 
 ### 1.12 Glisser-déposer
@@ -481,7 +482,7 @@ d'agent), M, L, XL.
 | 31 | Glisser un fichier sur un salon, un membre sur un salon vocal | S |
 | 32 | Menus contextuels du rôle, du lien, de la zone de saisie | S |
 | 33 | Recherches récentes, onglets de résultats | M |
-| 34 | Correcteur orthographique | XL |
+| 34 | Correcteur orthographique | fait (lot L120) |
 | 35 | Notes de version dans l'application, Centre familial et Clips renvoyés vers Discord | S |
 | 36 | Inventaire en affichage, cartes de cadeau (boutique en consultation : faite, lot ND) | M, à trancher |
 

@@ -2415,6 +2415,31 @@ Mémoire du processus d'essai (débogage) avant et après la création du gestio
 de 18,8 à 45,6 Mio, mémoire privée de 4,2 à 58 Mio. Ce coût comprend le chargement des bibliothèques
 Direct3D et du pilote graphique, payé une fois par processus à la première vidéo décodée.
 
+### Lot L123 : directs regardés (abandon sans image, relance des NACK, VP9 et AV1 par la carte graphique)
+
+- **Sans image au bout de 30 s** (`FIRST_PICTURE_WAIT`) : un direct regardé dont aucune image n'est décodée
+  est abandonné (fin de l'écoute, donc fin des demandes d'image clé), avec un avis et une ligne dans
+  `partage.log` ; la tuile dit « Aucune image n'est arrivée. » et propose « Réessayer ». L'attente est
+  suspendue pendant une pause annoncée par l'émetteur, jamais appliquée à mon propre direct, et repart de
+  zéro à chaque nouvel essai de connexion.
+- **NACK** : l'intervalle de relance d'un trou suit le délai de réparation mesuré (premier NACK jusqu'au RTX,
+  lissage exponentiel, mesures de plus d'une seconde ignorées), entre 30 et 160 ms ; 100 ms tant que moins
+  de trois réparations ont été mesurées. Ce délai appris se relève dans `partage.log` (une ligne « vidéo
+  reçue : réparation apprise … » toutes les 10 s, une fois une réparation mesurée). Aucune mesure de processeur.
+- **VP9 et AV1** : les transformées des extensions annoncent Direct3D 11 (`MF_SA_D3D11_AWARE` à 1) et
+  acceptent le gestionnaire (relevé `survey_hardware_decoders_and_memory`, Radeon RX 5600M, sortie NV12) ;
+  elles décodent donc par la carte graphique, avec le repli par participant sur le processeur
+  (`vp9_software`, `av1_software`). Le même relevé montre que la transformée VP8 des extensions annonce
+  aussi Direct3D 11, mais elle refuse une petite image (0xc00d6d76 sur le jeu de 96 × 64) : VP8 reste sur le
+  processeur. Un essai décode une suite VP9 1080p avec et sans gestionnaire : mêmes dimensions, même nombre
+  d'images, luminance moyenne identique.
+- **À relever en version optimisée, PC au repos** (non fait dans ce lot, aucune compilation `--release`) :
+  `cargo test --release --lib measure_the_vp9_decoding_cost -- --ignored --nocapture --test-threads=1`
+  (cycles du processus par image, 60 images 1080p, processeur contre carte graphique, avec et sans mise en
+  plans, mémoire avant et après le gestionnaire). Si le gain est inférieur à 30 % : `VPX_HARDWARE = false`
+  dans `codec/mf.rs`. Même mesure pour AV1 si l'extension est installée. Sur un direct réel : « Video
+  Decode » actif dans le Gestionnaire des tâches, processeur de Ferrocord en baisse.
+
 ## gg sans installée par l'utilisateur (audit 2, lot L105)
 
 Détection sur le fil « polices » (jamais sur celui de l'interface) : lecture des valeurs
@@ -2649,3 +2674,26 @@ d'une touche choisie, jamais pour une autre frappe. Seule la pose de
   fil d'interface (compte chargé, avec et sans changement), taille et cycles
   d'`encode` des versions 2 et 3, cycles de `decode` et `prepare`, délai
   `shown_after` (écart à garder sous 20 ms).
+
+### Lot L125 : envoi des fichiers en deux temps
+
+- Mesure hors ligne, sans fenêtre : essai `#[ignore]` `upload_cost`
+  (`tests/e2e/upload.rs`, `cargo test --offline --test e2e -- --ignored
+  --nocapture --test-threads=1 upload_cost`), build de test non optimisé. Un
+  fichier de 200 Mio du disque est envoyé vers le faux serveur local (qui lit
+  puis jette les corps de plus de 16 Mio, pour ne pas tenir le fichier en
+  mémoire), en deux temps (réservation, `PUT`, message) puis en un bloc
+  (réservation en 404, repli), deux tours chacun ; le premier tour sert
+  d'échauffement. Mémoire de travail du processus échantillonnée toutes les
+  20 ms ; cycles du processus (`QueryProcessCycleTime`, jamais le temps de
+  fil) divisés par 200 Mio.
+- Mémoire : au second tour, le pic de la mémoire de travail dépasse celle du
+  départ d'environ 0,4 à 0,9 Mio, dans les deux modes. Elle ne croît pas avec
+  la taille du fichier (au plus `AHEAD × CHUNK` = 256 Kio de tampon d'envoi, le
+  reste est le bruit des tampons de la connexion et du tas : l'écart avec cette borne
+  est identique dans les deux modes et ne dépend pas de la taille).
+- Cycles par Mio envoyé (second tour, deux lancements) : de 3,7 à 4,0 millions
+  en deux temps, de 3,6 à 3,8 millions en un bloc, soit de l'ordre de 3 à 5 %
+  de plus, dans le bruit d'une machine chargée. Le compte inclut le faux
+  serveur, qui est dans le même processus, et le code non optimisé des
+  dépendances : seule la comparaison entre les deux modes a un sens.

@@ -289,6 +289,12 @@ impl App {
 
     pub(super) fn page_text_images(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
+        // Saisie : réglage local, indépendant des réglages synchronisés (lot L120).
+        section(ui, t, crate::i18n::table::ff::t::SPELL_SECTION.get(lang));
+        let ff = crate::i18n::table::ff::t::SPELL_CHECK.get(lang);
+        if let Some(v) = toggle(ui, ff, crate::i18n::table::ff::t::SPELL_TIP.get(lang), Some(self.local.prefs.spelling.on), true) {
+            self.set_spell_enabled(v);
+        }
         if !self.proto_header(ui, t) {
             return;
         }

@@ -1,7 +1,10 @@
 //! Envoi de fichiers : pièces jointes d'un message, limites de Discord,
 //! envois en cours (progression, annulation, échec gardé pour un nouvel essai).
 //!
-//! Forme de la requête : Create Message en `multipart/form-data`
+//! Forme de la requête : pour un compte utilisateur, en deux temps (une place
+//! réservée puis un dépôt par fichier, enfin Create Message en JSON qui nomme
+//! les dépôts) ; pour un bot, et en repli, Create Message en
+//! `multipart/form-data`
 //! (https://discord.com/developers/docs/reference#uploading-files) :
 //! `payload_json` (le corps JSON habituel, avec `attachments` qui donne
 //! l'`id`, le `filename` et la `description` de chaque fichier) et une

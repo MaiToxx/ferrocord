@@ -30,7 +30,19 @@ const GIVE_UP_90K: u32 = 45_000;
 /// si aucun paquet plus récent n'arrive (jugé par `tick`).
 const GIVE_UP_AGE: Duration = Duration::from_millis(500);
 const NACK_TRIES: u8 = 3;
+/// Intervalle de relance tant que le délai des réparations n'est pas appris.
 const NACK_RETRY: Duration = Duration::from_millis(100);
+/// Réparations (RTX) mesurées avant de se fier au délai appris.
+const REPAIR_SAMPLES: u8 = 3;
+/// Un RTX arrivé plus d'une seconde après le premier NACK n'est pas une mesure
+/// du lien (rattrapage tardif) : il est ignoré.
+const REPAIR_MAX: Duration = Duration::from_secs(1);
+/// Bornes de l'intervalle de relance appris : trois demandes à 160 ms
+/// (480 ms) partent toujours avant l'abandon de l'image (`GIVE_UP_AGE`).
+const RETRY_MIN: Duration = Duration::from_millis(30);
+const RETRY_MAX: Duration = Duration::from_millis(160);
+/// Intervalle entre deux lignes du délai de réparation appris dans `partage.log`.
+const REPAIR_LOG_EVERY: Duration = Duration::from_secs(10);
 const PLI_EVERY: Duration = Duration::from_millis(500);
 
 /// Paquet reçu (RTX déjà déballé).
@@ -62,6 +74,8 @@ pub struct Output {
 struct Missing {
     tries: u8,
     last: Option<Instant>,
+    /// Instant du premier NACK envoyé (départ de la mesure d'une réparation).
+    first: Option<Instant>,
 }
 
 pub struct Receiver {
@@ -83,6 +97,14 @@ pub struct Receiver {
     scan: u64,
     /// Paquets consécutifs très en retard sur le plus récent.
     behind: u8,
+    /// Délai lissé entre le premier NACK et l'arrivée de la réparation (RTX) ;
+    /// survit au `reset` : le lien n'a pas changé avec la numérotation.
+    repair_delay: Option<Duration>,
+    /// Réparations mesurées (saturé à `REPAIR_SAMPLES`).
+    samples: u8,
+    /// Dernière ligne de `partage.log` sur le délai appris (une toutes les 10 s) ;
+    /// survit au `reset` comme `repair_delay`.
+    repair_logged: Option<Instant>,
     /// Recherches du marqueur faites par `assemble` (preuve d'un coût linéaire).
     #[cfg(test)]
     lookups: usize,
@@ -90,7 +112,7 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(codec: Codec) -> Self {
-        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, block: None, skip: BTreeSet::new(), scan: 0, behind: 0, #[cfg(test)] lookups: 0 }
+        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, block: None, skip: BTreeSet::new(), scan: 0, behind: 0, repair_delay: None, samples: 0, repair_logged: None, #[cfg(test)] lookups: 0 }
     }
 
     pub fn codec(&self) -> Codec {
@@ -196,7 +218,7 @@ impl Receiver {
             }
             Some(h) if ext > h => {
                 for s in h + 1..ext {
-                    self.missing.insert(s, Missing { tries: 0, last: None });
+                    self.missing.insert(s, Missing { tries: 0, last: None, first: None });
                 }
                 self.highest = Some(ext);
                 // Les plus anciens d'abord : un flux dont les numéros sautent sans
@@ -208,7 +230,14 @@ impl Receiver {
             Some(_) => {}
             None => self.highest = Some(ext),
         }
-        self.missing.remove(&ext);
+        if let Some(m) = self.missing.remove(&ext)
+            && rtx
+            && let Some(t) = m.first
+        {
+            // Seule une réparation (RTX) mesure le lien : un original arrivé en
+            // retard n'en est pas une.
+            self.observe_repair(now.saturating_duration_since(t));
+        }
         let marker = p.as_ref().is_some_and(|p| p.marker);
         match p {
             Some(p) => {
@@ -244,6 +273,17 @@ impl Receiver {
         self.repair(now, out);
     }
 
+    /// Au plus une ligne toutes les `REPAIR_LOG_EVERY` dans `partage.log`, et
+    /// seulement une fois une réparation mesurée : rien par paquet.
+    fn log_repair(&mut self, now: Instant) {
+        let Some(r) = self.repair_delay.filter(|_| self.samples > 0) else { return };
+        if self.repair_logged.is_some_and(|t| now.saturating_duration_since(t) < REPAIR_LOG_EVERY) {
+            return;
+        }
+        self.repair_logged = Some(now);
+        crate::sharelog::line(format_args!("vidéo reçue : réparation apprise {} ms ({} mesures), relance {} ms", r.as_millis(), self.samples, self.retry().as_millis()));
+    }
+
     /// Minuterie : à appeler à intervalle court (de l'ordre de 40 ms) sans
     /// attendre de paquet. Abandonne l'image bloquée sans progrès depuis 500 ms,
     /// relance les NACK dus et redemande une image clé au rythme borné.
@@ -260,6 +300,7 @@ impl Receiver {
             }
         }
         self.repair(now, out);
+        self.log_repair(now);
     }
 
     /// Suit l'âge de l'image en tête (remis à chaque progrès) : elle est
@@ -273,13 +314,40 @@ impl Receiver {
         };
     }
 
-    /// NACK dus (trois essais, 100 ms entre deux) et PLI (au plus toutes les 500 ms).
+    /// Prend une mesure de réparation : lissage exponentiel (7/8 de l'ancien,
+    /// 1/8 du nouveau), la première mesure telle quelle. L'idée de mesurer le
+    /// délai des réparations vient de Serein (© 2026 Serein contributors) ; la
+    /// règle de relance est propre à Ferrocord.
+    fn observe_repair(&mut self, d: Duration) {
+        if d > REPAIR_MAX {
+            return;
+        }
+        self.repair_delay = Some(match self.repair_delay {
+            None => d,
+            Some(old) => (old * 7 + d) / 8,
+        });
+        self.samples = (self.samples + 1).min(REPAIR_SAMPLES);
+    }
+
+    /// Intervalle entre deux NACK d'un même trou : le délai appris plus une
+    /// marge de moitié (10 ms au moins), borné ; `NACK_RETRY` tant que moins de
+    /// trois réparations ont été mesurées.
+    fn retry(&self) -> Duration {
+        match self.repair_delay {
+            Some(r) if self.samples >= REPAIR_SAMPLES => (r + (r / 2).max(Duration::from_millis(10))).clamp(RETRY_MIN, RETRY_MAX),
+            _ => NACK_RETRY,
+        }
+    }
+
+    /// NACK dus (trois essais, `retry()` entre deux) et PLI (au plus toutes les 500 ms).
     fn repair(&mut self, now: Instant, out: &mut Output) {
-        let missing_ok = |m: &Missing| m.tries < NACK_TRIES && m.last.is_none_or(|t| now.saturating_duration_since(t) >= NACK_RETRY);
+        let retry = self.retry();
+        let missing_ok = |m: &Missing| m.tries < NACK_TRIES && m.last.is_none_or(|t| now.saturating_duration_since(t) >= retry);
         for (s, m) in self.missing.iter_mut() {
             if missing_ok(m) {
                 m.tries += 1;
                 m.last = Some(now);
+                m.first.get_or_insert(now);
                 out.nack.push(*s as u16);
             }
         }
@@ -804,5 +872,105 @@ mod tests {
         let mut o = Output::default();
         r.tick(t0 + Duration::from_secs(10), &mut o);
         assert!(!o.pli && o.nack.is_empty() && o.frames.is_empty());
+    }
+
+    /// Récepteur ayant mesuré `repairs` réparations de `delay_ms` chacune (un
+    /// trou par image, RTX reçu `delay_ms` après le premier NACK). Rend aussi
+    /// l'instant courant et le prochain numéro libre.
+    fn learned(delay_ms: u64, repairs: usize) -> (Receiver, Instant, u16) {
+        let mut t = Instant::now();
+        let mut r = Receiver::new(Codec::Vp8);
+        primed(&mut r, 0, t);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t).frames.len(), 1);
+        let mut seq = 2u16;
+        for i in 0..repairs {
+            let ts = 3000 * (i as u32 + 1);
+            let out = feed(&mut r, big_frame(seq, 3, ts, false).into_iter().filter(|p| p.seq != seq + 1), t);
+            assert_eq!(out.nack, vec![seq + 1]);
+            let mut out = Output::default();
+            let lost = big_frame(seq, 3, ts, false).remove(1);
+            r.push_rtx(lost, t + Duration::from_millis(delay_ms), &mut out);
+            assert_eq!(out.frames.len(), 1, "le RTX comble le trou");
+            seq += 3;
+            t += Duration::from_secs(1);
+        }
+        (r, t, seq)
+    }
+
+    /// Premier NACK d'un nouveau trou à `t`, puis les instants (en ms après `t`)
+    /// où les relances partent, vus au pas de 1 ms.
+    fn retry_times(r: &mut Receiver, t: Instant, seq: u16) -> Vec<u64> {
+        let out = feed(r, big_frame(seq, 3, 90_000, false).into_iter().filter(|p| p.seq != seq + 1), t);
+        assert_eq!(out.nack, vec![seq + 1]);
+        let mut times = vec![0];
+        for ms in 1..600 {
+            let mut o = Output::default();
+            r.tick(t + Duration::from_millis(ms), &mut o);
+            if o.nack.contains(&(seq + 1)) {
+                times.push(ms);
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn relance_apprise_sur_un_lien_rapide() {
+        let (mut r, t, seq) = learned(20, 3);
+        // 20 ms de réparation + marge de 10 ms : relance à 30 ms et non 100.
+        assert_eq!(&retry_times(&mut r, t, seq)[..2], &[0, 30]);
+    }
+
+    #[test]
+    fn relance_apprise_bornee_sur_un_lien_lent() {
+        let (mut r, t, seq) = learned(200, 3);
+        let times = retry_times(&mut r, t, seq);
+        assert_eq!(&times[..3], &[0, 160, 320], "borne haute de 160 ms");
+        assert!(times[2] < 500, "les trois demandes partent avant l'abandon de l'image");
+    }
+
+    #[test]
+    fn relance_par_defaut_avant_trois_mesures() {
+        let (mut r, t, seq) = learned(20, 2);
+        assert_eq!(&retry_times(&mut r, t, seq)[..2], &[0, 100]);
+    }
+
+    #[test]
+    fn original_tardif_ne_change_pas_la_relance() {
+        let (mut r, mut t, seq) = learned(20, 3);
+        let before = r.repair_delay;
+        // Trou comblé par le paquet d'origine (arrivé tard, sans RTX) : aucune mesure.
+        let out = feed(&mut r, big_frame(seq, 3, 90_000, false).into_iter().filter(|p| p.seq != seq + 1), t);
+        assert_eq!(out.nack, vec![seq + 1]);
+        t += Duration::from_millis(400);
+        let mut out = Output::default();
+        r.push(big_frame(seq, 3, 90_000, false).remove(1), t, &mut out);
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(r.repair_delay, before);
+        assert_eq!(&retry_times(&mut r, t, seq + 3)[..2], &[0, 30]);
+    }
+
+    #[test]
+    fn ligne_du_delai_appris_toutes_les_10_s() {
+        let (mut r, t0, _) = learned(20, 3);
+        let mut o = Output::default();
+        let t = t0 + Duration::from_secs(60);
+        r.tick(t, &mut o);
+        assert_eq!(r.repair_logged, Some(t));
+        r.tick(t + Duration::from_secs(9), &mut o);
+        assert_eq!(r.repair_logged, Some(t), "pas avant 10 s");
+        r.tick(t + Duration::from_secs(10), &mut o);
+        assert_eq!(r.repair_logged, Some(t + Duration::from_secs(10)));
+        // Sans mesure, rien n'est écrit.
+        let (mut r, t, _) = learned(2000, 3);
+        r.tick(t, &mut o);
+        assert!(r.repair_logged.is_none());
+    }
+
+    #[test]
+    fn reparation_de_plus_d_une_seconde_ignoree() {
+        let (r, _, _) = learned(2000, 3);
+        assert_eq!(r.samples, 0);
+        assert!(r.repair_delay.is_none());
+        assert_eq!(r.retry(), NACK_RETRY);
     }
 }

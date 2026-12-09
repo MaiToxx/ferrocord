@@ -289,4 +289,86 @@ mod tests {
         assert_eq!(sink_quality((640, 360)), 50);
         assert_eq!(sink_quality((1920, 1080)), 100);
     }
+
+    // ---- Direct regardé sans image : abandon au bout de 30 s ----
+
+    use crate::state::stream::FIRST_PICTURE_WAIT;
+    use std::time::Duration;
+
+    /// Direct de Bob regardé, connecté ; rend la clé et l'instant du début de l'attente.
+    fn watched() -> (Store, String, std::time::Instant) {
+        let mut s = store();
+        let key = stream_key(Some(G), VOC, BOB);
+        assert!(s.video_watch(&key));
+        server_and_create(&mut s, &key);
+        s.apply_video_up(VideoUp::Stream(StreamEvent::Connected { key: key.clone() }));
+        s.take_commands();
+        let t0 = s.stream.get(&key).and_then(|c| c.since).expect("attente commencée");
+        (s, key, t0)
+    }
+
+    #[test]
+    fn a_watched_stream_with_no_picture_is_given_up_after_thirty_seconds() {
+        let (mut s, key, t0) = watched();
+        let just_before = t0 + FIRST_PICTURE_WAIT - Duration::from_millis(100);
+        assert!(s.stream_overdue(just_before).is_empty());
+        assert!(s.stream_give_up_overdue(just_before).is_empty());
+        assert!(s.video.watching(&key));
+        let due = t0 + FIRST_PICTURE_WAIT;
+        assert_eq!(s.stream_overdue(due), vec![key.clone()]);
+        assert_eq!(s.stream_give_up_overdue(due), vec![key.clone()]);
+        assert!(!s.video.watching(&key));
+        assert!(s.video.gave_up(&key));
+        assert_eq!(video_cmds(&mut s), vec![crate::state::video::VideoCmd::StopWatching(key.clone())]);
+        // Une seule fois : plus rien à abandonner ensuite.
+        assert!(s.stream_give_up_overdue(due + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn a_first_picture_cancels_the_give_up() {
+        let (mut s, key, t0) = watched();
+        assert_eq!(s.apply_video_up(VideoUp::Stream(StreamEvent::FirstPicture { key: key.clone() })), None);
+        assert!(s.stream_overdue(t0 + Duration::from_secs(1000)).is_empty());
+        assert_eq!(s.stream_deadline(t0), None);
+        assert!(s.video.watching(&key));
+    }
+
+    #[test]
+    fn my_own_stream_is_never_given_up() {
+        let mut s = store();
+        assert!(s.video_start_share("src", "Écran", Quality { width: 1280, height: 720, fps: 30 }, false));
+        let key = s.video.share.as_ref().map(|x| x.key.clone()).unwrap_or_default();
+        server_and_create(&mut s, &key);
+        let far = std::time::Instant::now() + Duration::from_secs(10_000);
+        assert!(s.stream_overdue(far).is_empty());
+        assert_eq!(s.stream_deadline(far), None);
+    }
+
+    #[test]
+    fn the_deadline_is_the_time_left_and_absent_when_nothing_waits() {
+        let (s, _, t0) = watched();
+        assert_eq!(s.stream_deadline(t0 + Duration::from_secs(10)), Some(Duration::from_secs(20)));
+        assert_eq!(s.stream_deadline(t0 + Duration::from_secs(40)), Some(Duration::ZERO));
+        assert_eq!(store().stream_deadline(std::time::Instant::now()), None);
+    }
+
+    #[test]
+    fn watching_again_clears_the_give_up_and_restarts_the_wait() {
+        let (mut s, key, t0) = watched();
+        s.stream_give_up_overdue(t0 + FIRST_PICTURE_WAIT);
+        assert!(s.video.gave_up(&key));
+        assert!(s.video_watch(&key));
+        assert!(!s.video.gave_up(&key));
+        let again = s.stream.get(&key).and_then(|c| c.since).expect("attente repartie");
+        assert!(again > t0, "l'attente repart de zéro");
+        assert!(s.stream_overdue(t0 + FIRST_PICTURE_WAIT).is_empty());
+    }
+
+    #[test]
+    fn the_end_of_a_given_up_stream_forgets_it() {
+        let (mut s, key, t0) = watched();
+        s.stream_give_up_overdue(t0 + FIRST_PICTURE_WAIT);
+        s.apply(Event::Stream(StreamEvent::Delete { key: key.clone(), reason: crate::state::stream::EndReason::StreamEnded }));
+        assert!(!s.video.gave_up(&key));
+    }
 }

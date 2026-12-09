@@ -173,3 +173,33 @@ réponses ; le plafond de 16 Mio porte sur le corps décompressé. Les autres
 clients HTTP (images, connexion, mise à jour, sons, traduction) restent sans
 décompression : `platform::http_builder` la coupe. Écart d'identité restant :
 le client officiel annonce aussi `br` et `zstd`, pas Ferrocord.
+
+## Envoi en deux temps des pièces jointes (lot L125)
+
+Non documenté : aucune page officielle ne décrit cette forme ; elle suit la
+documentation du projet Serein et le comportement du client officiel. Pour un
+compte utilisateur, chaque fichier est déposé avant que le message soit créé,
+ce qui lève le plafond de taille de l'envoi en un bloc (les fichiers de plus de
+25 Mo passent, dans la limite du compte).
+
+- Réservation, un fichier à la fois : `POST /channels/{id}/attachments`, corps
+  `{"files":[{"id","filename","file_size","is_clip":false}]}` (plus
+  `original_content_type` quand le type est connu). La réponse porte une seule
+  entrée avec `upload_url` et `upload_filename`.
+- Dépôt : `PUT` du fichier en flux vers `upload_url`, `Content-Type:
+  application/octet-stream`, `Content-Length` exact. Le client de dépôt est
+  distinct : ni jeton, ni en-têtes d'identité, ni témoins, ni redirection, ni
+  nouvel essai. L'hôte accepté est exactement
+  `discord-attachments-uploads-prd.storage.googleapis.com`, en `https`, port
+  443, sans identifiants ni fragment, adresse de 4096 octets au plus. L'adresse
+  signée n'est jamais journalisée.
+- Message : Create Message en JSON, chaque pièce jointe
+  `{"id","filename","uploaded_filename"}` (plus `description`, et `duration_secs`
+  et `waveform` pour un message vocal).
+- Plafonds de la réponse de réservation : nom de dépôt de 1 024 octets au plus,
+  sans caractère de contrôle, réponses de 64 Kio au plus.
+- Repli sur l'envoi en un bloc (multipart) seulement avant tout dépôt, quand la
+  réservation est introuvable (404, 405), inutilisable ou vers un autre hôte.
+  Les comptes bot et les interactions gardent l'envoi en un bloc.
+- Annuler abandonne la requête en cours ; les fichiers déjà déposés sont laissés
+  au stockage, qui les oublie de lui-même.

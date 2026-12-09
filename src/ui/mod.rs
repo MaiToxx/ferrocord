@@ -203,6 +203,8 @@ mod titlebar;
 mod gallery;
 /// Fenêtre des notifications d'un serveur (lot N).
 mod notif_settings;
+/// Fenêtre de confidentialité propre à un serveur.
+mod server_privacy;
 /// Lot FF : messages masqués des personnes bloquées ou ignorées.
 mod age_gate;
 mod hidden;
@@ -216,6 +218,7 @@ mod sounds;
 mod composer_plus;
 /// Lot FF : menus contextuels de la saisie et des liens, long collage en fichier.
 mod composer_menu;
+mod composer_ortho;
 // Plugins « discret et saisie » (lot E3).
 mod stealth;
 mod drafts;

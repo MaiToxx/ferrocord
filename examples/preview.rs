@@ -127,6 +127,8 @@
 //!   `appel` (vue d'appel : 4 personnes dont 2 en caméra, mires animées),
 //!   `appel-direct` (direct d'Ève regardé et mis en avant), `appel-partage`
 //!   (barre de contrôle pendant un partage d'écran) : phase 5, lot M4 ;
+//!   `appel-direct-sans-image` (direct d'Ève abandonné faute d'image : texte et
+//!   bouton « Réessayer » sous son avatar) : lot L123 ;
 //!   `partage` (sélecteur de partage, onglet Applications), `partage-ecrans`,
 //!   `partage-appareils`, `partage-camera` (aperçu avant d'allumer la caméra),
 //!   `partage-qualite` (menu de l'engrenage) : sources et images inventées ;
@@ -137,6 +139,8 @@
 //!   `entete` (en-tête de 48 px : sujet tronqué, Fils, cloche, épingles,
 //!   membres, recherche à loupe), `entete-sujet` (sujet affiché en entier),
 //!   `menu-serveur` (menu du serveur ouvert, lignes de menu du lot V1),
+//!   `confidentialite-serveur` et `confidentialite-serveur-mp-refuses` (fenêtre « Paramètres de
+//!   confidentialité » d'un serveur, avec et sans messages privés),
 //!   `entete-fils` et `entete-archives` (panneau « Fils »), `entete-cloche`
 //!   (menu des notifications, salon muet), `categories` (catégorie repliée
 //!   qui garde son salon non lu, salon muet éteint, icônes de fin de ligne),
@@ -1840,6 +1844,8 @@ enum Scene {
     AppelDirect,
     /// `Appel`, barre de contrôle pendant un partage d'écran (bandeau « Arrêter »).
     AppelPartage,
+    /// `Appel`, direct d'Ève abandonné faute d'image (« Aucune image… », « Réessayer »).
+    AppelDirectSansImage,
     /// Ligne « Nouveaux messages » à l'ouverture de #général.
     Nouveaux,
     /// Vue remontée, puis des messages arrivent : bouton « nouveaux messages ».
@@ -1877,6 +1883,8 @@ enum Scene {
     SaisieForme,
     /// Brouillon avec `__souligné__` et `~~barré~~` (traits de la saisie, lot L96).
     SaisieTraits,
+    /// Brouillon avec un mot faux souligné par le correcteur (dictionnaire factice, lot L120) ; avec `--right-click` sur le mot : menu des suggestions.
+    SaisieOrtho,
     /// Messages inventés du lot L96 : traits sur du code en ligne, blocs HTML, Rust et YAML.
     Lecture,
     /// Recherche tapée jusqu'au jeton `avant:` : calendrier sous le jeton (lot L96).
@@ -1943,6 +1951,10 @@ enum Scene {
     Raccourcis,
     /// Fenêtre des notifications d'un serveur, avec deux exceptions (lot N).
     NotifsServeur,
+    /// Fenêtre « Paramètres de confidentialité » d'Alpha : messages privés permis, activité masquée.
+    ConfidentialiteServeur,
+    /// La même, messages privés refusés (« Demandes de messages » grisé).
+    ConfidentialiteServeurMpRefuses,
     /// Onglet « Ajouter » de la page Amis (lot FF2 ; vue `amis`).
     AmisAjouter,
     /// Boîte de réception sur l'onglet « Pour vous » (lot N).
@@ -2707,7 +2719,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         };
         s.apply(Event::GuildProfile(GuildProfileEvent::Got { guild: ALPHA, result }));
     }
-    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::Reponse)) {
+    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
         saisie_store(&mut s);
     }
     if let Some(Scene::Ecriture(n)) = scene {
@@ -2767,7 +2779,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             voice_codes_store(&mut s);
         }
     }
-    if matches!(scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage)) {
+    if matches!(scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage)) {
         voice_store(&mut s);
         call_video_store(&mut s, scene);
     }
@@ -2779,6 +2791,9 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     if scene == Some(Scene::VocalRail) {
         vocal_rail_store(&mut s);
+    }
+    if matches!(scene, Some(Scene::ConfidentialiteServeur | Scene::ConfidentialiteServeurMpRefuses)) {
+        privacy_store(&mut s, scene == Some(Scene::ConfidentialiteServeurMpRefuses));
     }
     if scene == Some(Scene::MpRail) {
         mp_rail_store(&mut s);
@@ -3176,6 +3191,21 @@ fn servers_store(s: &mut Store) {
     s.apply(Event::Account(ev));
 }
 
+/// Scènes `confidentialite-serveur` et `confidentialite-serveur-mp-refuses` : réglages reçus où
+/// l'activité est masquée à Alpha ; `mp_refuses` : ses messages privés le sont aussi.
+fn privacy_store(s: &mut Store, mp_refuses: bool) {
+    use ferrocord::state::usersettings::proto::{Msg, Value as P};
+    let ids = |g: u64| P::Len(g.to_le_bytes().to_vec());
+    let mut privacy = Msg::default();
+    privacy.set(13, ids(ALPHA));
+    if mp_refuses {
+        privacy.set(3, ids(ALPHA));
+    }
+    let mut root = Msg::default();
+    root.set(8, P::Len(privacy.encode()));
+    s.apply(Event::Account(ferrocord::state::usersettings::AccountEvent::Proto { bytes: Some(root.encode()), partial: false }));
+}
+
 /// Scène `vocal-rail` (lot « vocal ») : le rail de la scène `serveurs`, où le serveur sans
 /// icône « Projet.cool » (dans le dossier déplié) accueille trois amis en vocal, dont une
 /// qui partage son écran, et une inconnue qui ne compte pas ; « Rétro gaming » (dossier
@@ -3302,6 +3332,19 @@ fn call_video_store(s: &mut Store, scene: Option<Scene>) {
             }
             s.apply(Event::Stream(StreamEvent::Connected { key: key.clone() }));
             s.video_focus(Some(Tile::Stream(key)));
+        }
+        Some(Scene::AppelDirectSansImage) => {
+            // Direct regardé sans qu'aucune image n'arrive : abandonné par le vrai chemin, 31 s plus tard.
+            let key = stream_key(Some(VOICE_GUILD), VOICE_ROOM, EVE);
+            // Je suis dans le salon, sinon « Regarder » ne part pas.
+            s.voice.me = Some(ferrocord::state::voice::MyVoice { guild_id: Some(VOICE_GUILD), channel_id: VOICE_ROOM });
+            s.video_watch(&key);
+            // Sans `stream_update` : il annonce une pause, qui suspend l'attente.
+            for e in packet(&fixture("stream_create")) {
+                s.apply(e);
+            }
+            s.apply(Event::Stream(StreamEvent::Connected { key }));
+            let _ = s.stream_give_up_overdue(std::time::Instant::now() + std::time::Duration::from_secs(31));
         }
         Some(Scene::AppelPartage) => {
             s.video_start_share("ecran-1", "Écran 1 (2560 × 1440)", ferrocord::video::Quality { width: 1920, height: 1080, fps: 30 }, true);
@@ -4422,6 +4465,7 @@ fn args() -> Result<Args, String> {
                     Some("saisie-longue") => Scene::SaisieLongue,
                     Some("saisie-forme") => Scene::SaisieForme,
                     Some("saisie-traits") => Scene::SaisieTraits,
+                    Some("saisie-orthographe") => Scene::SaisieOrtho,
                     Some("lecture") => Scene::Lecture,
                     Some("recherche-calendrier") => Scene::RechercheCalendrier,
                     Some("reponse") => Scene::Reponse,
@@ -4519,6 +4563,8 @@ fn args() -> Result<Args, String> {
                     Some("boite-cartes") => Scene::BoiteCartes,
                     Some("raccourcis") => Scene::Raccourcis,
                     Some("notifs-serveur") => Scene::NotifsServeur,
+                    Some("confidentialite-serveur") => Scene::ConfidentialiteServeur,
+                    Some("confidentialite-serveur-mp-refuses") => Scene::ConfidentialiteServeurMpRefuses,
                     Some("amis-ajouter") => Scene::AmisAjouter,
                     Some("pour-vous") => Scene::PourVous,
                     Some("journal") => Scene::Journal,
@@ -4580,6 +4626,7 @@ fn args() -> Result<Args, String> {
                     Some("appel") => Scene::Appel,
                     Some("appel-direct") => Scene::AppelDirect,
                     Some("appel-partage") => Scene::AppelPartage,
+                    Some("appel-direct-sans-image") => Scene::AppelDirectSansImage,
                     Some("sonnerie") => Scene::Sonnerie,
                     Some("appel-mp") => Scene::AppelMp,
                     Some("appel-sortant") => Scene::AppelSortant,
@@ -5585,7 +5632,7 @@ fn main() -> eframe::Result {
             if args.panel {
                 app.open_appearance();
             }
-            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::Reponse)) {
+            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
                 app.open(Some(ALPHA), HORS_SUJET);
                 app.set_composer_text("Brouillon pour plus tard");
                 app.open(Some(ALPHA), GENERAL);
@@ -5597,6 +5644,9 @@ fn main() -> eframe::Result {
                     app.set_composer_text(&text.join("\n"));
                 } else if args.scene == Some(Scene::SaisieTraits) {
                     app.set_composer_text("Du __souligné__ et ~~barré~~, puis __~~les deux~~__ : gjpqy");
+                } else if args.scene == Some(Scene::SaisieOrtho) {
+                    app.set_composer_text("Je vous envoie le fichié demain, `codde` <@1> https://exempel.com 😀");
+                    app.preview_spell(&["fichié"], &["fichier", "fiché"]);
                 } else if args.scene == Some(Scene::SaisieForme) {
                     app.set_composer_text("Salut **gras**, `du code` et @alice :fire: voilà");
                 } else {
@@ -5883,7 +5933,7 @@ fn main() -> eframe::Result {
                 ferrocord::ui::player::preview(&cc.egui_ctx, PLAYER_VIDEO, handle, true, args.scene == Some(Scene::LecteurPlein));
             }
             // Vue d'appel (phase 5) : mires animées poussées comme le ferait le décodeur.
-            if matches!(args.scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage)) {
+            if matches!(args.scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage)) {
                 app.enable_share_picker();
                 app.show_call(Some(VOICE_GUILD), VOICE_ROOM);
                 spawn_test_patterns(app.video_sink(), args.screenshot.is_some());
@@ -6013,6 +6063,10 @@ fn main() -> eframe::Result {
                     if let Some(c) = app.store().channel {
                         app.thread_members_preview(c, vec![(1_000_000_000_000_000_002, "Alice".into()), (1_000_000_000_000_000_003, "bob_fictif".into()), (1_000_000_000_000_000_004, "Chloé".into())]);
                     }
+                }
+                Some(Scene::ConfidentialiteServeur | Scene::ConfidentialiteServeurMpRefuses) => {
+                    app.open(Some(ALPHA), GENERAL);
+                    app.show_server_privacy(ALPHA);
                 }
                 Some(Scene::NotifsServeur) => {
                     app.open(Some(ALPHA), GENERAL);

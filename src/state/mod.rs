@@ -79,6 +79,7 @@ pub mod login;
 pub mod challenge;
 // Disposition mobile (phase 7, lot P2).
 pub mod mobile;
+pub mod orthographe;
 // Identité annoncée à Discord (décision du 14 novembre 2026).
 pub mod identity_prefs;
 // Historique hors ligne (lot H).

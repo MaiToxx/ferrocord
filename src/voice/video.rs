@@ -1623,7 +1623,7 @@ impl Receiving {
             let (tx, rx) = mpsc::sync_channel(DECODE_QUEUE);
             let gap = Arc::new(AtomicBool::new(false));
             let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone(), presence: self.presence.clone() };
+            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone(), presence: self.presence.clone(), first_sent: std::cell::Cell::new(false) };
             let counted = super::teardown::Thread::start();
             let spawned = std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || {
                 let _counted = counted;
@@ -1666,6 +1666,8 @@ struct DecodeJob {
     net: tmpsc::Sender<VoiceCtl>,
     report: Report,
     presence: Option<Arc<Presence>>,
+    /// La première image d'un direct a été signalée au magasin.
+    first_sent: std::cell::Cell<bool>,
 }
 
 /// Un décodeur de la carte graphique a échoué sur une image clé : il est
@@ -1686,9 +1688,20 @@ fn fall_back_to_software(backend: &dyn VideoBackend, d: &mut Box<dyn Decoder>, f
 /// Pause entre deux lignes du journal sur la synchronisation d'un direct.
 const SYNC_LOG_EVERY: Duration = Duration::from_secs(10);
 
+/// Pousse une image décodée vers la tuile ; la première d'un direct est aussi
+/// signalée au magasin, qui cesse d'attendre (une seule fois par direct).
+fn push_picture(j: &DecodeJob, img: &Frame) {
+    j.sink.push(j.tile.clone(), img);
+    if let Tile::Stream(key) = &j.tile
+        && !j.first_sent.replace(true)
+    {
+        (j.report)(VideoUp::Stream(crate::state::stream::StreamEvent::FirstPicture { key: key.clone() }));
+    }
+}
+
 /// Montre une image décodée et rend ses plans au décodeur courant (s'il y en a un).
 fn show(j: &DecodeJob, dec: &mut Option<(Codec, Box<dyn Decoder>)>, img: Frame) {
-    j.sink.push(j.tile.clone(), &img);
+    push_picture(j, &img);
     // Convertie pour l'affichage : ses plans serviront à la suivante.
     if let Some((_, d)) = dec {
         d.recycle(img);
@@ -1869,7 +1882,7 @@ fn decode_thread(j: DecodeJob) {
                             p.note_gap(now, d);
                         }
                         last_shown = Some(now);
-                        j.sink.push(j.tile.clone(), &img);
+                        push_picture(&j, &img);
                         // Convertie pour l'affichage : ses plans serviront à la suivante.
                         d.recycle(img);
                     }
@@ -3849,19 +3862,23 @@ mod tests {
     /// Images reçues une à une ; rend ce que les décodeurs ont vu, les décodeurs
     /// matériels et logiciels demandés, et les images montrées.
     fn gpu_run(has_software: bool, frames: &[(bool, u32)]) -> (Vec<(bool, u64)>, usize, usize, u64) {
+        gpu_run_on(Codec::H264, Tile::Camera(7), Arc::new(|_| {}), has_software, frames)
+    }
+
+    /// Comme `gpu_run`, pour un codec, une tuile et un rapport donnés.
+    fn gpu_run_on(codec: Codec, tile: Tile, report: Report, has_software: bool, frames: &[(bool, u32)]) -> (Vec<(bool, u64)>, usize, usize, u64) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (hw, sw) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let backend = Arc::new(GpuBackend { log: log.clone(), hardware_made: hw.clone(), software_made: sw.clone(), has_software });
         let sink = VideoSink::default();
-        let tile = Tile::Camera(7);
         sink.show(&[(tile.clone(), (1920, 1080))]);
         let (net, _rx) = tmpsc::channel(256);
-        let mut r = Receiving::new(backend, sink.clone(), net, Arc::new(|_| {}));
+        let mut r = Receiving::new(backend, sink.clone(), net, report);
         let wanted = frames.len() + usize::from(has_software);
         // Le repli ajoute un appel au journal, une fois, à la première image clé.
         let retry = usize::from(has_software && frames.first().is_some_and(|f| f.0));
         for (i, &(key, ts)) in frames.iter().enumerate() {
-            r.frame(7, tile.clone(), EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: ts, data: vec![1; 10] });
+            r.frame(7, tile.clone(), EncodedFrame { codec, keyframe: key, ts90k: ts, data: vec![1; 10] });
             // Une image à la fois : on attend que le journal l'ait vue avant d'envoyer la suivante
             // (un temps fixe laissait deux images en file sur un PC chargé).
             until("image décodée", 10, &|| lock(&log).len() > i + retry);
@@ -3889,5 +3906,37 @@ mod tests {
         assert_eq!(log, [(true, 1), (true, 2)], "ni repli ni boucle");
         assert_eq!(hw, 2, "décodeur refait après chaque échec, comme avant");
         assert_eq!(shown, 0);
+    }
+
+    #[test]
+    fn a_vp9_hardware_decoder_failing_on_a_key_frame_is_replaced_by_software() {
+        let (log, hw, sw, shown) = gpu_run_on(Codec::Vp9, Tile::Camera(7), Arc::new(|_| {}), true, &[(true, 1), (false, 2)]);
+        assert_eq!(log, [(true, 1), (false, 1), (false, 2)]);
+        assert_eq!((hw, sw), (1, 1));
+        assert_eq!(shown, 2);
+    }
+
+    /// Événements `FirstPicture` rendus par `report` pendant une passe.
+    fn first_pictures(tile: Tile) -> Vec<String> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let report: Report = Arc::new(move |u| {
+            if let VideoUp::Stream(crate::state::stream::StreamEvent::FirstPicture { key }) = u {
+                lock(&s2).push(key);
+            }
+        });
+        gpu_run_on(Codec::H264, tile, report, true, &[(true, 1), (false, 2), (false, 3)]);
+        let mut got = lock(&seen);
+        std::mem::take(&mut *got)
+    }
+
+    #[test]
+    fn the_first_decoded_picture_of_a_stream_is_reported_once() {
+        assert_eq!(first_pictures(Tile::Stream("call:1:2".into())), ["call:1:2"]);
+    }
+
+    #[test]
+    fn a_camera_tile_reports_no_first_picture() {
+        assert!(first_pictures(Tile::Camera(7)).is_empty());
     }
 }

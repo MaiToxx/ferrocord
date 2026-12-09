@@ -22,6 +22,9 @@ pub mod t {
         JOIN = "Rejoindre le vocal", "Join voice";
         LIVE = "EN DIRECT", "LIVE";
         WATCH = "Regarder", "Watch";
+        RETRY = "Réessayer", "Try again";
+        NO_PICTURE = "Aucune image n'est arrivée.", "No picture arrived.";
+        NO_PICTURE_NOTICE = "Aucune image n'est arrivée de ce direct.", "This stream sent no video.";
         STOP_WATCHING = "Arrêter de regarder", "Stop watching";
         POP_OUT = "Détacher dans une fenêtre", "Pop out";
         FULLSCREEN = "Plein écran (F11)", "Full screen (F11)";

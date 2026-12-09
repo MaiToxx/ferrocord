@@ -512,6 +512,20 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
         .build()
         // Échoue seulement si la pile TLS ne s'initialise pas : rien à voir avec les données reçues.
         .expect("client HTTP");
+    // Client du stockage des pièces jointes (L125) : ni jeton, ni en-têtes d'identité, ni témoins,
+    // ni redirection, ni proxy ; il ne sert qu'aux dépôts vers l'hôte vérifié par `check_upload`.
+    // `http_builder` coupe déjà gzip et deflate : inutile de les couper ici.
+    let storage = crate::platform::http_builder()
+        .user_agent(who.user_agent())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .https_only(endpoints.cdn_hosts == cdn::CdnHosts::Discord)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        // Échoue seulement si la pile TLS ne s'initialise pas : rien à voir avec les données reçues.
+        .expect("client HTTP du stockage");
     // Numéros de version du client de bureau : au plus une demande par jour, pour le prochain lancement.
     let refresh = endpoints.identity.refresh.clone().filter(|_| who.is_desktop()).map(|r| identity::refresh(r, endpoints.identity.clone()));
     let scan_out = out.clone();
@@ -520,7 +534,7 @@ pub fn connect_filtered(rt: &Handle, token: Token, endpoints: Endpoints, wake: W
     let sort_health = health.clone();
     let mut tasks = vec![
         rt.spawn(gateway::gateway_task(token.clone(), endpoints.clone(), out.clone(), subs)),
-        rt.spawn(rest::command_task(http, token, endpoints.api, rest_rx, out, who.clone(), health.clone())),
+        rt.spawn(rest::command_task(http, storage, endpoints.cdn_hosts, token, endpoints.api, rest_rx, out, who.clone(), health.clone())),
         rt.spawn(async move {
             let mut gate = WakeGate::default();
             while let Some(c) = cmd_rx.recv().await {

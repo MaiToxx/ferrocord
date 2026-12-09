@@ -201,14 +201,22 @@ impl VoiceHosts {
     /// Adresse de la passerelle vocale v8 pour `endpoint`, si elle est acceptée.
     pub fn url(self, endpoint: &str) -> Option<String> {
         let endpoint = endpoint.strip_prefix("wss://").unwrap_or(endpoint).trim_end_matches('/');
-        if !endpoint.is_ascii() || endpoint.contains(['/', '?', '#', '@', '\\']) {
+        if endpoint.len() > 256 || !endpoint.is_ascii() || endpoint.contains(['?', '#', '@', '\\', '%']) || endpoint.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return None;
+        }
+        // Le point d'accès d'un direct porte un chemin de routage après l'hôte
+        // (« hôte:443/<identifiant> », vu en décembre 2026) : il est gardé tel
+        // quel, seul l'hôte est vérifié. Pas de « . » ni de « .. » dans le chemin.
+        let (authority, path) = endpoint.split_once('/').unwrap_or((endpoint, ""));
+        if authority.is_empty() || path.split('/').any(|s| s == "." || s == "..") {
             return None;
         }
         let scheme = match self {
             VoiceHosts::Discord => "wss",
             VoiceHosts::Loopback => "ws",
         };
-        let mut u = reqwest::Url::parse(&format!("{scheme}://{endpoint}/?v=8")).ok()?;
+        let mut u = reqwest::Url::parse(&format!("{scheme}://{authority}/{path}")).ok()?;
+        u.set_query(Some("v=8"));
         let ok = match self {
             VoiceHosts::Discord => {
                 // Le port varie selon le serveur (443, 2087, 2096…) : seul l'hôte compte.
@@ -330,12 +338,23 @@ mod tests {
         assert_eq!(d.url("c-cdg09-abcd.discord.media").as_deref(), Some("wss://c-cdg09-abcd.discord.media/?v=8"));
         assert_eq!(d.url("wss://us-east1.discord.gg/").as_deref(), Some("wss://us-east1.discord.gg/?v=8"));
         assert_eq!(d.url("c-cdg08-1a2b3c4d.discord.media:2096").as_deref(), Some("wss://c-cdg08-1a2b3c4d.discord.media:2096/?v=8"));
+        // Point d'accès d'un direct avec un chemin de routage : le chemin est gardé.
+        assert_eq!(d.url("snam.discord.media:443/1580298025883013220").as_deref(), Some("wss://snam.discord.media/1580298025883013220?v=8"));
+        assert_eq!(d.url("wss://snam.discord.media:443/1580298025883013220/").as_deref(), Some("wss://snam.discord.media/1580298025883013220?v=8"));
+        assert_eq!(d.url("c.discord.media/a/b").as_deref(), Some("wss://c.discord.media/a/b?v=8"));
+        assert_eq!(d.url("wss://c.discord.media/chemin").as_deref(), Some("wss://c.discord.media/chemin?v=8"));
         for bad in [
             "",
             "evil.tld",
+            "evil.tld/c.discord.media",
             "discord.media.evil.tld",
-            "c.discord.media/chemin",
+            "c.discord.media/../x",
+            "c.discord.media/./x",
+            "c.discord.media/%2e%2e",
+            "c.discord.media/a b",
+            "/c.discord.media",
             "c.discord.media?x",
+            "c.discord.media/x?y",
             "u@c.discord.media",
             "evil.tld#.discord.media",
             "127.0.0.1:443",
@@ -362,7 +381,6 @@ mod tests {
             "c.discord.media#",
             "c.discord.media?x=1",
             "c.discord.media@evil.com",
-            "wss://c.discord.media/chemin",
             "c.discord.média",
         ] {
             assert_eq!(d.url(bad), None, "{bad} devrait être refusé");
