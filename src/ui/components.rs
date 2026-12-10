@@ -42,6 +42,38 @@ pub(super) enum AppAction {
     WantCommands,
 }
 
+/// Zone cliquable d'un composant, posée par-dessus la ligne du message
+/// (`Acts::hits`) : sans elle, le clic de la ligne, enregistré après, la couvre.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AppHit {
+    Press(String),
+    Link(String),
+    Dismiss,
+}
+
+/// Clic sur une zone [`AppHit`] (dans `msg_actions::after`).
+pub(super) fn interact(ui: &egui::Ui, m: &Message, acts: &mut Acts, r: egui::Response, hit: AppHit) {
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    match hit {
+        AppHit::Press(custom_id) => {
+            if r.clicked() {
+                acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: 2, custom_id, values: None }));
+            }
+        }
+        // L'adresse réelle, visible avant de cliquer.
+        AppHit::Link(url) => {
+            if r.on_hover_text(&url).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        AppHit::Dismiss => {
+            if r.clicked() {
+                acts.st.push(Action::App(AppAction::Dismiss(m.id)));
+            }
+        }
+    }
+}
+
 /// Choix en cours dans un menu (cases cochées, recherche).
 #[derive(Default)]
 struct Draft {
@@ -94,9 +126,9 @@ pub(super) fn body<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option
     if app.ephemeral() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tx::ONLY_YOU.get(lang)).small().color(t.colors.muted));
-            let r = ui.add(egui::Label::new(RichText::new(tx::DISMISS.get(lang)).small().color(t.colors.link)).sense(Sense::click()).selectable(false));
-            if images.is_some() && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                acts.st.push(Action::App(AppAction::Dismiss(m.id)));
+            let r = ui.add(egui::Label::new(RichText::new(tx::DISMISS.get(lang)).small().color(t.colors.link)).sense(Sense::hover()).selectable(false));
+            if images.is_some() {
+                acts.hits.push((r.rect, super::msg_actions::Hit::App(AppHit::Dismiss)));
             }
         });
     }
@@ -255,7 +287,8 @@ fn button(ui: &mut egui::Ui, cx: &Cx, m: &Message, b: &Button, acts: &mut Acts) 
         }
         _ => RichText::new(label).color(color).into(),
     };
-    let r = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(t.r_row()));
+    // Survol seulement : le clic passe par `acts.hits`, au-dessus de la ligne du message.
+    let r = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(t.r_row()).sense(Sense::hover()));
     if let Some(img) = img {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let side = super::emoji::row_height(ui, &font).min(font.size * 1.3);
@@ -265,26 +298,18 @@ fn button(ui: &mut egui::Ui, cx: &Cx, m: &Message, b: &Button, acts: &mut Acts) 
     if cx.images.is_none() {
         return;
     }
-    match b.style {
-        ButtonStyle::Link => {
-            if let Some(url) = &b.url {
-                // L'adresse réelle, visible avant de cliquer.
-                if r.on_hover_text(url).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            }
-        }
+    let rect = r.rect;
+    let hit = match b.style {
+        ButtonStyle::Link => b.url.clone().map(AppHit::Link),
         // Jamais d'achat depuis Ferrocord.
         ButtonStyle::Premium => {
             r.on_disabled_hover_text(tx::PREMIUM.get(cx.lang));
+            None
         }
-        _ => {
-            if r.clicked()
-                && let Some(id) = &b.custom_id
-            {
-                acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: 2, custom_id: id.clone(), values: None }));
-            }
-        }
+        _ => b.custom_id.clone().map(AppHit::Press),
+    };
+    if let Some(hit) = hit.filter(|_| enabled) {
+        acts.hits.push((rect, super::msg_actions::Hit::App(hit)));
     }
 }
 
