@@ -443,8 +443,15 @@ d'essai : `tests/fixtures/rest_*.json`, `user_guild_settings.json`,
 |---|---|---|
 | `user_settings_proto` (base64) | READY | réglages synchronisés (type 1, `PreloadedUserSettings`) |
 | `user_guild_settings` (`entries`, `partial`, `version` ; ou tableau) | READY | muet et notifications par serveur et salon |
+| `notification_settings` (`flags`) | READY | drapeaux de notification du compte, lus pour le journal seulement (rien n'en change à l'écran) |
+| `NOTIFICATION_SETTINGS_UPDATE` (`flags`) | événement | idem |
 | `USER_SETTINGS_PROTO_UPDATE` (`settings.type`, `settings.proto`, `partial`) | événement | type 1 seulement ; `partial` : seuls les champs de premier niveau présents sont remplacés |
 | `USER_GUILD_SETTINGS_UPDATE` | événement | réglages d'un serveur, remplacés en entier |
+
+Les drapeaux et les réglages de serveurs alimentent une ligne du journal local
+`partage.log`, une par READY et une par NOTIFICATION_SETTINGS_UPDATE (jamais
+par image, rien sur USER_GUILD_SETTINGS_UPDATE) : voir `docs/mesures.md`,
+« Journal des réglages de non-lus du compte ».
 
 ### Envoyé (REST)
 
@@ -1400,7 +1407,10 @@ changer ni d'hôte ni de requête.
 ### À vérifier sur un vrai compte
 
 - les adresses des plaques (`static.png`, `asset.webm`) et du `passthrough`
-  (source non officielle) ; le codec du WebM des plaques (VP9 supposé) et la
+  (source non officielle) ; l'animation d'une décoration est acceptée
+  jusqu'à 512 px de côté, quelle que soit la taille demandée (une décoration
+  animée qui reste fixe partout, profil complet compris, signalerait un
+  original plus grand) ; le codec du WebM des plaques (VP9 supposé) et la
   présence d'une piste alpha ;
 - la présence de `display_name_styles` et de `collectibles` dans les objets
   `user` partiels des messages et de la liste des membres ;

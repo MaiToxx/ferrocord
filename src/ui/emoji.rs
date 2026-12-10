@@ -109,8 +109,9 @@ pub(super) fn paint_faded(ui: &egui::Ui, rect: Rect, img: Img, alpha: f32) {
 /// Remplit les places réservées par [`paint`] à cette image.
 pub(super) fn flush(ctx: &egui::Context, images: &Images, t: &Tokens) {
     let Some(q) = ctx.data_mut(|d| d.remove_temp::<Queue>(queue_id())) else { return };
-    let m = super::motion::get(ctx);
+    let all = super::motion::get(ctx);
     for p in q.0 {
+        let m = all.on(p.layer);
         let image = match p.img {
             Img::Unicode(_) => images.get(p.img.image(), p.rect.width().max(p.rect.height())),
             Img::Animated(_) => images.get_within_moving(p.img.image(), p.rect.width(), p.rect.height(), m.emoji.now(p.hover)),

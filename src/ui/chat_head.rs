@@ -132,9 +132,9 @@ impl App {
                     // groupe pour un groupe), comme dans le client ; « @ » si le thème masque les avatars.
                     let dm_avatar = if is_dm && t.avatars_shown() { self.store.dms.iter().find(|d| d.id == cid).map(|d| d.avatar) } else { None };
                     if let Some(avatar) = dm_avatar {
-                        // Petit avatar (20), centré dans la case des icônes.
+                        // Petit avatar (20) : case de 20 dans le client (à 16 du bord, titre à 44), centré dans la case des icônes ailleurs.
                         let small = glyph_side(&t);
-                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(t.head_avatar_slot(side, small)), Sense::hover());
                         let r = super::util::pixel_square(ui, slot.center() - Vec2::splat(small / 2.0), small);
                         super::util::paint_avatar(ui, &self.images, &t, r, &avatar, name);
                         super::profile::dm_dot(ui, &t, r, cid, t.colors.bg2);

@@ -7,6 +7,9 @@
 //! avec l'heure, ce que l'encodeur a rendu, ce qui est parti, ce que la
 //! connexion a jeté et ce que le serveur a demandé.
 //!
+//! Une fois par session (au READY), il dit aussi l'état des réglages de
+//! non-lus du compte, en nombres seulement.
+//!
 //! **Rien ne part sur le réseau**, et rien de privé n'entre ici : des
 //! nombres (tailles, débits, numéros d'opération) et des noms écrits dans le
 //! code. Aucun identifiant, aucun texte reçu de Discord.

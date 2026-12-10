@@ -84,6 +84,8 @@ pub mod t {
         ERR_NO_OUTPUT = "Aucune sortie audio disponible.", "No audio output available.";
         ERR_DRIVER_PANIC = "Le pilote audio a rencontré une erreur\u{a0}: ce périphérique n'a pas pu être ouvert.", "The audio driver hit an error: this device couldn't be opened.";
         ERR_OPEN_TIMEOUT = "Les périphériques audio ne répondent pas.", "The audio devices aren't responding.";
+        ERR_INPUT_SILENT = "Le micro ne répond plus\u{a0}: nouvel essai en cours.", "The microphone isn't responding: trying again.";
+        ERR_OUTPUT_SILENT = "La sortie audio ne répond plus\u{a0}: nouvel essai en cours.", "The audio output isn't responding: trying again.";
     }
 }
 

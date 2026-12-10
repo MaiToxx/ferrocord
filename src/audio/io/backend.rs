@@ -14,7 +14,7 @@ use super::{resample::Resampler, spread, AudioError, CaptureFn, DeviceInfo, Play
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -47,6 +47,18 @@ const BURST_WINDOW: Duration = Duration::from_secs(10);
 const BURST_MAX: u32 = 3;
 /// Canaux de périphérique pris en compte en lecture (au-delà : silence).
 const MAX_DEVICE_CHANNELS: usize = 8;
+/// Silence toléré pour un flux qui a déjà rappelé, avant de le rouvrir.
+const STALL: Duration = Duration::from_secs(4);
+/// Grâce d'un flux qui n'a pas rappelé depuis son ouverture (ou depuis un
+/// relevé en retard) : premier rappel d'un casque Bluetooth, pilote lent.
+const START_GRACE: Duration = Duration::from_secs(8);
+/// Plafond du silence toléré, une fois les réouvertures espacées.
+const STALL_MAX: Duration = Duration::from_secs(30);
+/// Relevé en retard : plus que cet écart depuis le précédent (veille, fil de
+/// contrôle gelé ou occupé), l'observation recommence sans juger.
+const LATE: Duration = Duration::from_secs(4);
+/// Au plus un incident journalisé par minute et par sens.
+const TELL_SPACING: Duration = Duration::from_secs(60);
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -438,6 +450,85 @@ fn publish(sides: &[Side], shown: &mut Option<AudioError>, shared: &Shared) {
     *shown = now;
 }
 
+/// Ce que le chien de garde conclut d'un relevé.
+#[derive(Debug, PartialEq, Eq)]
+enum Watched {
+    Fine,
+    /// Les rappels reviennent après un silence jugé ; `tell` : le dire au journal.
+    Resumed { tell: bool },
+    /// Silence trop long : rouvrir. `after` : le silence observé ; `tell` : le dire au journal.
+    Stalled { strikes: u32, after: Duration, tell: bool },
+}
+
+/// Chien de garde d'un sens : compare le compteur de rappels d'un relevé à
+/// l'autre. Pure (instants passés en argument) pour s'éprouver sans attendre.
+struct Watch {
+    seen: u32,
+    since: Instant,
+    /// Le flux a rappelé depuis son ouverture (ou le dernier relevé en retard).
+    started: bool,
+    /// Constats de silence de suite, remis à zéro par un rappel.
+    strikes: u32,
+    /// L'incident en cours est journalisé.
+    told: bool,
+    last_told: Option<Instant>,
+}
+
+impl Watch {
+    fn new(now: Instant) -> Self {
+        Watch { seen: 0, since: now, started: false, strikes: 0, told: false, last_told: None }
+    }
+
+    /// Nouvelle ouverture du flux : l'observation recommence, le recul est gardé.
+    fn restart(&mut self, count: u32, now: Instant) {
+        self.seen = count;
+        self.since = now;
+        self.started = false;
+    }
+
+    /// Silence toléré : grâce d'ouverture, puis 4 s doublées à chaque constat, plafonnées.
+    fn limit(&self) -> Duration {
+        let base = if self.started { Duration::ZERO } else { START_GRACE };
+        STALL_MAX.min(base.max(STALL * (1u32 << self.strikes.min(3))))
+    }
+
+    fn check(&mut self, count: u32, now: Instant, late: bool) -> Watched {
+        if count != self.seen {
+            self.seen = count;
+            self.since = now;
+            self.started = true;
+            if self.strikes > 0 {
+                let tell = self.told;
+                self.strikes = 0;
+                self.told = false;
+                return Watched::Resumed { tell };
+            }
+            return Watched::Fine;
+        }
+        if late {
+            self.since = now;
+            self.started = false;
+            return Watched::Fine;
+        }
+        let after = now.saturating_duration_since(self.since);
+        if after >= self.limit() {
+            self.strikes += 1;
+            if self.strikes == 1 {
+                self.told = self.last_told.is_none_or(|t| now.saturating_duration_since(t) >= TELL_SPACING);
+                if self.told {
+                    self.last_told = Some(now);
+                }
+            }
+            return Watched::Stalled { strikes: self.strikes, after, tell: self.told && self.strikes <= 2 };
+        }
+        Watched::Fine
+    }
+}
+
+fn silent_error(input: bool) -> AudioError {
+    AudioError::Backend(if input { super::INPUT_SILENT } else { super::OUTPUT_SILENT }.into())
+}
+
 /// Un sens (capture ou lecture) : ce qui est voulu, ce qui est ouvert.
 struct Side {
     input: bool,
@@ -460,6 +551,8 @@ struct Side {
     chosen_err: Option<AudioError>,
     /// Erreur de ce sens, tant qu'il en a une (voir [`publish`]).
     reported: Option<AudioError>,
+    /// Chien de garde : ce sens rappelle-t-il encore ?
+    watch: Watch,
 }
 
 struct Shared {
@@ -471,11 +564,19 @@ struct Shared {
     /// Le [`Running`] est parti (ouverture abandonnée ou fermeture sans réponse) :
     /// un fil laissé derrière ne doit plus rien produire par ses rappels.
     left: AtomicBool,
+    /// Rappels reçus par sens (0 : capture, 1 : lecture), servis en silence compris.
+    beats: [AtomicU32; 2],
+}
+
+impl Shared {
+    fn beat(&self, input: bool) -> &AtomicU32 {
+        &self.beats[usize::from(!input)]
+    }
 }
 
 impl Side {
     fn new(input: bool, wanted: Option<String>) -> Self {
-        Side { input, wanted, stream: None, name: None, numero: 0, fallback: false, chosen_failed: None, return_fails: 0, chosen_err: None, reported: None }
+        Side { input, wanted, stream: None, name: None, numero: 0, fallback: false, chosen_failed: None, return_fails: 0, chosen_err: None, reported: None, watch: Watch::new(Instant::now()) }
     }
 
     /// Ouvre le périphérique voulu, ou celui par défaut s'il manque ou ne se
@@ -492,7 +593,38 @@ impl Side {
             }
             Ok(()) => self.reported = None,
         }
+        if res.is_ok() {
+            self.watch.restart(shared.beat(self.input).load(Relaxed), Instant::now());
+        }
         res
+    }
+
+    /// Décision du chien de garde pour ce sens ; `reopen` rouvre le flux.
+    /// Le journal ne dit que le sens, jamais le périphérique.
+    fn watch_tick(&mut self, count: u32, now: Instant, late: bool, reopen: impl FnOnce(&mut Side) -> Result<(), AudioError>) {
+        let input = self.input;
+        match self.watch.check(count, now, late) {
+            Watched::Fine => {}
+            Watched::Resumed { tell } => {
+                if tell {
+                    crate::sharelog::line(format_args!("son : {}", if input { "micro reparti" } else { "sortie repartie" }));
+                }
+                if self.reported.as_ref() == Some(&silent_error(input)) {
+                    self.reported = None;
+                }
+            }
+            Watched::Stalled { strikes, after, tell } => {
+                if tell && strikes == 1 {
+                    crate::sharelog::line(format_args!("son : {} sans rappel depuis {} s, {}", if input { "micro" } else { "sortie" }, after.as_secs(), if input { "rouvert" } else { "rouverte" }));
+                } else if tell && strikes == 2 {
+                    crate::sharelog::line(format_args!("son : {} toujours sans rappel après réouverture", if input { "micro" } else { "sortie" }));
+                }
+                let opened = reopen(self).is_ok();
+                if strikes >= 2 && opened && self.reported.is_none() {
+                    self.reported = Some(silent_error(input));
+                }
+            }
+        }
     }
 
     /// Chaque appel au pilote est sous [`guarded`] ; `configure` (qui prend un
@@ -583,6 +715,7 @@ fn capture_data<T: Copy>(shared: &Shared, data: &[T])
 where
     f32: FromSample<T>,
 {
+    shared.beats[0].fetch_add(1, Relaxed);
     if shared.left.load(Relaxed) {
         return;
     }
@@ -596,6 +729,7 @@ where
 
 /// Corps du rappel de lecture : du silence si le verrou est pris ou si le fil est laissé.
 fn playback_data<T: SizedSample + FromSample<f32>>(shared: &Shared, data: &mut [T]) {
+    shared.beats[1].fetch_add(1, Relaxed);
     if !shared.left.load(Relaxed)
         && let Ok(mut p) = shared.playback.try_lock()
     {
@@ -689,6 +823,7 @@ impl Running {
             error: Mutex::new(None),
             recovered: AtomicBool::new(false),
             left: AtomicBool::new(false),
+            beats: [AtomicU32::new(0), AtomicU32::new(0)],
         });
         let (ctl, rx) = mpsc::channel();
         let (s, tx) = (shared.clone(), ctl.clone());
@@ -723,15 +858,47 @@ impl Running {
     }
 }
 
+/// Relevé du chien de garde : chaque sens ouvert est jugé sur ses rappels.
+fn watch_sides(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, last_check: &mut Instant) {
+    let now = Instant::now();
+    let late = now.saturating_duration_since(*last_check) > LATE;
+    *last_check = now;
+    for side in sides.iter_mut().filter(|s| s.stream.is_some()) {
+        let count = shared.beat(side.input).load(Relaxed);
+        side.watch_tick(count, now, late, |s| s.open(host, shared, ctl));
+    }
+}
+
+/// Attente du fil de contrôle : jamais sans délai tant qu'un flux est ouvert
+/// sous Windows (le relevé doit avoir lieu). `None` : attendre sans fin.
+fn wait_for(waiting: bool, watching: bool, next_check: Instant, now: Instant) -> Option<Duration> {
+    if watching {
+        Some(next_check.saturating_duration_since(now))
+    } else if waiting {
+        Some(RETRY)
+    } else {
+        None
+    }
+}
+
 /// Boucle du fil : attend les pertes et les rouvre. Pendant qu'un sens est
 /// sans périphérique ou en repli sur le défaut, on réessaie toutes les
 /// [`RETRY`] (le périphérique voulu est repris à son retour) ; sinon aucun réveil.
 fn run(host: &cpal::Host, sides: &mut [Side], shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, rx: &mpsc::Receiver<Ctl>, shown: &mut Option<AudioError>) {
     let mut backoff = Backoff::default();
+    let mut last_check = Instant::now();
+    let mut next_check = last_check + RETRY;
     loop {
+        // Relevé en tête de tour : une rafale de messages ne peut pas l'affamer.
+        if cfg!(windows) && Instant::now() >= next_check {
+            watch_sides(host, sides, shared, ctl, &mut last_check);
+            publish(sides, shown, shared);
+            next_check = Instant::now() + RETRY;
+        }
         let waiting = sides.iter().any(|s| s.stream.is_none() || s.fallback);
-        let msg = if waiting {
-            match rx.recv_timeout(RETRY) {
+        let watching = cfg!(windows) && sides.iter().any(|s| s.stream.is_some());
+        let msg = if let Some(d) = wait_for(waiting, watching, next_check, Instant::now()) {
+            match rx.recv_timeout(d) {
                 Ok(m) => Some(m),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -956,7 +1123,223 @@ mod tests {
     }
 
     fn shared() -> Shared {
-        Shared { capture: Mutex::new(Capture::new(Box::new(|_| {}))), playback: Mutex::new(Playback::new(Box::new(|_| {}))), error: Mutex::new(None), recovered: AtomicBool::new(false), left: AtomicBool::new(false) }
+        Shared { capture: Mutex::new(Capture::new(Box::new(|_| {}))), playback: Mutex::new(Playback::new(Box::new(|_| {}))), error: Mutex::new(None), recovered: AtomicBool::new(false), left: AtomicBool::new(false), beats: [AtomicU32::new(0), AtomicU32::new(0)] }
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_running_side_that_goes_silent_is_reopened() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(0, t);
+        // Le flux a rappelé une fois : il n'a plus droit qu'à 4 s de silence.
+        assert_eq!(w.check(1, t + secs(2), false), Watched::Fine);
+        assert_eq!(w.check(1, t + secs(4), false), Watched::Fine);
+        assert_eq!(w.check(1, t + secs(6), false), Watched::Stalled { strikes: 1, after: secs(4), tell: true });
+    }
+
+    #[test]
+    fn a_fresh_side_gets_a_grace_before_its_first_callback() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(0, t);
+        for n in [2, 4, 6] {
+            assert_eq!(w.check(0, t + secs(n), false), Watched::Fine, "{n} s");
+        }
+        assert_eq!(w.check(0, t + secs(8), false), Watched::Stalled { strikes: 1, after: secs(8), tell: true });
+    }
+
+    #[test]
+    fn callbacks_keep_the_watch_quiet() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(u32::MAX - 100, t);
+        let mut count = u32::MAX - 100;
+        for i in 1..=1000u64 {
+            count = count.wrapping_add(200);
+            assert_eq!(w.check(count, t + secs(2 * i), false), Watched::Fine, "relevé {i}");
+        }
+    }
+
+    #[test]
+    fn a_side_that_stays_silent_is_reopened_less_and_less() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(0, t);
+        let mut found = Vec::new();
+        for i in 1..=60u64 {
+            let now = t + secs(2 * i);
+            if let Watched::Stalled { strikes, tell, .. } = w.check(0, now, false) {
+                found.push((2 * i, strikes, tell));
+                w.restart(0, now);
+            }
+        }
+        assert_eq!(found, [(8, 1, true), (16, 2, true), (32, 3, false), (62, 4, false), (92, 5, false)]);
+    }
+
+    #[test]
+    fn callbacks_back_reset_the_backoff() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(0, t);
+        assert!(matches!(w.check(0, t + secs(8), false), Watched::Stalled { strikes: 1, .. }));
+        w.restart(0, t + secs(8));
+        assert!(matches!(w.check(0, t + secs(16), false), Watched::Stalled { strikes: 2, .. }));
+        assert_eq!(w.check(5, t + secs(18), false), Watched::Resumed { tell: true });
+        assert_eq!(w.check(5, t + secs(20), false), Watched::Fine);
+        // Dernier mouvement vu à t + 18 s : quatre secondes plus tard, constat de premier rang.
+        assert_eq!(w.check(5, t + secs(22), false), Watched::Stalled { strikes: 1, after: secs(4), tell: false });
+    }
+
+    #[test]
+    fn a_late_check_restarts_the_watch() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(0, t);
+        assert_eq!(w.check(3, t + secs(2), false), Watched::Fine);
+        assert_eq!(w.check(3, t + secs(60), true), Watched::Fine, "relevé en retard : on ne juge pas");
+        assert_eq!(w.check(3, t + secs(66), false), Watched::Fine);
+        assert_eq!(w.check(3, t + secs(68), false), Watched::Stalled { strikes: 1, after: secs(8), tell: true });
+    }
+
+    #[test]
+    fn incidents_are_logged_once_a_minute() {
+        let t = Instant::now();
+        let mut w = Watch::new(t);
+        w.restart(1, t);
+        assert!(matches!(w.check(1, t + secs(8), false), Watched::Stalled { strikes: 1, tell: true, .. }));
+        assert_eq!(w.check(2, t + secs(10), false), Watched::Resumed { tell: true });
+        // Deuxième incident 30 s après le premier : tu.
+        assert!(matches!(w.check(2, t + secs(30), false), Watched::Stalled { strikes: 1, tell: false, .. }));
+        assert_eq!(w.check(3, t + secs(32), false), Watched::Resumed { tell: false });
+        // Troisième, 90 s après le premier : dit de nouveau.
+        assert!(matches!(w.check(3, t + secs(90), false), Watched::Stalled { strikes: 1, tell: true, .. }));
+    }
+
+    #[test]
+    fn callbacks_are_counted_even_when_served_in_silence() {
+        let sh = shared();
+        let mic = [0.1f32; 96];
+        capture_data(&sh, &mic);
+        assert_eq!(sh.beats[0].load(SeqCst), 1);
+        let mut out = [0.0f32; 96];
+        playback_data(&sh, &mut out);
+        assert_eq!(sh.beats[1].load(SeqCst), 1);
+        // Verrou de lecture tenu : silence servi, rappel compté.
+        {
+            let _held = locked(&sh.playback);
+            playback_data(&sh, &mut out);
+            let _held_cap = locked(&sh.capture);
+            capture_data(&sh, &mic);
+        }
+        assert_eq!((sh.beats[0].load(SeqCst), sh.beats[1].load(SeqCst)), (2, 2));
+        // Fil laissé : compté aussi.
+        sh.left.store(true, SeqCst);
+        capture_data(&sh, &mic);
+        playback_data(&sh, &mut out);
+        assert_eq!((sh.beat(true).load(SeqCst), sh.beat(false).load(SeqCst)), (3, 3));
+    }
+
+    /// Faux `reopen` : compte ses appels et fait ce que fait une ouverture réussie sans repli.
+    fn reopening(calls: &std::cell::Cell<u32>, now: Instant) -> impl Fn(&mut Side) -> Result<(), AudioError> + '_ {
+        move |s: &mut Side| {
+            calls.set(calls.get() + 1);
+            s.reported = None;
+            s.watch.restart(s.watch.seen, now);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stalled_side_is_reopened_and_shows_its_banner_from_the_second_time() {
+        let t = Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let mut side = Side::new(true, None);
+        side.watch.restart(0, t);
+        side.watch_tick(1, t + secs(2), false, reopening(&calls, t + secs(2)));
+        assert_eq!(calls.get(), 0);
+        side.watch_tick(1, t + secs(6), false, reopening(&calls, t + secs(6)));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(side.reported, None);
+        side.watch_tick(1, t + secs(14), false, reopening(&calls, t + secs(14)));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(side.reported, Some(silent_error(true)));
+        side.watch_tick(2, t + secs(16), false, reopening(&calls, t + secs(16)));
+        assert_eq!(side.reported, None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(silent_error(false), AudioError::Backend(crate::audio::io::OUTPUT_SILENT.into()));
+        assert!(!Side::new(false, None).input);
+    }
+
+    #[test]
+    fn the_banner_of_a_stalled_side_leaves_other_errors_alone() {
+        let t = Instant::now();
+        let lost = AudioError::DeviceLost { input: true, name: "x".into() };
+        // Repli : la réouverture dit déjà que le périphérique est perdu.
+        let mut side = Side::new(true, None);
+        side.watch.restart(0, t);
+        let l = lost.clone();
+        for n in [6u64, 14] {
+            side.watch_tick(1, t + secs(n), false, |s| {
+                s.reported = Some(l.clone());
+                s.watch.restart(1, t + secs(n));
+                Ok(())
+            });
+        }
+        assert_eq!(side.reported, Some(lost));
+        // Réouverture en échec : pas de bandeau de silence.
+        let mut side = Side::new(true, None);
+        side.watch.restart(0, t);
+        for n in [6u64, 14, 30] {
+            side.watch_tick(1, t + secs(n), false, |s| {
+                s.watch.restart(1, t + secs(n));
+                Err(AudioError::NoDevice { input: true })
+            });
+        }
+        assert_eq!(side.reported, None);
+        // Flux qui tournait puis relevé en retard : aucune réouverture.
+        let calls = std::cell::Cell::new(0);
+        let mut side = Side::new(true, None);
+        side.watch.restart(0, t);
+        side.watch_tick(1, t + secs(2), false, reopening(&calls, t));
+        side.watch_tick(1, t + secs(60), true, reopening(&calls, t));
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn the_silent_banner_clears_when_callbacks_return() {
+        let sh = shared();
+        let t = Instant::now();
+        let mut sides = [Side::new(true, None), Side::new(false, None)];
+        sides[0].watch.restart(0, t);
+        sides[0].watch.strikes = 2;
+        sides[0].reported = Some(silent_error(true));
+        let mut shown = None;
+        publish(&sides, &mut shown, &sh);
+        assert_eq!(locked(&sh.error).take(), Some(silent_error(true)));
+        sides[0].watch_tick(5, t + secs(2), false, |_| Ok(()));
+        assert_eq!(sides[0].reported, None);
+        publish(&sides, &mut shown, &sh);
+        assert!(sh.recovered.load(SeqCst));
+        assert_eq!(*locked(&sh.error), None);
+        // Une autre erreur reste.
+        sides[0].watch.strikes = 2;
+        sides[0].reported = Some(AudioError::DeviceLost { input: true, name: "x".into() });
+        sides[0].watch_tick(6, t + secs(4), false, |_| Ok(()));
+        assert!(sides[0].reported.is_some());
+    }
+
+    #[test]
+    fn a_running_stream_is_never_awaited_without_a_timeout() {
+        let t = Instant::now();
+        assert_eq!(wait_for(false, true, t + secs(2), t), Some(secs(2)));
+        assert_eq!(wait_for(true, true, t + secs(1), t), Some(secs(1)));
+        assert_eq!(wait_for(false, true, t, t + secs(1)), Some(Duration::ZERO));
+        assert_eq!(wait_for(true, false, t, t), Some(RETRY));
+        assert_eq!(wait_for(false, false, t, t), None);
     }
 
     #[test]

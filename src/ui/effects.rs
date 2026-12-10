@@ -365,7 +365,7 @@ impl super::App {
     /// les GIF jouent d'eux-mêmes (« réduire les animations » : image fixe).
     pub(super) fn paint_profile_effect(&self, painter: &egui::Painter, s: &super::profile::Shown, card: Rect, radius: CornerRadius) {
         let Some(cfg) = s.profile.as_ref().and_then(crate::state::profiles::Profile::effect).and_then(|id| self.store.effects.config(id)) else { return };
-        let play = super::motion::get(painter.ctx()).gifs == super::motion::Play::Always;
+        let play = super::motion::get_in(painter.ctx(), painter.layer_id()).gifs == super::motion::Play::Always;
         self.profile_fx.paint(painter, &self.images, &cfg, card, radius, play);
     }
 }

@@ -76,6 +76,11 @@ impl VideoUi {
         self.screens.keep = keep;
     }
 
+    /// Un voile recouvre la fenêtre principale : ses tuiles gardent leur dernière image.
+    pub(super) fn freeze_main(&mut self, frozen: bool) {
+        self.screens.frozen = frozen;
+    }
+
     /// Conversion YUV → RGB par la carte graphique pour les grandes tuiles
     /// (`FERROCORD_VIDEO_GPU`) : programmes créés au lancement, contexte courant.
     pub(super) fn attach_gpu(&mut self, gl: Option<&std::sync::Arc<eframe::glow::Context>>) {
@@ -91,6 +96,18 @@ impl VideoUi {
     pub(super) fn gpu_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.screens.gpu_exit(gl);
     }
+}
+
+/// Croix de sortie du plein écran, en haut à droite de `screen`.
+fn exit_rect(t: &Tokens, screen: Rect) -> Rect {
+    let side = t.typography.title * 1.6;
+    Rect::from_min_size(pos2(screen.right() - side - t.spacing.chat_pad, screen.top() + t.spacing.chat_pad), Vec2::splat(side))
+}
+
+/// Épingle « toujours au-dessus » de la fenêtre détachée, en bas à droite de `area`.
+fn pin_rect(t: &Tokens, area: Rect) -> Rect {
+    let side = t.typography.body + t.spacing.media_gap * 2.0;
+    Rect::from_min_size(pos2(area.right() - side - t.spacing.media_gap, area.bottom() - side - t.spacing.media_gap), Vec2::splat(side))
 }
 
 /// Bouton rond de la barre de contrôle ; `fill` : fond, `color` : icône.
@@ -270,7 +287,7 @@ impl App {
         let focus = self.store.video.focus.clone().filter(|f| views.iter().any(|v| &v.tile == f)).or_else(|| if lead { auto() } else { None });
         let gap = t.spacing.media_gap.max(2.0);
         let mut acts = Vec::new();
-        let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens };
+        let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[] };
         match focus {
             None => {
                 for (r, v) in grid(area, views.len(), gap).into_iter().zip(&views) {
@@ -548,7 +565,8 @@ impl App {
         egui::Area::new(Id::unique("video_plein_ecran")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ui.ctx(), |ui| {
             ui.painter().rect_filled(screen, 0.0, t.colors.bg0);
             ui.allocate_rect(screen, Sense::hover());
-            let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens };
+            let cross_rect = exit_rect(&t, screen);
+            let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[cross_rect] };
             if let Some(a) = tile_ui(ui, screen, &view, false, &mut cx) {
                 match a {
                     // Double-clic ou bouton « plein écran » : on en sort.
@@ -557,8 +575,7 @@ impl App {
                     other => acts.push(other),
                 }
             }
-            let side = t.typography.title * 1.6;
-            let r = Rect::from_min_size(pos2(screen.right() - side - t.spacing.chat_pad, screen.top() + t.spacing.chat_pad), Vec2::splat(side));
+            let r = cross_rect;
             let cross = ui.put(r, egui::Button::new("").fill(t.media_veil())).on_hover_text(vt::EXIT_FULLSCREEN.get(lang));
             crate::theme::icons::paint(crate::theme::icons::Icon::Close, ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(r.height().min(r.width()) * 0.5)), t.on_media());
             if cross.clicked() {
@@ -595,10 +612,10 @@ impl App {
                 let mut acts = Vec::new();
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(t.colors.bg0)).show(ui, |ui| {
                     let area = ui.max_rect();
-                    let mut cx = Cx { t: &t, lang, images, sink, screens };
+                    let r = pin_rect(&t, area);
+                    let side = r.width();
+                    let mut cx = Cx { t: &t, lang, images, sink, screens, avoid: &[r] };
                     acts.extend(tile_ui(ui, area, &view, false, &mut cx));
-                    let side = t.typography.body + t.spacing.media_gap * 2.0;
-                    let r = Rect::from_min_size(pos2(area.right() - side - t.spacing.media_gap, area.bottom() - side - t.spacing.media_gap), Vec2::splat(side));
                     let resp = ui.interact(r, ui.scope_id().with("au_dessus"), Sense::click());
                     ui.painter().rect_filled(r, t.r_row(), if on_top { t.colors.accent } else { t.media_veil() });
                     icons::paint(Glyph::Pin, ui.painter(), r.shrink(side * 0.2), if on_top { t.colors.on_accent } else { t.on_media() });
@@ -794,5 +811,51 @@ mod render_tests {
         // Échec rangé : ce n'est plus une connexion en cours.
         app.store.apply(Event::Stream(StreamEvent::Failed { key, why: "refusé".into() }));
         assert!(!painted(&mut app, connecting));
+    }
+
+    /// Position des surimpressions d'une tuile mise en avant, au survol.
+    fn overlay_spots(preset: crate::theme::Preset) -> (Rect, Rect, Vec<egui::Pos2>) {
+        let lang = crate::i18n::language();
+        let (mut app, key) = watching();
+        app.look.edited = preset.tokens();
+        create(&mut app, &key, false);
+        with_image(&mut app, &key);
+        app.focus_tile(Some(Tile::Stream(key.clone())));
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        let name = vf::screen_of(lang, "");
+        let tile = crate::ui::tests::find(&frame(&mut app, Vec::new()), name.trim()).expect("la tuile");
+        frame(&mut app, vec![egui::Event::PointerMoved(tile.center())]);
+        let out = frame(&mut app, Vec::new());
+        let button = crate::ui::tests::find(&out, vt::FULLSCREEN.get(lang)).expect("bouton plein écran");
+        fn texts(shape: &egui::Shape, want: &str, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == want => out.push(t.pos),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, want, out)),
+                _ => {}
+            }
+        }
+        let mut lives = Vec::new();
+        out.shapes.iter().for_each(|s| texts(&s.shape, vt::LIVE.get(lang), &mut lives));
+        lives.retain(|p| tile.contains(*p));
+        (tile, button, lives)
+    }
+
+    #[test]
+    fn calque_preset_puts_live_top_right_and_buttons_bottom_right() {
+        let (tile, button, lives) = overlay_spots(crate::theme::Preset::Sombre);
+        assert!(button.bottom() > tile.center().y, "boutons en bas : {button:?} dans {tile:?}");
+        assert!((tile.right() - button.right() - 12.0).abs() < 0.5, "à 12 du bord droit");
+        assert_eq!(lives.len(), 1);
+        assert!(lives[0].x > tile.center().x + tile.width() / 4.0 && lives[0].y < tile.top() + tile.height() / 4.0, "pastille en haut à droite");
+    }
+
+    #[test]
+    fn other_presets_keep_live_top_left_and_buttons_on_top() {
+        let (tile, button, lives) = overlay_spots(crate::theme::Preset::Rouille);
+        assert!(button.bottom() < tile.center().y, "{button:?} dans {tile:?}");
+        assert_eq!(lives.len(), 1);
+        assert!(lives[0].x < tile.center().x - tile.width() / 4.0 && lives[0].y < tile.top() + tile.height() / 4.0);
     }
 }

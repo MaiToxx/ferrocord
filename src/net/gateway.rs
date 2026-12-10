@@ -1307,7 +1307,7 @@ pub(super) fn dispatch(kind: &str, d: &str, hosts: ResumeHosts, resume: &mut Opt
             out.send(Event::Interactions(crate::state::interactions::InteractionEvent::Session(crate::state::interactions::SessionId(r.session_id.clone()))));
             *resume = Some(Resume { session_id: r.session_id, url });
             *me = Some(r.user.id);
-            let account = super::account::from_ready(r.user_settings_proto.take(), r.user_guild_settings.take());
+            let account = super::account::from_ready(r.user_settings_proto.take(), r.user_guild_settings.take(), r.notification_settings.take());
             // `merged_members` n'est lu que si son alignement sur `guilds`
             // est vraisemblable : sinon l'appariement serait une supposition.
             let mut merged = align_merged(&r.guilds, r.merged_members).into_iter();

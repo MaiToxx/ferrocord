@@ -7,6 +7,7 @@ use crate::i18n::Lang;
 use super::model::{ChannelKind, Dm, Guild, Message, User};
 use super::notice::{Notice, Problem, Status};
 use super::perms::{base_permissions, with_base, Permissions, Verdict};
+use super::usersettings::notif::unread_summary;
 
 /// Réactions, réponses, transferts, épingles, modification, suppression (lots T5/T6).
 pub mod social;
@@ -109,6 +110,14 @@ impl Default for Rev {
     fn default() -> Self {
         Rev::next()
     }
+}
+
+/// Vrai pour les événements après lesquels une ligne « non-lus » est écrite dans le
+/// journal : les réglages de serveurs du READY (après les drapeaux du compte) et
+/// NOTIFICATION_SETTINGS_UPDATE. Rien sur USER_GUILD_SETTINGS_UPDATE.
+fn logs_unread_summary(e: &super::usersettings::AccountEvent) -> bool {
+    use super::usersettings::AccountEvent as A;
+    matches!(e, A::GuildSettings { .. } | A::NotificationFlags { from_ready: false, .. })
 }
 
 /// Événements qui ne touchent ni les serveurs, ni leurs emojis, rôles ou salons, ni le profil : les plus
@@ -1498,7 +1507,16 @@ impl Store {
             Event::MemberList(u) => self.members.apply(u, &self.guilds, self.lang),
             Event::GroupRecipients { channel_id, users } => self.members.set_recipients(channel_id, users),
             Event::MemberListUnavailable => self.members.unavailable = true,
-            Event::Account(e) => return self.account.apply(e).map(Effect::Toast),
+            Event::Account(e) => {
+                // Une ligne de journal par READY et par NOTIFICATION_SETTINGS_UPDATE, jamais par image.
+                let log = logs_unread_summary(&e);
+                let notice = self.account.apply(e);
+                if log {
+                    let summary = unread_summary(&self.account.notifs, self.account.notification_flags, self.guilds.iter().map(|g| (g.id, g.default_level)), self.now());
+                    crate::sharelog::line(format_args!("{summary}"));
+                }
+                return notice.map(Effect::Toast);
+            }
             Event::Upload(e) => self.apply_upload(e),
             Event::Threads(e) => return self.apply_threads(e),
             Event::Stickers(e) => self.stickers.apply(e),
@@ -2406,6 +2424,17 @@ mod tests {
 
     const CHAN: u64 = 100;
     const ME: u64 = 1;
+
+    #[test]
+    fn unread_summary_is_logged_once_per_ready_or_update() {
+        use crate::state::usersettings::AccountEvent as A;
+        use crate::state::usersettings::notif::GuildNotif;
+        assert!(logs_unread_summary(&A::GuildSettings { all: Vec::new(), partial: false }));
+        assert!(logs_unread_summary(&A::NotificationFlags { flags: 48, from_ready: false }));
+        assert!(!logs_unread_summary(&A::NotificationFlags { flags: 16, from_ready: true }));
+        assert!(!logs_unread_summary(&A::GuildSettingsUpdate(GuildNotif::new(Some(1)))));
+        assert!(!logs_unread_summary(&A::Proto { bytes: None, partial: false }));
+    }
 
     /// Heure rendue en français (langue du magasin par défaut).
     fn clock(ms: i64, full: bool, h24: bool) -> String {

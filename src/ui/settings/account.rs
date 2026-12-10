@@ -8,6 +8,40 @@ use crate::state::usersettings::{Profile, ProfileEdit, Remote};
 use crate::theme::Tokens;
 use eframe::egui::{self, RichText};
 
+/// Carte d'une connexion (préréglages calqués) : marge de 16, rayon de 8, 24 entre deux cartes,
+/// icône ronde de 32 (valeurs relevées sur le client).
+pub(super) const CARD_MARGIN: i8 = 16;
+pub(super) const CARD_RADIUS: u8 = 8;
+pub(super) const CARD_GAP: f32 = 24.0;
+pub(super) const CARD_ICON: f32 = 32.0;
+/// Épaisseur du filet d'une carte (valeur relevée sur le client).
+const CARD_EDGE: f32 = 0.667;
+
+/// Une connexion en carte : pastille ronde (l'initiale du service), nom en 16 demi-gras et, dessous,
+/// le service et l'état en 12. Une carte seule, sans croix ni options. `after` : une carte la précède.
+fn connection_card(ui: &mut egui::Ui, t: &Tokens, after: bool, kind: &str, name: &str, state: &str) {
+    // L'écart d'egui suit déjà chaque widget : il est retiré de l'écart entre deux cartes.
+    if after {
+        ui.add_space(CARD_GAP - ui.spacing().item_spacing.y);
+    }
+    let stroke = egui::Stroke::new(CARD_EDGE, t.edge_subtle());
+    egui::Frame::new().fill(t.tint_subtle()).stroke(stroke).corner_radius(CARD_RADIUS).inner_margin(CARD_MARGIN).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (disk, _) = ui.allocate_exact_size(egui::vec2(CARD_ICON, CARD_ICON), egui::Sense::hover());
+            let initial = kind.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+            ui.painter().circle_filled(disk.center(), CARD_ICON / 2.0, t.tint_strong());
+            ui.painter().text(disk.center(), egui::Align2::CENTER_CENTER, initial, crate::ui::fonts::demi_font(t.typography.body), t.colors.text_strong);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(egui::Label::new(RichText::new(name).family(crate::ui::fonts::demi()).size(t.typography.body).color(t.colors.text_strong)).truncate());
+                let line = if state.is_empty() { kind.to_string() } else { format!("{kind} · {state}") };
+                ui.add(egui::Label::new(RichText::new(line).size(12.0).color(t.colors.muted)).truncate());
+            });
+        });
+    });
+}
+
 /// Brouillons des pages du compte (rien n'est envoyé avant « Enregistrer »).
 #[derive(Default)]
 pub(in crate::ui) struct Drafts {
@@ -110,9 +144,12 @@ impl App {
         {
             // Mode streamer : adresse et téléphone masqués, sans bouton pour les montrer.
             let streaming = super::local::display(ui.ctx()).hide_personal;
-            // Carte de profil en tête de page (bannière, avatar à cheval, nom,
-            // « Modifier le profil ») ; les lignes du compte sont dans son encart.
             let mut edit = false;
+            if t.calque() {
+                edit = self.account_page_rows(ui, t, &p, streaming);
+            } else {
+            // Autres préréglages : carte de profil en tête de page (bannière, avatar
+            // à cheval, nom, « Modifier le profil ») ; les lignes du compte sont dans son encart.
             let me = self.store.me.clone();
             let inset = t.card_frame().inner_margin(t.profile_margin());
             let outer = egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(t.r_card());
@@ -173,6 +210,7 @@ impl App {
             value_row(ui, st::NITRO.get(lang), st::NITRO_TIP.get(lang), nitro.get(lang));
             }));
             });
+            }
             if edit {
                 self.params.show(super::Page::Profile);
             }
@@ -180,22 +218,80 @@ impl App {
 
         section(ui, t, st::IN_DISCORD_ONLY.get(lang));
         note(ui, t, st::IN_DISCORD_ONLY_TIP.get(lang));
-        for (label, tip) in [
-            (st::CHANGE_USERNAME, st::NEEDS_PASSWORD),
-            (st::CHANGE_EMAIL, st::NEEDS_PASSWORD),
-            (st::CHANGE_PASSWORD, st::NEEDS_PASSWORD),
-            (st::MFA_MANAGE, st::NEEDS_CODE),
-            (st::DELETE_ACCOUNT, st::NEEDS_PASSWORD),
-        ] {
-            in_discord(ui, lang, label.get(lang), tip.get(lang));
-        }
+        // Même écart entre rangées que dans le premier bloc, mais seulement dans
+        // les préréglages calqués : les autres gardent leur écart d'avant.
+        ui.scope(|ui| {
+            if t.calque() {
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+            }
+            for (label, tip) in [
+                (st::CHANGE_USERNAME, st::NEEDS_PASSWORD),
+                (st::CHANGE_EMAIL, st::NEEDS_PASSWORD),
+                (st::CHANGE_PASSWORD, st::NEEDS_PASSWORD),
+                (st::MFA_MANAGE, st::NEEDS_CODE),
+                (st::DELETE_ACCOUNT, st::NEEDS_PASSWORD),
+            ] {
+                if t.calque() {
+                    // Comme le client : titre, explication, bouton moyen à droite.
+                    let open = account_row(ui, t, label.get(lang), Line::Note(tip.get(lang)), "", |ui| row_button(ui, t, st::OPEN_IN_DISCORD.get(lang)).clicked());
+                    if open {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(super::DISCORD_WEB));
+                    }
+                } else {
+                    in_discord(ui, lang, label.get(lang), tip.get(lang));
+                }
+            }
+        });
 
         section(ui, t, st::SAVED_ACCOUNTS.get(lang));
         note(ui, t, st::SAVED_ACCOUNTS_TIP.get(lang));
-        if ui.button(st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() {
+        let open = if t.calque() { row_button(ui, t, st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() } else { ui.button(st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() };
+        if open {
             self.params.open = false;
             self.menu_open = true;
         }
+    }
+
+    /// Page Compte des préréglages calqués : des rangées (titre, valeur, bouton
+    /// moyen à droite), sans carte de profil, comme le client. Renvoie `true` si
+    /// « Modifier le profil » a été cliqué. Mêmes actions que la carte d'avant.
+    fn account_page_rows(&mut self, ui: &mut egui::Ui, t: &Tokens, p: &Profile, streaming: bool) -> bool {
+        let lang = self.lang;
+        let d = &mut self.params.drafts;
+        let mut edit = false;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            let name = p.global_name.as_deref().unwrap_or(st::NONE.get(lang));
+            edit = account_row(ui, t, st::DISPLAY_NAME.get(lang), Line::Value(name), st::DISPLAY_NAME_TIP.get(lang), |ui| row_button(ui, t, crate::i18n::table::quick::t::EDIT_PROFILE.get(lang)).clicked());
+            account_row(ui, t, st::USERNAME.get(lang), Line::Value(&p.username), st::USERNAME_TIP.get(lang), |_| ());
+            for (label, tip, value, shown, mask) in [
+                (st::EMAIL, st::EMAIL_TIP, p.email.as_deref(), &mut d.show_email, mask_email as fn(&str) -> String),
+                (st::PHONE, st::PHONE_TIP, p.phone.as_deref(), &mut d.show_phone, mask_phone),
+            ] {
+                let (text, button) = match value {
+                    None => (st::NONE.get(lang).to_string(), None),
+                    // Mode streamer : masqués, sans bouton pour les montrer.
+                    Some(v) if streaming => (mask(v), None),
+                    Some(v) => (if *shown { v.to_string() } else { mask(v) }, Some(if *shown { st::HIDE } else { st::REVEAL })),
+                };
+                let tip = if streaming && value.is_some() { crate::i18n::table::s2::t::HIDDEN_STREAMER.get(lang) } else { tip.get(lang) };
+                let toggled = account_row(ui, t, label.get(lang), Line::Value(&text), tip, |ui| button.is_some_and(|b| row_button(ui, t, b.get(lang)).clicked()));
+                if toggled {
+                    *shown = !*shown;
+                }
+            }
+            let yes_no = |b: bool| if b { st::YES.get(lang) } else { st::NO.get(lang) };
+            account_row(ui, t, st::VERIFIED.get(lang), Line::Value(yes_no(p.verified)), st::VERIFIED_TIP.get(lang), |_| ());
+            account_row(ui, t, st::MFA.get(lang), Line::Value(if p.mfa { st::MFA_ON.get(lang) } else { st::MFA_OFF.get(lang) }), st::MFA_TIP.get(lang), |_| ());
+            let nitro = match p.premium {
+                0 => st::NITRO_NONE,
+                1 => st::NITRO_CLASSIC,
+                3 => st::NITRO_BASIC,
+                _ => st::NITRO_FULL,
+            };
+            account_row(ui, t, st::NITRO.get(lang), Line::Value(nitro.get(lang)), st::NITRO_TIP.get(lang), |_| ());
+        });
+        edit
     }
 
     pub(super) fn page_profile(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -366,7 +462,7 @@ impl App {
             if list.is_empty() {
                 ui.label(RichText::new(st::NOTHING.get(lang)).color(t.colors.muted));
             }
-            for c in &list {
+            for (i, c) in list.iter().enumerate() {
                 let mut flags = Vec::new();
                 if c.verified {
                     flags.push(st::VERIFIED.get(lang));
@@ -375,8 +471,12 @@ impl App {
                 if c.revoked {
                     flags.push(st::REVOKED.get(lang));
                 }
-                // Le détail de la ligne dit déjà l'état : la valeur n'est que le nom (répété avec lui, il était tronqué).
-                value_row(ui, &c.kind, &flags.join(", "), &c.name);
+                if t.calque() {
+                    connection_card(ui, t, i > 0, &c.kind, &c.name, &flags.join(", "));
+                } else {
+                    // Le détail de la ligne dit déjà l'état : la valeur n'est que le nom (répété avec lui, il était tronqué).
+                    value_row(ui, &c.kind, &flags.join(", "), &c.name);
+                }
             }
         }
         in_discord(ui, lang, st::MANAGE_CONNECTIONS.get(lang), st::MANAGE_CONNECTIONS_TIP.get(lang));
@@ -462,6 +562,78 @@ impl App {
     }
 }
 
+/// Mesures d'une rangée de la page Compte (valeurs relevées sur le client).
+const ROW_BUTTON_H: f32 = 39.33;
+const ROW_BUTTON_MIN_W: f32 = 100.0;
+const ROW_BUTTON_PAD: f32 = 15.0;
+const ROW_PAD_Y: f32 = 12.0;
+/// Écart entre deux rangées.
+const ROW_GAP: f32 = 8.0;
+/// Écart entre le texte et le bouton.
+const ROW_TEXT_GAP: f32 = 16.0;
+
+/// Seconde ligne d'une rangée : la valeur (16, graisse moyenne) ou une
+/// explication discrète (14).
+enum Line<'a> {
+    Value(&'a str),
+    Note(&'a str),
+}
+
+/// Bouton secondaire moyen du client : 39,33 de haut, 100 de large au moins, texte 16 en graisse
+/// moyenne, fond et contour du gris du client, rayon 8. À n'employer que dans un préréglage calqué.
+fn row_button(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
+    let (hover, active, edge) = match t.button_states(crate::theme::ButtonTone::Secondary) {
+        Some(s) => (s.hover, s.active, s.edge),
+        None => (t.colors.control_bg, t.colors.control_bg, egui::Stroke::NONE),
+    };
+    let rest = t.colors.button_bg;
+    let ink = if ui.is_enabled() { t.colors.button_text } else { t.colors.muted };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), crate::ui::fonts::medium_font(t.typography.body), ink);
+    let size = egui::vec2((galley.size().x + 2.0 * ROW_BUTTON_PAD).max(ROW_BUTTON_MIN_W), ROW_BUTTON_H);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.has_focus();
+        let k = crate::ui::motion::hover(ui.ctx(), resp.id, hot);
+        let fill = if resp.is_pointer_button_down_on() { active } else { crate::ui::motion::mix(rest, hover, k) };
+        let p = ui.painter();
+        p.rect(rect, 8.0, fill, edge, egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2.0, galley, ink);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Rangée de la page Compte : titre (16, graisse moyenne) et valeur dessous à gauche, boutons à
+/// droite (`buttons` renvoie ce qu'ils ont décidé). 63,33 de haut (marge de 12 autour d'un bouton de
+/// 39,33) ; pas de marge sur les côtés, le texte et le bouton touchent les bords de la page.
+fn account_row<R>(ui: &mut egui::Ui, t: &Tokens, title: &str, line: Line<'_>, tip: &str, buttons: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let full = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(full, ROW_BUTTON_H + 2.0 * ROW_PAD_Y), egui::Sense::hover());
+    let inner = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + ROW_PAD_Y), egui::pos2(rect.right(), rect.bottom() - ROW_PAD_Y));
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let out = buttons(&mut right);
+    let used = right.min_rect().width();
+    let text_w = (full - if used > 0.0 { used + ROW_TEXT_GAP } else { 0.0 }).max(1.0);
+    let strong = t.colors.text_strong;
+    let name = egui::WidgetText::from(RichText::new(title).family(crate::ui::fonts::medium()).color(strong)).into_galley(ui, Some(egui::TextWrapMode::Truncate), text_w, egui::TextStyle::Body);
+    let (second, ink) = match line {
+        Line::Value(v) => (RichText::new(v).family(crate::ui::fonts::medium()).color(t.colors.text), t.colors.text),
+        Line::Note(v) => (RichText::new(v).size((t.typography.body - 2.0).max(1.0)).color(t.colors.muted), t.colors.muted),
+    };
+    let more = egui::WidgetText::from(second).into_galley(ui, Some(egui::TextWrapMode::Truncate), text_w, egui::TextStyle::Body);
+    if ui.is_rect_visible(rect) {
+        let h = name.size().y + more.size().y;
+        let top = inner.top() + ((inner.height() - h) / 2.0).max(0.0);
+        let below = egui::pos2(inner.left(), top + name.size().y);
+        ui.painter().galley(egui::pos2(inner.left(), top), name, strong);
+        ui.painter().galley(below, more, ink);
+    }
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +644,107 @@ mod tests {
         assert_eq!(mask_email("sans-arobase"), "••••••••");
         assert_eq!(mask_phone("+33 1 23 45 67 89"), "••••••6789");
         assert_eq!(mask_phone("12"), "••••••12");
+    }
+
+    /// Pose une rangée de la page Compte dans un cadre de `width` points : hauteur occupée et
+    /// largeur du bouton.
+    fn lay_out_row(preset: crate::theme::Preset, width: f32, with_button: bool) -> (f32, Option<egui::Vec2>) {
+        let t = preset.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        let mut out = (0.0, None);
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 100.0, 400.0))), ..Default::default() };
+        // Deux images : la première pose les polices et les repères.
+        for _ in 0..2 {
+            let mut done = ctx.run_ui(raw.clone(), |ui| {
+                ui.set_max_width(width);
+                let before = ui.cursor().top();
+                let mut size = None;
+                account_row(ui, &t, "Titre", Line::Value("valeur"), "info", |ui| {
+                    if with_button {
+                        size = Some(row_button(ui, &t, "Modifier").rect.size());
+                    }
+                });
+                out = (ui.cursor().top() - before - ui.spacing().item_spacing.y, size);
+            });
+            done.textures_delta.clear();
+        }
+        out
+    }
+
+    /// Rangée du client : 63,33 de haut (marge de 12 autour d'un bouton de 39,33) ; bouton de
+    /// 100 de large au moins.
+    #[test]
+    fn account_row_follows_the_client() {
+        for p in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let (h, size) = lay_out_row(p, 600.0, true);
+            assert!((h - 63.33).abs() < 0.02, "{p:?} : hauteur {h}");
+            let size = size.expect("bouton");
+            assert!((size.y - 39.33).abs() < 0.05 && size.x >= 100.0, "{p:?} : bouton {size:?}");
+            // Sans bouton, la rangée garde la même hauteur (les valeurs s'alignent d'une rangée à l'autre).
+            assert!((lay_out_row(p, 600.0, false).0 - 63.33).abs() < 0.02);
+        }
+    }
+
+    /// Le pas entre deux rangées successives vaut la rangée plus l'écart de 8 (71,33).
+    /// Le scope d'écart est recopié ici : l'essai vérifie la hauteur d'une rangée,
+    /// pas le pas réel de la page (la page entière a besoin d'un `App`).
+    #[test]
+    fn account_rows_step_matches_the_client() {
+        for p in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let t = p.tokens();
+            let ctx = egui::Context::default();
+            crate::ui::fonts::install_quiet(&ctx);
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 400.0))), ..Default::default() };
+            let mut tops = Vec::new();
+            for _ in 0..2 {
+                tops.clear();
+                let mut done = ctx.run_ui(raw.clone(), |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = ROW_GAP;
+                        for _ in 0..3 {
+                            tops.push(ui.cursor().top());
+                            account_row(ui, &t, "Titre", Line::Note("note"), "", |_| ());
+                        }
+                    });
+                });
+                done.textures_delta.clear();
+            }
+            assert!((tops[1] - tops[0] - 71.33).abs() < 0.02 && (tops[2] - tops[1] - 71.33).abs() < 0.02, "{p:?} : {tops:?}");
+        }
+    }
+
+    /// Une connexion en carte (préréglages calqués) : fond gris 12 %, filet de 0,667, rayon 8, marge 16,
+    /// 24 entre deux cartes, icône ronde de 32.
+    #[test]
+    fn connection_card_follows_the_client() {
+        assert_eq!((CARD_MARGIN, CARD_RADIUS, CARD_GAP, CARD_ICON), (16, 8, 24.0, 32.0));
+        for p in [crate::theme::Preset::Sombre, crate::theme::Preset::Cendre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let t = p.tokens();
+            let ctx = egui::Context::default();
+            crate::ui::fonts::install_quiet(&ctx);
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 500.0))), ..Default::default() };
+            let mut shapes = Vec::new();
+            for _ in 0..2 {
+                let mut done = ctx.run_ui(raw.clone(), |ui| {
+                    ui.set_max_width(600.0);
+                    connection_card(ui, &t, false, "github", "fictif", "vérifié");
+                    connection_card(ui, &t, true, "steam", "autre", "");
+                });
+                done.textures_delta.clear();
+                shapes = done.shapes.iter().map(|s| s.shape.clone()).collect();
+            }
+            let cards: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r.clone()) } else { None }).filter(|r| r.fill == t.tint_subtle()).collect();
+            assert_eq!(cards.len(), 2, "{p:?} : deux cartes");
+            assert_eq!((cards[0].corner_radius.nw, cards[0].stroke.width, cards[0].stroke.color), (8, 0.667, t.edge_subtle()), "{p:?}");
+            assert!((cards[1].rect.top() - cards[0].rect.bottom() - 24.0).abs() < 0.05, "{p:?} : écart {}", cards[1].rect.top() - cards[0].rect.bottom());
+            assert!((cards[0].rect.width() - 600.0).abs() < 0.01, "{p:?} : pleine largeur");
+            let disks: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = s { Some(*c) } else { None }).collect();
+            assert_eq!(disks.len(), 2, "{p:?}");
+            assert_eq!(disks[0].radius, 16.0, "{p:?} : icône de 32");
+            assert!((disks[0].center.x - 16.0 - cards[0].rect.left() - 16.0).abs() < 1.0, "{p:?} : marge de 16 (et le filet) à gauche");
+            assert!((disks[0].center.y - 16.0 - cards[0].rect.top() - 16.0).abs() < 1.0, "{p:?} : marge de 16 en haut");
+        }
     }
 
     #[test]

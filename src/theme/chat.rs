@@ -31,6 +31,10 @@ pub struct Pill {
     pub pad: f32,
 }
 
+/// Largeur de plus qu'un embed sans grand média peut prendre par rapport à un embed à image
+/// (521 contre 432 contour compris, valeur relevée sur le client).
+pub const EMBED_TEXT_EXTRA: f32 = 89.0;
+
 /// Mesures d'un embed dans le client : texte courant, émojis, icônes, pied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EmbedText {
@@ -369,6 +373,13 @@ impl Tokens {
     /// Rayon du grand média dans un embed : comme la carte dans le client, celui des images ailleurs.
     pub fn embed_media_radius(&self) -> CornerRadius {
         if self.chat() { self.embed_card_radius() } else { self.r_media() }
+    }
+
+    /// Largeur maximale d'un embed sans grand média (contour compris) : celle d'un embed à image
+    /// (`layout.embed_width`) plus [`EMBED_TEXT_EXTRA`] dans le client, où la carte épouse son
+    /// contenu jusque-là ; `None` quand la carte garde sa largeur fixe (grand média, autres préréglages).
+    pub fn embed_fit_max(&self, big_media: bool) -> Option<f32> {
+        (self.chat() && !big_media).then_some(self.layout.embed_width + EMBED_TEXT_EXTRA)
     }
 
     /// Texte d'un embed : description et valeurs de champ en 14 / 18, émojis de 18 (client).

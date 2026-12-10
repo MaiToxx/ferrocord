@@ -299,9 +299,16 @@ fn is_essential(f: &Field<'_>) -> bool {
     ESSENTIALS.iter().any(|(s, k)| *s == f.section && *k == f.key)
 }
 
+/// Titre d'une section d'Apparence (aussi celui de l'aperçu et des réglages de thème synchronisés) :
+/// 24 en graisse moyenne dans les préréglages calqués (valeur relevée sur le client), demi-gras
+/// de la taille du corps ailleurs.
 pub(super) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.label(RichText::new(text).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong));
+    let text = if t.calque() { RichText::new(text).family(crate::ui::fonts::medium()).size(HEADING_SIZE) } else { RichText::new(text).family(crate::ui::fonts::demi()).strong() };
+    ui.label(text.color(t.colors.text_strong));
 }
+
+/// Taille des titres de section d'Apparence dans les préréglages calqués (valeur relevée sur le client).
+pub(super) const HEADING_SIZE: f32 = 24.0;
 
 /// Une ligne du panneau : libellé court à gauche (détail en infobulle),
 /// réglage à droite.
@@ -401,6 +408,43 @@ fn contrast_warnings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, e: &Tokens) {
         if r < min {
             let msg = f::low_contrast(lang, name.get(lang), i18n::decimal(lang, r, 1), i18n::decimal(lang, min, 1));
             ui.add(egui::Label::new(RichText::new(msg).color(t.colors.danger)).wrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+    use crate::theme::Preset;
+
+    /// Police et taille du texte `text` posé par `heading`.
+    fn heading_font(p: Preset) -> egui::FontId {
+        let t = p.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        t.apply(&ctx);
+        let mut font = None;
+        let mut done = ctx.run_ui(Default::default(), |ui| heading(ui, &t, "Titre"));
+        done.textures_delta.clear();
+        for s in &done.shapes {
+            if let egui::Shape::Text(text) = &s.shape {
+                font = text.galley.job.sections.first().map(|s| s.format.font_id.clone());
+            }
+        }
+        font.unwrap_or_else(|| panic!("titre non dessiné"))
+    }
+
+    /// Titre de section : 24 en graisse moyenne dans les calqués ; les autres préréglages gardent le demi-gras du corps.
+    #[test]
+    fn headings_are_24_medium_in_calque_presets() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let f = heading_font(p);
+            assert_eq!((f.size, f.family), (HEADING_SIZE, crate::ui::fonts::medium()), "{p:?}");
+        }
+        assert_eq!(HEADING_SIZE, 24.0);
+        for p in [Preset::Rouille, Preset::Minuit] {
+            let f = heading_font(p);
+            assert!(f.size < HEADING_SIZE && f.family == crate::ui::fonts::demi(), "{p:?} : {f:?}");
         }
     }
 }

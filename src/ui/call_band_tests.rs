@@ -361,3 +361,50 @@ fn the_voice_panel_and_the_ring_menu_are_drawn() {
     click(&mut app, &absent);
     assert!(find(&settle(&mut app), &ring).is_none(), "pas de menu hors de l'appel");
 }
+
+/// Plus petit aplat opaque qui contient `inside` et couvre la largeur de `wide` : le fond de la bande.
+fn band_fill(out: &egui::FullOutput, inside: Rect, wide: Rect) -> Color32 {
+    fn walk(shape: &egui::Shape, f: &mut dyn FnMut(&egui::epaint::RectShape)) {
+        match shape {
+            egui::Shape::Rect(r) => f(r),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, f)),
+            _ => {}
+        }
+    }
+    let mut best: Option<(f32, Color32)> = None;
+    for clipped in &out.shapes {
+        walk(&clipped.shape, &mut |r| {
+            let area = r.rect.width() * r.rect.height();
+            if r.fill.a() == 255 && r.rect.contains_rect(inside) && r.rect.x_range().contains(wide.left()) && r.rect.x_range().contains(wide.right()) && best.is_none_or(|(a, _)| area < a) {
+                best = Some((area, r.fill));
+            }
+        });
+    }
+    best.expect("fond de la bande introuvable").1
+}
+
+/// Sans vidéo, la bande prend la surface haute du thème ; avec vidéo, elle reste noire (calqués).
+#[test]
+fn the_band_takes_the_theme_surface_without_video() {
+    use crate::theme::Preset;
+    let rgb = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
+    for (preset, plain, video) in [(Preset::Sombre, rgb(0x242429), Color32::BLACK), (Preset::Clair, rgb(0xffffff), Color32::BLACK), (Preset::Rouille, rgb(0x1a1b1e), rgb(0x1a1b1e))] {
+        let mut app = app_in_dm();
+        app.set_theme(preset.tokens());
+        app.store.voice_join_call(MP);
+        app.store.apply(call(Vec::new(), vec![state(1), state(ALICE)]));
+        let out = settle(&mut app);
+        assert_eq!(band_fill(&out, must(&out, "Raccrocher"), must(&out, "Bonjour du MP")), plain, "{} sans vidéo", preset.key());
+        app.store.apply(call(Vec::new(), vec![state(1), VoiceState { self_video: true, ..state(ALICE) }]));
+        let out = settle(&mut app);
+        assert_eq!(band_fill(&out, must(&out, "Raccrocher"), must(&out, "Bonjour du MP")), video, "{} avec vidéo", preset.key());
+    }
+}
+
+/// Le bandeau ne peint plus rien avec `call_bg()` : tout passe par le fond de la bande.
+#[test]
+fn the_band_source_never_paints_with_call_bg() {
+    let src = include_str!("call_band.rs");
+    let code = src.split("mod tests {").next().unwrap();
+    assert!(!code.contains("call_bg()"), "call_band.rs doit utiliser call_band_bg");
+}

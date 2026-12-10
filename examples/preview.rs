@@ -720,7 +720,9 @@ fn generate_cosmetic(kind: &str, id: u64, size: &str) -> Option<Option<Vec<u8>>>
     let seed = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     Some(match kind {
         "decoration" => png(image::DynamicImage::ImageRgba8(decoration_frame(id, side?, 0.0))),
-        "decoration-animee" => gif((0..10).map(|i| decoration_frame(id, side.unwrap_or(96), i as f32 / 100.0)), 80),
+        // Toujours 288 px : taille supposée de l'APNG d'origine servi tel quel
+        // (240 × 1,2, non vérifiée, voir la passerelle), quelle que soit la taille demandée.
+        "decoration-animee" => gif((0..10).map(|i| decoration_frame(id, 288, i as f32 / 100.0)), 80),
         // Plaque : taille fixe, motif rayé qui se fond vers la gauche.
         "plaque" => png(image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(448, 84, |x, y| {
             let u = x as f32 / 448.0;
@@ -1998,6 +2000,8 @@ enum Scene {
     EnteteCloche,
     /// Menu du serveur ouvert sous l'en-tête de la colonne des salons (lignes de menu du lot V1).
     MenuServeur,
+    /// Lot L69 : fenêtre flottante des épingles ouverte sous le bouton de l'en-tête.
+    Epingles,
     /// Lot U (vue `amis`) : menu complet d'un utilisateur ouvert sur un ami.
     MenuUtilisateur,
     /// Catégories de contacts : deux catégories garnies (page Amis et colonne des MP).
@@ -3324,6 +3328,8 @@ fn call_video_store(s: &mut Store, scene: Option<Scene>) {
     match scene {
         Some(Scene::AppelDirect) => {
             let key = stream_key(Some(VOICE_GUILD), VOICE_ROOM, EVE);
+            // Je suis dans le salon, sinon le direct n'est pas regardé et la tuile n'a ni boutons ni barre de son.
+            s.voice.me = Some(ferrocord::state::voice::MyVoice { guild_id: Some(VOICE_GUILD), channel_id: VOICE_ROOM });
             s.video_watch(&key);
             for name in ["stream_create", "stream_update"] {
                 for e in packet(&fixture(name)) {
@@ -4482,6 +4488,7 @@ fn args() -> Result<Args, String> {
                     Some("entete-archives") => Scene::EnteteArchives,
                     Some("entete-cloche") => Scene::EnteteCloche,
                     Some("menu-serveur") => Scene::MenuServeur,
+                    Some("epingles") => Scene::Epingles,
                     Some("menu-utilisateur") => Scene::MenuUtilisateur,
                     Some("categories-amis") => Scene::CategoriesAmis,
                     Some("demandes") => Scene::Demandes,
@@ -5316,6 +5323,10 @@ fn overrides_toml(base: Preset, set: &[(String, String, String)]) -> String {
 }
 
 fn with_overrides(p: Preset, set: &[(String, String, String)]) -> Tokens {
+    // Sans réglage : le préréglage lui-même (un fichier sans `version` serait migré, et Rouille y devient Sombre).
+    if set.is_empty() {
+        return p.tokens();
+    }
     ferrocord::theme::parse(&overrides_toml(p, set)).unwrap_or_else(|_| p.tokens())
 }
 
@@ -5791,6 +5802,10 @@ fn main() -> eframe::Result {
                 }
                 Some(Scene::EnteteCloche) => {
                     app.show_head_popup("cloche");
+                }
+                Some(Scene::Epingles) => {
+                    app.open(Some(ALPHA), GENERAL);
+                    app.show_pins();
                 }
                 Some(Scene::MenuServeur) => {
                     app.show_head_popup("serveur");

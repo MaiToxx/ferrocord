@@ -54,7 +54,7 @@ lancé pour cet audit.
 | Réponses, avec choix de mentionner l'auteur | fait | `MENTION_AUTHOR`, `ui/msg_actions.rs` |
 | Flèche haut : modifier son dernier message | fait | `ui/msg_actions.rs:633` |
 | Transfert de message | fait | `Action::Forward` |
-| Épingles (épingler, panneau, saut) | fait | `ui/pins.rs` |
+| Épingles (épingler, fenêtre flottante sous le bouton, saut) | fait | `ui/pins.rs` |
 | Copier le texte, le lien, l'identifiant | fait | menu du message |
 | **Marquer comme non lu** | **fait** | entrée « Marquer comme non lu » du menu du message (`Action::MarkUnread`, `RelationsCmd::Unack`, lot M) |
 | Menu « ⋯ » de la barre de survol, réactions rapides (3 emojis récents) dans la barre et en tête du menu | **fait** | réactions rapides et bouton « ⋯ » (`ui/msg_actions.rs`, lot M) |
@@ -163,7 +163,7 @@ lancé pour cet audit.
 | Champ « Envoyer un message » en bas de la carte | partiel | bouton « Envoyer un message » qui ouvre le MP, pas de champ |
 | Modifier son profil : nom, pronoms, bio, couleur, avatar, bannière | fait | `ui/settings/account.rs`, `ui/settings/avatar.rs` |
 | Profil **par serveur** : pseudo, avatar, bannière, bio, pronoms | **fait** | bio et pronoms par serveur (`ui/profile_edit.rs`, lot U) |
-| Aperçu du profil pendant la modification | **fait** | la carte du profil, modifiable sur place, au centre de la fenêtre (`ui/profile_edit_card.rs`) |
+| Aperçu du profil pendant la modification | **fait** | la carte du profil, modifiable sur place, au centre de la fenêtre (`ui/profile_edit_card.rs`) ; dans les préréglages calqués, fenêtre de 1202 sur 800 au plus, colonne de 242 et carte de 400 (valeurs relevées sur le client) |
 | Rôles sur la carte, avec ajout et retrait d'un rôle depuis la carte | **fait** | rôles à cocher dans le menu de la personne (`ui/user_menu.rs`) ; pas de « + » sur la carte elle-même |
 
 ### 1.7 Serveurs

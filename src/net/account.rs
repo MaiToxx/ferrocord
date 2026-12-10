@@ -154,9 +154,19 @@ impl<'de> Deserialize<'de> for RawGuildSettingsList {
     }
 }
 
+/// `notification_settings` du READY et de NOTIFICATION_SETTINGS_UPDATE.
+#[derive(Deserialize)]
+pub(super) struct RawNotificationSettings {
+    #[serde(default)]
+    flags: u64,
+}
+
 /// Événements de réglages tirés du READY, à publier après `Event::Ready`.
-pub(super) fn from_ready(proto: Option<String>, guilds: Option<RawGuildSettingsList>) -> Vec<Event> {
+pub(super) fn from_ready(proto: Option<String>, guilds: Option<RawGuildSettingsList>, notif: Option<RawNotificationSettings>) -> Vec<Event> {
     let mut out = Vec::new();
+    if let Some(n) = notif {
+        out.push(Event::Account(AccountEvent::NotificationFlags { flags: n.flags, from_ready: true }));
+    }
     // Absents (bot, ou champ omis) : rien n'est supposé, la page proposera une lecture.
     if let Some(p) = proto {
         out.push(Event::Account(AccountEvent::Proto { bytes: b64::decode(&p), partial: false }));
@@ -197,6 +207,12 @@ pub(super) fn dispatch(kind: &str, d: &str, out: &Out) -> bool {
         "USER_GUILD_SETTINGS_UPDATE" => {
             if let Ok(g) = serde_json::from_str::<RawGuildSettings>(d) {
                 out.send(Event::Account(AccountEvent::GuildSettingsUpdate(g.into_notif())));
+            }
+            true
+        }
+        "NOTIFICATION_SETTINGS_UPDATE" => {
+            if let Ok(n) = serde_json::from_str::<RawNotificationSettings>(d) {
+                out.send(Event::Account(AccountEvent::NotificationFlags { flags: n.flags, from_ready: false }));
             }
             true
         }
@@ -705,7 +721,7 @@ mod tests {
     fn guild_settings_of_the_ready() {
         let v: Value = serde_json::from_str(&fixture("user_guild_settings")).unwrap();
         let list: RawGuildSettingsList = serde_json::from_str(&v["d"]["user_guild_settings"].to_string()).unwrap();
-        let events = from_ready(None, Some(list));
+        let events = from_ready(None, Some(list), None);
         let m = by_guild(&events);
         let g = &m[&Some(5000000000000000001)];
         assert!(g.mute.on && g.mute.until_ms == Some(1_893_456_000_000));
@@ -724,7 +740,44 @@ mod tests {
         assert_eq!(m.len(), 2);
         // Ancienne forme : tableau.
         let plain: RawGuildSettingsList = serde_json::from_str(r#"[{"guild_id":"7","muted":true}]"#).unwrap();
-        assert!(by_guild(&from_ready(None, Some(plain)))[&Some(7)].mute.on);
+        assert!(by_guild(&from_ready(None, Some(plain), None))[&Some(7)].mute.on);
+    }
+
+    fn ready_events(extra: &str) -> Vec<Event> {
+        let mut v: Value = serde_json::from_str(&fixture("ready_user_classic")).unwrap();
+        let g: Value = serde_json::from_str(&fixture("user_guild_settings")).unwrap();
+        let d = v["d"].as_object_mut().unwrap();
+        d.insert("user_guild_settings".into(), g["d"]["user_guild_settings"].clone());
+        if !extra.is_empty() {
+            d.insert("notification_settings".into(), serde_json::from_str(extra).unwrap());
+        }
+        let mut r: super::super::raw::RawReady = serde_json::from_str(&v["d"].to_string()).expect("le READY doit se décoder");
+        from_ready(r.user_settings_proto.take(), r.user_guild_settings.take(), r.notification_settings.take())
+    }
+
+    #[test]
+    fn notification_flags_of_the_ready() {
+        let events = ready_events(r#"{"flags":16}"#);
+        assert!(matches!(&events[0], Event::Account(AccountEvent::NotificationFlags { flags: 16, from_ready: true })), "{events:?}");
+        assert!(matches!(&events[1], Event::Account(AccountEvent::GuildSettings { .. })), "{events:?}");
+        // Illisible ou nul : le READY passe, aucun drapeau.
+        for bad in [r#""x""#, "null", ""] {
+            let events = ready_events(bad);
+            assert!(!events.iter().any(|e| matches!(e, Event::Account(AccountEvent::NotificationFlags { .. }))), "{bad}");
+            assert!(matches!(&events[0], Event::Account(AccountEvent::GuildSettings { .. })));
+        }
+    }
+
+    #[test]
+    fn notification_settings_update_event() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Out { tx, wake: Arc::new(|| {}), people: Default::default(), watch: Default::default(), interest: Default::default() };
+        assert!(dispatch("NOTIFICATION_SETTINGS_UPDATE", r#"{"flags":48}"#, &out));
+        assert!(dispatch("NOTIFICATION_SETTINGS_UPDATE", r#"{"flags":"x"}"#, &out));
+        drop(out);
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(&events[0], Event::Account(AccountEvent::NotificationFlags { flags: 48, from_ready: false })));
     }
 
     #[test]

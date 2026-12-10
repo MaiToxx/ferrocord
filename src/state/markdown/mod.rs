@@ -114,6 +114,68 @@ pub struct Doc {
     pub embeds: Vec<(usize, usize, Doc)>,
     /// Textes des composants du message (lot T11), dans l'ordre de `Component::texts`.
     pub components: Vec<Doc>,
+    /// Largeurs mesurées des embeds sans grand média (une case par embed), gardées avec le
+    /// document pour que la hauteur mesurée et la hauteur dessinée du message concordent.
+    pub embed_widths: EmbedWidths,
+}
+
+/// Case d'un embed : clé de ce qui a produit les largeurs, et les largeurs.
+type Slot = Option<(u64, [f32; 2])>;
+
+/// Largeurs brutes `[colonne de texte, pied]` d'un embed, avec la clé de ce qui les a produites
+/// (polices, échelle, styles de texte, pied) : une case par embed, 64 au plus. Une mémoire
+/// d'affichage, pas une donnée du message : copie vide, toujours égale à une autre.
+#[derive(Default)]
+pub struct EmbedWidths(std::sync::Mutex<Vec<Slot>>);
+
+/// Embeds retenus par message : au-delà, aucune largeur n'est gardée (mesure refaite à chaque fois).
+const EMBED_WIDTH_SLOTS: usize = 64;
+
+impl EmbedWidths {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Vec<Slot>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Largeurs gardées pour l'embed `index` si elles l'ont été avec la clé `key`.
+    pub fn get(&self, index: usize, key: u64) -> Option<[f32; 2]> {
+        self.slots().get(index).copied().flatten().filter(|(k, _)| *k == key).map(|(_, w)| w)
+    }
+
+    /// Garde les largeurs de l'embed `index` sous la clé `key`.
+    pub fn put(&self, index: usize, key: u64, w: [f32; 2]) {
+        if index >= EMBED_WIDTH_SLOTS {
+            return;
+        }
+        let mut slots = self.slots();
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        slots[index] = Some((key, w));
+    }
+
+    /// Largeurs gardées pour l'embed `index`, quelle que soit la clé (essais).
+    #[cfg(test)]
+    pub fn peek(&self, index: usize) -> Option<[f32; 2]> {
+        self.slots().get(index).copied().flatten().map(|(_, w)| w)
+    }
+}
+
+impl Clone for EmbedWidths {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for EmbedWidths {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for EmbedWidths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmbedWidths")
+    }
 }
 
 impl Doc {

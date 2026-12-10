@@ -920,13 +920,10 @@ impl App {
     fn profile_window(&self, ctx: &egui::Context, e: &mut Editor, me: &User, shown: &Shown, shift: f32, asked: &mut Asked) {
         let t = self.theme.clone();
         let lang = self.lang;
-        let screen = ctx.content_rect();
-        // Petite fenêtre : l'éditeur la prend toute.
-        let air = if screen.width() < 720.0 || screen.height() < 520.0 { 0.0 } else { (t.spacing.card_pad * 1.5).round() };
-        let size = (screen.size() - egui::Vec2::splat(2.0 * air)).max(egui::vec2(280.0, 240.0));
+        let size = window_size(&t, ctx.content_rect());
         let frame = egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(t.r_card()).shadow(t.shadow(crate::theme::Elevation::Window));
         let dirty = !e.steps().is_empty();
-        let shown_modal = egui::Modal::new(Id::unique("ferrocord.profil.edition")).frame(frame).show(ctx, |ui| {
+        let shown_modal = egui::Modal::new(Id::unique("ferrocord.profil.edition")).frame(frame).backdrop_color(super::widgets::modal_veil(&t)).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let (win, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             let lay = Layout::of(&t, win, e, dirty || e.busy());
@@ -938,7 +935,8 @@ impl App {
             };
             // Colonne de gauche, sur un fond plus sombre.
             let r = t.r_card();
-            ui.painter().rect_filled(lay.left, egui::CornerRadius { ne: 0, se: 0, ..r }, t.colors.bg0);
+            let left_fill = left_fill(&t);
+            ui.painter().rect_filled(lay.left, egui::CornerRadius { ne: 0, se: 0, ..r }, left_fill);
             child(ui, lay.left, &mut |ui| self.editor_left(ui, &t, e, me, shown, lay.left_open, asked));
             if let Some(center) = lay.center {
                 child(ui, center, &mut |ui| {
@@ -970,11 +968,11 @@ impl App {
                 });
             }
             // Croix, en haut à droite.
-            let side = t.spacing.control_height.max(28.0);
-            let cross = egui::Rect::from_min_size(egui::pos2(win.right() - side - t.spacing.item_x * 1.5, win.top() + t.spacing.item_x * 1.5), egui::Vec2::splat(side));
+            let cross = close_rect(&t, win);
             child(ui, cross, &mut |ui| {
                 ui.painter().rect_filled(cross, t.r_row(), t.colors.bg0.gamma_multiply(0.6));
-                asked.close |= super::widgets::close_button(ui, &t, crate::i18n::t::CLOSE_TIP.get(lang)).clicked();
+                let tip = crate::i18n::t::CLOSE_TIP.get(lang);
+                asked.close |= if t.calque() { small_close(ui, &t, tip).clicked() } else { super::widgets::close_button(ui, &t, tip).clicked() };
             });
             if let Some(bar) = lay.bar {
                 self.editor_bar(ui, &t, e, bar.translate(egui::vec2(shift, 0.0)), dirty, asked);
@@ -1017,6 +1015,46 @@ impl App {
     }
 }
 
+/// Croix de l'éditeur dans les préréglages calqués : comme celle des fenêtres (à moitié opaque au
+/// repos, pleine au survol, sans fond) mais de 16 dans la boîte de 32 (valeur relevée sur le
+/// client) ; `widgets::close_button`, partagée par toutes les fenêtres, garde ses 24.
+fn small_close(ui: &mut egui::Ui, t: &crate::theme::Tokens, tip_text: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(super::widgets::close_side(t)), egui::Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let k = super::motion::toward(ui.ctx(), resp.id, hot, super::motion::dur::CLOSE);
+    let ink = t.colors.text_strong.gamma_multiply(egui::lerp(0.5..=1.0, k));
+    crate::theme::icons::paint(crate::theme::icons::Icon::Close, ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(CLOSE_ICON)), ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip_text));
+    super::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip_text)
+}
+
+/// Fenêtre calquée : largeur et hauteur au plus.
+pub(super) const WINDOW_MAX: (f32, f32) = (1202.0, 800.0);
+
+/// Côté de l'icône de la croix dans les préréglages calqués (valeur relevée sur le client).
+pub(super) const CLOSE_ICON: f32 = 16.0;
+
+/// Taille de la fenêtre de l'éditeur : presque tout l'écran, plafonnée à `WINDOW_MAX` dans les
+/// préréglages calqués (la fenêtre modale la centre d'elle-même) ; petite fenêtre : tout l'écran.
+pub(super) fn window_size(t: &crate::theme::Tokens, screen: egui::Rect) -> egui::Vec2 {
+    let air = if screen.width() < 720.0 || screen.height() < 520.0 { 0.0 } else { (t.spacing.card_pad * 1.5).round() };
+    let size = (screen.size() - egui::Vec2::splat(2.0 * air)).max(egui::vec2(280.0, 240.0));
+    if t.calque() { size.min(egui::vec2(WINDOW_MAX.0, WINDOW_MAX.1)) } else { size }
+}
+
+/// Fond de la colonne de gauche : `window_bg` dans Onyx seulement, `bg0` ailleurs.
+pub(super) fn left_fill(t: &crate::theme::Tokens) -> egui::Color32 {
+    if t.calque() && t.base == crate::theme::Preset::Onyx && t.colors.window_bg.a() > 0 { t.colors.window_bg } else { t.colors.bg0 }
+}
+
+/// Boîte de la croix de Fermer dans la fenêtre `win` : à 8 du haut et de la droite dans les
+/// préréglages calqués (valeur relevée sur le client), à 12 ailleurs.
+pub(super) fn close_rect(t: &crate::theme::Tokens, win: egui::Rect) -> egui::Rect {
+    let side = super::widgets::close_side(t);
+    let inset = if t.calque() { t.spacing.item_x } else { t.spacing.item_x * 1.5 };
+    egui::Rect::from_min_size(egui::pos2(win.right() - side - inset, win.top() + inset), egui::Vec2::splat(side))
+}
+
 /// Places des colonnes dans la fenêtre.
 pub(super) struct Layout {
     left: egui::Rect,
@@ -1039,9 +1077,23 @@ pub(super) struct Layout {
 
 /// Largeur de la colonne de gauche dépliée, repliée.
 pub(super) const LEFT_OPEN: f32 = 300.0;
+/// Idem dans les préréglages calqués (valeur relevée sur le client).
+const LEFT_OPEN_CALQUE: f32 = 242.0;
 const LEFT_SHUT: f32 = 56.0;
 /// Carte du profil : largeur voulue et plus petite largeur lisible.
 const CARD: f32 = 500.0;
+/// Idem dans les préréglages calqués.
+const CARD_CALQUE: f32 = 400.0;
+
+/// Largeur de la colonne de gauche dépliée.
+pub(super) fn left_open_width(t: &crate::theme::Tokens) -> f32 {
+    if t.calque() { LEFT_OPEN_CALQUE } else { LEFT_OPEN }
+}
+
+/// Largeur voulue de la carte du profil.
+fn card_width(t: &crate::theme::Tokens) -> f32 {
+    if t.calque() { CARD_CALQUE } else { CARD }
+}
 const CARD_MIN: f32 = 300.0;
 /// Colonne des widgets : plus petite et plus grande largeur.
 const BOARD_MIN: f32 = 340.0;
@@ -1050,10 +1102,11 @@ const BOARD_MAX: f32 = 560.0;
 impl Layout {
     fn of(t: &crate::theme::Tokens, win: egui::Rect, e: &Editor, bar: bool) -> Layout {
         let gap = (t.spacing.card_pad * 1.5).round();
+        let (left_open_w, card) = (left_open_width(t), card_width(t));
         // Dépliée d'office quand la fenêtre a la place du profil à côté.
-        let roomy = win.width() >= LEFT_OPEN + CARD + 2.0 * gap;
+        let roomy = win.width() >= left_open_w + card + 2.0 * gap;
         let left_open = e.left_open.unwrap_or(roomy);
-        let mut left_w = if left_open { LEFT_OPEN.min(win.width()) } else { LEFT_SHUT };
+        let mut left_w = if left_open { left_open_w.min(win.width()) } else { LEFT_SHUT };
         let mut rest = win.width() - left_w;
         // Dépliée dans une fenêtre trop étroite pour le profil : elle la prend toute.
         let center_fits = rest >= CARD_MIN + 2.0 * t.spacing.item_x;
@@ -1064,7 +1117,7 @@ impl Layout {
         let left = egui::Rect::from_min_size(win.min, egui::vec2(left_w, win.height()));
         let area = egui::Rect::from_min_max(egui::pos2(left.right(), win.top()), win.max);
         let board = !e.on_guild;
-        let card_w = CARD.min(rest - 2.0 * t.spacing.item_x).max(CARD_MIN.min(rest));
+        let card_w = card.min(rest - 2.0 * t.spacing.item_x).max(CARD_MIN.min(rest));
         let beside = board && rest >= card_w + BOARD_MIN + 3.0 * gap;
         let board_w = if beside { (rest - card_w - 3.0 * gap).min(BOARD_MAX) } else { 0.0 };
         let total = card_w + if beside { gap + board_w } else { 0.0 };

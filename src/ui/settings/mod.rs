@@ -357,16 +357,38 @@ impl App {
         let screen = ui.ctx().content_rect();
         // Disposition mobile (phase 7) : plein écran, une colonne, bouton retour.
         let mobile = self.mobile_active();
-        // Plein écran par-dessus l'application (`shell`).
-        let size = screen.size();
-        let frame = egui::Frame::new().fill(shell::page_fill(&t));
+        // Calqués : fenêtre centrée sur un voile, comme le client (plein écran sous 1080 de large).
+        // Ailleurs : plein écran par-dessus l'application (`shell`).
+        let client = shell::client_window(ui.ctx(), &t, screen);
+        let (size, frame) = match client {
+            Some(c) => (c.rect.size(), t.settings_window_frame(c.framed)),
+            None => (screen.size(), egui::Frame::new().fill(shell::page_fill(&t))),
+        };
+        // Voile derrière la fenêtre : un clic dessus la ferme, comme Échap et le bouton Fermer.
+        // Il ne prend pas le clavier (Tab s'y arrêtait, sur une zone sans nom).
+        if client.is_some_and(|c| c.framed) {
+            let veil = egui::Area::new(Id::unique("parametres_voile")).order(egui::Order::Middle).fixed_pos(screen.min).show(ui.ctx(), |ui| {
+                let resp = ui.allocate_rect(screen, Sense::CLICK);
+                ui.painter().rect_filled(screen, 0.0, super::widgets::modal_veil(&t));
+                resp.clicked()
+            });
+            if veil.inner {
+                self.params.open = false;
+                return;
+            }
+            // egui monte une zone dÃ¨s qu'un bouton s'y appuie, mÃªme sans clic complet : la fenÃªtre
+            // se remet au-dessus du voile Ã  chaque image, sinon elle resterait assombrie et inaccessible.
+            ui.ctx().memory_mut(|m| m.areas_mut().move_to_top(egui::LayerId::new(egui::Order::Middle, Id::unique("parametres"))));
+        }
         egui::Window::new(st::TITLE.get(self.lang))
             .id(Id::unique("parametres"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .fixed_size(size)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            // L'ancre est le centre de la zone utile ; sous la barre de titre intégrée, la fenêtre est
+            // centrée sur l'écran entier (voir `shell::client_window`).
+            .anchor(egui::Align2::CENTER_CENTER, client.map_or(egui::Vec2::ZERO, |c| c.rect.center() - screen.center()))
             .frame(frame)
             .show(ui.ctx(), |ui| {
                 crate::ui::motion::pop_window(ui);
@@ -374,7 +396,7 @@ impl App {
                 ui.set_max_size(size);
                 // Trop étroite pour deux colonnes (fenêtre étroite, zoom) :
                 // la liste des pages ou la page, l'une à la place de l'autre.
-                if !shell::wide_for(ui.ctx(), shell::USER_NAV_WIDTH) {
+                if !shell::wide_for(ui.ctx(), shell::user_nav_width(&t)) {
                     egui::Frame::new().inner_margin(g.inner_margin()).show(ui, |ui| {
                         let inner = size - g.inner_margin().sum();
                         ui.set_min_size(inner);
@@ -390,7 +412,7 @@ impl App {
                                 if !mobile && ui.button(st::ALL_SETTINGS.get(self.lang)).clicked() {
                                     self.params.nav_shown = true;
                                 }
-                                self.settings_page_frame(ui, &t);
+                                self.settings_page_frame(ui, &t, false);
                             }
                         };
                         if mobile {
@@ -402,12 +424,26 @@ impl App {
                     return;
                 }
                 let full = ui.max_rect();
-                let zones = shell::layout_for(full, shell::USER_NAV_WIDTH);
+                if let Some(c) = client {
+                    let z = shell::client_zones(full);
+                    shell::client_backdrop(ui, &t, &c, &z);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(z.nav).layout(Layout::top_down(Align::Min)), |ui| self.settings_nav(ui, &t));
+                    shell::breadcrumb(ui, &t, z.crumb, self.params.page().title().get(self.lang));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(z.page).layout(Layout::top_down(Align::Min)), |ui| {
+                        shell::page_style(ui, &t);
+                        self.settings_page_frame(ui, &t, true);
+                    });
+                    if shell::close_square(ui, &t, self.lang, z.close) {
+                        self.params.open = false;
+                    }
+                    return;
+                }
+                let zones = shell::layout_for(full, shell::user_nav_width(&t), &t);
                 shell::backdrop(ui, &t, full, &zones);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.nav).layout(Layout::top_down(Align::Min)), |ui| self.settings_nav(ui, &t));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.page).layout(Layout::top_down(Align::Min)), |ui| {
                     shell::page_style(ui, &t);
-                    self.settings_page_frame(ui, &t);
+                    self.settings_page_frame(ui, &t, false);
                 });
                 if shell::close_button(ui, &t, self.lang, zones.close) {
                     self.params.open = false;
@@ -415,10 +451,12 @@ impl App {
             });
     }
 
-    fn settings_page_frame(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    /// Page affichée sous l'en-tête. `client` : fenêtre des calqués, dont l'en-tête (fil d'Ariane et
+    /// bouton Fermer) est dessiné par l'appelant ; la page, sans titre, commence 64 sous lui.
+    fn settings_page_frame(&mut self, ui: &mut egui::Ui, t: &Tokens, client: bool) {
         let lang = self.lang;
         let page = self.params.page();
-        if shell::header(ui, t, lang, page.title().get(lang)) {
+        if !client && shell::header(ui, t, lang, page.title().get(lang)) {
             self.params.open = false;
         }
         // Repères des sections : la sous-entrée cliquée y dépose la section à
@@ -428,12 +466,32 @@ impl App {
         shell::anchors_begin(ui.ctx(), goto);
         // Lu avant la zone de défilement, qui consomme la molette.
         let moved = ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.primary_down());
-        let out = egui::ScrollArea::vertical().id_salt(("parametres_page", page as u8)).auto_shrink([false, false]).show(ui, |ui| {
+        let inset = if client { shell::client_page_inset(ui.available_width(), t) } else { 0.0 };
+        let mut area = egui::ScrollArea::vertical().id_salt(("parametres_page", page as u8)).auto_shrink([false, false]);
+        if client {
+            area = area.content_margin(shell::client_page_margin());
             if top {
+                // Le haut de la page est celui de la marge de 64, pas celui de la première ligne.
+                area = area.vertical_scroll_offset(0.0);
+            }
+        }
+        let out = area.show(ui, |ui| {
+            if top && !client {
                 ui.scroll_to_cursor(Some(Align::TOP));
             }
-            self.settings_page(ui, t, page);
-            shell::page_end(ui);
+            if inset > 0.0 {
+                // Page centrée dans le contenu.
+                let mut rect = ui.available_rect_before_wrap();
+                rect.min.x += inset;
+                rect.max.x -= inset;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)), |ui| {
+                    self.settings_page(ui, t, page);
+                    shell::page_end(ui);
+                });
+            } else {
+                self.settings_page(ui, t, page);
+                shell::page_end(ui);
+            }
         });
         let seen = shell::anchors_end(ui.ctx());
         // Défilement à la main (molette, barre) : la section suivie redevient celle de la position.
@@ -451,7 +509,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, t: &Tokens, page: Page) {
         let lang = self.lang;
-        ui.set_max_width(ui.available_width().min(shell::PAGE_WIDTH));
+        ui.set_max_width(ui.available_width().min(shell::page_width(t)));
         // Sans session, rien n'est demandé à Discord (la demande serait perdue).
         if page == Page::Notifications {
             // Réglages de cet ordinateur : sans session aussi.
@@ -624,16 +682,53 @@ pub(super) fn in_discord(ui: &mut egui::Ui, lang: Lang, label: &str, detail: &st
     });
 }
 
-/// Ligne en lecture seule : libellé, valeur.
+/// Ligne en lecture seule : libellé, valeur. Préréglages calqués : la valeur est en graisse
+/// moyenne, comme dans le client.
 pub(super) fn value_row(ui: &mut egui::Ui, label: &str, detail: &str, value: &str) {
+    let medium = shell::detail_ink(ui.ctx()).is_some();
     shell::settings_row(ui, label, detail, true, |ui| {
-        ui.add(egui::Label::new(value).truncate());
+        let text = if medium { RichText::new(value).family(crate::ui::fonts::medium()) } else { RichText::new(value) };
+        ui.add(egui::Label::new(text).truncate());
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Police du texte `value` posé par `value_row`.
+    fn value_font(p: crate::theme::Preset) -> egui::FontId {
+        let t = p.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        t.apply(&ctx);
+        shell::remember(&ctx, &t);
+        let mut font = None;
+        for _ in 0..2 {
+            let mut done = ctx.run_ui(Default::default(), |ui| value_row(ui, "Libellé", "", "valeur-unique"));
+            done.textures_delta.clear();
+            for s in &done.shapes {
+                if let egui::Shape::Text(text) = &s.shape
+                    && text.galley.text() == "valeur-unique"
+                {
+                    font = text.galley.job.sections.first().map(|s| s.format.font_id.clone());
+                }
+            }
+        }
+        font.unwrap_or_else(|| panic!("valeur non dessinée"))
+    }
+
+    /// La valeur d'une rangée en lecture seule est en graisse moyenne dans les calqués, normale ailleurs.
+    #[test]
+    fn row_value_is_medium_in_calque_presets() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(value_font(p).family, crate::ui::fonts::medium(), "{p:?}");
+        }
+        for p in [Preset::Rouille, Preset::Minuit] {
+            assert_eq!(value_font(p).family, egui::FontFamily::Proportional, "{p:?}");
+        }
+    }
 
     #[test]
     fn search_ignores_case_and_accents() {

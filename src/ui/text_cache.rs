@@ -88,18 +88,9 @@ fn id() -> egui::Id {
     egui::Id::unique("ferrocord-mises-en-page")
 }
 
-/// Mise en page de `job` pour `ui` : celle d'une image précédente si le même
-/// texte, au même format et à la même largeur, a déjà été mis en page.
-pub(super) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<Galley> {
-    layout_within(ui, job, MAX_BYTES)
-}
-
-fn layout_within(ui: &egui::Ui, job: LayoutJob, max_bytes: usize) -> Arc<Galley> {
-    let ctx = ui.ctx();
-    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(id()).clone());
-    let Ok(mut c) = cache.lock() else {
-        return ui.fonts_mut(|f| f.layout_job(job));
-    };
+/// Met le cache à jour au premier appel d'un passage d'egui : compteur de passages, puis remise à
+/// zéro si l'atlas s'est vidé ou si les polices ont changé (ou viennent de l'être).
+fn advance(ctx: &egui::Context, c: &mut Cache) {
     let pass = ctx.cumulative_pass_nr();
     if c.pass != Some(pass) {
         c.pass = Some(pass);
@@ -115,6 +106,32 @@ fn layout_within(ui: &egui::Ui, job: LayoutJob, max_bytes: usize) -> Arc<Galley>
         c.fill = fill;
         c.fonts = fonts;
     }
+}
+
+/// Génération des polices si elles sont stables à ce passage (aucun changement ce passage-ci ni
+/// au précédent : egui n'applique des polices changées qu'au passage suivant), `None` sinon.
+/// Sert de clé aux mesures qui dépendent des polices.
+pub(super) fn settled_fonts(ui: &egui::Ui) -> Option<u64> {
+    let ctx = ui.ctx();
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(id()).clone());
+    let mut c = cache.lock().ok()?;
+    advance(ctx, &mut c);
+    (!c.again).then_some(c.fonts)
+}
+
+/// Mise en page de `job` pour `ui` : celle d'une image précédente si le même
+/// texte, au même format et à la même largeur, a déjà été mis en page.
+pub(super) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<Galley> {
+    layout_within(ui, job, MAX_BYTES)
+}
+
+fn layout_within(ui: &egui::Ui, job: LayoutJob, max_bytes: usize) -> Arc<Galley> {
+    let ctx = ui.ctx();
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(id()).clone());
+    let Ok(mut c) = cache.lock() else {
+        return ui.fonts_mut(|f| f.layout_job(job));
+    };
+    advance(ctx, &mut c);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     job.hash(&mut h);
     ctx.pixels_per_point().to_bits().hash(&mut h);
@@ -284,6 +301,23 @@ mod tests {
             let b = layout(ui, job("x"));
             assert!(!Arc::ptr_eq(a.as_ref().expect("mise en page"), &b));
         });
+    }
+
+    /// Polices installées : `settled_fonts` attend le passage où egui les a appliquées, puis rend
+    /// leur génération. Le compteur est global aux essais : rien de plus n'est affirmé.
+    #[test]
+    fn settled_fonts_waits_for_the_next_pass() {
+        let ctx = egui::Context::default();
+        run(&ctx, |ui| {
+            settled_fonts(ui);
+        });
+        super::super::fonts::install_builtin(&ctx);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            run(&ctx, |ui| seen.push(settled_fonts(ui)));
+        }
+        assert_eq!(seen[0], None, "au passage qui suit le changement");
+        assert!(seen.iter().any(Option::is_some), "stable au plus tard quelques passages après : {seen:?}");
     }
 
     /// Lot L104 : un message qui mêle hébreu et latin est mis en page dans l'ordre visuel, gardé

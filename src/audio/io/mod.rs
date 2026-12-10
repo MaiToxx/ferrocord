@@ -154,6 +154,8 @@ pub fn is_access_denied(msg: &str) -> bool {
 /// ils ont leur texte dans l'interface, voir [`backend_text`].
 const DRIVER_PANIC: &str = "driver panic";
 const OPEN_TIMEOUT: &str = "open timeout";
+const INPUT_SILENT: &str = "input silent";
+const OUTPUT_SILENT: &str = "output silent";
 
 /// Texte, dans la langue de l'interface, d'un de ces messages (`None` : message du système).
 pub fn backend_text(m: &str, lang: crate::i18n::Lang) -> Option<&'static str> {
@@ -161,6 +163,8 @@ pub fn backend_text(m: &str, lang: crate::i18n::Lang) -> Option<&'static str> {
     match m {
         DRIVER_PANIC => Some(t::ERR_DRIVER_PANIC.get(lang)),
         OPEN_TIMEOUT => Some(t::ERR_OPEN_TIMEOUT.get(lang)),
+        INPUT_SILENT => Some(t::ERR_INPUT_SILENT.get(lang)),
+        OUTPUT_SILENT => Some(t::ERR_OUTPUT_SILENT.get(lang)),
         _ => None,
     }
 }
@@ -264,6 +268,18 @@ mod tests {
 
     fn dev(id: &str, default: bool) -> DeviceInfo {
         DeviceInfo { id: id.into(), name: format!("Micro {id}"), is_default: default }
+    }
+
+    #[test]
+    fn the_silent_errors_have_their_text() {
+        use crate::i18n::Lang;
+        for raw in [INPUT_SILENT, OUTPUT_SILENT] {
+            for lang in [Lang::Fr, Lang::En] {
+                let text = backend_text(raw, lang).expect("texte");
+                assert_ne!(text, raw);
+            }
+            assert!(!is_access_denied(raw));
+        }
     }
 
     #[test]

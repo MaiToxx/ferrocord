@@ -92,7 +92,7 @@ pub fn paint_image(ui: &egui::Ui, images: &Images, rect: Rect, image: Option<Ima
         return false;
     }
     // Avatar ou icône animé (empreinte `a_`) : joué au survol.
-    let play = super::motion::get(ui.ctx()).avatars.now(super::motion::hovered(ui, rect));
+    let play = super::motion::get_in(ui.ctx(), ui.layer_id()).avatars.now(super::motion::hovered(ui, rect));
     match images.get_moving(image, rect.width(), play) {
         Image::Ready(tex) => {
             ui.painter().add(images::textured(rect, r, tex));

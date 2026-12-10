@@ -478,7 +478,7 @@ impl App {
                     return;
                 }
                 let full = ui.max_rect();
-                let zones = shell::layout(full);
+                let zones = shell::layout(full, &t);
                 shell::backdrop(ui, &t, full, &zones);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.nav).layout(Layout::top_down(Align::Min)), |ui| self.guild_settings_nav(ui, &t));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.page).layout(Layout::top_down(Align::Min)), |ui| {
@@ -602,7 +602,7 @@ impl App {
                 self.store.load_expressions(g, kind);
             }
             ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width().min(shell::PAGE_WIDTH));
+                ui.set_max_width(ui.available_width().min(shell::page_width(t)));
                 match win.page {
                     Page::Emojis => emojis::show(self, ui, t, g),
                     Page::Stickers => stickers::show(self, ui, t, g),
@@ -623,7 +623,7 @@ impl App {
                 Page::Members => members::show(self, ui, t, g),
                 page => {
                     ui.scope(|ui| {
-                        ui.set_max_width(ui.available_width().min(shell::PAGE_WIDTH * 1.3));
+                        ui.set_max_width(ui.available_width().min(shell::page_width(t) * 1.3));
                         match page {
                             // Page plus haute que la fenêtre : elle défile dans sa zone (sans cela, tout
                             // le gabarit, colonne et bouton ÉCHAP compris, s'ouvrait décalé).
@@ -640,7 +640,7 @@ impl App {
             return;
         }
         egui::ScrollArea::vertical().id_salt(("parametres_serveur_page", win.page as u8)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(shell::PAGE_WIDTH));
+            ui.set_max_width(ui.available_width().min(shell::page_width(t)));
             // Sans session, rien n'est demandé (la demande serait perdue).
             if !self.online() && !matches!(win.page, Page::Insights | Page::Ownership) {
                 note(ui, t, crate::i18n::table::s::t::OFFLINE.get(lang));

@@ -249,6 +249,108 @@ impl Notifs {
     }
 }
 
+// Drapeaux de notification (docs.discord.food, « User Settings › Notification
+// Settings », « Guild Settings Flags », « Channel Override Flags »).
+
+/// Drapeau du compte : le nouveau système de notifications est en service.
+pub const USE_NEW_NOTIFICATIONS: u64 = 1 << 4;
+/// Drapeau du compte : « mentions pour tout message ».
+pub const MENTION_ON_ALL_MESSAGES: u64 = 1 << 5;
+/// Drapeau d'un serveur : non-lus de tous les messages.
+pub const GUILD_UNREADS_ALL: u64 = 1 << 11;
+/// Drapeau d'un serveur : non-lus des mentions seulement.
+pub const GUILD_UNREADS_MENTIONS: u64 = 1 << 12;
+/// Drapeau d'un salon : non-lus des mentions seulement.
+pub const CHANNEL_UNREADS_MENTIONS: u64 = 1 << 9;
+/// Drapeau d'un salon : non-lus de tous les messages.
+pub const CHANNEL_UNREADS_ALL: u64 = 1 << 10;
+
+/// Relevé des réglages de non-lus du compte, en nombres seulement (journal
+/// local `partage.log`) : dit si le compte se sert du nouveau système.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadSummary {
+    pub new_system: Option<bool>,
+    pub mention_all: Option<bool>,
+    pub guilds: u32,
+    pub muted: u32,
+    pub flag_all: u32,
+    pub flag_mentions: u32,
+    pub level_all: u32,
+    pub level_mentions: u32,
+    pub ch_all: u32,
+    pub ch_mentions: u32,
+    pub any_all: u32,
+}
+
+/// Fonction pure : lit les réglages par référence, sans copie. `guilds` donne
+/// l'identifiant et le niveau par défaut de chaque serveur connu ; les
+/// entrées absentes de cette liste et celle des messages privés ne comptent pas.
+pub fn unread_summary(n: &Notifs, account: Option<u64>, guilds: impl IntoIterator<Item = (u64, Level)>, now_ms: i64) -> UnreadSummary {
+    let mut r = UnreadSummary { new_system: account.map(|f| f & USE_NEW_NOTIFICATIONS != 0), mention_all: account.map(|f| f & MENTION_ON_ALL_MESSAGES != 0), ..Default::default() };
+    for (id, default) in guilds {
+        r.guilds += 1;
+        let entry = n.by_guild.get(&Some(id));
+        if entry.is_some_and(|g| g.mute.active(now_ms)) {
+            r.muted += 1;
+            continue;
+        }
+        let flags = entry.map_or(0, |g| g.flags);
+        let level = match entry.map_or(Level::Inherit, |g| g.level) {
+            Level::Inherit => default,
+            l => l,
+        };
+        let mut any_all = false;
+        if flags & GUILD_UNREADS_ALL != 0 {
+            r.flag_all += 1;
+            any_all = true;
+        } else if flags & GUILD_UNREADS_MENTIONS != 0 {
+            r.flag_mentions += 1;
+        } else if level == Level::All {
+            r.level_all += 1;
+            any_all = true;
+        } else {
+            r.level_mentions += 1;
+        }
+        for c in entry.iter().flat_map(|g| g.channels.values()) {
+            if c.flags & CHANNEL_UNREADS_ALL != 0 {
+                r.ch_all += 1;
+            } else if c.flags & CHANNEL_UNREADS_MENTIONS != 0 {
+                r.ch_mentions += 1;
+            }
+            if !c.mute.active(now_ms) && (c.flags & CHANNEL_UNREADS_ALL != 0 || (c.flags & CHANNEL_UNREADS_MENTIONS == 0 && c.level == Level::All)) {
+                any_all = true;
+            }
+        }
+        r.any_all += u32::from(any_all);
+    }
+    r
+}
+
+impl std::fmt::Display for UnreadSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let t = |v: Option<bool>| match v {
+            Some(true) => "oui",
+            Some(false) => "non",
+            None => "inconnu",
+        };
+        write!(
+            f,
+            "non-lus : nouveau système {}, mentions pour tout message {} ; serveurs {} dont {} muets ; drapeau tous {}, drapeau mentions {}, sans drapeau niveau tous {}, mentions ou rien {} ; salons : drapeau tous {}, drapeau mentions {} ; serveurs avec une source « tous » {}",
+            t(self.new_system),
+            t(self.mention_all),
+            self.guilds,
+            self.muted,
+            self.flag_all,
+            self.flag_mentions,
+            self.level_all,
+            self.level_mentions,
+            self.ch_all,
+            self.ch_mentions,
+            self.any_all
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +418,49 @@ mod tests {
         for v in 0..=4 {
             assert_eq!(Level::from_code(v).code(), v.min(3));
         }
+    }
+
+    fn guild_with(id: u64, flags: u64, level: Level, channels: &[(u64, u64, Level, bool)]) -> (Option<u64>, GuildNotif) {
+        let mut g = GuildNotif::new(Some(id));
+        g.flags = flags;
+        g.level = level;
+        for &(c, f, l, muted) in channels {
+            g.channels.insert(c, ChannelNotif { mute: Mute { on: muted, until_ms: None }, level: l, flags: f });
+        }
+        (Some(id), g)
+    }
+
+    const G: [u64; 5] = [100000000000000001, 100000000000000002, 100000000000000003, 100000000000000004, 100000000000000005];
+
+    #[test]
+    fn unread_summary_counts_sources() {
+        let mut n = Notifs::default();
+        n.by_guild.extend([
+            guild_with(G[0], GUILD_UNREADS_ALL, Level::Inherit, &[]),
+            guild_with(G[1], GUILD_UNREADS_MENTIONS, Level::Inherit, &[(900000000000000001, CHANNEL_UNREADS_ALL, Level::Inherit, false)]),
+            guild_with(G[2], 0, Level::All, &[(900000000000000002, CHANNEL_UNREADS_MENTIONS, Level::Inherit, false)]),
+            guild_with(G[4], 0, Level::Inherit, &[(900000000000000003, CHANNEL_UNREADS_ALL, Level::Inherit, false)]),
+        ]);
+        n.by_guild.get_mut(&Some(G[4])).unwrap().mute = Mute { on: true, until_ms: None };
+        let r = unread_summary(&n, Some(16), G.iter().map(|&g| (g, Level::Mentions)), 0);
+        let want = UnreadSummary { new_system: Some(true), mention_all: Some(false), guilds: 5, muted: 1, flag_all: 1, flag_mentions: 1, level_all: 1, level_mentions: 1, ch_all: 1, ch_mentions: 1, any_all: 3 };
+        assert_eq!(r, want);
+        let line = r.to_string();
+        assert_eq!(line, "non-lus : nouveau système oui, mentions pour tout message non ; serveurs 5 dont 1 muets ; drapeau tous 1, drapeau mentions 1, sans drapeau niveau tous 1, mentions ou rien 1 ; salons : drapeau tous 1, drapeau mentions 1 ; serveurs avec une source « tous » 3");
+        // Aucun identifiant, aucune longue suite de chiffres.
+        let mut run = 0;
+        for c in line.chars() {
+            run = if c.is_ascii_digit() { run + 1 } else { 0 };
+            assert!(run <= 4);
+        }
+    }
+
+    #[test]
+    fn unread_summary_channel_level_all_without_flag() {
+        let mut n = Notifs::default();
+        n.by_guild.extend([guild_with(G[0], 0, Level::Mentions, &[(900000000000000001, 0, Level::All, false)])]);
+        let r = unread_summary(&n, None, [(G[0], Level::Mentions)], 0);
+        assert_eq!((r.any_all, r.ch_all, r.level_mentions), (1, 0, 1));
+        assert!(r.to_string().matches("inconnu").count() == 2);
     }
 }

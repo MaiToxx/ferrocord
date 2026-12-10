@@ -158,6 +158,10 @@ pub(super) struct Screens {
     /// Une page opaque couvre la fenêtre principale : les tuiles n'y sont plus
     /// dessinées, leurs textures restent.
     pub keep: bool,
+    /// Un voile recouvre la fenêtre principale (paramètres en fenêtre) : ses tuiles
+    /// restent sur leur dernière image, sans image prise ni inscription (comme
+    /// `hidden`) ; seules les fenêtres détachées jouent.
+    pub frozen: bool,
     /// Conversion par la carte graphique (`None` : processeur seul).
     gpu: Option<Gpu>,
     /// Le chemin carte est ouvert à `VideoSink` (réserve inscrite).
@@ -201,8 +205,8 @@ impl Screens {
     /// rappel de peinture qui la téléverse et la convertit.
     fn texture(&mut self, ctx: &egui::Context, sink: &VideoSink, tile: &Tile, rect: Rect, painter: &egui::Painter) -> Option<(egui::TextureId, Vec2)> {
         let root = ctx.viewport_id() == egui::ViewportId::ROOT;
-        if root && self.hidden {
-            // Fenêtre principale non vue : ni inscription, ni image prise, la dernière texture reste.
+        if root && (self.hidden || self.frozen) {
+            // Fenêtre principale non vue ou sous un voile : ni inscription, ni image prise, la dernière texture reste.
             return self.textures.get(tile).and_then(Shown::view);
         }
         let ppp = ctx.pixels_per_point();
@@ -268,11 +272,11 @@ impl Screens {
 
     /// Fin d'image : seules les tuiles dessinées gardent une texture et reçoivent des images.
     pub(super) fn end_frame(&mut self, sink: &VideoSink) {
-        let Self { textures, drawn, in_root, detached, keep, hidden, .. } = self;
+        let Self { textures, drawn, in_root, detached, keep, hidden, frozen, .. } = self;
         self.root_shown = in_root.iter().any(|r| *r);
         detached.clear();
         detached.extend(drawn.iter().zip(in_root.iter()).filter(|(_, root)| !**root).map(|(d, _)| d.clone()));
-        if *keep || *hidden {
+        if *keep || *hidden || *frozen {
             rewind_unshown(textures, drawn);
         } else {
             textures.retain(|t, _| drawn.iter().any(|(d, _)| d == t));
@@ -304,7 +308,7 @@ impl Screens {
 
     /// Une tuile est regardée : dans la fenêtre principale vue, ou détachée.
     pub(super) fn watching(&self) -> bool {
-        (self.root_shown && !self.hidden && !self.keep) || self.detached_shown()
+        (self.root_shown && !self.hidden && !self.keep && !self.frozen) || self.detached_shown()
     }
 
     #[cfg(test)]
@@ -330,6 +334,9 @@ pub(super) struct Cx<'a> {
     pub images: &'a Images,
     pub sink: &'a VideoSink,
     pub screens: &'a mut Screens,
+    /// Rectangles que l'appelant peint par-dessus la tuile (croix du plein écran,
+    /// épingle de la fenêtre détachée) : les surimpressions des préréglages calqués les évitent.
+    pub avoid: &'a [Rect],
 }
 
 /// Rectangle de proportions `size` centré dans `area`, aussi grand que possible.
@@ -370,6 +377,118 @@ pub(super) fn grid(area: Rect, n: usize, gap: f32) -> Vec<Rect> {
             Rect::from_min_size(pos2(left + c as f32 * (w + gap), top + r as f32 * (h + gap)), vec2(w, h))
         })
         .collect()
+}
+
+/// Ce qu'il faut savoir pour poser les surimpressions d'une tuile.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OverlayIn {
+    /// Petite tuile de la bande : marges réduites.
+    pub compact: bool,
+    /// Taille de la pastille « EN DIRECT » ; `None` hors direct.
+    pub live: Option<Vec2>,
+    /// Largeur du compte des spectateurs ; `None` sans spectateur.
+    pub viewers_w: Option<f32>,
+    /// Nombre de boutons de survol (0 à 3) ; 0 hors survol.
+    pub buttons: usize,
+    /// Côté d'un bouton.
+    pub side: f32,
+    /// Taille de la barre de son d'un direct regardé ; `None` hors survol.
+    pub sound: Option<Vec2>,
+}
+
+/// Rectangles des surimpressions d'une tuile.
+#[derive(Clone, Copy)]
+pub(super) struct OverlayPlaces {
+    pub live: Option<Rect>,
+    pub viewers: Option<Rect>,
+    /// De droite à gauche : plein écran, détacher, arrêter de regarder.
+    pub buttons: [Rect; 3],
+    pub n: usize,
+    pub sound: Option<Rect>,
+    /// Bord gauche de l'ensemble boutons et barre de son.
+    pub cluster_left: Option<f32>,
+    /// Écart à garder entre ce groupe et l'étiquette du nom.
+    pub gap: f32,
+}
+
+/// Pose les surimpressions d'une tuile. Préréglages calqués : « EN DIRECT » et
+/// spectateurs en haut à droite, boutons en bas à droite, barre de son à leur
+/// gauche ou au-dessus, le tout à l'écart de `avoid` (valeurs relevées sur le
+/// client). Les autres préréglages gardent les positions d'origine.
+pub(super) fn overlay_places(t: &Tokens, rect: Rect, inp: &OverlayIn, avoid: &[Rect]) -> OverlayPlaces {
+    let pad = t.spacing.media_gap.max(2.0);
+    let icon = t.typography.small + 2.0;
+    let mut out = OverlayPlaces { live: None, viewers: None, buttons: [Rect::NOTHING; 3], n: 0, sound: None, cluster_left: None, gap: pad };
+    let n = inp.buttons.min(3);
+    if !t.calque() {
+        out.live = inp.live.map(|s| Rect::from_min_size(rect.min + Vec2::splat(pad), s));
+        if let (Some(l), Some(w)) = (out.live, inp.viewers_w) {
+            out.viewers = Some(Rect::from_min_size(pos2(l.right() + pad / 2.0, l.top()), vec2(w, l.height())));
+        }
+        if n > 0 && rect.width() > icon * 6.0 {
+            let mut right = rect.right() - pad;
+            for b in out.buttons.iter_mut().take(n) {
+                *b = Rect::from_min_size(pos2(right - inp.side, rect.top() + pad), Vec2::splat(inp.side));
+                right -= inp.side + pad / 2.0;
+            }
+            out.n = n;
+        }
+        if let Some(s) = inp.sound
+            && rect.width() > icon * 16.0
+        {
+            out.sound = Some(Rect::from_min_max(pos2(rect.right() - pad - s.x, rect.bottom() - pad - s.y), pos2(rect.right() - pad, rect.bottom() - pad)));
+        }
+        return out;
+    }
+    let (m, g) = if inp.compact { (4.0, 4.0) } else { (12.0, 8.0) };
+    out.gap = g;
+    // Haut : pastille au bord droit, spectateurs à sa gauche ; le groupe glisse à gauche d'un obstacle.
+    if let Some(s) = inp.live {
+        let live = Rect::from_min_size(pos2(rect.right() - 8.0 - s.x, rect.top() + 8.0), s);
+        let viewers = inp.viewers_w.map(|w| Rect::from_min_size(pos2(live.left() - 8.0 - w, live.top()), vec2(w, live.height())));
+        let left = viewers.map_or(live.left(), |v| v.left());
+        let group = Rect::from_min_max(pos2(left, live.top()), live.max);
+        let dx = avoid.iter().filter(|a| group.intersects(a.expand(8.0))).map(|a| a.left() - 8.0 - group.right()).fold(0.0f32, f32::min);
+        out.live = Some(live.translate(vec2(dx, 0.0)));
+        out.viewers = viewers.map(|v| v.translate(vec2(dx, 0.0)));
+    }
+    // Bas : boutons de droite à gauche.
+    if n > 0 && rect.width() > icon * 6.0 {
+        let bottom = rect.bottom() - m;
+        let mut bs = [Rect::NOTHING; 3];
+        let mut right = rect.right() - m;
+        for b in bs.iter_mut().take(n) {
+            *b = Rect::from_min_size(pos2(right - inp.side, bottom - inp.side), Vec2::splat(inp.side));
+            right -= inp.side + g;
+        }
+        let dx = avoid.iter().filter(|a| bs[..n].iter().any(|b| b.intersects(a.expand(g)))).map(|a| a.left() - g - bs[0].right()).fold(0.0f32, f32::min);
+        for b in bs.iter_mut().take(n) {
+            *b = b.translate(vec2(dx, 0.0));
+        }
+        if bs[n - 1].left() >= rect.left() + m {
+            out.buttons = bs;
+            out.n = n;
+        }
+    }
+    if out.n == 0 {
+        return out;
+    }
+    let (first, last) = (out.buttons[0], out.buttons[out.n - 1]);
+    if let Some(s) = inp.sound {
+        let free = |r: Rect| !avoid.iter().any(|a| r.intersects(a.expand(g)));
+        let beside = Rect::from_min_size(pos2(last.left() - g - s.x, rect.bottom() - m - s.y), s);
+        let above = Rect::from_min_size(pos2(first.right() - s.x, first.top() - g - s.y), s);
+        let top_limit = out.live.map_or(rect.top() + m, |l| l.bottom() + 8.0);
+        out.sound = if beside.left() >= rect.left() + m + icon * 4.0 && free(beside) {
+            Some(beside)
+        } else if above.left() >= rect.left() + m && above.top() >= top_limit && free(above) {
+            Some(above)
+        } else {
+            None
+        };
+    }
+    out.cluster_left = Some(out.sound.map_or(last.left(), |b| b.left().min(last.left())));
+    out
 }
 
 /// Petit bouton-icône posé sur une tuile.
@@ -451,6 +570,28 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     });
     // Nom, muet et sourdine en bas à gauche.
     let icon = t.typography.small + 2.0;
+    // Surimpressions : placées avant l'étiquette du nom, qui s'arrête au groupe du bas à droite.
+    let hovered = ui.rect_contains_pointer(rect);
+    let (live_galley, viewers_galley) = if let TileKind::Stream { .. } = v.kind {
+        let live = painter.layout_no_wrap(vt::LIVE.get(lang).to_string(), FontId::proportional(t.typography.small), t.colors.on_accent);
+        let viewers = (v.viewers > 0).then(|| painter.layout_no_wrap(vp::viewers(lang, v.viewers as u64), small.clone(), t.on_media()));
+        (Some(live), viewers)
+    } else {
+        (None, None)
+    };
+    let side = (t.typography.body + pad).min(rect.height() / 3.0);
+    let stopping = matches!((v.kind, &v.tile), (TileKind::Stream { watching: true, mine: false }, Tile::Stream(_)));
+    let buttons = if hovered { usize::from(v.has_video()) * 2 + usize::from(stopping) } else { 0 };
+    let inp = OverlayIn {
+        // Le drapeau des petites tuiles de la bande n'existe pas encore : marges de la grande tuile.
+        compact: false,
+        live: live_galley.as_ref().map(|l| l.size() + vec2(pad * 2.0, pad / 2.0)),
+        viewers_w: viewers_galley.as_ref().map(|g| g.size().x + icon + pad * 2.0),
+        buttons,
+        side,
+        sound: (hovered && v.sound.is_some()).then(|| vec2(icon * 9.0, (t.typography.body + pad * 2.0).min(rect.height() / 3.0))),
+    };
+    let places = overlay_places(t, rect, &inp, cx.avoid);
     let icons_n = usize::from(v.muted) + usize::from(v.deafened);
     let extras = pad * 2.0 + icons_n as f32 * (icon + pad / 2.0);
     let name_h = ui.fonts_mut(|f| f.row_height(&small));
@@ -458,6 +599,11 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     let room = match watch {
         Some(b) if b.bottom() > rect.bottom() - pad * 2.0 - name_h => b.left() - pad - (rect.left() + pad),
         _ => rect.width() - pad * 2.0,
+    };
+    // Au survol, les boutons du bas à droite et la barre de son prennent la place du nom.
+    let room = match places.cluster_left {
+        Some(l) if t.calque() => room.min(l - places.gap - (rect.left() + pad)),
+        _ => room,
     };
     let mut job = egui::text::LayoutJob::simple_singleline(v.name.clone(), small.clone(), t.on_media());
     job.wrap = egui::text::TextWrapping::truncate_at_width((room - extras).max(0.0));
@@ -474,19 +620,19 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     }
     painter.with_clip_rect(pill.intersect(rect)).galley(pos2(x, pill.center().y - name.size().y / 2.0), name, t.on_media());
     let voice_spot = voice_spot.unwrap_or(pill);
-    // Direct : vignette « EN DIRECT » et spectateurs en haut à gauche.
-    if let TileKind::Stream { .. } = v.kind {
-        let live = painter.layout_no_wrap(vt::LIVE.get(lang).to_string(), FontId::proportional(t.typography.small), t.colors.on_accent);
-        let badge = Rect::from_min_size(rect.min + Vec2::splat(pad), live.size() + vec2(pad * 2.0, pad / 2.0));
-        painter.rect_filled(badge, t.r_row(), t.danger_fill());
-        painter.galley(badge.min + vec2(pad, pad / 4.0), live, t.colors.on_accent);
-        if v.viewers > 0 {
-            let text = painter.layout_no_wrap(vp::viewers(lang, v.viewers as u64), small.clone(), t.on_media());
-            let r = Rect::from_min_size(pos2(badge.right() + pad / 2.0, badge.top()), vec2(text.size().x + icon + pad * 2.0, badge.height()));
-            painter.rect_filled(r, t.r_row(), t.media_veil());
-            icons::paint(Glyph::Eye, &painter, Rect::from_center_size(pos2(r.left() + pad / 2.0 + icon / 2.0, r.center().y), Vec2::splat(icon)), t.on_media());
-            painter.galley(pos2(r.left() + pad + icon, r.center().y - text.size().y / 2.0), text, t.on_media());
-        }
+    // Direct : vignette « EN DIRECT » et spectateurs (en haut à droite dans les préréglages calqués).
+    if let Some(r) = places.live
+        && let Some(live) = live_galley
+    {
+        painter.rect_filled(r, t.r_row(), t.danger_fill());
+        painter.galley(r.min + vec2(pad, pad / 4.0), live, t.colors.on_accent);
+    }
+    if let Some(r) = places.viewers
+        && let Some(text) = viewers_galley
+    {
+        painter.rect_filled(r, t.r_row(), t.media_veil());
+        icons::paint(Glyph::Eye, &painter, Rect::from_center_size(pos2(r.left() + pad / 2.0 + icon / 2.0, r.center().y), Vec2::splat(icon)), t.on_media());
+        painter.galley(pos2(r.left() + pad + icon, r.center().y - text.size().y / 2.0), text, t.on_media());
     }
     let mut act = None;
     if let Some(b) = watch
@@ -498,15 +644,12 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             act = Some(TileAct::Watch(key.clone()));
         }
     }
-    // Boutons au survol, en haut à droite.
-    let hovered = ui.rect_contains_pointer(rect);
-    if hovered && rect.width() > icon * 6.0 {
-        let side = (t.typography.body + pad).min(rect.height() / 3.0);
-        let mut right = rect.right() - pad;
+    // Boutons au survol (en bas à droite dans les préréglages calqués, en haut sinon).
+    if places.n > 0 {
+        let mut next = 0;
         let mut slot = || {
-            let r = Rect::from_min_size(pos2(right - side, rect.top() + pad), Vec2::splat(side));
-            right -= side + pad / 2.0;
-            r
+            next += 1;
+            places.buttons[next - 1]
         };
         if v.has_video() && overlay_button(ui, t, slot(), id.with("plein"), vt::FULLSCREEN.get(lang), |p, r, c| icons::paint(Glyph::Fullscreen, p, r, c)) {
             act = Some(TileAct::Fullscreen(v.tile.clone()));
@@ -520,13 +663,11 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             act = Some(TileAct::StopWatching(key.clone()));
         }
     }
-    // Son du direct, au survol, en bas à droite : haut-parleur (couper) et curseur.
+    // Son du direct, au survol : haut-parleur (couper) et curseur.
     if let Some((user, p)) = v.sound
-        && hovered
-        && rect.width() > icon * 16.0
+        && let Some(bar) = places.sound
     {
-        let h = (t.typography.body + pad * 2.0).min(rect.height() / 3.0);
-        let bar = Rect::from_min_max(pos2(rect.right() - pad - icon * 9.0, rect.bottom() - pad - h), pos2(rect.right() - pad, rect.bottom() - pad));
+        let h = bar.height();
         ui.painter().rect_filled(bar, t.r_row(), t.media_veil());
         let speaker = Rect::from_min_size(bar.min, Vec2::splat(h));
         let tip = if p.muted { vt::STREAM_UNMUTE } else { vt::STREAM_MUTE }.get(lang);
@@ -704,5 +845,91 @@ mod tests {
         let mid = (five[3].left() + five[4].right()) / 2.0;
         assert!((mid - 600.0).abs() < 0.5, "{five:?}");
         assert_eq!(contain(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0)), vec2(16.0, 9.0)).width(), 200.0);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::theme::Preset;
+
+    fn inp(buttons: usize, sound: bool) -> OverlayIn {
+        OverlayIn { compact: false, live: Some(vec2(60.0, 17.0)), viewers_w: Some(40.0), buttons, side: 20.0, sound: sound.then(|| vec2(126.0, 24.0)) }
+    }
+
+    fn tile(w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
+    }
+
+    #[test]
+    fn overlay_places_follow_the_client_in_traced_presets() {
+        let t = Preset::Sombre.tokens();
+        let o = overlay_places(&t, tile(640.0, 360.0), &inp(3, true), &[]);
+        let (live, viewers) = (o.live.unwrap(), o.viewers.unwrap());
+        assert_eq!((live.right(), live.top()), (632.0, 8.0));
+        assert_eq!((viewers.right(), viewers.top(), viewers.height()), (live.left() - 8.0, live.top(), live.height()));
+        assert_eq!(o.n, 3);
+        for (b, right) in o.buttons.iter().zip([628.0, 600.0, 572.0]) {
+            assert_eq!((b.right(), b.bottom()), (right, 348.0));
+        }
+        let bar = o.sound.unwrap();
+        assert_eq!((bar.right(), bar.bottom()), (544.0, 348.0));
+        assert!(o.buttons.iter().all(|b| !b.intersects(bar)));
+        assert_eq!(o.cluster_left, Some(418.0));
+        // Petite tuile de la bande : marges réduites.
+        let c = overlay_places(&t, tile(640.0, 360.0), &OverlayIn { compact: true, ..inp(3, true) }, &[]);
+        assert_eq!((c.buttons[0].right(), c.buttons[0].bottom(), c.buttons[1].right()), (636.0, 356.0, 612.0));
+        assert_eq!((c.live.unwrap().right(), c.live.unwrap().top()), (632.0, 8.0));
+        // Tuile moyenne : la barre passe au-dessus des boutons.
+        let o = overlay_places(&t, tile(240.0, 135.0), &inp(3, true), &[]);
+        let bar = o.sound.unwrap();
+        assert_eq!((bar.right(), bar.bottom()), (228.0, 95.0));
+        assert!(o.buttons.iter().all(|b| !b.intersects(bar)) && !bar.intersects(o.live.unwrap()));
+        assert_eq!(o.cluster_left, Some(102.0));
+        // Très petite tuile : boutons seuls, plus de barre.
+        let o = overlay_places(&t, tile(140.0, 79.0), &inp(3, true), &[]);
+        assert!(o.n == 3 && o.sound.is_none());
+        assert_eq!(o.cluster_left, Some(52.0));
+        // Au repos : la pastille seule.
+        let o = overlay_places(&t, tile(640.0, 360.0), &inp(0, false), &[]);
+        assert!(o.n == 0 && o.sound.is_none() && o.cluster_left.is_none());
+        assert_eq!((o.live.unwrap().right(), o.live.unwrap().top()), (632.0, 8.0));
+    }
+
+    #[test]
+    fn overlay_places_avoid_what_the_caller_paints() {
+        let t = Preset::Sombre.tokens();
+        // Plein écran : la pastille reste à gauche de la croix.
+        let screen = tile(1100.0, 720.0);
+        let cross = super::super::exit_rect(&t, screen);
+        let o = overlay_places(&t, screen, &inp(3, true), &[cross]);
+        let (live, viewers) = (o.live.unwrap(), o.viewers.unwrap());
+        assert!(!live.intersects(cross) && !viewers.intersects(cross));
+        assert!(live.right() <= cross.left() - 8.0);
+        // Fenêtre détachée : ni les boutons ni la barre ne touchent l'épingle.
+        let win = tile(480.0, 270.0);
+        let pin = super::super::pin_rect(&t, win);
+        let o = overlay_places(&t, win, &inp(3, true), &[pin]);
+        assert!(o.n > 0);
+        assert!(o.buttons.iter().take(o.n).all(|b| !b.intersects(pin)));
+        assert!(o.sound.is_none_or(|b| !b.intersects(pin)));
+    }
+
+    #[test]
+    fn overlay_places_keep_the_old_layout_in_other_presets() {
+        let t = Preset::Rouille.tokens();
+        let pad = t.spacing.media_gap.max(2.0);
+        let r = tile(640.0, 360.0);
+        let o = overlay_places(&t, r, &inp(3, true), &[]);
+        assert_eq!(o.live.unwrap().min, pos2(pad, pad));
+        assert_eq!(o.buttons[0].right(), 640.0 - pad);
+        assert_eq!(o.buttons[1].right(), 640.0 - pad - 20.0 - pad / 2.0);
+        assert!(o.buttons.iter().all(|b| b.top() == pad));
+        let bar = o.sound.unwrap();
+        assert_eq!((bar.right(), bar.bottom()), (640.0 - pad, 360.0 - pad));
+        assert!(o.cluster_left.is_none());
+        let avoid = [Rect::from_min_size(pos2(560.0, 0.0), vec2(80.0, 80.0))];
+        let b = overlay_places(&t, r, &inp(3, true), &avoid);
+        assert_eq!((b.live, b.viewers, b.buttons, b.sound), (o.live, o.viewers, o.buttons, o.sound));
     }
 }

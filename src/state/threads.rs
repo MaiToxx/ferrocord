@@ -691,7 +691,7 @@ impl Threads {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn thread(id: u64, parent: u64) -> Thread {

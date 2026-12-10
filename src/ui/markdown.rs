@@ -98,6 +98,9 @@ pub(super) struct Look<'a> {
     pub embed: Option<crate::theme::EmbedText>,
     pub compact: bool,
     pub hang: Option<&'a Hang>,
+    /// Mesure de la largeur naturelle d'un embed : cadres de citation et de code épousant leur
+    /// texte, mises en page faites hors du cache (rien n'est gardé ni peint).
+    pub fit: bool,
 }
 
 /// Début de ligne suspendu du mode compact : l'heure dans une boîte de largeur fixe alignée à droite,
@@ -129,14 +132,14 @@ pub(super) fn doc_ui_look(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, d
         body.size = e.size;
     }
     let jumbo = jumbo(doc) && t.jumbo_allowed(look.compact) && look.embed.is_none();
-    let mut r = Render { t, lang, doc, open: &open, zones, body, small: egui::TextStyle::Small.resolve(ui.style()), real, jumbo, versions, embed: look.embed, pills: true, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
+    let mut r = Render { t, lang, doc, open: &open, zones, body, small: egui::TextStyle::Small.resolve(ui.style()), real, jumbo, versions, embed: look.embed, fit: look.fit, pills: true, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
     let blocks = &doc.blocks;
     // Le début de ligne va dans le premier bloc s'il est du texte hors citation ; sinon, sur sa propre ligne.
     let lead_inline = blocks.first().is_some_and(|b| !b.quote && matches!(b.kind, BlockKind::Paragraph | BlockKind::Heading(_) | BlockKind::Subtext));
     let edited_inline = blocks.last().is_some_and(|b| !matches!(b.kind, BlockKind::Code { .. }));
     let hang = look.hang;
     if (!lead.is_empty() || hang.is_some()) && !lead_inline {
-        let mut line = Line::default();
+        let mut line = Line { fit: r.fit, ..Line::default() };
         r.lead(&mut line, lead);
         if let Some(h) = hang {
             r.hang_start(ui, &mut line, h);
@@ -148,7 +151,7 @@ pub(super) fn doc_ui_look(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, d
         }
         line.show(ui, t, r.zones);
     } else if blocks.is_empty() && edited {
-        let mut line = Line::default();
+        let mut line = Line { fit: r.fit, ..Line::default() };
         r.edited(&mut line);
         line.show(ui, t, r.zones);
     }
@@ -158,7 +161,9 @@ pub(super) fn doc_ui_look(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, d
         if blocks[i].quote {
             let end = blocks[i..].iter().position(|b| !b.quote).map_or(blocks.len(), |k| i + k);
             let inner = egui::Frame::new().inner_margin(t.quote_indent()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                if !r.fit {
+                    ui.set_width(ui.available_width());
+                }
                 for (k, b) in blocks.iter().enumerate().take(end).skip(i) {
                     r.first = k == 0;
                     r.block(ui, b, &[], None, edited && edited_inline && k == last);
@@ -176,7 +181,7 @@ pub(super) fn doc_ui_look(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, d
         }
     }
     if edited && !blocks.is_empty() && !edited_inline {
-        let mut line = Line::default();
+        let mut line = Line { fit: r.fit, ..Line::default() };
         r.edited(&mut line);
         line.show(ui, t, r.zones);
     }
@@ -189,7 +194,7 @@ pub(super) fn line_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, doc: 
     let open = if doc.spoilers > 0 { revealed(ui.ctx(), msg) } else { Revealed::default() };
     let mut zones = Zones::new();
     let font = FontId::new(size, FontFamily::Proportional);
-    let r = Render { t, lang, doc, open: &open, zones: &mut zones, body: font.clone(), small: font.clone(), real: super::fonts::real(ui.ctx()), jumbo: false, versions: false, embed: None, pills: false, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
+    let r = Render { t, lang, doc, open: &open, zones: &mut zones, body: font.clone(), small: font.clone(), real: super::fonts::real(ui.ctx()), jumbo: false, versions: false, embed: None, fit: false, pills: false, heading: false, first: false, base: ui.scope_id(), msg, seq: std::cell::Cell::new(0) };
     let mut line = Line::default();
     for (i, b) in doc.blocks.iter().enumerate() {
         if i > 0 {
@@ -324,6 +329,8 @@ struct Render<'a> {
     versions: bool,
     /// Texte d'un embed : corps, interligne et émojis du client (préréglages calqués).
     embed: Option<crate::theme::EmbedText>,
+    /// Mesure de largeur d'un embed ([`Look::fit`]).
+    fit: bool,
     /// Fonds arrondis peints sous les passages (code en ligne, mention, divulgâcheur, heure) :
     /// faux pour un extrait d'une ligne, qui garde les fonds de la police.
     pills: bool,
@@ -452,7 +459,7 @@ impl Render<'_> {
             _ if b.quote => (self.body.clone(), t.quote_ink()),
             _ => (self.body.clone(), t.colors.text),
         };
-        let mut line = Line::default();
+        let mut line = Line { fit: self.fit, ..Line::default() };
         self.lead(&mut line, lead);
         if let Some(h) = hang {
             self.hang_start(ui, &mut line, h);
@@ -467,13 +474,16 @@ impl Render<'_> {
             BlockKind::Code { spoiler, .. } => {
                 let frame = egui::Frame::new().fill(t.markdown.code_bg).stroke(t.border()).corner_radius(t.r_code()).inner_margin(t.code_margin());
                 let zones = &mut *self.zones;
-                // Au plus 90 % de la largeur du message dans le client.
-                let width = t.code_block_width(ui.available_width());
+                // Au plus 90 % de la largeur du message dans le client, toute la largeur dans un embed.
+                let width = if self.embed.is_some() { ui.available_width() } else { t.code_block_width(ui.available_width()) };
+                let fit = self.fit;
                 let resp = ui
                     .scope(|ui| {
                         ui.set_max_width(width);
                         frame.show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            if !fit {
+                                ui.set_width(ui.available_width());
+                            }
                             line.show(ui, t, zones);
                         })
                     })
@@ -701,7 +711,7 @@ impl Render<'_> {
 /// Comme `Label::new(job).wrap().selectable(true)`, avec la mise en page
 /// gardée d'une image à l'autre ([`super::text_cache`]) : revenir dans un
 /// salon ne refait pas celle de chaque message.
-fn wrapped_label(ui: &mut egui::Ui, mut job: LayoutJob) -> (egui::Pos2, std::sync::Arc<egui::Galley>, egui::Response) {
+fn wrapped_label(ui: &mut egui::Ui, mut job: LayoutJob, fit: bool) -> (egui::Pos2, std::sync::Arc<egui::Galley>, egui::Response) {
     super::fonts::route_marks(ui, &mut job);
     let layout = *ui.layout();
     // Rangée qui passe à la ligne : egui décale la première ligne, cas laissé à egui.
@@ -711,7 +721,8 @@ fn wrapped_label(ui: &mut egui::Ui, mut job: LayoutJob) -> (egui::Pos2, std::syn
     job.wrap.max_width = ui.available_width();
     job.halign = layout.horizontal_placement();
     job.justify = layout.horizontal_justify();
-    let galley = super::text_cache::layout(ui, job);
+    // Mesure d'un embed : hors du cache, qui ne doit pas garder de mises en page jamais dessinées.
+    let galley = if fit { ui.fonts_mut(|f| f.layout_job(job)) } else { super::text_cache::layout(ui, job) };
     egui::Label::new(galley).selectable(true).layout_in_ui(ui)
 }
 
@@ -774,6 +785,8 @@ struct Line {
     /// Soulignements et barrés, peints par Ferrocord d'après les tables de la police (egui les poserait
     /// au bas et au centre de la boîte de ligne).
     rules: Vec<Rule>,
+    /// Mesure de la largeur d'un embed ([`Look::fit`]).
+    fit: bool,
 }
 
 /// Un trait de soulignement ou de barré sur des caractères.
@@ -1013,7 +1026,7 @@ impl Line {
     /// Mise en page sur la largeur disponible, texte sélectionnable ; les
     /// rectangles des passages cliquables sont ajoutés à `zones`.
     fn show(self, ui: &mut egui::Ui, t: &Tokens, zones: &mut Zones) -> std::sync::Arc<egui::Galley> {
-        let (pos, galley, resp) = wrapped_label(ui, self.job);
+        let (pos, galley, resp) = wrapped_label(ui, self.job, self.fit);
         // Fonds arrondis sous le texte et les emojis (le texte est peint en dernier, par la sélection).
         if !self.marks.is_empty() && ui.is_rect_visible(resp.rect) {
             paint_marks(ui, t, pos, &galley, &self.marks);

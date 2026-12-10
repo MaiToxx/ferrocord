@@ -605,7 +605,8 @@ pub(crate) fn dots(ui: &Ui, rect: Rect, color: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let lv = level(ui.ctx());
+    // Sous le voile : image fixe (comme au cran « aucune »), aucune image demandée.
+    let lv = if still(ui) { Level::None } else { level(ui.ctx()) };
     let d = (rect.height() * 0.42).min(rect.width() / 4.0);
     let step = d * 1.5;
     let now = ui.input(|i| i.time);
@@ -732,7 +733,7 @@ pub(crate) fn skeleton(ui: &mut Ui, block: Color32, avatar: f32, rows: usize) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let breath = if level(ui.ctx()) == Level::Full {
+    let breath = if level(ui.ctx()) == Level::Full && !still(ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(dur::FRAME_MS));
         let t = (ui.input(|i| i.time) / 1.6).rem_euclid(1.0) as f32;
         0.7 + 0.3 * (std::f32::consts::TAU * t).sin().abs()
@@ -789,6 +790,9 @@ pub(super) struct Motion {
     pub avatars: Play,
     /// Intensité des animations de l'interface (lot ANIM).
     pub level: Level,
+    /// Les paramètres flottent sur un voile : l'interface principale (couche de fond) est figée.
+    /// La fenêtre des paramètres elle-même continue de jouer.
+    covered: bool,
 }
 
 impl Motion {
@@ -808,6 +812,7 @@ impl Motion {
             gifs: pick(on(Key::GifAutoPlay)).reduced(reduced),
             avatars: Play::Hover,
             level: Level::None,
+            covered: false,
         }
     }
 }
@@ -816,6 +821,30 @@ impl Motion {
     pub(crate) fn with_level(mut self, level: Level) -> Motion {
         self.level = level;
         self
+    }
+
+    /// Interface recouverte (paramètres sur un voile) : voir `on` et `still`.
+    pub(super) fn covered(mut self, covered: bool) -> Motion {
+        self.covered = covered;
+        self
+    }
+
+    /// Réglage tel qu'il vaut pour un dessin dans `layer` : sous le voile, l'interface principale (couche
+    /// de fond) ne joue plus rien, pas même sous le pointeur ; ses images restent sur la première et ne
+    /// demandent aucune image de plus. Les autres couches (fenêtre des paramètres, menus) jouent comme avant.
+    pub(super) fn on(mut self, layer: LayerId) -> Motion {
+        if self.still(layer) {
+            self.emoji = Play::Never;
+            self.stickers = Play::Never;
+            self.gifs = Play::Never;
+            self.avatars = Play::Never;
+        }
+        self
+    }
+
+    /// Un dessin dans `layer` est figé par le voile.
+    pub(super) fn still(self, layer: LayerId) -> bool {
+        self.covered && layer.order == egui::Order::Background
     }
 
     /// Aucune fenêtre de Ferrocord au premier plan (`active` faux) : emojis,
@@ -846,6 +875,17 @@ pub(super) fn set(ctx: &egui::Context, m: Motion) {
 /// Réglage de l'image en cours ; jamais posé (tests) : rien ne bouge.
 pub(super) fn get(ctx: &egui::Context) -> Motion {
     ctx.data(|d| d.get_temp::<Motion>(id())).unwrap_or_default()
+}
+
+/// Réglage pour un dessin dans `layer` (voir `Motion::on`).
+pub(super) fn get_in(ctx: &egui::Context, layer: LayerId) -> Motion {
+    get(ctx).on(layer)
+}
+
+/// L'animation continue d'un dessin de `ui` est-elle figée par le voile ? Alors : image fixe, aucune
+/// image demandée.
+fn still(ui: &Ui) -> bool {
+    get(ui.ctx()).still(ui.layer_id())
 }
 
 /// Le pointeur est-il sur `rect` (dans la couche de `ui`) ?
@@ -1263,5 +1303,61 @@ mod tests {
         assert_eq!(idle.level, Level::Full, "les animations de l'interface ne changent pas");
         let never = Motion { stickers: Play::Never, ..m }.in_window(false);
         assert_eq!(never.stickers, Play::Never, "« jamais » reste « jamais »");
+    }
+
+    /// Interface recouverte par les paramètres : rien ne joue dans la couche de fond, pas même sous le
+    /// pointeur ; la fenêtre des paramètres (autre couche) joue comme avant.
+    #[test]
+    fn nothing_plays_under_the_settings_veil() {
+        let s = AccountState::default();
+        let m = Motion::from_settings(&s, false).with_level(Level::Full);
+        let (back, window) = (LayerId::background(), LayerId::new(egui::Order::Middle, Id::unique("fenetre")));
+        assert_eq!(m.covered(false).on(back), m.covered(false));
+        let veiled = m.covered(true);
+        let under = veiled.on(back);
+        assert_eq!((under.emoji, under.stickers, under.gifs, under.avatars), (Play::Never, Play::Never, Play::Never, Play::Never));
+        assert!(!under.gifs.now(true), "le survol ne joue plus");
+        assert_eq!(under.level, Level::Full);
+        assert_eq!(veiled.on(window), veiled, "la fenêtre des paramètres joue encore");
+        assert!(veiled.on(window).avatars.now(true));
+    }
+
+    /// Un avatar survolé dans la fenêtre des paramètres joue encore sous le voile, pas dans l'interface principale.
+    #[test]
+    fn a_hovered_avatar_in_the_settings_window_still_plays_under_the_veil() {
+        let ctx = egui::Context::default();
+        set(&ctx, Motion::from_settings(&AccountState::default(), false).with_level(Level::Full).covered(true));
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+        let raw = egui::RawInput { time: Some(0.0), events: vec![egui::Event::PointerMoved(rect.center())], ..Default::default() };
+        let mut seen = (true, false);
+        let mut out = ctx.run_ui(raw, |ui| {
+            seen.0 = get_in(ui.ctx(), ui.layer_id()).avatars.now(hovered(ui, rect));
+            egui::Area::new(Id::unique("fenetre")).order(egui::Order::Middle).fixed_pos(rect.min).show(ui.ctx(), |ui| {
+                ui.allocate_rect(rect, egui::Sense::hover());
+                seen.1 = get_in(ui.ctx(), ui.layer_id()).avatars.now(true);
+            });
+        });
+        out.textures_delta.clear();
+        assert!(!seen.0, "interface principale : figée");
+        assert!(seen.1, "fenêtre des paramètres : joue");
+    }
+
+    /// Sous le voile, les points « écrit » et les squelettes ne demandent aucune image ; dans une fenêtre, oui.
+    #[test]
+    fn dots_and_skeletons_ask_for_nothing_under_the_veil() {
+        let ctx = ctx_at(Level::Full);
+        set(&ctx, Motion::default().with_level(Level::Full).covered(true));
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(24.0, 12.0));
+        assert!(frame(&ctx, 0.0, |ui| dots(ui, rect, Color32::WHITE)) >= REST, "points : image fixe");
+        assert!(frame(&ctx, 0.1, |ui| skeleton(ui, Color32::GRAY, 24.0, 2)) >= REST, "squelette : image fixe");
+        let window = |ui: &mut Ui| {
+            egui::Area::new(Id::unique("fenetre")).order(egui::Order::Middle).fixed_pos(rect.min).show(ui.ctx(), |ui| dots(ui, rect, Color32::WHITE));
+        };
+        // La zone se met en place sur ses premières images.
+        for t in [0.2, 0.3, 0.4] {
+            let _ = frame(&ctx, t, window);
+        }
+        let d = frame(&ctx, 0.5, window);
+        assert_eq!(d, Duration::from_millis(dur::FRAME_MS), "hors de l'interface principale : les points battent");
     }
 }

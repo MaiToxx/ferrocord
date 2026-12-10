@@ -852,6 +852,13 @@ impl App {
         self.menu_open = true;
     }
 
+    /// Ouvre la fenêtre des épingles du salon affiché (aperçu).
+    pub fn show_pins(&mut self) {
+        // Le compte est déjà posé : la première image ne vide pas l'état des gestes.
+        self.actions.me = self.store.me.as_ref().map(|u| u.id);
+        self.actions.pins_open = true;
+    }
+
     /// Une image sans fenêtre : logique puis interface (tests de bout en bout).
     pub fn step(&mut self) {
         let ctx = self.ctx.clone();
@@ -1320,7 +1327,7 @@ impl App {
     /// ses panneaux ne sont plus dessinés : une seule cause, qui n'agit qu'à
     /// ses changements. Une vidéo agrandie reste vue tant que la fenêtre l'est.
     fn player_sync(&mut self) {
-        let state = (self.main_hidden || self.panels_skipped, !self.main_hidden, player::is_full(&self.ctx));
+        let state = (self.main_hidden || self.panels_skipped || self.veiled(), !self.main_hidden, player::is_full(&self.ctx));
         if state != self.player_state {
             self.player_state = state;
             player::window_hidden(&self.ctx, state.0, state.1);
@@ -1331,6 +1338,13 @@ impl App {
     /// salon ») couvre l'interface.
     fn covered(&self) -> bool {
         self.params.open || self.guild_settings.win.is_some() || self.chan_ui.edit.is_some()
+    }
+
+    /// Les paramètres utilisateur flottent sur un voile (préréglages calqués, 1080 de large ou plus) :
+    /// l'interface reste dessinée dessous, mais elle compte comme recouverte. Ses vidéos et ses
+    /// animations restent sur leur dernière image et ne réveillent rien.
+    fn veiled(&self) -> bool {
+        self.params.open && settings::shell::client_window(&self.ctx, &self.theme, self.ctx.content_rect()).is_some_and(|c| c.framed)
     }
 
     /// Zone de l'interface : tout sauf la barre de titre et les fenêtres. Sous
@@ -1356,7 +1370,7 @@ impl App {
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
         // Quand jouer les animations, d'après les réglages (lot A6).
-        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(self.local.motion_level()).in_window(self.any_window_focused()));
+        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(self.local.motion_level()).in_window(self.any_window_focused()).covered(self.veiled()));
         motion::set_typists(ui.ctx(), self.store.channel.unwrap_or(0), self.store.typing.all(self.store.now()));
         // Ce que les messages montrent, d'après « Texte et images » (lot restes).
         attachments::set_shown(ui.ctx(), attachments::Shown::from_settings(&self.store.account));
@@ -1596,7 +1610,7 @@ impl App {
     }
 
     fn covered_settled_at(&mut self, ctx: &egui::Context, now: f64) -> bool {
-        if !self.covered() || settings::shell::page_fill(&self.theme).a() != 255 {
+        if !self.covered() || self.veiled() || settings::shell::page_fill(&self.theme).a() != 255 {
             self.covered_since = None;
             return false;
         }
@@ -1630,7 +1644,9 @@ impl App {
         // ne sont plus dessinés : leur contenu ne se voit pas. Ce qui se pose
         // par-dessus (pages, fenêtres, appel entrant) reste dessiné.
         let covered = self.covered_settled(ui.ctx());
-        self.video_ui.keep_textures(covered);
+        let veiled = self.veiled();
+        self.video_ui.keep_textures(covered || veiled);
+        self.video_ui.freeze_main(veiled);
         let skipped = covered || self.video_ui.fullscreen_open();
         self.panels_skipped = skipped;
         self.player_sync();
@@ -2609,6 +2625,138 @@ mod tests {
         sink.push(tile.clone(), &test_pattern(64, 36, 6, 7));
         h.frame_at(time + 0.5);
         assert!(sink.take(&tile, 0).is_none(), "image de retour prise");
+    }
+
+    /// Sous le voile des paramètres, les tuiles de la fenêtre principale restent sur leur dernière image :
+    /// aucune image prise, plus demandées au décodage, aucun réveil ; à la fermeture elles repartent.
+    #[test]
+    fn a_settings_veil_freezes_the_tiles_under_it() {
+        use crate::state::video::{test_pattern, Tile};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut h = call_with_camera();
+        h.app.theme = Preset::Onyx.tokens();
+        let sink = h.app.video_sink();
+        let tile = Tile::Camera(7);
+        let wide = egui::vec2(1400.0, 900.0);
+        let mut time = 1.0;
+        for step in 0..4 {
+            sink.push(tile.clone(), &test_pattern(64, 36, step, 7));
+            time += 0.02;
+            settings_frame(&mut h, time, wide, Vec::new());
+        }
+        assert!(sink.is_visible(&tile));
+        h.app.params.open = true;
+        for _ in 0..4 {
+            time += 0.3;
+            settings_frame(&mut h, time, wide, Vec::new());
+        }
+        assert!(h.app.veiled());
+        assert!(!h.app.video_ui.watching(), "rien n'est regardé sous le voile");
+        assert!(!sink.is_visible(&tile), "la tuile sort de la file d'images");
+        assert_eq!(h.app.video_textures(), 1, "la dernière image reste");
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        sink.set_wake(std::sync::Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }));
+        sink.push(tile.clone(), &test_pattern(64, 36, 9, 7));
+        time += 0.02;
+        settings_frame(&mut h, time, wide, Vec::new());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "aucun réveil sous le voile");
+        assert!(sink.take(&tile, 0).is_none(), "aucune image prise");
+        h.app.params.open = false;
+        for _ in 0..3 {
+            time += 0.3;
+            settings_frame(&mut h, time, wide, Vec::new());
+        }
+        assert!(sink.is_visible(&tile), "voile levé : la tuile revient");
+        assert_eq!(h.app.video_textures(), 1);
+    }
+
+    /// Une image à l'instant `time`, sur un écran de `size`, avec la fenêtre des paramètres : tout ce que fait
+    /// `ui_pass` entre les deux.
+    fn settings_frame(h: &mut Harness, time: f64, size: egui::Vec2, events: Vec<egui::Event>) {
+        let ctx = h.app.ctx.clone();
+        h.app.images.begin_frame();
+        let raw = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            h.app.settings_ui(ui);
+            h.app.main_ui(ui);
+        });
+        out.textures_delta.clear();
+        h.app.images.end_frame();
+    }
+
+    /// Paramètres utilisateur des préréglages calqués, 1080 de large ou plus : l'interface reste dessinée
+    /// sous le voile (pas de page opaque qui la saute), mais elle compte comme recouverte, vidéos arrêtées.
+    /// Plus étroit, ou hors des calqués : la page opaque saute le dessous, comme avant.
+    #[test]
+    fn settings_on_a_veil_keep_the_panels_drawn_but_count_as_covering() {
+        let mut h = harness(Preset::Onyx.tokens());
+        let wide = egui::vec2(1400.0, 900.0);
+        settings_frame(&mut h, 1.0, wide, Vec::new());
+        assert!(!h.app.veiled(), "fermés : rien ne recouvre");
+        h.app.params.open = true;
+        for (i, time) in [1.1, 1.3, 1.6, 2.0].into_iter().enumerate() {
+            h.app.chat_rect = None;
+            settings_frame(&mut h, time, wide, Vec::new());
+            assert!(h.app.veiled(), "image {i}");
+            assert!(!h.app.panels_skipped && h.app.chat_rect.is_some(), "image {i} : l'interface est dessinée sous le voile");
+        }
+        assert!(h.app.player_state.0, "les lecteurs sont arrêtés comme sous une page opaque");
+        // Étroit : plein écran sans voile ; la page opaque saute le dessous.
+        let narrow = egui::vec2(1000.0, 700.0);
+        let mut time = 3.0;
+        for _ in 0..4 {
+            h.app.chat_rect = None;
+            time += 0.3;
+            settings_frame(&mut h, time, narrow, Vec::new());
+        }
+        assert!(!h.app.veiled());
+        assert!(h.app.panels_skipped && h.app.chat_rect.is_none(), "plein écran : le dessous n'est plus dessiné");
+        // Hors des calqués : jamais de voile.
+        h.app.theme = Preset::Rouille.tokens();
+        h.app.chat_rect = None;
+        settings_frame(&mut h, 5.0, wide, Vec::new());
+        assert!(!h.app.veiled());
+    }
+
+    /// Un clic sur le voile ferme la fenêtre ; un clic dans la fenêtre la laisse ouverte.
+    #[test]
+    fn a_click_on_the_settings_veil_closes_the_window() {
+        let mut h = harness(Preset::Onyx.tokens());
+        let size = egui::vec2(1400.0, 900.0);
+        h.app.params.open = true;
+        for t in [1.0, 1.1, 1.2] {
+            settings_frame(&mut h, t, size, Vec::new());
+        }
+        let click = |h: &mut Harness, at: egui::Pos2, time: f64| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            settings_frame(h, time, size, vec![egui::Event::PointerMoved(at)]);
+            settings_frame(h, time + 0.02, size, vec![button(true)]);
+            settings_frame(h, time + 0.04, size, vec![button(false)]);
+        };
+        // Au centre de la fenêtre, sur une zone sans réglage : elle reste ouverte.
+        click(&mut h, egui::pos2(700.0, 450.0), 1.3);
+        assert!(h.app.params.open, "clic dans la fenêtre");
+        // Bouton secondaire sur le voile, puis appui dans la marge relÃ¢chÃ© dans la fenÃªtre : le voile ne passe
+        // pas au-dessus de la fenÃªtre, un clic dedans la laisse ouverte.
+        let at = egui::pos2(10.0, 450.0);
+        let other = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        settings_frame(&mut h, 1.4, size, vec![egui::Event::PointerMoved(at)]);
+        settings_frame(&mut h, 1.42, size, vec![other(true)]);
+        settings_frame(&mut h, 1.44, size, vec![other(false)]);
+        assert!(h.app.params.open, "clic droit sur le voile");
+        let (inside, primary) = (egui::pos2(700.0, 450.0), |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        settings_frame(&mut h, 1.46, size, vec![egui::Event::PointerMoved(at)]);
+        settings_frame(&mut h, 1.48, size, vec![primary(at, true)]);
+        settings_frame(&mut h, 1.5, size, vec![egui::Event::PointerMoved(inside)]);
+        settings_frame(&mut h, 1.52, size, vec![primary(inside, false)]);
+        click(&mut h, inside, 1.6);
+        assert!(h.app.params.open, "la fenÃªtre reste au-dessus du voile");
+        // Dans la marge de 40 : le voile.
+        click(&mut h, egui::pos2(10.0, 450.0), 1.8);
+        assert!(!h.app.params.open, "clic sur le voile");
     }
 
     /// Plein écran vidéo : les panneaux de l'interface principale ne sont plus

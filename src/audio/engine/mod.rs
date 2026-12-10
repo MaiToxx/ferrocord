@@ -7,9 +7,10 @@
 //! de l'annulation d'écho) passe de l'une à l'autre par une file sans
 //! verrou (`audio::io::ring`). [`Engine`] les réunit (tests, banc).
 //!
-//! Côté lecture, tout est préalloué : `pull_playback` n'alloue qu'au moment
-//! rare où une personne silencieuse est purgée (libération) ; `receive` alloue
-//! seulement à l'arrivée d'une nouvelle personne.
+//! Côté lecture, tout est préalloué : en marche normale, le côté lecture ne
+//! prend ni ne rend rien au tas. Une personne silencieuse depuis 5 s passe au
+//! réservoir (16 places) et en ressort remise à neuf à son retour ; seule
+//! l'arrivée d'une personne quand le réservoir est vide alloue.
 
 mod codec;
 mod jitter;
@@ -49,6 +50,8 @@ const SPEAKING_HOLD_FRAMES: u32 = 10;
 const QUIET_DB: f32 = -48.0;
 /// Borne du nombre de personnes suivies (un salon vocal en compte 99 au plus).
 const MAX_PEERS: usize = 128;
+/// Personnes purgées gardées en vue d'être reprises sans allocation.
+const MAX_SPARE: usize = 16;
 const MAX_PREFS: usize = 1024;
 
 /// Prise sur le micro (enregistrement local d'un appel, lot E4) : chaque
@@ -135,6 +138,56 @@ pub struct PlayStats {
 }
 
 impl Peer {
+    /// Une personne purgée, remise à neuf pour être reprise sans allocation.
+    /// Destructuration exhaustive : un champ ajouté à `Peer` doit prendre ici
+    /// sa valeur de [`Peer::new`], le compilateur l'impose. `None` si le
+    /// décodeur ne se remet pas à neuf (on retombe sur `Peer::new`).
+    fn renew(self) -> Option<Self> {
+        let Peer {
+            mut jitter,
+            mut dec,
+            pend,
+            pend_pos: _,
+            pend_len: _,
+            idle: _,
+            last_voice: _,
+            voiced: _,
+            decoding: _,
+            gain: _,
+            stale: _,
+            quiet_trimmed: _,
+            seen_lost: _,
+            seen_dropped: _,
+            seen_restarts: _,
+            clock: _,
+            mark: _,
+        } = self;
+        if !dec.reset() {
+            return None;
+        }
+        jitter.reset();
+        // `pend` est gardé tel quel : `pend_len` vaut 0, son contenu n'est jamais relu.
+        Some(Self {
+            jitter,
+            dec,
+            pend,
+            pend_pos: 0,
+            pend_len: 0,
+            idle: 0,
+            last_voice: None,
+            voiced: 0,
+            decoding: true,
+            gain: Ramp::default(),
+            stale: false,
+            quiet_trimmed: 0,
+            seen_lost: 0,
+            seen_dropped: 0,
+            seen_restarts: 0,
+            clock: None,
+            mark: None,
+        })
+    }
+
     fn new() -> Option<Self> {
         Some(Self {
             jitter: Jitter::new(),
@@ -493,6 +546,8 @@ impl Capture {
 pub struct Playback {
     deafened: bool,
     peers: HashMap<u64, Peer>,
+    /// Personnes purgées, prêtes à être reprises (au plus [`MAX_SPARE`]).
+    spare: Vec<Peer>,
     prefs: HashMap<u64, Prefs>,
     mix: Vec<f32>,
     mix_pos: usize,
@@ -524,7 +579,8 @@ impl Playback {
     pub fn new() -> Self {
         Self {
             deafened: false,
-            peers: HashMap::new(),
+            peers: HashMap::with_capacity(MAX_PEERS),
+            spare: Vec::with_capacity(MAX_SPARE),
             prefs: HashMap::new(),
             mix: vec![0.0; FRAME * 2],
             mix_pos: FRAME * 2,
@@ -551,7 +607,7 @@ impl Playback {
             if self.peers.len() >= MAX_PEERS {
                 return;
             }
-            let Some(p) = Peer::new() else { return };
+            let Some(p) = self.spare.pop().and_then(Peer::renew).or_else(Peer::new) else { return };
             self.peers.insert(user_id, p);
         }
         let Some(peer) = self.peers.get_mut(&user_id) else { return };
@@ -619,7 +675,12 @@ impl Playback {
         for peer in self.peers.values_mut() {
             peer.drain(&mut self.stats);
         }
-        self.peers.retain(|_, p| p.idle < PURGE_FRAMES);
+        // Les personnes silencieuses passent au réservoir (au-delà : rendues au tas).
+        for (_, p) in self.peers.extract_if(|_, p| p.idle >= PURGE_FRAMES) {
+            if self.spare.len() < MAX_SPARE {
+                self.spare.push(p);
+            }
+        }
         // Avant le limiteur : une bande poussée ne sature pas la sortie.
         self.eq.process(&mut self.mix);
         SANTE.etages.noter(Etage::Mixage, sante::cycles().saturating_sub(start).saturating_sub(decoding));

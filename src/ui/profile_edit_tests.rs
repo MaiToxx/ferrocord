@@ -122,6 +122,8 @@ fn a_new_base_moves_only_untouched_fields() {
 #[test]
 fn window_shows_columns_card_and_save_bar() {
     let mut app = opened(2, false);
+    // Calquée, la fenêtre est plafonnée à 800 : les textes hors de vue ne sont pas peints, on garde la fenêtre haute.
+    app.theme = crate::theme::Preset::Rouille.tokens();
     with_widgets(&mut app);
     let texts = frame(&mut app, Vec::new());
     for want in ["Profil principal", "Plaque nominative", "Avatar et décoration", "Style du pseudonyme", "Thème et bannière", "Effet de profil", "Moi Fictif", "moi.fictif", "iel", "Envoyer un message", "Bio", "Bio du compte.", "Membre depuis", "Tableau", "Liste de souhaits", "Tes widgets", "Jeux du moment", "Jeu favori", "Mon préféré.", "Ajoute jusqu'à 5 jeux", "Définir un statut"] {
@@ -326,6 +328,8 @@ fn captcha_stops_the_save_and_says_so() {
 #[test]
 fn widgets_are_edited_in_the_draft_only() {
     let mut app = opened(2, false);
+    // Calquée, la fenêtre est plafonnée à 800 : les textes hors de vue ne sont pas peints, on garde la fenêtre haute.
+    app.theme = crate::theme::Preset::Rouille.tokens();
     with_widgets(&mut app);
     frame(&mut app, Vec::new());
     assert_eq!(app.store.take_commands(), vec![Cmd::Widgets(WidgetCmd::Games { ids: vec![501, 502] })], "noms des jeux demandés une fois");
@@ -494,6 +498,76 @@ fn columns_never_overlap() {
     assert!(lay.right.is_none() && !lay.board_below);
     let mid = (lay.left.right() + win.right()) / 2.0;
     assert!((lay.card_x + lay.card_w / 2.0 - mid).abs() <= 1.0);
+}
+
+/// Calqué (valeurs relevées sur le client) : colonne de 242, carte de 400, marge de 16, tuiles de
+/// 42 espacées de 8, fenêtre de 1202 sur 800 au plus ; les autres préréglages gardent leurs valeurs.
+#[test]
+fn calque_editor_uses_the_client_geometry() {
+    use super::super::profile_edit_left::{gap, pad, wide};
+    use crate::theme::Preset;
+    let e = Editor::new(None, false);
+    let win = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1202.0, 800.0));
+    for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+        let t = p.tokens();
+        let lay = Layout::of(&t, win, &e, false);
+        assert_eq!((lay.left.width(), lay.card_w), (242.0, 400.0), "{}", p.key());
+        assert_eq!((pad(&t), gap(&t), wide(&t)), (16.0, 8.0, 42.0), "{}", p.key());
+        assert_eq!(left_open_width(&t), 242.0);
+    }
+    for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+        let t = p.tokens();
+        let lay = Layout::of(&t, win, &e, false);
+        assert_eq!((lay.left.width(), lay.card_w), (300.0, 500.0), "{}", p.key());
+        assert_eq!((pad(&t), gap(&t), wide(&t)), (20.0, 12.0, 52.0), "{}", p.key());
+    }
+}
+
+/// Onyx : colonne #0a0a0c et tuile #1b1b1e (valeurs relevées sur le client) ; ailleurs, bg0.
+#[test]
+fn onyx_column_and_tile_colors() {
+    use crate::theme::Preset;
+    let t = Preset::Onyx.tokens();
+    assert_eq!(left_fill(&t), egui::Color32::from_rgb(0x0a, 0x0a, 0x0c));
+    assert_eq!(crate::theme::over(t.tint_subtle(), left_fill(&t)), egui::Color32::from_rgb(0x1b, 0x1b, 0x1e));
+    for p in [Preset::Sombre, Preset::Clair, Preset::Rouille] {
+        let t = p.tokens();
+        assert_eq!(left_fill(&t), t.colors.bg0, "{}", p.key());
+    }
+}
+
+/// Taille de la fenêtre : 1202 sur 800 dans les calqués, écran moins deux airs dans Rouille,
+/// tout l'écran sous 720 de large ou 520 de haut.
+#[test]
+fn window_size_caps_the_calque_window() {
+    use crate::theme::Preset;
+    let screen = |w, h| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+    for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+        let t = p.tokens();
+        assert_eq!(window_size(&t, screen(1920.0, 1080.0)), egui::vec2(WINDOW_MAX.0, WINDOW_MAX.1), "{}", p.key());
+        assert_eq!(window_size(&t, screen(700.0, 700.0)), egui::vec2(700.0, 700.0), "{}", p.key());
+    }
+    let t = Preset::Rouille.tokens();
+    let air = (t.spacing.card_pad * 1.5).round();
+    assert_eq!(window_size(&t, screen(1920.0, 1080.0)), egui::vec2(1920.0 - 2.0 * air, 1080.0 - 2.0 * air));
+    assert_eq!(window_size(&t, screen(700.0, 700.0)), egui::vec2(700.0, 700.0));
+    assert_eq!(WINDOW_MAX, (1202.0, 800.0));
+}
+
+/// Croix de Fermer : à 8 du haut et de la droite (calqué), à 12 dans Rouille ; icône de 16.
+#[test]
+fn close_cross_sits_at_the_client_inset() {
+    use crate::theme::Preset;
+    let win = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1202.0, 800.0));
+    for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+        let t = p.tokens();
+        let r = close_rect(&t, win);
+        assert_eq!((r.top() - win.top(), win.right() - r.right()), (8.0, 8.0), "{}", p.key());
+    }
+    let t = Preset::Rouille.tokens();
+    let r = close_rect(&t, win);
+    assert_eq!((r.top() - win.top(), win.right() - r.right()), (12.0, 12.0));
+    assert_eq!(CLOSE_ICON, 16.0);
 }
 
 /// Sélecteur de style : les polices viennent de la table du rendu
