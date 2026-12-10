@@ -443,6 +443,77 @@ fn traitement_avant_la_porte_avec_reference_d_echo() {
 }
 
 #[test]
+fn personne_reprise_rend_comme_une_neuve() {
+    let pk = packets(300.0, 0.3, 100);
+    let mut a = Peer::new().unwrap();
+    let mut out = vec![0.0; FRAME * 2];
+    let mut held = None;
+    for (i, packet) in pk.iter().enumerate().take(40) {
+        // Le paquet 10 est retenu, puis inséré à la trame 13 : en retard.
+        if i == 10 {
+            held = Some(packet);
+        } else {
+            a.jitter.insert(i as u16, packet);
+        }
+        if i == 13 {
+            a.jitter.insert(10, held.unwrap());
+        }
+        a.render(&mut out);
+    }
+    while a.idle < PURGE_FRAMES {
+        a.render(&mut out);
+    }
+    assert!(a.jitter.delay() > jitter::MIN_DELAY + 1, "le délai a grandi");
+    let mut a = a.renew().unwrap();
+    let mut b = Peer::new().unwrap();
+    let (mut oa, mut ob) = (vec![0.0; FRAME * 2], vec![0.0; FRAME * 2]);
+    for (i, packet) in pk.iter().enumerate().take(60) {
+        a.jitter.insert(5000 + i as u16, packet);
+        b.jitter.insert(5000 + i as u16, packet);
+        a.render(&mut oa);
+        b.render(&mut ob);
+        assert_eq!(oa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ob.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "trame {i}");
+    }
+}
+
+#[test]
+fn retour_apres_purge_sans_allocation() {
+    let pk = packets(300.0, 0.3, 40);
+    let mut e = Engine::new();
+    play(&mut e, &[(1, &pk[..30])], 30);
+    let mut buf = vec![0.0; FRAME * 2];
+    for _ in 0..PURGE_FRAMES + 20 {
+        e.pull_playback(&mut buf);
+    }
+    assert!(e.play.peers.is_empty());
+    assert_eq!(e.play.spare.len(), 1);
+    let ptr = e.play.spare[0].pend.as_ptr();
+    e.receive(2, 0, 0, &pk[0]);
+    assert!(e.play.spare.is_empty(), "la personne est reprise du réservoir");
+    assert_eq!(e.play.peers[&2].pend.as_ptr(), ptr);
+}
+
+#[test]
+fn reservoir_borne_a_16() {
+    let pk = packets(300.0, 0.3, 2);
+    let mut e = Engine::new();
+    for id in 0..20u64 {
+        e.receive(id, 0, 0, &pk[0]);
+    }
+    let mut buf = vec![0.0; FRAME * 2];
+    for _ in 0..PURGE_FRAMES + 20 {
+        e.pull_playback(&mut buf);
+    }
+    assert!(e.play.peers.is_empty());
+    assert_eq!(e.play.spare.len(), MAX_SPARE);
+    for id in 0..20u64 {
+        e.receive(id, 0, 0, &pk[0]);
+    }
+    assert!(e.play.spare.is_empty());
+    assert_eq!(e.play.peers.len(), 20);
+}
+
+#[test]
 fn qui_parle_et_purge() {
     let pk = packets(300.0, 0.3, 5);
     let mut e = Engine::new();

@@ -47,14 +47,40 @@ fn colors(t: &Tokens, kind: Kind) -> (Color32, Color32, Color32) {
 /// mieux (blanc sur lavande pâle était invisible en thème clair), adouci tant
 /// qu'il garde 3:1.
 pub(crate) fn disabled(t: &Tokens, kind: Kind) -> (Color32, Color32) {
-    use crate::theme::{contrast_ratio, MIN_MUTED};
+    use crate::theme::{contrast_ratio, Preset, MIN_MUTED};
     let (fill, _, ink) = colors(t, kind);
     let surface = t.colors.bg2;
-    let fill = if kind == Kind::Link { Color32::TRANSPARENT } else { motion::mix(surface, fill, 0.45) };
+    let onyx = t.base == Preset::Onyx && kind != Kind::Link;
+    // Onyx : le client estompe tout le bouton à moitié ; les autres gardent 45 %.
+    let fill = if kind == Kind::Link { Color32::TRANSPARENT } else { motion::mix(surface, fill, if onyx { 0.5 } else { 0.45 }) };
     let under = if kind == Kind::Link { surface } else { fill };
     let best = if contrast_ratio(ink, under) >= contrast_ratio(t.colors.text_strong, under) { ink } else { t.colors.text_strong };
+    if onyx {
+        // Gris relevé sur le client ; si 3:1 manque, le plus proche qui tient.
+        let target = Color32::from_gray(0x80);
+        let soft = (0..=64).map(|i| motion::mix(target, best, i as f32 / 64.0)).find(|c| contrast_ratio(*c, under) >= MIN_MUTED);
+        return (fill, soft.unwrap_or(best));
+    }
     let soft = motion::mix(under, best, 0.6);
     (fill, if contrast_ratio(soft, under) >= MIN_MUTED { soft } else { best })
+}
+
+/// Pinceau d'un bouton. En Onyx, un bouton désactivé a déjà son estompage à
+/// moitié dans `disabled` (aplat et encre relevés sur le client) : on rend donc à
+/// egui le sien, qui s'y ajouterait et rendrait le bouton deux fois trop pâle.
+fn button_painter(ui: &Ui, t: &Tokens, kind: Kind) -> egui::Painter {
+    let mut p = ui.painter().clone();
+    if !ui.is_enabled() && kind != Kind::Link && t.base == crate::theme::Preset::Onyx {
+        p.set_opacity(p.opacity() / ui.visuals().disabled_alpha());
+    }
+    p
+}
+
+/// Voile des fenêtres modales : noir à 72 % (alpha 184, valeur relevée sur le
+/// client) en Onyx ; le voile par défaut d'egui (alpha 100) ailleurs. Ne dépend
+/// pas du jeton `scrim`, qui sert aux médias.
+pub(crate) fn modal_veil(t: &Tokens) -> Color32 {
+    Color32::from_black_alpha(if t.base == crate::theme::Preset::Onyx { 184 } else { 100 })
 }
 
 /// Hauteur d'un bouton : celle des contrôles du thème, jamais moins que son texte et ses marges.
@@ -100,7 +126,7 @@ pub(crate) fn button_wide(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, min_w
     crate::sonde!(ui, "bouton", rect, survol = resp.hovered() || resp.has_focus());
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
-        let p = ui.painter();
+        let p = &button_painter(ui, t, kind);
         if kind != Kind::Link {
             let k = motion::hover(ui.ctx(), resp.id, hot);
             let fill = if resp.is_pointer_button_down_on() { shade(hover, 0.1) } else { motion::mix(fill, hover, k) };
@@ -130,7 +156,7 @@ pub(crate) fn button_in(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, icon: O
     crate::sonde!(ui, "bouton", rect, survol = resp.hovered() || resp.has_focus());
     if ui.is_rect_visible(rect) {
         let hot = resp.hovered() || resp.has_focus();
-        let p = ui.painter();
+        let p = &button_painter(ui, t, kind);
         let k = motion::hover(ui.ctx(), resp.id, hot);
         let fill = if resp.is_pointer_button_down_on() { shade(hover, 0.1) } else { motion::mix(fill, hover, k) };
         p.rect_filled(rect, t.r_control(), fill);
@@ -302,7 +328,7 @@ fn modal_impl<R, F: FnOnce(&mut Ui)>(ctx: &egui::Context, t: &Tokens, id: Id, wi
     let chrome = pad / 2.0 + close_side(t) + t.spacing.item_x + pad + foot + 2.0 * pad;
     let room = (ctx.content_rect().height() - chrome).max(4.0 * button_height(t));
     let mut cross = false;
-    let shown = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+    let shown = egui::Modal::new(id).frame(frame).backdrop_color(modal_veil(t)).show(ctx, |ui| {
         ui.set_width(modal_inner_width(t, width));
         ui.spacing_mut().item_spacing.y = 0.0;
         // Contenu : la largeur donnée, moins les marges latérales quand elle compte la fenêtre entière.
@@ -392,7 +418,7 @@ fn footer_fill(t: &Tokens) -> Color32 {
 /// lecteurs d'écran. `body` reçoit le rectangle intérieur (marges retirées).
 pub(crate) fn pane<R>(ctx: &egui::Context, t: &Tokens, id: Id, size: Vec2, name: &str, body: impl FnOnce(&mut Ui, Rect) -> R) -> ModalOut<R> {
     let frame = egui::Frame::new().fill(t.window_fill()).stroke(t.border()).corner_radius(t.r_card()).shadow(t.shadow(Elevation::Window));
-    let shown = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+    let shown = egui::Modal::new(id).frame(frame).backdrop_color(modal_veil(t)).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, name));
         let inner = rect.shrink(t.spacing.card_pad);
@@ -537,6 +563,26 @@ pub(crate) fn centered(p: &egui::Painter, rect: Rect, text: &str, font: egui::Fo
 mod tests {
     use super::*;
     use crate::theme::{contrast_ratio, Preset, MIN_TEXT};
+
+    #[test]
+    fn modal_veil_onyx_184_ailleurs_100() {
+        for p in Preset::ALL {
+            let a = modal_veil(&p.tokens()).a();
+            assert_eq!(a, if p == Preset::Onyx { 184 } else { 100 }, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_primary_onyx_moitie_et_gris_releve() {
+        let t = Preset::Onyx.tokens();
+        let (fill, ink) = disabled(&t, Kind::Primary);
+        assert_eq!(fill, motion::mix(t.colors.bg2, t.colors.accent, 0.5));
+        assert!(contrast_ratio(ink, fill) >= crate::theme::MIN_MUTED);
+        assert!(ink.r().abs_diff(0x83) <= 4 && ink.r() == ink.g() && ink.g() == ink.b(), "{ink:?}");
+        // Les autres préréglages gardent 45 %.
+        let r = Preset::Rouille.tokens();
+        assert_eq!(disabled(&r, Kind::Primary).0, motion::mix(r.colors.bg2, r.colors.accent, 0.45));
+    }
 
     fn pass(ctx: &egui::Context, f: impl FnMut(&mut Ui)) {
         let mut out = ctx.run_ui(egui::RawInput::default(), f);

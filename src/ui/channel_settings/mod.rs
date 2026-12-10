@@ -255,7 +255,7 @@ impl App {
                     return;
                 }
                 let full = ui.max_rect();
-                let zones = shell::layout(full);
+                let zones = shell::layout(full, &t);
                 shell::backdrop(ui, &t, full, &zones);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.nav).layout(Layout::top_down(Align::Min)), |ui| self.edit_nav(ui, &t));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(zones.page).layout(Layout::top_down(Align::Min)), |ui| {
@@ -403,7 +403,7 @@ impl App {
             });
         }
         egui::ScrollArea::vertical().id_salt(("modifier-salon-page", page as u8)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(shell::PAGE_WIDTH));
+            ui.set_max_width(ui.available_width().min(shell::page_width(t)));
             match page {
                 Page::Overview => self.channel_overview(ui, t, channel),
                 Page::Permissions => self.channel_permissions(ui, t, channel),

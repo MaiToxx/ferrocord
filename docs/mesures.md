@@ -2439,6 +2439,11 @@ Direct3D et du pilote graphique, payé une fois par processus à la première vi
   plans, mémoire avant et après le gestionnaire). Si le gain est inférieur à 30 % : `VPX_HARDWARE = false`
   dans `codec/mf.rs`. Même mesure pour AV1 si l'extension est installée. Sur un direct réel : « Video
   Decode » actif dans le Gestionnaire des tâches, processeur de Ferrocord en baisse.
+- **Relevé du 9 décembre 2026** (version optimisée, Radeon RX 5600M, 60 images 1080p, cycles du processus
+  par image) : processeur 51,0 M cycles et 5,2 ms ; carte graphique avec copie en I420 9,4 M cycles et
+  2,9 ms (−81 %) ; carte graphique sans copie 1,2 M cycles et 0,8 ms (−98 %). Mémoire privée : 23,9 Mio
+  avant le gestionnaire Direct3D, 52,9 Mio après (+29 Mio, une fois). Gain bien au-delà de 30 % :
+  `VPX_HARDWARE` reste à `true`.
 
 ## gg sans installée par l'utilisateur (audit 2, lot L105)
 
@@ -2697,3 +2702,33 @@ d'une touche choisie, jamais pour une autre frappe. Seule la pose de
   de plus, dans le bruit d'une machine chargée. Le compte inclut le faux
   serveur, qui est dans le même processus, et le code non optimisé des
   dépendances : seule la comparaison entre les deux modes a un sens.
+
+## Journal des réglages de non-lus du compte (audit 2, lot L59)
+
+Le non-lu « peu important » du nouveau système de notifications (pastille
+grise, nom non éclairé) manque à Ferrocord ; rien ne disait que le compte
+de l'utilisateur s'en sert. Une ligne est écrite dans
+`%LOCALAPPDATA%\ferrocord\partage.log`, une par READY et une par
+NOTIFICATION_SETTINGS_UPDATE (jamais par image, rien sur
+USER_GUILD_SETTINGS_UPDATE), en nombres et en oui, non ou inconnu seulement :
+aucun identifiant, aucun nom.
+
+Format : `non-lus : nouveau système {oui|non|inconnu}, mentions pour tout
+message {oui|non|inconnu} ; serveurs N dont M muets ; drapeau tous, drapeau
+mentions, sans drapeau niveau tous, mentions ou rien ; salons : drapeau tous,
+drapeau mentions ; serveurs avec une source « tous »`. Les compteurs sont des
+minorants : un serveur indisponible au READY n'y figure qu'à son arrivée.
+
+Lecture, après la première session sur une version qui contient ce lot :
+
+- nouveau système « oui » : corriger (rendu du non-lu peu important), en
+  gravité moyenne si « drapeau mentions » et « mentions ou rien » totalisent
+  au moins 1 ;
+- « non » : clore, sans le bit le client peint tout non-lu non muet en blanc,
+  comme Ferrocord ; si « serveurs avec une source tous » est sous le nombre
+  d'entrées du rail allumées au même instant dans un relevé du client, le
+  doute est levé ;
+- « inconnu » : ne pas clore, le champ manquait ou était illisible ; vérifier
+  la forme du READY avec l'enregistreur de formes, puis trancher par un relevé
+  du client officiel ;
+- « mentions pour tout message oui » : ouvrir un constat à part.

@@ -133,10 +133,22 @@ fn block(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
 /// Description d'un statut dans le sous-menu.
 fn status_hint(code: &str) -> Option<Text> {
     match code {
-        "idle" => Some(qt::STATUS_IDLE_HINT),
         "dnd" => Some(qt::STATUS_DND_HINT),
         "invisible" => Some(qt::STATUS_INVISIBLE_HINT),
         _ => None,
+    }
+}
+
+/// Place du cadre du sous-menu : à droite de la carte, à gauche si la place manque. Dans les préréglages
+/// calqués il chevauche la carte de 12 et son haut est celui de la ligne (valeurs relevées sur le client) ;
+/// ailleurs il est à `item_y` de la carte et remonté de la marge de son cadre. `frame_w` : largeur du cadre,
+/// `margin_top` : sa marge haute, `right` : bord droit de la fenêtre.
+fn submenu_place(t: &Tokens, anchor: egui::Rect, frame_w: f32, margin_top: f32, right: f32) -> (Align2, egui::Pos2) {
+    let (gap, top) = if t.calque() { (-12.0, anchor.top()) } else { (t.spacing.item_y, anchor.top() - margin_top) };
+    if anchor.right() + gap + frame_w <= right {
+        (Align2::LEFT_TOP, egui::pos2(anchor.right() + gap, top))
+    } else {
+        (Align2::RIGHT_TOP, egui::pos2(anchor.left() - gap, top))
     }
 }
 
@@ -658,10 +670,7 @@ impl App {
         let t = self.theme.clone();
         let frame = t.menu_frame();
         let width = (t.layout.profile_width * 0.85).round().max(menu::MIN_WIDTH);
-        let gap = t.spacing.item_y;
-        let fits = anchor.right() + gap + width + frame.total_margin().sum().x <= ctx.content_rect().right();
-        let top = anchor.top() - frame.total_margin().top;
-        let (pivot, at) = if fits { (Align2::LEFT_TOP, egui::pos2(anchor.right() + gap, top)) } else { (Align2::RIGHT_TOP, egui::pos2(anchor.left() - gap, top)) };
+        let (pivot, at) = submenu_place(&t, anchor, width + frame.total_margin().sum().x, frame.total_margin().top, ctx.content_rect().right());
         let shown = egui::Area::new(sub_id(kind)).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(width);

@@ -40,6 +40,17 @@ impl Tokens {
         if self.calque() { Color32::BLACK } else { self.call_bg() }
     }
 
+    /// Fond du bandeau d'appel d'un message privé. Calqués : la surface haute du thème sans vidéo
+    /// (`window_fill()`, valeur relevée sur le client par le jeton de fenêtre : Sombre `#242429`,
+    /// Onyx `#0a0a0c`, Clair `#ffffff`), noir quand la vidéo agrandit le bandeau, comme le cadre
+    /// d'appel agrandi du client. Cendre n'a pas de surface haute propre et rend `bg2` : c'est un
+    /// écart voulu, car l'aplat rouge de la pastille « micro coupé » n'y ferait que 2,73:1 sur
+    /// `bg3`, contre 3,12:1 sur `bg2`. Un `window_bg` réglé à la main passe devant. Hors calque,
+    /// `call_bg()` pour les deux cas (il sert aussi au sélecteur de partage).
+    pub fn call_band_bg(&self, video: bool) -> Color32 {
+        if self.calque() && !video { self.window_fill() } else { self.call_stage_bg() }
+    }
+
     /// Écart entre deux tuiles : 8 dans les calqués, l'écart des médias (2 au moins) ailleurs.
     pub fn call_tile_gap(&self) -> f32 {
         if self.calque() { 8.0 } else { self.spacing.media_gap.max(2.0) }
@@ -94,6 +105,42 @@ mod tests {
 
     const CALQUES: [Preset; 4] = [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair];
     const AUTRES: [Preset; 5] = [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere];
+
+    #[test]
+    fn call_band_follows_the_client() {
+        let rgb = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        for (p, want) in [(Preset::Sombre, rgb(0x242429)), (Preset::Cendre, rgb(0x2b2d31)), (Preset::Onyx, rgb(0x0a0a0c)), (Preset::Clair, rgb(0xffffff))] {
+            let t = p.tokens();
+            assert_eq!(t.call_band_bg(false), want, "{} sans vidéo", p.key());
+            assert_eq!(t.call_band_bg(true), Color32::BLACK, "{} avec vidéo", p.key());
+        }
+        assert_eq!(Preset::Cendre.tokens().call_band_bg(false), Preset::Cendre.tokens().colors.bg2);
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!((t.call_band_bg(false), t.call_band_bg(true)), (t.call_bg(), t.call_bg()), "{}", p.key());
+        }
+        let mut t = Preset::Sombre.tokens();
+        t.colors.window_bg = rgb(0x010203);
+        assert_eq!(t.call_band_bg(false), rgb(0x010203));
+    }
+
+    #[test]
+    fn band_inks_read_on_the_band() {
+        let pill = Color32::from_rgb(0xda, 0x3e, 0x44);
+        for p in CALQUES {
+            let t = p.tokens();
+            let bg = t.call_band_bg(false);
+            let c = &t.colors;
+            assert!(contrast_ratio(c.danger, bg) >= MIN_TEXT, "{} danger", p.key());
+            assert!(contrast_ratio(c.text_strong, bg) >= MIN_TEXT, "{} text_strong", p.key());
+            assert!(contrast_ratio(c.online, bg) >= MIN_MUTED, "{} online", p.key());
+            assert!(contrast_ratio(c.focus, bg) >= MIN_MUTED, "{} focus", p.key());
+            assert!(contrast_ratio(pill, bg) >= MIN_MUTED, "{} pastille", p.key());
+            assert!(contrast_ratio(c.focus, t.call_band_bg(true)) >= MIN_MUTED, "{} focus sur vidéo", p.key());
+            assert!(contrast_ratio(c.button_text, c.button_bg) >= MIN_TEXT, "{} bouton", p.key());
+            assert_ne!(c.button_bg, bg, "{} case +N", p.key());
+        }
+    }
 
     #[test]
     fn call_view_follows_the_client() {

@@ -1,7 +1,8 @@
 //! Ce que la zone de saisie lit du magasin : mode lent, personnes, rôles,
 //! salons et emojis proposés par l'autocomplétion, noms de ceux qui écrivent.
-//! Tout est lu à la demande (quand la saisie change), rien n'est recalculé
-//! à chaque image.
+//! Presque tout est lu à la demande (quand la saisie change) ; le mode lent
+//! l'est à chaque image par la saisie : le salon y est retrouvé par l'index
+//! salon -> serveur, sans parcourir les salons de tous les serveurs.
 
 use super::model::{snowflake_ms, Channel, ChannelKind, Emoji, Guild, Role};
 use super::perms::{Permissions, Verdict};
@@ -17,14 +18,16 @@ const SLOWMODE_MAX_MS: i64 = 21_600_000;
 const OWN_LOOKBACK: usize = 100;
 
 impl Store {
-    /// Salon de serveur affiché ou connu, et son serveur.
+    /// Salon de serveur connu, et son serveur : retrouvés par l'index
+    /// salon -> serveur (`None` pour un MP, un fil ou un identifiant inconnu),
+    /// puis dans ce seul serveur.
     fn channel_in_guild(&self, channel: u64) -> Option<(&Guild, &Channel)> {
-        let find = |g: &'_ Guild| g.channels.iter().find(|c| c.id == channel).map(|_| ());
-        let g = match self.current_guild() {
-            Some(g) if find(g).is_some() => g,
-            _ => self.guilds.iter().find(|g| find(g).is_some())?,
-        };
-        Some((g, g.channels.iter().find(|c| c.id == channel)?))
+        let gid = self.guild_of(channel)?;
+        let g = self.guilds.iter().find(|g| g.id == gid)?;
+        let i = g.channels.iter().position(|c| c.id == channel);
+        #[cfg(test)]
+        self.probes.visited.set(self.probes.visited.get() + i.map_or(g.channels.len(), |i| i + 1));
+        Some((g, &g.channels[i?]))
     }
 
     /// Mode lent qui s'applique à moi dans ce salon (secondes, 0 sans).
@@ -335,5 +338,74 @@ mod tests {
         // Son message arrive : il n'écrit plus.
         s.apply(Event::MessageCreate(msg(11, 2, "Bob")));
         assert_eq!(s.typing.active(CHAN, s.now()).count(), 1);
+    }
+
+    /// Ancienne recherche (serveur courant, puis le premier qui a le salon),
+    /// gardée comme référence des réponses.
+    fn old_channel_in_guild(s: &Store, channel: u64) -> Option<(u64, u64)> {
+        let find = |g: &Guild| g.channels.iter().any(|c| c.id == channel);
+        let g = match s.current_guild() {
+            Some(g) if find(g) => g,
+            _ => s.guilds.iter().find(|g| find(g))?,
+        };
+        Some((g.id, channel))
+    }
+
+    /// 20 serveurs de 30 salons, un mode lent de 10 s sur le dernier salon du
+    /// dernier, un MP, un fil sur un salon du serveur n° 5.
+    fn big_store() -> (Store, u64, u64, u64) {
+        let mut s = Store::new();
+        let guilds: Vec<Guild> = (1..=20u64)
+            .map(|i| {
+                let chans = (0..30u64).map(|j| chan(i * 1000 + j, ChannelKind::Text, if i == 20 && j == 29 { 10 } else { 0 })).collect();
+                let mut g = Guild::new(i, format!("g{i}"), chans);
+                g.roles = vec![role(i, P::VIEW_CHANNEL | P::SEND_MESSAGES, false)];
+                g.me = Some(Member { roles: Vec::new(), nick: None, timeout_until: None });
+                g
+            })
+            .collect();
+        let dm = Dm::new(50, "Eve".into(), 50);
+        s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds, dms: vec![dm] });
+        let mut t = super::super::threads::tests::thread(77_000, 5_003);
+        t.guild_id = 5;
+        s.apply(Event::Threads(super::super::threads::ThreadEvent::Upsert { thread: t, joined: Some(true) }));
+        (s, 20_029, 50, 77_000)
+    }
+
+    #[test]
+    fn slowmode_of_dm_and_thread_does_not_scan_every_channel() {
+        let (s, _, dm, thread) = big_store();
+        assert!(s.guild.is_none());
+        s.probes.visited.set(0);
+        assert_eq!(s.slowmode(dm), 0);
+        assert_eq!(s.probes.visited.get(), 0, "un MP ne parcourt aucun salon");
+        assert_eq!(s.slowmode(thread), 0);
+        assert!(s.probes.visited.get() <= 30, "{} salons comparés pour un fil", s.probes.visited.get());
+        s.probes.visited.set(0);
+        assert_eq!(s.slowmode(20_029), 10);
+        assert!(s.probes.visited.get() <= 30, "{} salons comparés", s.probes.visited.get());
+    }
+
+    #[test]
+    fn channel_index_gives_the_same_answers_as_the_full_scan() {
+        let (mut s, last, dm, thread) = big_store();
+        let mut ids: Vec<u64> = (1..=20u64).flat_map(|i| (0..30u64).map(move |j| i * 1000 + j)).collect();
+        ids.extend([dm, thread, 4242, last]);
+        for current in [None, Some(1), Some(20)] {
+            match current {
+                Some(g) => drop(s.select_guild(g)),
+                None => s.guild = None,
+            }
+            for &c in &ids {
+                let new = s.channel_in_guild(c).map(|(g, ch)| (g.id, ch.id));
+                assert_eq!(new, old_channel_in_guild(&s, c), "salon {c}, serveur courant {current:?}");
+                let has = new.is_some();
+                assert_eq!(s.can_mention_everyone(c), has && s.can(c, Permissions::MENTION_EVERYONE) == Verdict::Permis);
+                assert_eq!(s.visible_channels(c).len(), if has { 30 } else { 0 }, "{c}");
+                assert_eq!(s.usable_emojis(c).len(), 0);
+                assert_eq!(s.mentionable_roles(c).len(), 0);
+                assert_eq!(s.slowmode(c), if c == last { 10 } else { 0 }, "{c}");
+            }
+        }
     }
 }

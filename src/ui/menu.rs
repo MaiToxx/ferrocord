@@ -66,7 +66,8 @@ pub(crate) fn line_colors(t: &Tokens, hot: bool, on_card: bool) -> (Color32, Col
     match (on_card, hot) {
         (true, false) => (Color32::TRANSPARENT, t.colors.text, t.colors.muted),
         (true, true) => (t.colors.row_hover, t.colors.text_strong, t.colors.text),
-        (false, false) => (Color32::TRANSPARENT, t.colors.text, t.colors.muted),
+        // Hors carte : texte fort et description à la teinte discrète du client dans les calqués (valeurs relevées).
+        (false, false) => (Color32::TRANSPARENT, if t.menu_client_ink() { t.colors.text_strong } else { t.colors.text }, t.client_faint(t.colors.muted)),
         (false, true) => {
             let (fill, ink) = t.menu_hover();
             (fill, ink, ink)
@@ -88,12 +89,41 @@ fn allocate_tight(ui: &mut Ui, t: &Tokens, size: Vec2, sense: Sense) -> (Rect, R
     out
 }
 
+/// Hauteur d'une ligne de statut (pastille de tête, hors carte) dans les préréglages calqués : 8 de marge,
+/// le plus grand de la case (20) et du texte (18) augmenté, avec description, de 2 et de 16 par ligne, puis 8
+/// (36, 52, 68 pour 0, 1, 2 lignes ; valeurs relevées sur le client). `before` ailleurs.
+pub(crate) fn status_row_height(t: &Tokens, hint_lines: usize, before: f32) -> f32 {
+    if !t.calque() {
+        return before;
+    }
+    let body = if hint_lines == 0 { 18.0 } else { 18.0 + 2.0 + 16.0 * hint_lines as f32 };
+    16.0 + body.max(20.0)
+}
+
+/// Hauteur réelle d'une ligne de statut : les valeurs du client ([`status_row_height`]) servent de plancher,
+/// mais le contenu n'est jamais rogné (texte de `text_h`, description de `hint_h` si `hint_lines > 0`), même
+/// avec une typographie agrandie.
+pub(crate) fn status_fit_height(t: &Tokens, hint_lines: usize, text_h: f32, hint_h: f32) -> f32 {
+    let text_box = text_h.max(18.0);
+    let body = text_box + if hint_lines == 0 { 0.0 } else { 2.0 + hint_h };
+    status_row_height(t, hint_lines, 0.0).max((16.0 + body.max(20.0)).ceil())
+}
+
+/// Rayon de la pastille d'une ligne de statut : 5 dans les préréglages calqués (pastille de 10), la
+/// pastille de mention ailleurs.
+pub(crate) fn status_dot_radius(t: &Tokens) -> f32 {
+    if t.calque() { 5.0 } else { t.shapes.mention_dot }
+}
+
 /// Ligne à icône de tête (voir [`Line`]) ; large de toute la place offerte.
 /// Le texte trop long est coupé, la description passe à la ligne.
 pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let pad = t.spacing.item_x;
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
-    let lead_w = if l.lead == Lead::None { 0.0 } else { MARK + pad };
+    // Ligne de statut des préréglages calqués : case de 20 (texte à 36 du bord), hauteur du client.
+    let status = t.calque() && !l.on_card && matches!(l.lead, Lead::Dot(_));
+    let lead_side = if status { t.menu_icon_side(MARK) } else { MARK };
+    let lead_w = if l.lead == Lead::None { 0.0 } else { lead_side + pad };
     let mark_w = if l.mark == Mark::None { 0.0 } else { MARK + pad };
     let width = offered(ui).max(MIN_WIDTH);
     let room = (width - 2.0 * pad - lead_w - mark_w).max(1.0);
@@ -102,7 +132,8 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let text = ui.painter().layout_job(job);
     let hint = l.hint.map(|h| ui.painter().layout(h.to_owned(), egui::FontId::proportional(t.typography.small), Color32::PLACEHOLDER, room));
     let hint_h = hint.as_ref().map_or(0.0, |g| g.size().y);
-    let height = row_height(t).max(text.size().y + hint_h + 2.0 * t.spacing.item_y).ceil();
+    let hint_lines = hint.as_ref().map_or(0, |g| g.rows.len());
+    let height = if status { status_fit_height(t, hint_lines, text.size().y, hint_h) } else { row_height(t).max(text.size().y + hint_h + 2.0 * t.spacing.item_y).ceil() };
     let (rect, resp) = allocate_tight(ui, t, vec2(width, height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), l.text));
     super::zones::enter_menu(ui, &resp);
@@ -122,21 +153,23 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
         super::motion::hover(ui.ctx(), resp.id, false);
     }
     // Icône et marque à la hauteur de la première ligne de texte.
-    let top = rect.top() + (height - text.size().y - hint_h) / 2.0;
-    let mid = top + text.size().y / 2.0;
-    let slot = Rect::from_center_size(pos2(rect.left() + pad + MARK / 2.0, mid), Vec2::splat(MARK));
+    // Statut : texte dans sa boîte de 18, description 2 dessous (valeurs relevées sur le client).
+    let (text_box, hint_gap) = if status { (text.size().y.max(18.0), 2.0) } else { (text.size().y, 0.0) };
+    let top = rect.top() + (height - text_box - if hint.is_some() { hint_h + hint_gap } else { 0.0 }) / 2.0;
+    let mid = top + text_box / 2.0;
+    let slot = Rect::from_center_size(pos2(rect.left() + pad + lead_side / 2.0, mid), Vec2::splat(lead_side));
     match l.lead {
         Lead::None => {}
         Lead::Icon(icon) => icons::paint(icon, p, slot, ink),
         Lead::Dot(color) => {
-            p.circle_filled(slot.center(), t.shapes.mention_dot, color.gamma_multiply(fade));
+            p.circle_filled(slot.center(), if status { status_dot_radius(t) } else { t.shapes.mention_dot }, color.gamma_multiply(fade));
         }
     }
     let x = rect.left() + pad + lead_w;
     let text_h = text.size().y;
-    p.galley(pos2(x, top), text, ink);
+    p.galley(pos2(x, top + (text_box - text_h) / 2.0), text, ink);
     if let Some(g) = hint {
-        p.galley(pos2(x, top + text_h), g, soft);
+        p.galley(pos2(x, top + text_box + hint_gap), g, soft);
     }
     let slot = Rect::from_center_size(pos2(rect.right() - pad - MARK / 2.0, mid), Vec2::splat(MARK));
     match l.mark {
@@ -429,6 +462,50 @@ mod tests {
             assert_eq!(row_icon(&t, false, false), t.colors.muted, "{}", p.key());
             assert_eq!(row_colors(&t, true, true), (t.danger_fill(), t.colors.on_accent), "{}", p.key());
         }
+    }
+
+    /// Ligne de statut des préréglages calqués : 36, 52, 68 selon 0, 1, 2 lignes de description, pastille de
+    /// rayon 5 ; ailleurs, rien ne change.
+    #[test]
+    fn status_rows_follow_the_client_metrics() {
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!([0, 1, 2].map(|n| status_row_height(&t, n, 32.0)), [36.0, 52.0, 68.0], "{}", p.key());
+            assert_eq!(status_dot_radius(&t), 5.0, "{}", p.key());
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!([0, 1, 2].map(|n| status_row_height(&t, n, 32.0)), [32.0; 3], "{}", p.key());
+            assert_eq!(status_dot_radius(&t), t.shapes.mention_dot, "{}", p.key());
+        }
+    }
+
+    /// Une ligne de statut ne rogne jamais son contenu : avec un `small` agrandi, elle grandit avec sa description.
+    #[test]
+    fn status_row_grows_with_enlarged_text() {
+        let mut t = Preset::Sombre.tokens();
+        t.typography.small = 18.0;
+        let (text_h, hint_h) = (22.0, 44.0);
+        let h = status_fit_height(&t, 2, text_h, hint_h);
+        assert!(h >= 16.0 + text_h + 2.0 + hint_h, "{h}");
+        // Valeurs du client conservées avec les tailles par défaut.
+        let d = Preset::Sombre.tokens();
+        assert_eq!([0, 1, 2].map(|n| status_fit_height(&d, n, 16.0, 15.0 * n as f32)), [36.0, 52.0, 68.0]);
+    }
+
+    /// Hors carte : texte fort au repos dans les calqués ; description `#81828a` en Onyx, `muted` ailleurs.
+    #[test]
+    fn menu_lines_use_the_client_ink_and_faint_hint() {
+        let onyx = Preset::Onyx.tokens();
+        let (_, ink, soft) = line_colors(&onyx, false, false);
+        assert_eq!((ink, soft), (onyx.colors.text_strong, Color32::from_rgb(0x81, 0x82, 0x8a)));
+        let sombre = Preset::Sombre.tokens();
+        let (_, ink, soft) = line_colors(&sombre, false, false);
+        assert_eq!((ink, soft), (sombre.colors.text_strong, sombre.colors.muted));
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!(line_colors(&rouille, false, false), (Color32::TRANSPARENT, rouille.colors.text, rouille.colors.muted));
+        // Sur une carte, rien ne change.
+        assert_eq!(line_colors(&onyx, false, true), (Color32::TRANSPARENT, onyx.colors.text, onyx.colors.muted));
     }
 
     /// Séparateur : 8 de marge au-dessus et au-dessous dans les calqués (le pas vertical de chaque

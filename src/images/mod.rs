@@ -183,6 +183,21 @@ pub const ASSET_MAX_SIDE: u32 = 2048;
 /// servie à taille fixe, quelle que soit la taille demandée.
 const FILL_MIN_ACCEPTED: u32 = 1024;
 
+/// Côté accepté au moins pour l'animation d'une décoration d'avatar. Elle est
+/// demandée avec `passthrough=true`, qui rend l'APNG d'origine : sa taille ne
+/// suit sans doute pas `size` (non vérifié, voir la passerelle). 512 est ce que
+/// le profil complet et l'aperçu de « Modifier le profil » acceptent déjà à
+/// l'échelle 1 ; avec ce plancher, la carte de profil, le panneau d'un MP, la
+/// carte du compte et « Mon compte » décident comme eux.
+const DECORATION_MIN_ACCEPTED: u32 = 512;
+
+/// Côté accepté d'une animation : [`decode::accepted_side`], porté au moins à
+/// [`DECORATION_MIN_ACCEPTED`] pour une décoration (jamais abaissé).
+fn anim_accepted_side(image: &ImageRef, size: u32) -> u32 {
+    let side = decode::accepted_side(size);
+    if matches!(image, ImageRef::Decoration { .. }) { side.max(DECORATION_MIN_ACCEPTED) } else { side }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         // 16 Mo et non 48 (lot M) : le pilote OpenGL garde une copie de chaque
@@ -576,7 +591,7 @@ impl Images {
     pub fn get_moving(&self, image: ImageRef, points: f32, play: bool) -> Image {
         let key = self.key(image, points);
         let size = cdn::cdn_size(points, self.ctx.pixels_per_point());
-        self.moving(key, play, || Some((self.source.anim_url(&image, size)?, decode::accepted_side(size))), || self.get_key(key, size))
+        self.moving(key, play, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
     }
 
     /// [`Images::get_moving`] pour un profil ouvert : l'image fixe est
@@ -584,7 +599,7 @@ impl Images {
     pub fn get_moving_still_first(&self, image: ImageRef, points: f32, play: bool) -> Image {
         let key = self.key(image, points);
         let size = cdn::cdn_size(points, self.ctx.pixels_per_point());
-        self.moving_as(key, Key { anim: true, ..key }, play, true, || Some((self.source.anim_url(&image, size)?, decode::accepted_side(size))), || self.get_key(key, size))
+        self.moving_as(key, Key { anim: true, ..key }, play, true, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
     }
 
     /// [`Images::get_within`], animée si `play`.
@@ -596,7 +611,7 @@ impl Images {
             if v.is_finite() && v >= 1.0 { (v as u32).min(decode::MAX_SIDE) } else { 1 }
         };
         let key = Key { image, fit: Fit::Contain(px(w), px(h)), anim: false };
-        self.moving(key, play, || Some((self.source.anim_url(&image, size)?, decode::accepted_side(size))), || self.get_key(key, size))
+        self.moving(key, play, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
     }
 
     /// [`Images::get_media`], animée si `play` (GIF, WebP ou APNG joint).
@@ -1115,6 +1130,8 @@ mod tests {
                 // Bannière ou avatar animé d'un abonné : une longue boucle.
                 ImageRef::Banner { hash, .. } | ImageRef::Avatar { hash, .. } if hash.animated => Some(format!("local://{image:?}/{size}.long.gif")),
                 // Plaque animée : un WebM (ou des octets illisibles, pour la plaque « abimee »).
+                // Décoration animée : l'APNG d'origine, plus grand que demandé.
+                ImageRef::Decoration { asset } if asset.animated() => Some(format!("local://{image:?}/{size}.passthrough")),
                 ImageRef::Nameplate { asset } if asset.name().contains("abimee") => Some(format!("local://{image:?}/bad.webm")),
                 ImageRef::Nameplate { .. } => Some(format!("local://{image:?}/asset.webm")),
                 _ => None,
@@ -1141,7 +1158,7 @@ mod tests {
                 } else if url.ends_with(".webm") {
                     // Sans le codec VP8 de Windows, un GIF : les règles du survol sont les mêmes.
                     webm::tests::plate().unwrap_or_else(|| anim::tests::gif_sized(webm::tests::FRAMES as usize, webm::tests::W, webm::tests::H))
-                } else if url.ends_with(".long.gif") { anim::tests::gif_sized(LONG_LOOP, 256, 96) } else if url.ends_with(".gif") { anim::tests::gif(3, 64) } else if url.contains(&format!("user_id: {HOSTILE},")) { decode::PANIC_TRIGGER.to_vec() } else { png(64, url.len() as u8) })
+                } else if url.ends_with(".passthrough") { anim::tests::gif_sized(3, 288, 288) } else if url.ends_with(".long.gif") { anim::tests::gif_sized(LONG_LOOP, 256, 96) } else if url.ends_with(".gif") { anim::tests::gif(3, 64) } else if url.contains(&format!("user_id: {HOSTILE},")) { decode::PANIC_TRIGGER.to_vec() } else { png(64, url.len() as u8) })
             })
         }
     }
@@ -1491,6 +1508,40 @@ mod tests {
             b.images.end_frame();
         }
         assert!(b.images.stats().bytes <= b.images.memory.max_bytes, "{:?}", b.images.stats());
+    }
+
+    /// L'APNG d'une décoration est servi tel quel (288 px pour 96 demandés) :
+    /// la carte l'accepte comme le profil complet, au lieu de le refuser.
+    #[test]
+    fn passthrough_decoration_animates_in_the_card() {
+        let b = bench(false, Config::default());
+        let deco = ImageRef::Decoration { asset: crate::state::cosmetics::Asset::decoration("a_dec0123").unwrap_or_else(|| panic!("empreinte")) };
+        let akey = Key { image: deco, fit: Fit::Cover(96), anim: true };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            b.images.begin_frame();
+            b.images.get_moving_still_first(deco, 96.0, true);
+            b.images.end_frame();
+            assert_eq!(b.images.stats().failed, 0, "animation de décoration refusée");
+            if let Some(Entry::Anim { frames, .. }) = b.images.inner.borrow().entries.get(&akey) {
+                assert_eq!(frames.len(), 3);
+                assert!(frames.iter().all(|f| f.size == [96, 96]), "images réduites à la taille d'affichage");
+                break;
+            }
+            assert!(Instant::now() < deadline, "animation jamais arrivée : {:?}", b.images.stats());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn decoration_animation_side_has_a_floor() {
+        let deco = ImageRef::Decoration { asset: crate::state::cosmetics::Asset::decoration("a_dec0123").unwrap_or_else(|| panic!("empreinte")) };
+        assert_eq!(anim_accepted_side(&deco, 128), 512);
+        assert_eq!(anim_accepted_side(&deco, 512), 1024, "le plancher n'abaisse rien");
+        let mut h = ImageHash::synthetic(1);
+        h.animated = true;
+        assert_eq!(anim_accepted_side(&ImageRef::Avatar { user_id: 1, hash: h }, 128), 256);
+        assert_eq!(anim_accepted_side(&ImageRef::CustomEmoji { id: 7 }, 128), 256);
     }
 
     fn plate(name: &str) -> ImageRef {

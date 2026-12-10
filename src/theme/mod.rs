@@ -43,7 +43,7 @@ pub use file::{export, export_in, fmt_color, parse, parse_color, parse_in, parse
 pub use presets::Preset;
 pub use chat::{BannerLook, EmbedText, PollLook, Pill, COMPOSER_FADE, MENTION_FADE, MENTION_PAD, REACTION_FADE, REPLY_FADE, SPOILER_FADE};
 pub use boxes::{ChoiceLook, CHECK_EDGE, RADIO_EDGE};
-pub use amis::ActiveCard;
+pub use amis::{ActiveCard, AddExplorer, AddPage};
 pub use appel::TileLabelLook;
 pub use commun::{client_grey, client_grey_pct, BannerButton, ButtonStates, ButtonTone, JumpBar, ScrollKind, SliderLook, CLIENT_OVERLAY_ALPHA};
 pub use salon::ComposerPlus;
@@ -102,6 +102,67 @@ pub struct DialogGeometry {
 }
 
 pub const SETTINGS_WINDOW: DialogGeometry = DialogGeometry { share: 0.9, max_width: 1100.0, max_height: 820.0, nav_width: 210.0, page_width: 640.0, margin: 12.0 };
+
+/// Fenêtre des paramètres utilisateur dans les préréglages calqués (valeurs relevées sur le client) :
+/// une fenêtre centrée sur un voile, puis, sous `window_min` de large, la page plein écran.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientSettingsWindow {
+    /// Largeur de la fenêtre au plus.
+    pub max_width: f32,
+    /// Marge autour de la fenêtre : `margin_wide` à partir de `wide_from` de large, `margin` en dessous.
+    pub margin: f32,
+    pub margin_wide: f32,
+    pub wide_from: f32,
+    /// Sous cette largeur : plein écran, sans filet ni rayon ni ombre.
+    pub window_min: f32,
+    pub radius: u8,
+    /// Colonne des catégories : largeur totale (marge de gauche comprise), marge de gauche, marge du haut.
+    pub column: f32,
+    pub column_left: f32,
+    pub column_top: f32,
+    /// En-tête du contenu : hauteur, retrait du fil d'Ariane, côté du bouton Fermer, son rayon, son retrait du bord.
+    pub header: f32,
+    pub crumb_inset: f32,
+    pub close: f32,
+    pub close_radius: u8,
+    pub close_inset: f32,
+    /// Espace entre l'en-tête et la première ligne de la page.
+    pub page_top: f32,
+}
+
+pub const CLIENT_SETTINGS: ClientSettingsWindow = ClientSettingsWindow {
+    max_width: 1400.0,
+    margin: 40.0,
+    margin_wide: 72.0,
+    wide_from: 1600.0,
+    window_min: 1080.0,
+    radius: 12,
+    column: 252.0,
+    column_left: 12.0,
+    column_top: 16.0,
+    header: 48.0,
+    crumb_inset: 16.0,
+    close: 31.33,
+    close_radius: 8,
+    close_inset: 8.0,
+    page_top: 64.0,
+};
+
+impl Tokens {
+    /// Cadre de la fenêtre des paramètres utilisateur des calqués : fond de la page, et, si elle flotte
+    /// sur le voile (`framed`), rayon de 12, filet gris, ombre `0 12 24` noire à 24 %. Plein écran : le fond seul.
+    pub fn settings_window_frame(&self, framed: bool) -> egui::Frame {
+        let fill = if self.colors.panel_bg.a() > 0 { self.colors.panel_bg } else { self.colors.bg2 };
+        let frame = egui::Frame::new().fill(fill);
+        if !framed {
+            return frame;
+        }
+        frame
+            .corner_radius(CLIENT_SETTINGS.radius)
+            .stroke(egui::Stroke::new(1.0, self.edge_subtle()))
+            .shadow(egui::Shadow { offset: [0, 12], blur: 24, spread: 0, color: Color32::from_black_alpha(61) })
+    }
+}
 
 impl DialogGeometry {
     pub fn inner_margin(&self) -> Margin {

@@ -29,9 +29,9 @@ impl App {
     }
 
     /// Largeur du panneau s'il est demandé (avant le repli en fenêtre
-    /// étroite) : la carte et ses marges.
+    /// étroite) : la carte et ses marges (320 dans le client : carte de 304 et 8 de chaque côté).
     pub(super) fn dm_profile_width(&self) -> Option<f32> {
-        (self.theme.members_shown() && self.dm_profile_user().is_some()).then_some(self.theme.layout.profile_width + 2.0 * GAP)
+        (self.theme.members_shown() && self.dm_profile_user().is_some()).then_some(self.theme.dm_profile_card_width() + 2.0 * GAP)
     }
 
     /// Le panneau est-il affiché à cette image ?
@@ -65,7 +65,7 @@ impl App {
         }
         let t = themed.as_ref().map_or(&base, |th| &th.tokens);
         let lang = self.lang;
-        let width = t.layout.profile_width;
+        let width = base.dm_profile_card_width();
         let pad = t.profile_pad();
         let mut action = None;
         // Autour de la carte : le fond de la discussion.

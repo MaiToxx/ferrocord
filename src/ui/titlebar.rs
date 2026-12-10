@@ -52,8 +52,6 @@ mod caption {
 
 /// Largeur d'un bouton de fenêtre pour une barre haute de 32 (ceux de Windows 11 : 46 × 32).
 const BUTTON_RATIO: f32 = 46.0 / 32.0;
-/// Voile des fenêtres modales : celui d'egui (`Modal::backdrop_color` par défaut).
-const MODAL_VEIL: Color32 = Color32::from_black_alpha(100);
 /// Bande du haut de la barre qui redimensionne la fenêtre.
 const RESIZE: f32 = 5.0;
 
@@ -311,7 +309,7 @@ impl App {
                 // Le voile couvre toute la barre, fond des boutons de la fenêtre compris
                 // (il s'arrêtait avant eux : un rectangle clair restait en haut à droite).
                 // Leurs traits, dessinés ensuite, restent nets : ils répondent toujours.
-                p.rect_filled(bar, 0.0, MODAL_VEIL);
+                p.rect_filled(bar, 0.0, super::widgets::modal_veil(t));
             }
             minimize = window_button(ui, t, min_r, Glyph::Minimize, tx::WINDOW_MINIMIZE.get(lang), None, veiled);
             let (glyph, name) = if maximized { (Glyph::Restore, tx::WINDOW_RESTORE) } else { (Glyph::Maximize, tx::WINDOW_MAXIMIZE) };

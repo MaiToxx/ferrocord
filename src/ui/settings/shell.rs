@@ -6,7 +6,7 @@
 //! se ressemblent.
 
 use crate::i18n::{table::s::t as st, Lang};
-use crate::theme::{icons, icons::Icon, Tokens};
+use crate::theme::{icons, icons::Icon, Tokens, CLIENT_SETTINGS as CS};
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Stroke};
 
 /// Largeur de la colonne des catégories.
@@ -14,8 +14,22 @@ pub(in crate::ui) const NAV_WIDTH: f32 = 218.0;
 /// Colonne des paramètres utilisateur : plus large (une icône devant chaque
 /// entrée, des sous-entrées indentées).
 pub(in crate::ui) const USER_NAV_WIDTH: f32 = 264.0;
+/// Colonne des paramètres utilisateur dans les préréglages calqués (valeur relevée sur le client).
+const USER_NAV_WIDTH_CLIENT: f32 = 220.0;
 /// Largeur maximale d'une page.
-pub(in crate::ui) const PAGE_WIDTH: f32 = 660.0;
+const PAGE_WIDTH: f32 = 660.0;
+/// Largeur maximale d'une page dans les préréglages calqués (valeur relevée sur le client).
+const PAGE_WIDTH_CLIENT: f32 = 696.0;
+
+/// Largeur de la colonne des paramètres utilisateur : 220 dans les calqués, 264 ailleurs.
+pub(in crate::ui) fn user_nav_width(t: &Tokens) -> f32 {
+    if t.calque() { USER_NAV_WIDTH_CLIENT } else { USER_NAV_WIDTH }
+}
+
+/// Largeur maximale d'une page : 696 dans les calqués, 660 ailleurs.
+pub(in crate::ui) fn page_width(t: &Tokens) -> f32 {
+    if t.calque() { PAGE_WIDTH_CLIENT } else { PAGE_WIDTH }
+}
 /// Marge autour de la page, et au-dessus des deux colonnes.
 const GUTTER: f32 = 40.0;
 const TOP: f32 = 56.0;
@@ -23,6 +37,14 @@ const TOP: f32 = 56.0;
 const CLOSE: f32 = 36.0;
 /// Écart entre la page et le bouton de fermeture.
 const CLOSE_GAP: f32 = 40.0;
+/// Rangée de réglage des calqués : marge en haut et en bas, écart entre le texte et le contrôle,
+/// hauteur minimale, largeur maximale de la description (valeurs relevées sur le client).
+const ROW_PAD: f32 = 8.0;
+const ROW_GAP: f32 = 24.0;
+const ROW_MIN_HEIGHT: f32 = 48.0;
+const DETAIL_MAX_WIDTH: f32 = 572.0;
+/// Hauteur de la boîte du titre d'une section dans les calqués.
+const SECTION_TITLE_BOX: f32 = 32.0;
 /// Interrupteur : largeur, hauteur.
 const SWITCH: egui::Vec2 = egui::vec2(48.0, 24.0);
 
@@ -100,14 +122,14 @@ pub(in crate::ui) fn wide_for(ctx: &egui::Context, nav: f32) -> bool {
 }
 
 /// Découpe `full` : la colonne et la page sont centrées ensemble.
-pub(in crate::ui) fn layout(full: Rect) -> Shell {
-    layout_for(full, NAV_WIDTH)
+pub(in crate::ui) fn layout(full: Rect, t: &Tokens) -> Shell {
+    layout_for(full, NAV_WIDTH, t)
 }
 
 /// [`layout`], pour une colonne de largeur `nav_width`.
-pub(in crate::ui) fn layout_for(full: Rect, nav_width: f32) -> Shell {
+pub(in crate::ui) fn layout_for(full: Rect, nav_width: f32, t: &Tokens) -> Shell {
     let close_col = CLOSE + CLOSE_GAP;
-    let page_w = (full.width() - nav_width - 2.0 * GUTTER - close_col).clamp(1.0, PAGE_WIDTH);
+    let page_w = (full.width() - nav_width - 2.0 * GUTTER - close_col).clamp(1.0, page_width(t));
     let side = ((full.width() - nav_width - 2.0 * GUTTER - page_w - close_col) / 2.0).max(0.0).floor();
     let nav_left = full.left() + side + GUTTER / 2.0;
     let nav_right = full.left() + side + nav_width + GUTTER / 2.0;
@@ -128,6 +150,11 @@ pub(in crate::ui) fn page_fill(t: &Tokens) -> Color32 {
 pub(in crate::ui) fn backdrop(ui: &egui::Ui, t: &Tokens, full: Rect, s: &Shell) {
     ui.painter().rect_filled(full, 0.0, page_fill(t));
     ui.painter().rect_filled(s.left, 0.0, t.colors.bg1);
+    // Préréglages calqués : filet d'un point au bord droit de la colonne (valeur relevée sur le client).
+    if t.calque() {
+        let edge = Rect::from_min_max(egui::pos2(s.left.right() - 1.0, s.left.top()), s.left.max);
+        ui.painter().rect_filled(edge, 0.0, t.edge_muted());
+    }
 }
 
 /// Bouton rond « X », le nom de la touche dessous ; `true` s'il est cliqué.
@@ -158,6 +185,110 @@ pub(in crate::ui) fn close_button(ui: &mut egui::Ui, t: &Tokens, lang: Lang, rec
     p.circle_stroke(center, rect.width() / 2.0 - 1.0, Stroke::new(2.0, color));
     icons::paint(Icon::Close, p, rect.shrink(rect.width() * 0.3).translate(egui::vec2(0.0, shift)), color);
     p.text(egui::pos2(rect.center().x, rect.bottom() + key_gap), egui::Align2::CENTER_TOP, st::ESC_KEY.get(lang), crate::ui::fonts::demi_font(t.typography.small), key_ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    crate::ui::keys::focus_ring(ui, t, &resp);
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Fenêtre des paramètres utilisateur des préréglages calqués : où elle est, et si elle flotte sur un voile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct ClientWindow {
+    pub rect: Rect,
+    /// Fenêtre centrée sur le voile (rayon, filet, ombre) ; sinon plein écran, sans rien de tout cela.
+    pub framed: bool,
+}
+
+/// Fenêtre des paramètres utilisateur dans `screen` : `None` hors des calqués ou quand les deux
+/// colonnes ne tiennent pas (la disposition d'avant s'applique alors). De 1080 de large : fenêtre
+/// de 1400 au plus, à 40 du bord (72 dès 1600 de large) ; plus étroit : l'écran entier.
+pub(in crate::ui) fn client_window(ctx: &egui::Context, t: &Tokens, screen: Rect) -> Option<ClientWindow> {
+    if !t.calque() || !wide_for(ctx, user_nav_width(t)) {
+        return None;
+    }
+    if screen.width() < CS.window_min {
+        return Some(ClientWindow { rect: screen, framed: false });
+    }
+    // Dès 1600 : 72 du haut et du bas de l'écran, barre de titre comprise (valeur relevée sur le client) ;
+    // `content_rect` commence sous la barre intégrée. Plus étroit : 40 du bord de la zone utile.
+    let (area, margin) = if screen.width() >= CS.wide_from { (ctx.viewport_rect(), CS.margin_wide) } else { (screen, CS.margin) };
+    let size = egui::vec2((screen.width() - 2.0 * margin).min(CS.max_width), (area.height() - 2.0 * margin).max(1.0));
+    // Le filet de 1 que le cadre ajoute autour du contenu fait partie de la fenêtre.
+    let inner = (size - egui::Vec2::splat(2.0)).max(egui::Vec2::splat(1.0));
+    Some(ClientWindow { rect: Rect::from_center_size(egui::pos2(screen.center().x, area.center().y), inner), framed: true })
+}
+
+/// Zones de la fenêtre des calqués.
+pub(in crate::ui) struct ClientZones {
+    /// Fond de la colonne, filet droit compris.
+    pub column: Rect,
+    pub nav: Rect,
+    /// En-tête du contenu : fil d'Ariane et bouton Fermer.
+    pub header: Rect,
+    pub crumb: Rect,
+    pub close: Rect,
+    /// Le contenu sous l'en-tête (la barre de défilement est à son bord).
+    pub page: Rect,
+}
+
+pub(in crate::ui) fn client_zones(full: Rect) -> ClientZones {
+    let column = Rect::from_min_max(full.min, egui::pos2(full.left() + CS.column, full.bottom()));
+    let nav = Rect::from_min_max(
+        egui::pos2(full.left() + CS.column_left, full.top() + CS.column_top),
+        egui::pos2(full.left() + CS.column_left + USER_NAV_WIDTH_CLIENT, full.bottom() - GUTTER / 2.0),
+    );
+    let header = Rect::from_min_max(egui::pos2(column.right(), full.top()), egui::pos2(full.right(), full.top() + CS.header));
+    let close = Rect::from_min_size(egui::pos2(header.right() - CS.close_inset - CS.close, header.center().y - CS.close / 2.0), egui::Vec2::splat(CS.close));
+    let crumb = Rect::from_min_max(egui::pos2(header.left() + CS.crumb_inset, header.top()), egui::pos2(close.left() - CS.crumb_inset, header.bottom()));
+    let page = Rect::from_min_max(egui::pos2(column.right(), header.bottom() + 1.0), full.max);
+    ClientZones { column, nav, header, crumb, close, page }
+}
+
+/// Marge du défileur d'une page de la fenêtre des calqués : 64 au-dessus de la première ligne.
+pub(in crate::ui) fn client_page_margin() -> egui::Margin {
+    egui::Margin { left: 0, right: 0, top: CS.page_top as i8, bottom: 0 }
+}
+
+/// Retrait de chaque côté de la page, centrée dans un contenu de largeur `avail`
+/// (une marge d'egui est bornée à 127 : le retrait se pose dans la page).
+pub(in crate::ui) fn client_page_inset(avail: f32, t: &Tokens) -> f32 {
+    ((avail - page_width(t)) / 2.0).max(0.0).floor()
+}
+
+/// Fonds de la fenêtre des calqués : la colonne sur le fond des listes (arrondie à gauche quand la
+/// fenêtre flotte), un filet à droite de la colonne et sous l'en-tête. La page garde le fond du cadre.
+pub(in crate::ui) fn client_backdrop(ui: &egui::Ui, t: &Tokens, c: &ClientWindow, z: &ClientZones) {
+    let p = ui.painter();
+    let r = if c.framed { CS.radius.saturating_sub(1) } else { 0 };
+    p.rect_filled(z.column, egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, t.colors.bg1);
+    p.rect_filled(Rect::from_min_max(egui::pos2(z.column.right() - 1.0, z.column.top()), z.column.max), 0.0, t.edge_muted());
+    p.rect_filled(Rect::from_min_max(egui::pos2(z.header.left(), z.header.bottom()), egui::pos2(z.header.right(), z.header.bottom() + 1.0)), 0.0, t.edge_muted());
+}
+
+/// Fil d'Ariane de l'en-tête : le nom de la page, 16 en graisse moyenne.
+pub(in crate::ui) fn breadcrumb(ui: &mut egui::Ui, t: &Tokens, rect: Rect, title: &str) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+        ui.add(egui::Label::new(RichText::new(title).family(crate::ui::fonts::medium()).size(16.0).color(t.colors.text)).truncate().selectable(false));
+    });
+}
+
+/// Bouton Fermer carré de l'en-tête (31,33, rayon 8, icône de 16) ; `true` s'il est cliqué.
+/// Fond gris translucide au survol, plus marqué à l'appui (valeurs relevées sur le client).
+pub(in crate::ui) fn close_square(ui: &mut egui::Ui, t: &Tokens, lang: Lang, rect: Rect) -> bool {
+    let tip = crate::i18n::t::CLOSE_TIP.get(lang);
+    let resp = ui.interact(rect, ui.scope_id().with("fermer_reglages"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = resp.hovered() || resp.has_focus();
+    let down = resp.is_pointer_button_down_on();
+    let alpha = match (down, t.base == crate::theme::Preset::Onyx) {
+        (false, _) => 31,
+        (true, false) => 41,
+        (true, true) => 51,
+    };
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(rect, CS.close_radius, Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, alpha));
+    }
+    let ink = if hot { t.colors.text_strong } else { t.colors.muted };
+    icons::paint(Icon::Close, p, Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)), ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     crate::ui::keys::focus_ring(ui, t, &resp);
     resp.on_hover_text(tip).clicked()
@@ -201,6 +332,16 @@ pub(in crate::ui) fn header(ui: &mut egui::Ui, t: &Tokens, lang: Lang, title: &s
 
 /// Filet entre deux groupes de la colonne des catégories.
 pub(in crate::ui) fn nav_divider(ui: &mut egui::Ui, t: &Tokens) {
+    if t.calque() {
+        // Calqués : filet pleine largeur, 8 dessus et 8 dessous (valeurs relevées sur le client),
+        // moins l'écart que le contenu laisse déjà.
+        let air = t.spacing.item_x - ui.spacing().item_spacing.y;
+        ui.add_space(air);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.shapes.border.max(1.0)), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, t.edge_subtle());
+        ui.add_space(air);
+        return;
+    }
     ui.add_space(t.spacing.item_x);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.shapes.border.max(1.0)), Sense::hover());
     ui.painter().rect_filled(rect.shrink2(egui::vec2(t.spacing.item_x, 0.0)), 0.0, t.colors.border);
@@ -211,9 +352,25 @@ pub(in crate::ui) fn nav_divider(ui: &mut egui::Ui, t: &Tokens) {
 /// (utilisateur, serveur et salon).
 pub(in crate::ui) fn nav_title(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     let (size, weight) = t.settings_group_title();
+    // Calqués : encre discrète du client, retrait de 8.
+    let (indent, ink) = if t.calque() { (t.spacing.item_x, t.client_faint(t.colors.muted)) } else { (t.spacing.item_x + t.spacing.item_y, t.colors.muted) };
+    if t.calque() {
+        // Valeurs relevées sur le client : texte à 16 sous le filet (8 du filet + 8 ici) et à 8 au-dessus du
+        // premier lien ; la rangée n'a que la hauteur du texte, au lieu de celle d'une rangée de 32.
+        ui.add_space(t.spacing.item_x);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(ink)).truncate().selectable(false));
+            });
+        });
+        ui.add_space(t.spacing.item_x - ui.spacing().item_spacing.y);
+        return;
+    }
     ui.horizontal(|ui| {
-        ui.add_space(t.spacing.item_x + t.spacing.item_y);
-        ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(t.colors.muted)).truncate().selectable(false));
+        ui.add_space(indent);
+        ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(ink)).truncate().selectable(false));
     });
     ui.add_space(t.spacing.item_y);
 }
@@ -271,13 +428,25 @@ pub(in crate::ui) fn section(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     let rect = if first {
         egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 0.0))
     } else {
-        ui.add_space(t.spacing.category_gap);
+        // Calqués : 40 de chaque côté du filet gris du client (valeur relevée sur le client), moins l'écart
+        // que le contenu laisse déjà.
+        let (air, edge) = if t.calque() { (40.0 - ui.spacing().item_spacing.y, t.edge_subtle()) } else { (t.spacing.category_gap, t.colors.border) };
+        ui.add_space(air);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.shapes.border.max(1.0)), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, t.colors.border);
-        ui.add_space(t.spacing.category_gap);
+        ui.painter().rect_filled(rect, 0.0, edge);
+        ui.add_space(air);
         rect
     };
-    let title = ui.add(egui::Label::new(RichText::new(text).family(crate::ui::fonts::demi()).size(t.typography.title).color(t.colors.text_strong)).wrap());
+    let title = if t.calque() {
+        // Titre de 24 en graisse moyenne, dans une boîte de 32.
+        ui.scope(|ui| {
+            ui.set_min_height(SECTION_TITLE_BOX);
+            ui.add(egui::Label::new(RichText::new(text).family(crate::ui::fonts::medium()).size(t.typography.title * 1.5).color(t.colors.text_strong)).wrap())
+        })
+        .inner
+    } else {
+        ui.add(egui::Label::new(RichText::new(text).family(crate::ui::fonts::demi()).size(t.typography.title).color(t.colors.text_strong)).wrap())
+    };
     ui.add_space(t.spacing.item_y);
     let key = anchor_of(text);
     let goto = ui.data_mut(|d| {
@@ -319,6 +488,8 @@ struct SwitchColors {
     detail: Option<f32>,
     /// Encre des descriptions et des notes (`None` : le texte discret d'egui).
     detail_ink: Option<Color32>,
+    /// Encre des libellés simples d'une valeur de rangée (`None` : celle d'egui).
+    value_ink: Option<Color32>,
     /// Chevron des listes déroulantes.
     chevron: Color32,
     /// Coche de l'option choisie d'une liste (`None` : hors des préréglages calqués, pas de coche).
@@ -334,6 +505,7 @@ fn accent_hover(a: Color32) -> Color32 {
 fn switch_colors(t: &Tokens) -> SwitchColors {
     let detail = t.calque().then(|| (t.typography.body - 2.0).max(1.0));
     let detail_ink = t.calque().then_some(t.colors.muted);
+    let value_ink = t.calque().then_some(t.colors.text);
     let chevron = t.colors.muted;
     let check = t.calque().then_some(t.colors.text_strong);
     if t.exact() {
@@ -346,14 +518,14 @@ fn switch_colors(t: &Tokens) -> SwitchColors {
             // Valeurs relevées sur le client : éteint presque transparent sur une page claire, le bouton gris foncé
             // (#62636d) et le contour noir (16 %, 44 % au survol) le montrent ; contour allumé gris à 28 %.
             let black = Color32::from_black_alpha;
-            SwitchColors { on, on_hover: accent_hover(on), off: black(5), knob: Color32::WHITE, edge: black(41), edge_hover: black(112), edge_on: grey(71), knob_off: Color32::from_rgb(0x62, 0x63, 0x6d), pressed, focus, off_ink: Color32::WHITE, detail, detail_ink, chevron, check }
+            SwitchColors { on, on_hover: accent_hover(on), off: black(5), knob: Color32::WHITE, edge: black(41), edge_hover: black(112), edge_on: grey(71), knob_off: Color32::from_rgb(0x62, 0x63, 0x6d), pressed, focus, off_ink: Color32::WHITE, detail, detail_ink, value_ink, chevron, check }
         } else {
             let edge_on = if t.base == crate::theme::Preset::Onyx { 51 } else { 31 };
-            SwitchColors { on, on_hover: accent_hover(on), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: grey(51), edge_hover: grey(102), edge_on: grey(edge_on), knob_off: Color32::WHITE, pressed, focus, off_ink: Color32::from_rgb(0x2f, 0x30, 0x35), detail, detail_ink, chevron, check }
+            SwitchColors { on, on_hover: accent_hover(on), off: Color32::from_black_alpha(31), knob: Color32::WHITE, edge: grey(51), edge_hover: grey(102), edge_on: grey(edge_on), knob_off: Color32::WHITE, pressed, focus, off_ink: Color32::from_rgb(0x2f, 0x30, 0x35), detail, detail_ink, value_ink, chevron, check }
         }
     } else {
         // Cendre et préréglages non calqués : leurs couleurs d'avant le relevé.
-        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, edge_on: Color32::TRANSPARENT, knob_off: Color32::WHITE, pressed: t.colors.online, focus: None, off_ink: t.colors.offline, detail, detail_ink, chevron, check }
+        SwitchColors { on: t.colors.online, on_hover: t.colors.online, off: t.colors.offline, knob: Color32::WHITE, edge: Color32::TRANSPARENT, edge_hover: Color32::TRANSPARENT, edge_on: Color32::TRANSPARENT, knob_off: Color32::WHITE, pressed: t.colors.online, focus: None, off_ink: t.colors.offline, detail, detail_ink, value_ink, chevron, check }
     }
 }
 
@@ -408,6 +580,7 @@ pub(in crate::ui) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
             off_ink: v.widgets.inactive.bg_fill,
             detail: None,
             detail_ink: None,
+            value_ink: None,
             chevron: v.weak_text_color(),
             check: None,
         });
@@ -474,8 +647,15 @@ pub(in crate::ui) fn switch_label(ui: &mut egui::Ui, on: &mut bool, text: impl I
 /// La ligne occupe exactement la largeur disponible : son contenu ne peut
 /// pas élargir la page.
 pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, end: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let pad = ui.spacing().item_spacing.y + 2.0;
-    let gap = 2.0 * ui.spacing().item_spacing.x;
+    // Préréglages calqués : libellé en graisse moyenne, description en 14.
+    let colors = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id()));
+    let detail_size = colors.and_then(|c| c.detail);
+    let client = detail_size.is_some();
+    // Calqués (valeurs relevées sur le client) : marge de 8 en haut et en bas, 24 entre le texte et le
+    // contrôle, 4 entre le libellé et la description, 48 de haut au moins.
+    let pad = if client { ROW_PAD } else { ui.spacing().item_spacing.y + 2.0 };
+    let gap = if client { ROW_GAP } else { 2.0 * ui.spacing().item_spacing.x };
+    let line_gap = if client { 4.0 } else { 2.0 };
     let full = ui.available_width();
     let control_w = if end { (full * 0.4).min(280.0) } else { (full * 0.45).min(320.0) };
     // Réglage plus large que sa colonne (curseur, valeur et bouton dans une page
@@ -483,12 +663,17 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
     // de couper le dernier contrôle (« Ess »). Le libellé garde au moins un tiers.
     let need_id = ui.scope_id().with(("largeur-de-reglage", label));
     let need = ui.data(|d| d.get_temp::<(f32, f32)>(need_id)).filter(|(w, _)| (*w - full).abs() < 0.5).map_or(0.0, |(_, n)| n);
-    let control_w = control_w.max(need).min((full * 0.67).max(control_w));
+    let mut control_w = control_w.max(need).min((full * 0.67).max(control_w));
+    // Calqués, contrôle collé à droite : la colonne du contrôle a la largeur qu'il occupe (mesurée
+    // à l'image précédente), et le texte prend tout le reste, à 24 du contrôle.
+    // Identifiant propre à la rangée (rang dans le scope) : deux rangées de même libellé ne partagent pas leur mesure.
+    let width_id = ui.next_auto_id().with(("largeur-du-controle", label));
+    let known = (client && end).then(|| ui.data(|d| d.get_temp::<f32>(width_id))).flatten();
+    if let Some(w) = known {
+        control_w = w.min((full * 0.67).max(control_w));
+    }
     let text_w = (full - control_w - gap).max(1.0);
     let control_h = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button).max(ui.text_style_height(&egui::TextStyle::Body)) + 2.0 * ui.spacing().button_padding.y);
-    // Préréglages calqués : libellé en graisse moyenne, description en 14.
-    let colors = ui.ctx().data(|d| d.get_temp::<SwitchColors>(switch_id()));
-    let detail_size = colors.and_then(|c| c.detail);
     // Description : l'encre discrète du client dans les calqués, le texte faible d'egui ailleurs.
     let detail_ink = colors.and_then(|c| c.detail_ink).unwrap_or_else(|| ui.visuals().weak_text_color());
     let label_text = RichText::new(label).color(ui.visuals().strong_text_color());
@@ -498,22 +683,31 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
     let more = shown.then(|| {
         let text = RichText::new(detail).color(detail_ink);
         let text = match detail_size { Some(size) => text.size(size), None => text.small() };
-        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), text_w, egui::TextStyle::Small)
+        let wrap = if client { text_w.min(DETAIL_MAX_WIDTH) } else { text_w };
+        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), wrap, egui::TextStyle::Small)
     });
-    let text_h = name.size().y + more.as_ref().map_or(0.0, |m| m.size().y + 2.0);
+    let text_h = name.size().y + more.as_ref().map_or(0.0, |m| m.size().y + line_gap);
     let height = control_h.max(text_h) + 2.0 * pad;
+    let height = if client { height.max(ROW_MIN_HEIGHT) } else { height };
+    // Calqués : avec une description, le texte est à `pad` du haut et le contrôle (collé à droite) est
+    // posé au même niveau ; sans description, tout est centré.
+    let top_aligned = client && end && shown;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(full, height), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let top = rect.top() + (height - text_h) / 2.0;
+        let top = if top_aligned { rect.top() + pad } else { rect.top() + (height - text_h) / 2.0 };
         let at = egui::pos2(rect.left(), top);
-        let below = at + egui::vec2(0.0, name.size().y + 2.0);
+        let below = at + egui::vec2(0.0, name.size().y + line_gap);
         ui.painter().galley(at, name, ui.visuals().strong_text_color());
         if let Some(m) = more {
             ui.painter().galley(below, m, detail_ink);
         }
     }
-    let rest = Rect::from_min_max(egui::pos2(rect.right() - control_w, rect.top()), rect.max);
-    let layout = if end { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+    let rest = Rect::from_min_max(egui::pos2(rect.right() - control_w, if top_aligned { rect.top() + pad } else { rect.top() }), rect.max);
+    let layout = match (end, top_aligned) {
+        (true, true) => Layout::right_to_left(Align::Min),
+        (true, false) => Layout::right_to_left(Align::Center),
+        (false, _) => Layout::left_to_right(Align::Center),
+    };
     // Un réglage posé de gauche à droite (curseur et valeur, pastille de
     // couleur, bouton et texte) et plus étroit que sa colonne est décalé de
     // la place qu'il a laissée à l'image précédente : tous les réglages
@@ -524,10 +718,19 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
     let mut value = ui.new_child(egui::UiBuilder::new().max_rect(rest.translate(egui::vec2(slack, 0.0))).layout(layout));
     // Curseur et case de valeur sur la même ligne médiane.
     value.spacing_mut().interact_size.y = control_h;
+    // Calqués : les libellés simples d'une valeur prennent l'encre du texte (valeur relevée sur le client).
+    if let Some(ink) = colors.and_then(|c| c.value_ink) {
+        value.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
+    }
     value.set_clip_rect(rest.with_max_y(ui.clip_rect().bottom()).intersect(ui.clip_rect()));
     add(&mut value);
     let used = value.min_rect().width().ceil();
-    if used > control_w + 0.5 && used > need + 0.5 {
+    if client && end {
+        if known.is_none_or(|w| (w - used).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(width_id, used));
+            ui.ctx().request_discard("largeur d'un réglage");
+        }
+    } else if used > control_w + 0.5 && used > need + 0.5 {
         ui.data_mut(|d| d.insert_temp(need_id, (full, used)));
         ui.ctx().request_discard("largeur d'un réglage");
     }
@@ -551,20 +754,114 @@ pub(in crate::ui) fn settings_row(ui: &mut egui::Ui, label: &str, detail: &str, 
 mod tests {
     use super::*;
 
+    /// `client_window` dans un écran de `size`, vu d'une passe d'interface de cette taille.
+    fn window_in(p: crate::theme::Preset, size: egui::Vec2) -> Option<ClientWindow> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+        let mut out = None;
+        ctx.run_ui(raw, |ui| out = client_window(ui.ctx(), &p.tokens(), ui.ctx().content_rect())).textures_delta.clear();
+        out
+    }
+
+    /// Fenêtre des calqués : 1400 au plus, centrée, à 72 du bord de haut en bas (40 sous 1600 de large) ;
+    /// l'écran entier, sans cadre, sous 1080 de large ; jamais hors des calqués.
+    #[test]
+    fn client_window_is_centred_on_a_veil_and_full_screen_when_narrow() {
+        use crate::theme::Preset;
+        // Le cadre ajoute un point de filet de chaque côté du contenu.
+        let w = window_in(Preset::Onyx, egui::vec2(2560.0, 1440.0)).unwrap_or_else(|| panic!("fenêtre attendue"));
+        assert!(w.framed);
+        assert_eq!(w.rect.size() + egui::Vec2::splat(2.0), egui::vec2(1400.0, 1296.0));
+        assert_eq!(w.rect.center(), egui::pos2(1280.0, 720.0));
+        let w = window_in(Preset::Sombre, egui::vec2(1500.0, 900.0)).unwrap_or_else(|| panic!("fenêtre attendue"));
+        assert_eq!(w.rect.size() + egui::Vec2::splat(2.0), egui::vec2(1400.0, 820.0), "marge de 40 sous 1600");
+        let w = window_in(Preset::Clair, egui::vec2(1200.0, 800.0)).unwrap_or_else(|| panic!("fenêtre attendue"));
+        assert_eq!(w.rect.size() + egui::Vec2::splat(2.0), egui::vec2(1120.0, 720.0));
+        let w = window_in(Preset::Onyx, egui::vec2(1079.0, 700.0)).unwrap_or_else(|| panic!("plein écran attendu"));
+        assert!(!w.framed);
+        assert_eq!(w.rect, Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1079.0, 700.0)));
+        assert!(window_in(Preset::Rouille, egui::vec2(1920.0, 1080.0)).is_none(), "hors des calqués : la page plein écran d'avant");
+        assert!(window_in(Preset::Onyx, egui::vec2(400.0, 700.0)).is_none(), "trop étroit pour deux colonnes");
+    }
+
+    /// Avec la barre de titre intégrée (32, réservée par `safe_area_insets`), la fenêtre large reste à 72 du
+    /// haut et du bas de l'écran, hauteur de l'écran moins 144 ; sous 1600, la marge de 40 vaut pour la zone sous la barre.
+    #[test]
+    fn client_window_ignores_the_title_bar_inset_from_1600() {
+        let at = |size: egui::Vec2| {
+            let ctx = egui::Context::default();
+            let insets = egui::SafeAreaInsets(egui::epaint::MarginF32 { top: 32.0, ..Default::default() });
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), safe_area_insets: Some(insets), ..Default::default() };
+            let mut out = None;
+            ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.ctx().content_rect().top(), 32.0, "la barre est réservée");
+                out = client_window(ui.ctx(), &crate::theme::Preset::Onyx.tokens(), ui.ctx().content_rect());
+            })
+            .textures_delta
+            .clear();
+            out.unwrap_or_else(|| panic!("fenêtre attendue"))
+        };
+        let w = at(egui::vec2(2560.0, 1440.0));
+        // Filet compris : 72 du haut de l'écran, hauteur de 1296.
+        assert_eq!(w.rect.top() - 1.0, 72.0);
+        assert_eq!(w.rect.bottom() + 1.0, 1440.0 - 72.0);
+        assert_eq!(w.rect.height() + 2.0, 1296.0);
+        let w = at(egui::vec2(1500.0, 900.0));
+        assert_eq!((w.rect.top() - 1.0, w.rect.height() + 2.0), (32.0 + 40.0, 900.0 - 32.0 - 80.0), "sous 1600 : inchangé");
+    }
+
+    /// Colonne de 252 (contenu de 220 à 12 du bord, 16 sous le haut), en-tête de 48 avec Fermer carré de
+    /// 31,33 à 8 du bord et centré, page sous l'en-tête et le filet ; la page de 696 est centrée, 64 sous l'en-tête.
+    #[test]
+    fn client_zones_follow_the_client() {
+        let full = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1400.0, 900.0));
+        let z = client_zones(full);
+        assert_eq!(z.column.width(), 252.0);
+        assert_eq!((z.nav.left() - full.left(), z.nav.width(), z.nav.top() - full.top()), (12.0, 220.0, 16.0));
+        assert_eq!(z.header.height(), 48.0);
+        assert_eq!((z.header.left(), z.header.right()), (z.column.right(), full.right()));
+        assert_eq!(full.right() - z.close.right(), 8.0);
+        assert!((z.close.width() - 31.33).abs() < 1e-3 && (z.close.height() - 31.33).abs() < 1e-3);
+        assert!((z.close.center().y - z.header.center().y).abs() < 1e-3);
+        assert!(z.crumb.right() <= z.close.left() && z.crumb.left() - z.header.left() == 16.0);
+        assert!(z.page.top() > z.header.bottom() && z.page.bottom() == full.bottom());
+        let t = crate::theme::Preset::Onyx.tokens();
+        assert_eq!(client_page_margin().top, 64);
+        assert_eq!(client_page_inset(z.page.width(), &t), 226.0, "page de 696 centrée dans 1148");
+        assert_eq!(client_page_inset(500.0, &t), 0.0);
+    }
+
+    /// Mêmes garanties dans les préréglages calqués (colonne de 220, page de 696), aux petites largeurs comme aux grandes.
+    #[test]
+    fn zones_fit_and_do_not_overlap_in_calque_presets() {
+        for p in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx] {
+            let t = p.tokens();
+            for w in [520.0, 800.0, 1280.0, 1920.0, 3840.0] {
+                let full = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 800.0));
+                let s = layout_for(full, user_nav_width(&t), &t);
+                assert!(s.nav.left() >= full.left() && s.close.right() <= full.right() + 0.5, "{p:?} largeur {w}");
+                assert!(s.nav.right() <= s.left.right() && s.left.right() < s.page.left() && s.page.right() < s.close.left(), "{p:?} largeur {w}");
+                assert!(s.page.width() <= page_width(&t) && s.page.width() >= 1.0, "{p:?} largeur {w}");
+                assert_eq!(s.nav.width(), 220.0, "{p:?} largeur {w}");
+            }
+        }
+    }
+
     /// La colonne, la page et le bouton tiennent dans la fenêtre sans se
     /// chevaucher, et la page ne dépasse jamais sa largeur maximale.
     #[test]
     fn zones_fit_and_do_not_overlap() {
         for w in [520.0, 800.0, 1280.0, 1920.0, 3840.0] {
             let full = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 800.0));
-            let s = layout(full);
+            let t = crate::theme::Preset::Rouille.tokens();
+            let s = layout(full, &t);
             assert!(s.nav.left() >= full.left() && s.close.right() <= full.right() + 0.5, "largeur {w} : {:?} {:?}", s.nav, s.close);
             assert!(s.nav.right() <= s.left.right() && s.left.right() < s.page.left() && s.page.right() < s.close.left(), "largeur {w}");
-            assert!(s.page.width() <= PAGE_WIDTH && s.page.width() >= 1.0, "largeur {w}");
+            assert!(s.page.width() <= page_width(&t) && s.page.width() >= 1.0, "largeur {w}");
             assert_eq!(s.close.left() - s.page.right(), 40.0, "la croix est à 40 de la page");
             assert_eq!(s.nav.width(), NAV_WIDTH);
             // Colonne plus large des paramètres utilisateur : mêmes garanties.
-            let s = layout_for(full, USER_NAV_WIDTH);
+            let s = layout_for(full, USER_NAV_WIDTH, &t);
             assert!(s.nav.left() >= full.left() && s.nav.right() <= s.left.right() && s.left.right() < s.page.left() && s.page.right() < s.close.left(), "largeur {w}");
             assert_eq!(s.nav.width(), USER_NAV_WIDTH);
         }
@@ -574,8 +871,10 @@ mod tests {
     /// translucide à contour gris ; ailleurs, le vert et le gris d'avant.
     #[test]
     fn switch_follows_the_client() {
-        assert_eq!((SWITCH.x, SWITCH.y, PAGE_WIDTH), (48.0, 24.0, 660.0));
+        assert_eq!((SWITCH.x, SWITCH.y), (48.0, 24.0));
         let t = crate::theme::Preset::Sombre.tokens();
+        assert_eq!(page_width(&t), 696.0);
+        assert_eq!(page_width(&crate::theme::Preset::Rouille.tokens()), 660.0);
         let c = switch_colors(&t);
         assert_eq!(c.on, t.colors.accent);
         assert_eq!(c.on_hover, Color32::from_rgb(0x44, 0x52, 0xbb));
@@ -633,5 +932,246 @@ mod tests {
             assert!(contrast_ratio(ink, page_fill(&t)) >= MIN_TEXT, "{p:?}");
         }
         assert_eq!(switch_colors(&Preset::Minuit.tokens()).detail_ink, None);
+    }
+
+    /// Dessine `draw` dans une page de `width` de large avec le thème `t` (deux images : les mesures
+    /// d'une image à l'autre sont prises) et renvoie les formes de la dernière.
+    fn page(t: &Tokens, width: f32, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        remember(&ctx, t);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, 900.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.set_max_width(width);
+                draw(ui);
+            });
+            let mut out = out;
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        shapes
+    }
+
+    /// Largeurs des textes dessinés (celle de chacun) dans l'ordre du dessin.
+    fn text_widths(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        shapes.iter().filter_map(|s| if let egui::epaint::Shape::Text(t) = &s.shape { Some(t.galley.rect.width()) } else { None }).collect()
+    }
+
+    const LONG: &str = "Un texte de description très long, qui doit passer à la ligne plusieurs fois avant de finir, \
+        afin de remplir toute la place que la rangée laisse au texte, quelle que soit la largeur de la page, \
+        et de montrer jusqu'où la colonne de texte s'étend vers le contrôle de droite, sans le toucher jamais.";
+
+    /// Rangée à interrupteur dans les calqués : 48 de haut sur une ligne, interrupteur centré ; avec une
+    /// description, le haut de l'interrupteur est au haut du libellé (8 sous le haut de la rangée).
+    #[test]
+    fn settings_row_follows_the_client() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let (mut one, mut two, mut sw_one, mut sw_two) = (0.0, 0.0, Rect::NOTHING, Rect::NOTHING);
+        page(&t, 696.0, |ui| {
+            let top = ui.cursor().min.y;
+            settings_row(ui, "Libellé", "", true, |ui| {
+                let mut on = true;
+                sw_one = switch(ui, &mut on).rect;
+            });
+            sw_one = sw_one.translate(egui::vec2(0.0, -top));
+            one = ui.min_rect().bottom() - top;
+            let top2 = ui.cursor().min.y;
+            settings_row(ui, "Libellé", "Une description", true, |ui| {
+                let mut on = true;
+                sw_two = switch(ui, &mut on).rect;
+            });
+            sw_two = sw_two.translate(egui::vec2(0.0, -top2));
+            two = ui.min_rect().bottom() - top2;
+        });
+        assert_eq!(one, 48.0, "une ligne : 48 de haut");
+        assert!((sw_one.center().y - 24.0).abs() <= 0.5, "interrupteur centré : {sw_one:?}");
+        assert!(two >= 48.0, "{two}");
+        assert!((sw_two.top() - 8.0).abs() <= 0.5, "interrupteur au haut du libellé (8 sous le haut) : {sw_two:?}");
+    }
+
+    /// Le texte d'une rangée à interrupteur prend la place qui reste (696 − 48 − 24 = 624), la description
+    /// 572 au plus ; hors calqués, la colonne de texte reste à 60 % de la rangée.
+    #[test]
+    fn settings_row_text_column_fills_the_row() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let shapes = page(&t, 696.0, |ui| {
+            settings_row(ui, "Libellé", LONG, true, |ui| {
+                let mut on = false;
+                switch(ui, &mut on);
+            });
+        });
+        let w = text_widths(&shapes);
+        let desc = w.iter().copied().fold(0.0, f32::max);
+        assert!(desc > 520.0 && desc <= 572.5, "description : {desc}");
+        let r = crate::theme::Preset::Rouille.tokens();
+        let shapes = page(&r, 660.0, |ui| {
+            settings_row(ui, "Libellé", LONG, true, |ui| {
+                let mut on = false;
+                switch(ui, &mut on);
+            });
+        });
+        let desc = text_widths(&shapes).iter().copied().fold(0.0, f32::max);
+        assert!(desc <= 660.0 * 0.6 - 16.0 + 0.5, "hors calqués : texte inchangé ({desc})");
+    }
+
+    /// Hors calqués, la rangée garde ses mesures d'avant (marge 6, pas de minimum).
+    #[test]
+    fn settings_row_is_unchanged_outside_calque_presets() {
+        let t = crate::theme::Preset::Rouille.tokens();
+        let mut h = 0.0;
+        page(&t, 660.0, |ui| {
+            let top = ui.cursor().min.y;
+            settings_row(ui, "Libellé", "", true, |ui| {
+                let mut on = true;
+                switch(ui, &mut on);
+            });
+            h = ui.min_rect().bottom() - top;
+        });
+        assert!(h < 48.0, "hors calqués : pas de minimum de 48 ({h})");
+    }
+
+    /// Valeur d'une rangée : l'encre du texte dans les calqués (`#d4d5d8` en Onyx), celle d'egui ailleurs.
+    #[test]
+    fn settings_row_value_uses_the_text_ink() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let mut ink = Color32::TRANSPARENT;
+        page(&t, 696.0, |ui| settings_row(ui, "Libellé", "", true, |ui| ink = ui.visuals().widgets.noninteractive.fg_stroke.color));
+        assert_eq!(ink, t.colors.text);
+        assert_eq!(ink, Color32::from_rgb(0xd4, 0xd5, 0xd8));
+        let r = crate::theme::Preset::Rouille.tokens();
+        let mut ink = Color32::TRANSPARENT;
+        let mut before = Color32::TRANSPARENT;
+        page(&r, 660.0, |ui| {
+            before = ui.visuals().widgets.noninteractive.fg_stroke.color;
+            settings_row(ui, "Libellé", "", true, |ui| ink = ui.visuals().widgets.noninteractive.fg_stroke.color);
+        });
+        assert_eq!(ink, before);
+    }
+
+    /// Section dans les calqués : titre de 24, 40 + filet de 1 + 40 autour du filet, filet gris du client.
+    #[test]
+    fn section_follows_the_client() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let (mut before, mut after) = (0.0, 0.0);
+        let shapes = page(&t, 696.0, |ui| {
+            ui.label("Avant");
+            before = ui.min_rect().bottom();
+            section(ui, &t, "Titre");
+            after = ui.min_rect().bottom();
+        });
+        let rule = shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) if r.rect.height() == 1.0 && r.fill == t.edge_subtle() => Some(r.rect),
+            _ => None,
+        });
+        let rule = rule.expect("filet de la section");
+        // 40 entre le bas du texte et le filet (l'écart d'egui compte dans les 40), et sous le filet.
+        assert!((rule.top() - before - 40.0).abs() <= 0.5, "dessus : {}", rule.top() - before);
+        let title = shapes.iter().find_map(|s| if let egui::epaint::Shape::Text(x) = &s.shape { (x.galley.job.text == "Titre").then_some(x.pos.y) } else { None });
+        assert!(title.expect("titre") - rule.bottom() >= 40.0 - 0.5);
+        assert!(after - rule.bottom() >= 40.0 + 32.0 - 0.5, "titre de 32 de haut au moins");
+        let sizes: Vec<f32> = shapes.iter().filter_map(|s| if let egui::epaint::Shape::Text(x) = &s.shape { (x.galley.job.text == "Titre").then(|| x.galley.rect.height()) } else { None }).collect();
+        assert!(sizes[0] >= 24.0, "titre de 24 : {sizes:?}");
+    }
+
+    /// Titre de groupe de la colonne : texte à 16 sous le filet et 8 au-dessus du lien suivant (à 1 près).
+    #[test]
+    fn nav_title_follows_the_client() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let mut next = 0.0;
+        let shapes = page(&t, 220.0, |ui| {
+            ui.spacing_mut().item_spacing.y = t.spacing.item_y;
+            ui.label("Avant");
+            nav_divider(ui, &t);
+            nav_title(ui, &t, "Groupe");
+            next = ui.cursor().min.y;
+        });
+        let rule = shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) if r.rect.height() == 1.0 => Some(r.rect),
+            _ => None,
+        });
+        let rule = rule.expect("filet");
+        let text = shapes.iter().find_map(|s| if let egui::epaint::Shape::Text(x) = &s.shape { (x.galley.job.text == "Groupe").then(|| (x.pos.y, x.galley.rect.height())) } else { None });
+        let (top, h) = text.expect("titre");
+        assert!((top - rule.bottom() - 16.0).abs() <= 1.0, "16 sous le filet : {}", top - rule.bottom());
+        assert!((next - (top + h) - 8.0).abs() <= 1.0, "8 avant le lien : {}", next - (top + h));
+    }
+
+    /// Filet de la colonne : pleine largeur, 8 dessus et 8 dessous ; titre de groupe en encre discrète du client.
+    #[test]
+    fn nav_divider_follows_the_client() {
+        let t = crate::theme::Preset::Onyx.tokens();
+        let (mut top, mut bottom) = (0.0, 0.0);
+        let shapes = page(&t, 220.0, |ui| {
+            ui.spacing_mut().item_spacing.y = t.spacing.item_y;
+            ui.label("Avant");
+            top = ui.min_rect().bottom();
+            nav_divider(ui, &t);
+            bottom = ui.cursor().min.y;
+        });
+        let rule = shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) if r.rect.height() == 1.0 => Some((r.rect, r.fill)),
+            _ => None,
+        });
+        let (rule, fill) = rule.expect("filet");
+        assert_eq!(fill, t.edge_subtle());
+        assert_eq!(rule.width(), 220.0, "pleine largeur");
+        assert!((rule.top() - top - 8.0).abs() <= 0.5, "8 dessus : {}", rule.top() - top);
+        assert!((bottom - rule.bottom() - 8.0).abs() <= 0.5, "8 dessous : {}", bottom - rule.bottom());
+    }
+
+    /// Colonne de 220 et page de 696 dans les calqués ; 264 et 660 ailleurs ; filet d'un point au bord droit de la colonne.
+    #[test]
+    fn layout_follows_the_client_in_calque_presets() {
+        use crate::theme::Preset;
+        let full = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(2400.0, 900.0));
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!((user_nav_width(&t), page_width(&t)), (220.0, 696.0), "{p:?}");
+            let z = layout_for(full, user_nav_width(&t), &t);
+            assert_eq!((z.nav.width(), z.page.width()), (220.0, 696.0), "{p:?}");
+        }
+        for p in [Preset::Rouille, Preset::Minuit] {
+            let t = p.tokens();
+            assert_eq!((user_nav_width(&t), page_width(&t)), (264.0, 660.0), "{p:?}");
+            let z = layout_for(full, user_nav_width(&t), &t);
+            assert_eq!((z.nav.width(), z.page.width()), (264.0, 660.0), "{p:?}");
+        }
+    }
+    /// Espace ajouté par `page_end` dans une fenêtre de `width` de large, avec l'écart
+    /// d'egui qu'il porte déjà (celui du thème : le test ne le suppose pas).
+    fn page_end_gap_and_spacing(p: crate::theme::Preset, width: f32) -> (f32, f32) {
+        let t = p.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        remember(&ctx, &t);
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 800.0))), ..Default::default() };
+        let mut out = (0.0, 0.0);
+        let mut done = ctx.run_ui(raw, |ui| {
+            let before = ui.cursor().top();
+            page_end(ui);
+            out = (ui.cursor().top() - before + ui.spacing().item_spacing.y, ui.spacing().item_spacing.y);
+        });
+        done.textures_delta.clear();
+        out
+    }
+
+    fn page_end_gap(p: crate::theme::Preset, width: f32) -> f32 {
+        page_end_gap_and_spacing(p, width).0
+    }
+
+    /// Sous le dernier réglage : 64 dans une fenêtre de 1080 de large ou plus, 80 en dessous
+    /// (calqués) ; rien ailleurs.
+    #[test]
+    fn page_end_leaves_64_or_80_below_the_last_setting() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+            assert!((page_end_gap(p, 1400.0) - 64.0).abs() < 0.01, "{p:?} : {}", page_end_gap(p, 1400.0));
+            assert!((page_end_gap(p, 1080.0) - 64.0).abs() < 0.01, "{p:?}");
+            assert!((page_end_gap(p, 900.0) - 80.0).abs() < 0.01, "{p:?}");
+        }
+        let (gap, spacing) = page_end_gap_and_spacing(Preset::Rouille, 1400.0);
+        assert_eq!(gap, spacing, "seul l'écart d'egui, comme avant");
     }
 }

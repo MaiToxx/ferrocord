@@ -475,7 +475,7 @@ pub(super) fn gradient_rect(rect: Rect, r: CornerRadius, color: impl Fn(Pos2) ->
 /// Les animations d'un profil ouvert jouent-elles ? Réglage « lire les GIF »
 /// (et « réduire les animations » : seulement sous le pointeur, ici le profil).
 pub(super) fn profile_play(ui: &egui::Ui) -> bool {
-    super::motion::get(ui.ctx()).gifs.now(ui.rect_contains_pointer(ui.max_rect()))
+    super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(ui.rect_contains_pointer(ui.max_rect()))
 }
 
 /// Décoration autour de l'avatar `avatar` : image fixe, animée si `play`.
@@ -521,7 +521,7 @@ pub(super) fn paint_nameplate(ui: &egui::Ui, images: &Images, t: &Tokens, row: R
 /// aucune image suivante, aucun redessin.
 fn plate_plays(ui: &egui::Ui, row: Rect) -> bool {
     let hovered = super::motion::hovered(ui, row);
-    super::motion::get(ui.ctx()).avatars.now(hovered)
+    super::motion::get_in(ui.ctx(), ui.layer_id()).avatars.now(hovered)
 }
 
 /// Comme [`paint_nameplate`], aux coins `r` (carte du panneau utilisateur).

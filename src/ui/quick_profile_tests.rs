@@ -344,7 +344,9 @@ fn submenu_stays_inside_the_window() {
         let rect = app.ctx.memory(|m| m.area_rect(sub_id(SubKind::Status))).unwrap_or_else(|| panic!("sous-menu absent"));
         assert!(screen.contains_rect(rect), "{rect:?} hors de {screen:?}");
         let card = app.ctx.memory(|m| m.area_rect(Id::unique("ferrocord.mon-compte"))).unwrap_or_else(|| panic!("carte absente"));
-        assert!(!rect.intersects(card), "le sous-menu {rect:?} recouvre la carte {card:?}");
+        // Calqués : le sous-menu chevauche la carte de 12 (valeur relevée sur le client), contour de la carte en plus.
+        let overlap = rect.intersect(card);
+        assert!(overlap.width() <= 13.5 || overlap.height() <= 0.0, "le sous-menu {rect:?} recouvre la carte {card:?} de plus de 12");
     }
 }
 
@@ -412,4 +414,19 @@ fn own_presence_follows_my_settings() {
     app.store.account.write(Key::Status, SValue::Str("invisible".into())).unwrap_or_else(|e| panic!("{e:?}"));
     app.own_presence_shown(&mut p);
     assert_eq!(p.map(|p| p.status), Some(Status::Offline));
+}
+
+/// Place du sous-menu : calqués, il chevauche la carte de 12 et son haut est celui de la ligne ; ailleurs, à
+/// `item_y` de la carte, remonté de la marge du cadre ; à gauche (même écart) si la place manque à droite.
+#[test]
+fn submenu_placement_follows_the_client() {
+    use crate::theme::Preset;
+    let anchor = egui::Rect::from_min_max(egui::pos2(100.0, 400.0), egui::pos2(400.0, 436.0));
+    let sombre = Preset::Sombre.tokens();
+    assert_eq!(submenu_place(&sombre, anchor, 250.0, 8.0, 1000.0), (Align2::LEFT_TOP, egui::pos2(388.0, 400.0)));
+    assert_eq!(submenu_place(&sombre, anchor, 250.0, 8.0, 600.0), (Align2::RIGHT_TOP, egui::pos2(112.0, 400.0)));
+    let rouille = Preset::Rouille.tokens();
+    let gap = rouille.spacing.item_y;
+    assert_eq!(submenu_place(&rouille, anchor, 250.0, 8.0, 1000.0), (Align2::LEFT_TOP, egui::pos2(400.0 + gap, 392.0)));
+    assert_eq!(submenu_place(&rouille, anchor, 250.0, 8.0, 600.0), (Align2::RIGHT_TOP, egui::pos2(100.0 - gap, 392.0)));
 }

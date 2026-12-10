@@ -190,7 +190,7 @@ const HELP_URL: &str = "https://support.discord.com/";
 /// Raccourcis fixes (non réglables), montrés à la suite de la liste :
 /// combinaison écrite telle quelle, et ce qu'elle fait.
 pub(super) const FIXED: [(&str, Text); 7] = [
-    ("Ctrl+1 {2026} 9", xt::FIX_GUILD_N),
+    ("Ctrl+1 \u{2026} 9", xt::FIX_GUILD_N),
     ("Ctrl+B", xt::FIX_BOLD),
     ("Ctrl+I", xt::FIX_ITALIC),
     ("Ctrl+U", xt::FIX_UNDERLINE),
@@ -198,6 +198,105 @@ pub(super) const FIXED: [(&str, Text); 7] = [
     ("Menu", xt::FIX_MENU),
     ("Tab", xt::FIX_FOCUS),
 ];
+
+/// Mesures de la carte des raccourcis fixes de la page « Raccourcis clavier » et de ses touches
+/// (valeurs relevées sur le client, en points d'egui). Seuls les préréglages calqués la dessinent ;
+/// les autres gardent leurs rangées de réglage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FixedCard {
+    /// Rayon de la carte.
+    radius: u8,
+    /// Marge latérale de la carte (aucune marge verticale : les rangées la fournissent).
+    pad_x: f32,
+    /// Pas d'une rangée ; une rangée plus haute (libellé sur plusieurs lignes) garde 16 de chaque côté.
+    pitch: f32,
+    /// Écart entre le bord d'une rangée et le haut ou le bas de ses touches.
+    row_pad: f32,
+    /// Épaisseur des filets (carte, rangées, touches).
+    line: f32,
+    /// Taille du libellé.
+    label_size: f32,
+    /// Touche : hauteur, rayon, marges (haut, droite, bas, gauche ; le bas porte la bande),
+    /// écart entre touches, taille du texte.
+    key_h: f32,
+    key_radius: u8,
+    key_margin: [f32; 4],
+    key_gap: f32,
+    key_size: f32,
+}
+
+impl FixedCard {
+    /// Mesures de la carte, ou `None` hors des préréglages calqués.
+    fn of(t: &Tokens) -> Option<Self> {
+        t.calque().then_some(Self {
+            radius: 12,
+            pad_x: 16.0,
+            pitch: 56.0,
+            row_pad: 16.0,
+            line: 0.667,
+            label_size: 16.0,
+            key_h: 23.0,
+            key_radius: 4,
+            key_margin: [3.0, 6.0, 4.0, 6.0],
+            key_gap: 3.0,
+            key_size: 12.0,
+        })
+    }
+
+    /// Hauteur d'une rangée dont le libellé fait `label_h` : le pas, ou plus si le libellé est long.
+    fn row_height(&self, label_h: f32) -> f32 {
+        self.pitch.max(label_h.max(self.key_h) + 2.0 * self.row_pad)
+    }
+}
+
+/// Segments d'une combinaison écrite telle quelle (« Ctrl+B ») : une touche chacun, en capitales.
+fn key_caps(keys: &str) -> Vec<String> {
+    keys.split('+').map(|k| k.trim().to_uppercase()).filter(|k| !k.is_empty()).collect()
+}
+
+/// Raccourcis fixes dans une carte à la manière du client : une rangée par raccourci, filets entre
+/// les rangées, une touche par segment de la combinaison, à droite.
+fn fixed_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, c: &FixedCard) {
+    let width = ui.available_width();
+    // Cendre pose lui aussi le fond de menu relevé ; le fond de la page y est bg2, la carte ne s'en distinguerait pas.
+    let fill = if t.colors.menu_bg.a() > 0 { t.colors.menu_bg } else { t.colors.bg2 };
+    let radius = egui::CornerRadius::same(c.radius);
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let inner = width - 2.0 * c.pad_x;
+    let key_font = crate::ui::fonts::demi_font(c.key_size);
+    let top = ui.cursor().min;
+    let mut y = 0.0;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (i, (keys, what)) in FIXED.iter().enumerate() {
+        let caps: Vec<_> = key_caps(keys).into_iter().map(|k| ui.painter().layout_no_wrap(k, key_font.clone(), t.colors.text_strong)).collect();
+        let keys_w: f32 = caps.iter().map(|g| g.size().x + c.key_margin[1] + c.key_margin[3]).sum::<f32>() + c.key_gap * caps.len().saturating_sub(1) as f32;
+        let label_w = (inner - keys_w - c.pad_x).max(1.0);
+        let label = ui.painter().layout(what.get(lang).to_string(), egui::FontId::proportional(c.label_size), t.colors.text_strong, label_w);
+        let h = c.row_height(label.size().y);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{} \u{2014} {keys}", what.get(lang))));
+        let p = ui.painter();
+        if i > 0 {
+            let x = egui::Rangef::new(rect.left() + c.pad_x, rect.right() - c.pad_x);
+            p.hline(x, rect.top(), egui::Stroke::new(c.line, t.edge_subtle()));
+        }
+        p.galley(egui::pos2(rect.left() + c.pad_x, rect.center().y - label.size().y / 2.0), label, t.colors.text_strong);
+        let mut x = rect.right() - c.pad_x - keys_w;
+        let cap_top = rect.center().y - c.key_h / 2.0;
+        for g in caps {
+            let w = g.size().x + c.key_margin[1] + c.key_margin[3];
+            let cap = egui::Rect::from_min_size(egui::pos2(x, cap_top), egui::vec2(w, c.key_h));
+            p.rect(cap, c.key_radius, t.tint_muted(), egui::Stroke::new(c.line, t.edge_subtle()), egui::StrokeKind::Inside);
+            // Le texte tient entre la marge du haut et la bande du bas.
+            let room = c.key_h - c.key_margin[0] - c.key_margin[2];
+            p.galley(egui::pos2(x + c.key_margin[3], cap_top + c.key_margin[0] + (room - g.size().y) / 2.0), g, t.colors.text_strong);
+            x += w + c.key_gap;
+        }
+        y += h;
+    }
+    let card = egui::Rect::from_min_size(top, egui::vec2(width, y));
+    ui.painter().set(bg, egui::Shape::Rect(egui::epaint::RectShape::new(card, radius, fill, egui::Stroke::new(c.line, t.edge_muted()), egui::StrokeKind::Inside)));
+}
 
 /// Écart minimal entre deux répétitions d'une action qui ouvre un salon
 /// (lot « fiable ») : touche maintenue, la répétition du système (une
@@ -801,10 +900,14 @@ impl App {
             }
         }
         settings::section(ui, t, xt::FIXED_TITLE.get(lang));
-        for (keys, what) in FIXED {
-            super::appearance::row(ui, what.get(lang), "", |ui| {
-                ui.label(RichText::new(keys).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong));
-            });
+        if let Some(card) = FixedCard::of(t).filter(|_| !super::mobile::is_active(ui.ctx())) {
+            ui.scope(|ui| fixed_card(ui, t, lang, &card));
+        } else {
+            for (keys, what) in FIXED {
+                super::appearance::row(ui, what.get(lang), "", |ui| {
+                    ui.label(RichText::new(keys).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong));
+                });
+            }
         }
         ui.add_space(t.spacing.category_gap);
         let all_default = Action::ALL.iter().all(|a| self.nav.bindings.is_default(*a));
@@ -1181,6 +1284,39 @@ pub(super) mod tests {
         for a in Action::ALL {
             assert!(!action_label(a).get(Lang::Fr).is_empty() && !action_label(a).get(Lang::En).is_empty(), "{a:?}");
         }
+    }
+
+    /// La carte des raccourcis fixes suit les mesures relevées sur le client dans les préréglages
+    /// calqués et n'existe pas ailleurs.
+    #[test]
+    fn fixed_card_follows_the_client_in_the_traced_presets() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let c = FixedCard::of(&p.tokens()).unwrap_or_else(|| panic!("carte de {}", p.key()));
+            assert_eq!((c.radius, c.pad_x, c.pitch, c.row_pad), (12, 16.0, 56.0, 16.0), "{}", p.key());
+            assert_eq!((c.key_h, c.key_radius, c.key_margin, c.key_gap, c.key_size), (23.0, 4, [3.0, 6.0, 4.0, 6.0], 3.0, 12.0), "{}", p.key());
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            assert!(FixedCard::of(&p.tokens()).is_none(), "{}", p.key());
+        }
+    }
+
+    /// Une rangée garde le pas de 56 ; un libellé sur plusieurs lignes l'agrandit en gardant 16 de chaque côté.
+    #[test]
+    fn fixed_card_rows_keep_the_pitch_and_grow_with_long_labels() {
+        let c = FixedCard::of(&crate::theme::Preset::Onyx.tokens()).unwrap_or_else(|| panic!("carte"));
+        assert_eq!(c.row_height(20.0), 56.0);
+        assert_eq!(c.row_height(40.0), 72.0);
+        assert_eq!(c.row_height(0.0), 56.0);
+    }
+
+    /// Une touche par segment, en capitales ; une touche seule reste seule.
+    #[test]
+    fn key_caps_split_each_segment_and_shout() {
+        assert_eq!(key_caps("Ctrl+B"), ["CTRL", "B"]);
+        assert_eq!(key_caps("Ctrl+1 \u{2026} 9"), ["CTRL", "1 \u{2026} 9"]);
+        assert_eq!(key_caps("Menu"), ["MENU"]);
+        assert!(FIXED.iter().all(|(k, _)| !k.contains('{')), "pas d'échappement resté en clair");
     }
 
     #[test]

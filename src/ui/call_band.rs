@@ -1,6 +1,7 @@
 //! Bandeau d'un appel privé ou de groupe, au-dessus de la conversation du MP,
 //! comme dans le client : la conversation reste affichée (en-tête, messages,
-//! saisie) et l'appel occupe une bande noire sous l'en-tête.
+//! saisie) et l'appel occupe une bande sous l'en-tête, sur la surface haute du thème (noire quand la vidéo
+//! l'agrandit, dans les préréglages calqués).
 //!
 //! - Rangée d'avatars des participants : anneau vert pour qui parle, pastille
 //!   « micro coupé » ou « casque coupé », avatar estompé et points d'attente
@@ -168,12 +169,18 @@ impl Fit {
     fn gap(self) -> f32 {
         (self.h * 0.27).round()
     }
-    /// Arrondi des blocs.
-    fn radius(self) -> f32 {
-        (self.h * 0.27).round()
-    }
     pub(super) fn width(self) -> f32 {
         self.first() + self.second() + self.hangup() + 2.0 * self.gap()
+    }
+}
+
+/// Fond, bord et rayon des blocs de commandes. Calqués : rayon 12 et bord atténué du client
+/// (valeur relevée sur le client), fond `bg2` de Ferrocord ; ailleurs, le rendu d'avant.
+fn band_block_look(t: &Tokens, fit: Fit) -> (Color32, Stroke, f32) {
+    if t.calque() {
+        (t.colors.bg2, Stroke::new(1.0, t.edge_muted()), 12.0)
+    } else {
+        (t.colors.bg2, Stroke::new(t.shapes.border.max(1.0), t.colors.border), (fit.h * 0.27).round())
     }
 }
 
@@ -387,7 +394,7 @@ impl App {
         // Place offerte à la conversation et à l'appel, sous l'en-tête.
         let zone = ui.available_height();
         let mut act = None;
-        egui::Panel::top("call_band").frame(egui::Frame::new().fill(t.call_bg())).show_separator_line(false).show(ui, |ui| {
+        egui::Panel::top("call_band").frame(egui::Frame::new().fill(t.call_band_bg(video))).show_separator_line(false).show(ui, |ui| {
             let width = ui.available_width();
             let (top, avatar, gap, bottom) = sizes(zone);
             let tools = self.voice_tools();
@@ -477,7 +484,7 @@ impl App {
         let total = slots as f32 * side + (slots as f32 - 1.0).max(0.0) * gap;
         let mut x = (row.center().x - total / 2.0).round();
         let y = (row.center().y - side / 2.0).round();
-        let bg = t.call_bg();
+        let bg = t.call_band_bg(false);
         for person in people.iter().take(shown) {
             let rect = Rect::from_min_size(pos2(x, y), Vec2::splat(side));
             x += side + gap;
@@ -507,7 +514,9 @@ impl App {
             } else if person.ringing {
                 // Pas encore décroché : avatar estompé, points d'attente par-dessus.
                 veil(p, t, rect, bg.gamma_multiply(0.72));
-                super::motion::dots(ui, Rect::from_center_size(rect.center(), vec2(side * 0.44, side * 0.18)), t.on_media());
+                // Calqué : l'encre du thème, `on_media` ne se lit pas sur le blanc de Clair.
+                let dots = if t.calque() { t.colors.text_strong } else { t.on_media() };
+                super::motion::dots(ui, Rect::from_center_size(rect.center(), vec2(side * 0.44, side * 0.18)), dots);
             } else if person.speaking {
                 let ring = (side * 0.035).clamp(2.0, 4.0);
                 ring_around(p, t, rect, Stroke::new(ring, t.colors.online));
@@ -552,8 +561,10 @@ impl App {
         if extra > 0 {
             let rect = Rect::from_min_size(pos2(x, y), Vec2::splat(side));
             let p = ui.painter();
-            p.rect_filled(rect, t.r_avatar(side), t.colors.bg3);
-            p.text(rect.center(), egui::Align2::CENTER_CENTER, f::others(lang, extra), super::fonts::medium_font(side * 0.3), t.colors.text);
+            // Calqué : bg3 se confondrait avec la bande ; choix de lisibilité, sans valeur du client.
+            let (fill, ink) = if t.calque() { (t.colors.button_bg, t.colors.button_text) } else { (t.colors.bg3, t.colors.text) };
+            p.rect_filled(rect, t.r_avatar(side), fill);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, f::others(lang, extra), super::fonts::medium_font(side * 0.3), ink);
         }
     }
 
@@ -575,9 +586,8 @@ impl App {
         let mute_tip = super::keys::with_chord(lang, keys, crate::state::keys::Action::ToggleMute, if mute { vt::UNMUTE.get(lang) } else { vt::MUTE.get(lang) });
         let deaf_tip = super::keys::with_chord(lang, keys, crate::state::keys::Action::ToggleDeafen, if deaf { vt::UNDEAFEN.get(lang) } else { vt::DEAFEN.get(lang) });
         let mut act = None;
-        let radius = fit.radius();
+        let (fill, stroke, radius) = band_block_look(t, fit);
         let inner = (radius - PAD).max(2.0);
-        let (fill, stroke) = (t.colors.bg2, Stroke::new(t.shapes.border.max(1.0), t.colors.border));
         let glyph = (fit.h * 0.4).round();
         let mut x = (c.row.center().x - fit.width() / 2.0).round().max(c.row.left());
         let y = c.row.top();
@@ -757,17 +767,18 @@ impl App {
 /// sinon « Rejoindre l'appel ».
 fn band_answer(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: Ctl, incoming: bool) -> Option<Act> {
     let fit = c.fit;
+    let radius = band_block_look(t, fit).2;
     let (w, gap) = (fit.hangup(), fit.gap());
     let y = c.row.top();
     let mut act = None;
     if incoming {
         let x = (c.row.center().x - (2.0 * w + gap) / 2.0).round();
         let accept = Rect::from_min_size(pos2(x, y), vec2(w, fit.h));
-        if solid(ui, t, accept, "accepter", (Icon::Phone, None, tx::ACCEPT.get(lang)), t.success_fill(), fit.radius()).clicked() {
+        if solid(ui, t, accept, "accepter", (Icon::Phone, None, tx::ACCEPT.get(lang)), t.success_fill(), radius).clicked() {
             act = Some(Act::Accept);
         }
         let decline = Rect::from_min_size(pos2(accept.right() + gap, y), vec2(w, fit.h));
-        if solid(ui, t, decline, "refuser", (Icon::HangUp, None, tx::DECLINE.get(lang)), t.danger_fill(), fit.radius()).clicked() {
+        if solid(ui, t, decline, "refuser", (Icon::HangUp, None, tx::DECLINE.get(lang)), t.danger_fill(), radius).clicked() {
             act = Some(Act::Decline);
         }
     } else {
@@ -775,7 +786,7 @@ fn band_answer(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: Ctl, i
         let label = ui.painter().layout_no_wrap(text.to_owned(), super::fonts::medium_font(t.typography.button), t.colors.on_accent).size().x;
         let w = (label + fit.h * 0.45 + t.spacing.item_x + 2.0 * fit.gap()).min(c.row.width());
         let rect = Rect::from_min_size(pos2((c.row.center().x - w / 2.0).round(), y), vec2(w, fit.h));
-        if solid(ui, t, rect, "rejoindre", (Icon::Phone, Some(text), text), t.success_fill(), fit.radius()).clicked() {
+        if solid(ui, t, rect, "rejoindre", (Icon::Phone, Some(text), text), t.success_fill(), radius).clicked() {
             act = Some(Act::Join);
         }
     }
@@ -785,6 +796,29 @@ fn band_answer(ui: &mut egui::Ui, t: &Tokens, lang: crate::i18n::Lang, c: Ctl, i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocs de commandes : rayon 12, cases de 8 et bord atténué du client dans les calqués ;
+    /// le rendu d'avant ailleurs.
+    #[test]
+    fn band_blocks_follow_the_client() {
+        use crate::theme::Preset;
+        for (p, alpha) in [(Preset::Sombre, 10), (Preset::Cendre, 10), (Preset::Onyx, 41), (Preset::Clair, 51)] {
+            let t = p.tokens();
+            for h in HEIGHTS {
+                let (fill, stroke, radius) = band_block_look(&t, Fit { h, chevrons: true, camera: true, share: true, sounds: true });
+                assert_eq!((radius, (radius - PAD).max(2.0)), (12.0, 8.0), "{} {h}", p.key());
+                assert_eq!((stroke.width, stroke.color, stroke.color.a()), (1.0, t.edge_muted(), alpha), "{} {h}", p.key());
+                assert_eq!(fill, t.colors.bg2, "{} {h}", p.key());
+            }
+        }
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            for (h, r) in HEIGHTS.into_iter().zip([16.0, 14.0, 12.0]) {
+                let look = band_block_look(&t, Fit { h, chevrons: true, camera: true, share: true, sounds: true });
+                assert_eq!(look, (t.colors.bg2, Stroke::new(t.shapes.border.max(1.0), t.colors.border), r), "{} {h}", p.key());
+            }
+        }
+    }
 
     /// La rangée se resserre d'abord ; ensuite « … » absorbe le tableau de
     /// sons, le partage, les chevrons puis la caméra. Elle ne déborde jamais

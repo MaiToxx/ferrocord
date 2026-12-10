@@ -198,6 +198,61 @@ impl Tokens {
         if self.calque() && !lined { self.spacing.member_row } else { self.spacing.member_row + gap }
     }
 
+    // --- Conversation privée : en-tête, heure groupée, épingles, panneau ---
+
+    /// Case de l'avatar du correspondant dans l'en-tête d'un MP : celle de son dessin (`glyph`, 20) dans le
+    /// client, pour que l'avatar soit à 16 du bord et le titre à 44 ; la case des icônes (`side`) ailleurs.
+    pub fn head_avatar_slot(&self, side: f32, glyph: f32) -> f32 {
+        if self.calque() { glyph } else { side }
+    }
+
+    /// Heure d'un message groupé, montrée dans la marge au survol : graisse moyenne dans le client, normale ailleurs.
+    pub fn grouped_stamp_medium(&self) -> bool {
+        self.calque()
+    }
+
+    /// Corps du titre de la fenêtre des épingles : 20 dans le client, le titre du thème ailleurs.
+    pub fn pins_title_size(&self) -> f32 {
+        if self.calque() { 20.0 } else { self.typography.title }
+    }
+
+    /// Fond d'une carte d'épingle : celui des menus en Onyx (valeur relevée sur le client), `bg2` ailleurs.
+    pub fn pins_card_fill(&self) -> Color32 {
+        if self.base == Preset::Onyx { self.colors.menu_bg } else { self.colors.bg2 }
+    }
+
+    /// Contour d'une carte d'épingle : le gris du client à 20 % en Onyx (celui des menus), le contour ordinaire ailleurs.
+    pub fn pins_card_stroke(&self) -> eframe::egui::Stroke {
+        self.menu_stroke()
+    }
+
+    /// Largeur de la fenêtre flottante des épingles : 420 (valeur relevée sur le client).
+    pub const PINS_WIDTH: f32 = 420.0;
+
+    /// Écart entre le bouton des épingles et le haut de la fenêtre : 8.
+    pub const PINS_GAP: f32 = 8.0;
+
+    /// Hauteur de l'en-tête de la fenêtre des épingles : 56,67 (valeur relevée sur le client).
+    pub const PINS_HEAD: f32 = 170.0 / 3.0;
+
+    /// Cadre de la fenêtre flottante des épingles : fond `#0a0a0c` en Onyx, anneau blanc à 8 % dans les
+    /// calqués sombres, rayon 8, ombre 0 12 24 ; ailleurs, le cadre des fenêtres d'avant, au même rayon.
+    pub fn pins_window_frame(&self) -> eframe::egui::Frame {
+        let frame = eframe::egui::Frame::new().corner_radius(8);
+        if !self.calque() {
+            return frame.fill(self.window_fill()).stroke(self.border()).shadow(self.shadow(Elevation::Window));
+        }
+        let fill = if self.base == Preset::Onyx { Color32::from_rgb(0x0a, 0x0a, 0x0c) } else { self.window_fill() };
+        let ring = if self.is_light() { self.border() } else { eframe::egui::Stroke::new(self.border().width, Color32::from_white_alpha(20)) };
+        frame.fill(fill).stroke(ring).shadow(self.shadow(Elevation::Menu))
+    }
+
+    /// Largeur de la carte du panneau de profil d'un MP : 304 dans le client (320 de colonne moins 8 de
+    /// chaque côté), `profile_width` ailleurs.
+    pub fn dm_profile_card_width(&self) -> f32 {
+        if self.calque() { 304.0 } else { self.layout.profile_width }
+    }
+
     // --- Embed ---
 
     /// Largeur du contenu d'un embed de boîte `width` : le contour est pris sur l'intérieur dans les
@@ -205,6 +260,12 @@ impl Tokens {
     pub fn embed_inner_width(&self, width: f32, margin: Margin) -> f32 {
         let stroke = if self.calque() { 2.0 * self.border().width } else { 0.0 };
         (width - margin.sum().x - stroke).max(1.0)
+    }
+
+    /// Largeur de la boîte d'un embed dont le contenu mesure `inner` : l'inverse exact de [`Self::embed_inner_width`].
+    pub fn embed_outer_width(&self, inner: f32, margin: Margin) -> f32 {
+        let stroke = if self.calque() { 2.0 * self.border().width } else { 0.0 };
+        inner + margin.sum().x + stroke
     }
 
     // --- Infobulle ---
@@ -331,7 +392,8 @@ mod tests {
         }
     }
 
-    /// Embed : 432 de large au plus dans les préréglages calqués, 520 ailleurs ; 10 de marge haute (2 de plus qu'avant).
+    /// Embed : 432 de large au plus avec un grand média dans les préréglages calqués (521 sans, la
+    /// carte épousant son contenu), 520 ailleurs ; 10 de marge haute (2 de plus qu'avant).
     #[test]
     fn embed_follows_the_client() {
         for p in CALQUES {
@@ -342,6 +404,7 @@ mod tests {
             let m = t.embed_card_margin();
             let inner = t.embed_inner_width(432.0, m);
             assert_eq!(inner + m.sum().x + 2.0 * t.border().width, 432.0, "{}", p.key());
+            assert_eq!((t.embed_fit_max(false), t.embed_fit_max(true)), (Some(521.0), None), "{}", p.key());
         }
         for p in AUTRES {
             let t = p.tokens();
@@ -349,6 +412,14 @@ mod tests {
             assert_eq!(t.embed_card_margin(), t.embed_margin(), "{}", p.key());
             let m = t.embed_card_margin();
             assert_eq!(t.embed_inner_width(520.0, m), 520.0 - m.sum().x, "{}", p.key());
+            assert_eq!((t.embed_fit_max(false), t.embed_fit_max(true)), (None, None), "{}", p.key());
+        }
+        for p in CALQUES.into_iter().chain(AUTRES) {
+            let t = p.tokens();
+            let m = t.embed_card_margin();
+            for w in [432.0, 521.0] {
+                assert_eq!(t.embed_outer_width(t.embed_inner_width(w, m), m), w, "{}", p.key());
+            }
         }
     }
 
@@ -461,6 +532,34 @@ mod tests {
             } else {
                 assert_eq!((fill, edge), (t.press_fill(), Color32::TRANSPARENT), "{}", p.key());
             }
+        }
+    }
+
+    /// Conversation privée : case d'avatar de 20, heure groupée moyenne, titre des épingles de 20, cartes
+    /// d'épingle aux menus d'Onyx, carte de profil de 304 (colonne de 320) ; ailleurs, les valeurs d'avant.
+    #[test]
+    fn private_conversation_follows_the_client() {
+        use eframe::egui::{CornerRadius, Stroke};
+        for p in CALQUES {
+            let t = p.tokens();
+            assert_eq!(t.head_avatar_slot(24.0, 20.0), 20.0, "{}", p.key());
+            assert!(t.grouped_stamp_medium(), "{}", p.key());
+            assert_eq!(t.pins_title_size(), 20.0, "{}", p.key());
+            assert_eq!(t.dm_profile_card_width(), 304.0, "{}", p.key());
+            let onyx = p == Preset::Onyx;
+            assert_eq!(t.pins_card_fill(), if onyx { t.colors.menu_bg } else { t.colors.bg2 }, "{}", p.key());
+            assert_eq!(t.pins_card_stroke(), if onyx { Stroke::new(t.shapes.border, t.colors.panel_border) } else { t.border() }, "{}", p.key());
+            let f = t.pins_window_frame();
+            assert_eq!(f.corner_radius, CornerRadius::same(8), "{}", p.key());
+            assert_eq!((f.shadow.offset, f.shadow.blur), ([0, 12], if t.is_light() { 36 } else { 24 }), "{}", p.key());
+        }
+        assert_eq!(Preset::Onyx.tokens().pins_window_frame().fill, Color32::from_rgb(0x0a, 0x0a, 0x0c));
+        assert_eq!(Preset::Onyx.tokens().pins_window_frame().stroke.color, Color32::from_white_alpha(20));
+        for p in AUTRES {
+            let t = p.tokens();
+            assert_eq!((t.head_avatar_slot(24.0, 20.0), t.grouped_stamp_medium(), t.pins_title_size()), (24.0, false, t.typography.title), "{}", p.key());
+            assert_eq!((t.dm_profile_card_width(), t.pins_card_fill(), t.pins_card_stroke()), (t.layout.profile_width, t.colors.bg2, t.border()), "{}", p.key());
+            assert_eq!(t.pins_window_frame().fill, t.window_fill(), "{}", p.key());
         }
     }
 }

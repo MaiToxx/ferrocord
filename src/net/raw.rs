@@ -1156,6 +1156,9 @@ pub(super) struct RawReady {
     pub user_settings_proto: Option<String>,
     #[serde(default, deserialize_with = "de_lenient")]
     pub user_guild_settings: Option<super::account::RawGuildSettingsList>,
+    /// Drapeaux de notification du compte (`net/account.rs`) : lus pour le journal seulement.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub notification_settings: Option<super::account::RawNotificationSettings>,
     /// Relations et états de lecture (comptes utilisateur) : lus ici, dans la même
     /// passe que le reste, au lieu d'une relecture du READY (`net/relations.rs`).
     #[serde(default, deserialize_with = "super::relations::lenient")]

@@ -19,7 +19,7 @@ use super::markdown::Zones;
 use crate::state::markdown::Doc;
 use crate::state::model::{Embed, EmbedKind, EmbedMedia, EmbedSlot, Message};
 use crate::theme::{Clock, Tokens};
-use eframe::egui::{self, Color32, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, UiBuilder, Vec2};
 
 /// Où trouver le texte mis en forme d'un embed : document du message
 /// (`Doc::embeds`, analysé avec lui) et ses zones cliquables.
@@ -29,11 +29,12 @@ pub(super) struct EmbedText<'d> {
 }
 
 /// Texte d'embed (description : `slot` 0, valeur du champ n : 1 + n), mis en
-/// forme comme un message ; texte simple si le document n'a pas ce passage.
+/// forme comme un message ; texte simple si le document n'a pas ce passage. `fit` : mesure de la
+/// largeur naturelle de la carte ([`natural`]), rien n'est gardé.
 #[allow(clippy::too_many_arguments)]
-fn embed_text(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, slot: usize, text: &str, et: &mut EmbedText) {
+fn embed_text(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, slot: usize, text: &str, et: &mut EmbedText, fit: bool) {
     match et.doc.embeds.iter().find(|(i, s, _)| *i == index && *s == slot) {
-        Some((_, _, d)) => super::markdown::doc_ui_look(ui, t, lang, msg, d, &[], false, false, super::markdown::Look { embed: t.embed_text(), ..Default::default() }, et.zones),
+        Some((_, _, d)) => super::markdown::doc_ui_look(ui, t, lang, msg, d, &[], false, false, super::markdown::Look { embed: t.embed_text(), fit, ..Default::default() }, et.zones),
         None => {
             ui.add(egui::Label::new(RichText::new(text).color(t.colors.text)).wrap());
         }
@@ -191,13 +192,7 @@ fn bar_color(t: &Tokens, e: &Embed) -> Color32 {
 #[allow(clippy::too_many_arguments)]
 fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, et: &mut EmbedText, hot: &mut Hot<'a>) {
     ui.add_space(t.spacing.media_gap);
-    let live = images.is_some();
-    let width = ui.available_width().min(t.layout.embed_width);
-    let bar = t.shapes.embed_bar;
-    let mut margin = t.embed_card_margin();
-    margin.left = margin.left.saturating_add(bar.round().clamp(0.0, f32::from(i8::MAX)) as i8);
-    let inner_w = t.embed_inner_width(width, margin);
-    let gap = t.embed_thumb_gap();
+    let foot = footer_text(t, lang, e);
     // Vignette à droite (articles, liens, embeds riches) ; une vidéo la montre en grand.
     let side_thumb = e.thumbnail.as_ref().filter(|_| e.kind != EmbedKind::Video);
     let big = match (e.kind, &e.image, &e.thumbnail, &e.video) {
@@ -206,7 +201,37 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
         (EmbedKind::Video, None, None, Some(v)) if clip(msg, index, e).is_some() => Some((EmbedSlot::Image, v, false)),
         _ => None,
     };
-    let thumb = t.layout.embed_thumb.min(inner_w / 2.0).floor();
+    let bar = t.shapes.embed_bar;
+    let mut margin = t.embed_card_margin();
+    margin.left = margin.left.saturating_add(bar.round().clamp(0.0, f32::from(i8::MAX)) as i8);
+    let gap = t.embed_thumb_gap();
+    // Boîte au plus aussi large que l'embed à image ; sans grand média (préréglages calqués), la
+    // carte épouse son contenu jusqu'à `embed_fit_max`.
+    let fit_max = t.embed_fit_max(big.is_some());
+    let bound = ui.available_width().min(fit_max.unwrap_or(t.layout.embed_width));
+    let bound_inner = t.embed_inner_width(bound, margin);
+    // Vignette : bornée à la moitié de la largeur disponible, jamais à celle de la carte ajustée.
+    let thumb = t.layout.embed_thumb.min(bound_inner / 2.0).floor();
+    let width = if fit_max.is_some() {
+        // Mesure gardée dans le document : la mesure et le dessin d'un message la lisent de même.
+        let key = layout_key(ui, t, foot.as_deref());
+        let [column, foot_w] = match key.and_then(|k| et.doc.embed_widths.get(index, k)) {
+            Some(w) => w,
+            None => {
+                let w = natural(ui, t, lang, msg, index, e, et.doc, foot.as_deref());
+                if let Some(k) = key {
+                    et.doc.embed_widths.put(index, k, w);
+                }
+                w
+            }
+        };
+        let side = if side_thumb.is_some() { thumb + gap } else { 0.0 };
+        let natural = ((column + side).max(foot_w) + 0.5).ceil().min(bound_inner);
+        t.embed_outer_width(natural, margin)
+    } else {
+        bound
+    };
+    let inner_w = t.embed_inner_width(width, margin);
     let frame = egui::Frame::new().fill(t.embed_fill()).stroke(t.border()).corner_radius(t.embed_card_radius()).inner_margin(margin);
     let resp = frame.show(ui, |ui| {
         ui.set_width(inner_w);
@@ -214,24 +239,7 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(text_w);
-                if let Some(p) = &e.provider {
-                    link_label(ui, RichText::new(&p.name).small().color(t.colors.muted), p.url.as_deref(), live, hot);
-                }
-                if let Some(a) = &e.author {
-                    ui.horizontal(|ui| {
-                        if let Some(icon) = &a.icon {
-                            small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Author, icon, false), false, hot);
-                        }
-                        link_label(ui, RichText::new(&a.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong), a.url.as_deref(), live, hot);
-                    });
-                }
-                if let Some(title) = &e.title {
-                    let color = if e.url.is_some() { t.colors.link } else { t.colors.text_strong };
-                    link_label(ui, RichText::new(title).family(crate::ui::fonts::demi()).strong().color(color), e.url.as_deref(), live, hot);
-                }
-                if let Some(d) = &e.description {
-                    embed_text(ui, t, lang, msg, index, 0, d, et);
-                }
+                head(ui, t, lang, images, msg, index, e, et, false, hot);
                 fields(ui, t, lang, msg, index, e, et);
             });
             if let Some(th) = side_thumb {
@@ -246,7 +254,9 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             media_tile(ui, t, lang, images, rect, msg, index, slot, e, media, still, hot);
         }
-        footer(ui, t, lang, images, msg, index, e, hot);
+        if let Some(text) = &foot {
+            footer(ui, t, lang, images, msg, index, e, hot, text);
+        }
     });
     // Barre de couleur à gauche, dans les coins arrondis du cadre.
     let r = t.embed_card_radius();
@@ -257,36 +267,78 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
     ui.painter().with_clip_rect(bar_rect.intersect(ui.clip_rect())).rect_filled(rect, r, bar_color(t, e));
 }
 
+/// Tête de la carte : fournisseur, auteur (icône comprise), titre et description. Commune au dessin
+/// et à la mesure ([`natural`]) ; `fit` : mesure, rien n'est gardé.
+#[allow(clippy::too_many_arguments)]
+fn head<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, et: &mut EmbedText, fit: bool, hot: &mut Hot<'a>) {
+    let live = images.is_some();
+    if let Some(p) = &e.provider {
+        link_label(ui, RichText::new(&p.name).small().color(t.colors.muted), p.url.as_deref(), live, hot);
+    }
+    if let Some(a) = &e.author {
+        ui.horizontal(|ui| {
+            if let Some(icon) = &a.icon {
+                small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Author, icon, false), false, hot);
+            }
+            link_label(ui, RichText::new(&a.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong), a.url.as_deref(), live, hot);
+        });
+    }
+    if let Some(title) = &e.title {
+        let color = if e.url.is_some() { t.colors.link } else { t.colors.text_strong };
+        link_label(ui, RichText::new(title).family(crate::ui::fonts::demi()).strong().color(color), e.url.as_deref(), live, hot);
+    }
+    if let Some(d) = &e.description {
+        embed_text(ui, t, lang, msg, index, 0, d, et, fit);
+    }
+}
+
+/// Rangées de champs : ceux « en ligne » côte à côte (trois au plus par rangée), les autres seuls.
+fn field_rows(e: &Embed) -> Vec<std::ops::Range<usize>> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < e.fields.len() {
+        let run = if e.fields[i].inline { e.fields[i..].iter().take(3).take_while(|f| f.inline).count() } else { 1 };
+        rows.push(i..i + run);
+        i += run;
+    }
+    rows
+}
+
+/// Un champ : son nom, puis sa valeur (emplacement 1 + `n` du document).
+#[allow(clippy::too_many_arguments)]
+fn field_cell(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, n: usize, e: &Embed, et: &mut EmbedText, fit: bool) {
+    let f = &e.fields[n];
+    ui.add(egui::Label::new(RichText::new(&f.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).wrap());
+    embed_text(ui, t, lang, msg, index, n + 1, &f.value, et, fit);
+}
+
 /// Champs : ceux « en ligne » côte à côte (trois au plus par rangée), les
 /// autres sur toute la largeur.
 #[allow(clippy::too_many_arguments)]
 fn fields(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, e: &Embed, et: &mut EmbedText) {
-    let mut i = 0;
-    while i < e.fields.len() {
-        let run = if e.fields[i].inline { e.fields[i..].iter().take(3).take_while(|f| f.inline).count() } else { 1 };
-        let row = &e.fields[i..i + run];
-        ui.columns(run, |cols| {
-            for (k, (col, f)) in cols.iter_mut().zip(row).enumerate() {
+    for row in field_rows(e) {
+        ui.columns(row.len(), |cols| {
+            for (col, n) in cols.iter_mut().zip(row.clone()) {
                 // Colonnes d'egui en mise en page justifiée : le texte y serait étiré.
-                col.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&f.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).wrap());
-                    embed_text(ui, t, lang, msg, index, i + k + 1, &f.value, et);
-                });
+                col.vertical(|ui| field_cell(ui, t, lang, msg, index, n, e, et, false));
             }
         });
-        i += run;
+    }
+}
+
+/// Texte du pied : le texte du pied et l'heure, ensemble ou seuls ; rien sans l'un ni l'autre.
+fn footer_text(t: &Tokens, lang: Lang, e: &Embed) -> Option<String> {
+    let when = e.timestamp.map(|ms| time::clock(lang, ms, true, t.layout.clock == Clock::H24));
+    match (&e.footer, when) {
+        (Some(f), Some(w)) => Some(format!("{} · {w}", f.text)),
+        (Some(f), None) => Some(f.text.clone()),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn footer<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, hot: &mut Hot<'a>) {
-    let when = e.timestamp.map(|ms| time::clock(lang, ms, true, t.layout.clock == Clock::H24));
-    let text = match (&e.footer, when) {
-        (Some(f), Some(w)) => format!("{} · {w}", f.text),
-        (Some(f), None) => f.text.clone(),
-        (None, Some(w)) => w,
-        (None, None) => return,
-    };
+fn footer<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, hot: &mut Hot<'a>, text: &str) {
     ui.horizontal(|ui| {
         if let Some(icon) = e.footer.as_ref().and_then(|f| f.icon.as_ref()) {
             small_icon(ui, t, lang, images, tile(e, msg, index, EmbedSlot::Footer, icon, false), true, hot);
@@ -295,6 +347,63 @@ fn footer<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>
         let size = if t.calque() { 12.0 } else { ui.style().text_styles[&egui::TextStyle::Small].size };
         ui.add(egui::Label::new(RichText::new(text).size(size).family(crate::ui::fonts::weighted(weight)).color(color)).wrap());
     });
+}
+
+/// Largeur de ce que `f` pose, seul dans un enfant invisible aussi large qu'il le faut : rien n'est
+/// peint ni enregistré, le parent n'avance pas.
+fn probe(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, f: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(1e5, f32::INFINITY));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt(salt).invisible());
+    f(&mut child);
+    child.min_rect().width()
+}
+
+/// Largeurs naturelles `[colonne de texte, pied]` d'un embed, sans limite de largeur : la plus large
+/// de la tête et des rangées de champs (n colonnes égales d'egui : n fois la plus large cellule et
+/// l'écart entre colonnes), puis le pied. Passe par les mêmes fonctions que le dessin
+/// ([`head`], [`field_cell`], [`field_rows`], [`footer`]), en mode `fit` : citations et blocs de
+/// code épousent leur texte. Aucune zone, image ni requête n'est enregistrée.
+#[allow(clippy::too_many_arguments)]
+fn natural(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, e: &Embed, doc: &Doc, foot: Option<&str>) -> [f32; 2] {
+    let mut zones = Zones::new();
+    let mut et = EmbedText { doc, zones: &mut zones };
+    let mut hot = Hot::default();
+    let id = ("ferrocord.embed.largeur", msg, index, std::ptr::from_ref(doc) as usize);
+    let mut n = 0u32;
+    let mut next = || {
+        n += 1;
+        (id, n)
+    };
+    let mut column = probe(ui, next(), |ui| head(ui, t, lang, None, msg, index, e, &mut et, true, &mut hot));
+    let spacing = ui.spacing().item_spacing.x;
+    for row in field_rows(e) {
+        let cells = row.len();
+        let widest = row.fold(0.0_f32, |w, k| w.max(probe(ui, next(), |ui| field_cell(ui, t, lang, msg, index, k, e, &mut et, true))));
+        column = column.max(cells as f32 * widest + (cells - 1) as f32 * spacing);
+    }
+    let foot_w = foot.map_or(0.0, |text| probe(ui, next(), |ui| footer(ui, t, lang, None, msg, index, e, &mut hot, text)));
+    [column, foot_w]
+}
+
+/// Clé des largeurs gardées : polices stables (`None` tant qu'egui n'a pas appliqué des polices
+/// changées : rien n'est gardé à ce passage), échelle, styles de texte, espacement, corps des
+/// titres de champ et texte du pied. Ni l'embed ni le message ne sont hachés : le document est
+/// refait quand le message change.
+fn layout_key(ui: &egui::Ui, t: &Tokens, foot: Option<&str>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let fonts = super::text_cache::settled_fonts(ui)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fonts.hash(&mut h);
+    ui.pixels_per_point().to_bits().hash(&mut h);
+    for (style, font) in &ui.style().text_styles {
+        style.hash(&mut h);
+        font.size.to_bits().hash(&mut h);
+        font.family.hash(&mut h);
+    }
+    let s = ui.spacing().item_spacing;
+    (s.x.to_bits(), s.y.to_bits(), t.typography.button.to_bits(), t.typography.body.to_bits()).hash(&mut h);
+    foot.hash(&mut h);
+    Some(h.finish())
 }
 
 #[cfg(test)]
@@ -329,5 +438,148 @@ mod tests {
         // Une image n'est jamais une vidéo, même avec un champ `video`.
         let picture = Embed { kind: EmbedKind::Image, ..gif.clone() };
         assert!(clip(7, 0, &picture).is_none());
+    }
+
+    // --- Largeur des embeds sans grand média (L58) ---
+
+    use crate::state::markdown::{parse, Resolve, TimeStyle};
+    use crate::state::model::EmbedField;
+    use crate::theme::Preset;
+
+    struct Fake;
+    impl Resolve for Fake {
+        fn user(&self, _: u64) -> String {
+            "Alice".into()
+        }
+        fn role(&self, _: u64) -> (String, u32) {
+            ("Modo".into(), 0)
+        }
+        fn channel(&self, _: u64) -> String {
+            "général".into()
+        }
+        fn time(&self, secs: i64, _: TimeStyle) -> Option<String> {
+            Some(secs.to_string())
+        }
+    }
+
+    const DISCORD: &str = "https://cdn.discordapp.com/attachments/1/2/a.png";
+
+    fn served(w: u32, h: u32) -> EmbedMedia {
+        EmbedMedia::new(DISCORD.into(), Some(DISCORD.into()), w, h, 0)
+    }
+
+    /// Passages sans fenêtre (écran de 1 200 × 4 000) d'une carte de largeur disponible `avail` :
+    /// rectangle de la carte et zones déclarées au dernier passage.
+    fn laid(preset: Preset, avail: f32, e: &Embed, doc: &Doc, images: Option<&Images>) -> (Rect, Vec<Rect>) {
+        let t = preset.tokens();
+        let ctx = egui::Context::default();
+        let mut out = (Rect::NOTHING, Vec::new());
+        for _ in 0..4 {
+            if let Some(i) = images {
+                i.begin_frame();
+            }
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 4000.0))), ..Default::default() };
+            let mut run = ctx.run_ui(input, |ui| {
+                let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail, 4000.0));
+                let mut hot = Hot::default();
+                let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                    embeds_list(ui, &t, Lang::Fr, images, 7, std::slice::from_ref(e), doc, &mut Zones::new(), &mut hot);
+                });
+                out = (r.response.rect, hot.rects());
+            });
+            run.textures_delta.clear();
+            if let Some(i) = images {
+                i.end_frame();
+            }
+        }
+        out
+    }
+
+    fn width(preset: Preset, avail: f32, e: &Embed) -> f32 {
+        laid(preset, avail, e, &Doc::default(), None).0.width()
+    }
+
+    fn long_text() -> Embed {
+        Embed::text(None, Some(&"mot ".repeat(150)))
+    }
+
+    /// Sans grand média, la carte épouse son contenu (au plus 521) ; les autres cas gardent leur largeur.
+    #[test]
+    fn text_only_embeds_fit_their_content() {
+        assert!(width(Preset::Onyx, 800.0, &Embed::text(None, Some("Terminé"))) < 150.0, "texte court");
+        assert_eq!(width(Preset::Onyx, 800.0, &long_text()), 521.0, "texte long : plafond");
+        assert_eq!(width(Preset::Onyx, 300.0, &long_text()), 300.0, "largeur disponible");
+        let image = Embed { image: Some(served(400, 120)), ..Embed::text(Some("Titre"), None) };
+        assert_eq!(width(Preset::Onyx, 800.0, &image), 432.0, "grand média : inchangé");
+        assert_eq!(width(Preset::Rouille, 800.0, &Embed::text(None, Some("Terminé"))), width(Preset::Rouille, 800.0, &long_text()), "hors calque : largeur fixe, texte court ou long");
+    }
+
+    /// Trois champs courts en ligne : carte étroite, sans champ replié (même hauteur qu'une rangée d'un champ).
+    #[test]
+    fn inline_fields_fit_in_one_row() {
+        let field = |n: &str| EmbedField { name: n.into(), value: "1".into(), inline: true };
+        let one = Embed { fields: vec![field("A")], ..Embed::default() };
+        let three = Embed { fields: vec![field("A"), field("B"), field("C")], ..Embed::default() };
+        let (a, b) = (laid(Preset::Onyx, 800.0, &one, &Doc::default(), None).0, laid(Preset::Onyx, 800.0, &three, &Doc::default(), None).0);
+        assert!(b.width() < 300.0, "{}", b.width());
+        assert_eq!(a.height(), b.height(), "une seule rangée");
+    }
+
+    /// Un bloc de code court : la carte l'épouse au lieu de se tendre ; un long prend toute la largeur de la carte.
+    #[test]
+    fn code_block_fits_the_card() {
+        let e = Embed::text(None, Some("```\nx = 1\n```"));
+        let doc = Doc { embeds: vec![(0, 0, parse("```\nx = 1\n```", &Fake))], ..Doc::default() };
+        let w = laid(Preset::Onyx, 800.0, &e, &doc, None).0.width();
+        assert!(w < 300.0, "{w}");
+        let src = format!("```\n{}\n```", "x".repeat(200));
+        let long = Embed::text(None, Some(&src));
+        let doc = Doc { embeds: vec![(0, 0, parse(&src, &Fake))], ..Doc::default() };
+        assert_eq!(laid(Preset::Onyx, 800.0, &long, &doc, None).0.width(), 521.0);
+    }
+
+    /// Vignette latérale : réservée en plus du texte court, à sa taille (80), jamais rétrécie avec la carte.
+    #[test]
+    fn side_thumbnail_keeps_its_size() {
+        let e = Embed { thumbnail: Some(served(80, 80)), ..Embed::text(Some("Titre"), Some("Court")) };
+        let images = Images::disabled(egui::Context::default());
+        let (rect, zones) = laid(Preset::Onyx, 800.0, &e, &Doc::default(), Some(&images));
+        assert!(rect.width() < 300.0, "{}", rect.width());
+        assert!(zones.iter().any(|z| z.width() == 80.0 && z.height() == 80.0), "{zones:?}");
+    }
+
+    /// Mesure et dessin d'un même message : même hauteur, avec la largeur sondée gardée dans le document.
+    #[test]
+    fn measured_height_matches_drawn_height() {
+        use super::super::message::{measure_ui, message_ui};
+        let path = format!("{}/tests/fixtures/message_create_media.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"));
+        let mut m = crate::net::decode_dispatch("MESSAGE_CREATE", &v["d"].to_string())
+            .into_iter()
+            .find_map(|e| match e {
+                crate::state::Event::MessageCreate(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("message"));
+        m.content.clear();
+        m.attachments.clear();
+        m.embeds = vec![Embed::text(Some("Titre"), Some("Terminé"))];
+        let doc = Doc::default();
+        let t = Preset::Onyx.tokens();
+        let ctx = egui::Context::default();
+        let images = Images::disabled(ctx.clone());
+        let mut heights = (0.0, 0.0);
+        for _ in 0..6 {
+            images.begin_frame();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 4000.0))), ..Default::default() };
+            let mut run = ctx.run_ui(input, |ui| {
+                heights.0 = ui.scope(|ui| message_ui(ui, &t, Lang::Fr, &images, &m, &doc, false, 0)).response.rect.height();
+                heights.1 = ui.scope(|ui| measure_ui(ui, &t, Lang::Fr, &m, &doc, false, 0)).response.rect.height();
+            });
+            run.textures_delta.clear();
+            images.end_frame();
+        }
+        assert_eq!(heights.0, heights.1);
+        assert!(doc.embed_widths.peek(0).is_some(), "largeur gardée dans le document");
     }
 }

@@ -380,7 +380,7 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
     let veil = super::stealth::veiled(ui, rect, is_revealed(ui.ctx(), veil_key));
     let state = match tile.fetch {
         Some(url) if tile.gif && veil.is_none() => {
-            let play = super::motion::get(ui.ctx()).gifs.now(super::motion::hovered(ui, rect));
+            let play = super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(super::motion::hovered(ui, rect));
             images.get_media_moving(tile.image, url, request_size(rect.size(), cover, tile.width, tile.height), play)
         }
         Some(url) => images.get_media(tile.image, url, request_size(rect.size(), cover, tile.width, tile.height)),

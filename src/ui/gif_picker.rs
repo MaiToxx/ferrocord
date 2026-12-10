@@ -83,7 +83,7 @@ fn paint_cover(ui: &egui::Ui, radius: egui::CornerRadius, images: &Images, rect:
 
 /// Le GIF sous le pointeur joue-t-il ?
 fn plays(ui: &egui::Ui, hovered: bool) -> bool {
-    hovered && super::motion::get(ui.ctx()).gifs.now(true)
+    hovered && super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(true)
 }
 
 /// Rayon d'un GIF : 5 dans les préréglages calqués (valeur relevée sur le client), celui des médias ailleurs.

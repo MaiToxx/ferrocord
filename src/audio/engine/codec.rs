@@ -99,6 +99,13 @@ impl VoiceDecoder {
         let _ = self.dec.reset_state();
     }
 
+    /// Remet le décodeur à l'état d'un décodeur neuf, sans allocation ;
+    /// faux si la bibliothèque refuse (la personne est alors recréée).
+    pub fn reset(&mut self) -> bool {
+        self.last = FRAME;
+        self.dec.reset_state().is_ok()
+    }
+
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> usize {
         let n = self.dec.decode_float(packet, out, false).unwrap_or(0);
         if n > 0 {

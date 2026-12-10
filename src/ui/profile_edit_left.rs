@@ -9,7 +9,7 @@
 use super::cosmetics;
 use super::menu;
 use super::profile::Shown;
-use super::profile_edit::{Asked, Editor, ImageEdit, Picker, DEFAULT_THEME, LEFT_OPEN};
+use super::profile_edit::{left_open_width, Asked, Editor, ImageEdit, Picker, DEFAULT_THEME};
 use super::settings::account::{rgb_bytes, rgb_code};
 use super::settings::avatar::crop_view;
 use super::App;
@@ -32,11 +32,31 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Rect, RichText, Sens
 
 /// Page Nitro de Discord, pour ce que Discord réserve à ses abonnés.
 const NITRO_URL: &str = "https://discord.com/nitro";
-/// Marge de la colonne et écart entre deux tuiles.
+/// Marge de la colonne : 16 dans les préréglages calqués (valeur relevée sur le client), 20 ailleurs.
 const PAD: f32 = 20.0;
+const PAD_CALQUE: f32 = 16.0;
+/// Air avant un titre de groupe (12 partout : avec l'écart d'egui il donne les 24 relevés sur le
+/// client entre deux groupes) et écart entre deux tuiles (8 dans les préréglages calqués).
 const GAP: f32 = 12.0;
-/// Hauteur d'une tuile large (plaque, style du nom).
+const GAP_CALQUE: f32 = 8.0;
+/// Hauteur d'une tuile large (plaque, style du nom) : 42 calqué, 52 ailleurs.
 const WIDE: f32 = 52.0;
+const WIDE_CALQUE: f32 = 42.0;
+
+/// Marge de la colonne.
+pub(super) fn pad(t: &Tokens) -> f32 {
+    if t.calque() { PAD_CALQUE } else { PAD }
+}
+
+/// Écart entre deux tuiles.
+pub(super) fn gap(t: &Tokens) -> f32 {
+    if t.calque() { GAP_CALQUE } else { GAP }
+}
+
+/// Hauteur d'une tuile large.
+pub(super) fn wide(t: &Tokens) -> f32 {
+    if t.calque() { WIDE_CALQUE } else { WIDE }
+}
 
 /// Effets de couleur du nom proposés (docs.discord.food, « Display Name
 /// Effect ») : ceux dont la source décrit la valeur à l'envoi
@@ -62,7 +82,15 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, size: egui::Vec2, label: &str) -> (Rect, 
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let hot = resp.hovered() || resp.has_focus();
-    ui.painter().rect(rect, t.r_embed(), t.colors.bg2, Stroke::new(t.shapes.border.max(1.0), t.hairline(hot)), StrokeKind::Inside);
+    if t.calque() {
+        // Tuile du client : gris à 12 %, sans filet au repos (le survol et le focus gardent le leur).
+        ui.painter().rect_filled(rect, t.r_embed(), t.tint_subtle());
+        if hot {
+            ui.painter().rect_stroke(rect, t.r_embed(), Stroke::new(t.shapes.border.max(1.0), t.hairline(true)), StrokeKind::Inside);
+        }
+    } else {
+        ui.painter().rect(rect, t.r_embed(), t.colors.bg2, Stroke::new(t.shapes.border.max(1.0), t.hairline(hot)), StrokeKind::Inside);
+    }
     (rect, super::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t, label))
 }
 
@@ -94,15 +122,20 @@ fn icon_button(ui: &mut egui::Ui, t: &Tokens, icon: Icon, tip: &str) -> egui::Re
 }
 
 /// Titre d'une section de la colonne ; `nitro` : la marque de ce que Discord réserve à Nitro.
-fn section_title(ui: &mut egui::Ui, t: &Tokens, lang: Lang, text: &str, nitro: bool) {
-    ui.add_space(GAP);
+fn section_title(ui: &mut egui::Ui, t: &Tokens, lang: Lang, text: &str, nitro: bool, first: bool) {
+    // Le premier titre n'a que 8 d'air : le filet de l'en-tête est tracé au curseur, avec l'écart d'egui.
+    ui.add_space(if first && t.calque() { 8.0 } else { GAP });
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text).family(super::fonts::demi()).size(t.typography.button).color(t.colors.text));
+        if t.calque() {
+            ui.label(RichText::new(text).family(super::fonts::medium()).size(t.typography.button).color(t.colors.text_strong));
+        } else {
+            ui.label(RichText::new(text).family(super::fonts::demi()).size(t.typography.button).color(t.colors.text));
+        }
         if nitro {
             super::profile::chip(ui, t, qt::ED_NITRO_MARK.get(lang), t.colors.bg3, t.colors.muted);
         }
     });
-    ui.add_space(2.0);
+    ui.add_space(if t.calque() { 4.0 } else { 2.0 });
 }
 
 /// Raison d'un verrou, et le renvoi vers Discord (rien ne s'achète ici).
@@ -147,10 +180,17 @@ impl App {
             });
             return;
         }
-        let width = ui.available_width().min(LEFT_OPEN);
-        // En-tête : le profil modifié (liste déroulante) et le repli.
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(PAD as i8, GAP as i8)).show(ui, |ui| {
-            ui.set_width(width - 2.0 * PAD);
+        let width = ui.available_width().min(left_open_width(t));
+        let pad = pad(t);
+        // En-tête : le profil modifié (liste déroulante) et le repli. Calqué : marge de 16 à gauche,
+        // 8 à droite, 8 en haut, 4 en bas ; avec l'écart d'egui le filet tombe à 48.
+        let margin = if t.calque() {
+            egui::Margin { left: 16, right: 8, top: 8, bottom: 4 }
+        } else {
+            egui::Margin::symmetric(PAD as i8, GAP as i8)
+        };
+        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            ui.set_width(width - f32::from(margin.left) - f32::from(margin.right));
             ui.horizontal(|ui| {
                 let name = match e.tab_guild() {
                     Some(g) => self.store.guilds.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_default(),
@@ -159,11 +199,11 @@ impl App {
                 let room = ui.available_width() - t.spacing.control_height.max(28.0) - t.spacing.item_x;
                 let pick = ui
                     .allocate_ui_with_layout(egui::vec2(room, t.spacing.control_height.max(28.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let font = egui::FontId::new((t.typography.title * 1.1).round(), super::fonts::demi());
+                        let font = if t.calque() { super::fonts::medium_font(t.typography.title) } else { egui::FontId::new((t.typography.title * 1.1).round(), super::fonts::demi()) };
                         let mut job = egui::text::LayoutJob::simple_singleline(name, font, c.text_strong);
                         job.wrap = egui::text::TextWrapping::truncate_at_width((room - 24.0).max(40.0));
                         let r = ui.add(egui::Label::new(job).selectable(false).sense(Sense::click()));
-                        let (rect, r2) = ui.allocate_exact_size(egui::Vec2::splat(16.0), Sense::click());
+                        let (rect, r2) = ui.allocate_exact_size(egui::Vec2::splat(if t.calque() { 18.0 } else { 16.0 }), Sense::click());
                         icons::paint(Icon::ChevronDown, ui.painter(), rect, c.text_strong);
                         r.union(r2)
                     })
@@ -171,7 +211,7 @@ impl App {
                 pick.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, qt::ED_PICK_PROFILE.get(lang)));
                 let pick = pick.on_hover_cursor(egui::CursorIcon::PointingHand);
                 egui::Popup::menu(&pick).id(Id::unique("ferrocord.profil.edition.profils")).show(|ui| {
-                    ui.set_min_width(LEFT_OPEN - 2.0 * PAD);
+                    ui.set_min_width(left_open_width(t) - 2.0 * pad);
                     if menu::radio(ui, t, qt::TAB_MAIN.get(lang), !e.on_guild).clicked() {
                         asked.guild = Some(None);
                         ui.close();
@@ -200,12 +240,12 @@ impl App {
             });
         });
         let y = ui.cursor().top();
-        ui.painter().line_segment([egui::pos2(ui.max_rect().left(), y), egui::pos2(ui.max_rect().left() + width, y)], Stroke::new(1.0, c.separator));
+        ui.painter().line_segment([egui::pos2(ui.max_rect().left(), y), egui::pos2(ui.max_rect().left() + width, y)], Stroke::new(1.0, if t.calque() { t.edge_subtle() } else { c.separator }));
         egui::ScrollArea::vertical().id_salt("profil-edition-gauche").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(PAD as i8, 0)).show(ui, |ui| {
-                ui.set_width(width - 2.0 * PAD);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(pad as i8, 0)).show(ui, |ui| {
+                ui.set_width(width - 2.0 * pad);
                 ui.add_enabled_ui(!e.busy(), |ui| self.editor_tiles(ui, t, e, me, shown));
-                ui.add_space(PAD);
+                ui.add_space(pad);
             });
         });
     }
@@ -215,8 +255,10 @@ impl App {
     fn editor_tiles(&self, ui: &mut egui::Ui, t: &Tokens, e: &mut Editor, me: &User, shown: &Shown) {
         let lang = self.lang;
         let c = &t.colors;
+        // Fond réel d'une tuile : le gris du client composé sur le fond de la colonne (calqué), bg2 ailleurs.
+        let tile_bg = if t.calque() { crate::theme::over(t.tint_subtle(), super::profile_edit::left_fill(t)) } else { c.bg2 };
         let full = ui.available_width();
-        let half = ((full - GAP) / 2.0).floor();
+        let half = ((full - gap(t)) / 2.0).floor();
         let square = egui::Vec2::splat(half);
         let nitro = e.nitro();
         let user = shown.user.as_ref();
@@ -224,10 +266,10 @@ impl App {
         let name = super::profile::name_of(&me.name, shown);
         let mut open = None;
         if !e.on_guild {
-            section_title(ui, t, lang, qt::ED_PLATE.get(lang), false);
-            let (rect, r) = tile(ui, t, egui::vec2(full, WIDE), qt::ED_PLATE.get(lang));
+            section_title(ui, t, lang, qt::ED_PLATE.get(lang), false, true);
+            let (rect, r) = tile(ui, t, egui::vec2(full, wide(t)), qt::ED_PLATE.get(lang));
             if let Some(plate) = look.nameplate() {
-                cosmetics::paint_nameplate(ui, &self.images, t, rect.shrink(1.0), plate, c.bg2);
+                cosmetics::paint_nameplate(ui, &self.images, t, rect.shrink(1.0), plate, tile_bg);
             }
             // Une ligne de liste en miniature : avatar et nom figuré.
             let face = Rect::from_center_size(egui::pos2(rect.left() + 12.0 + 16.0, rect.center().y), egui::Vec2::splat(32.0));
@@ -238,9 +280,9 @@ impl App {
                 open = Some(Picker::Plate);
             }
         }
-        section_title(ui, t, lang, if e.on_guild { qt::AVATAR.get(lang) } else { qt::ED_AVATAR_DECO.get(lang) }, false);
+        section_title(ui, t, lang, if e.on_guild { qt::AVATAR.get(lang) } else { qt::ED_AVATAR_DECO.get(lang) }, false, e.on_guild);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = gap(t);
             let (rect, r) = tile(ui, t, square, qt::AVATAR.get(lang));
             self.editor_face(ui, t, Rect::from_center_size(rect.center(), square * 0.62), e, me, shown, &name);
             if e.on_guild && !nitro {
@@ -263,10 +305,10 @@ impl App {
             }
         });
         if !e.on_guild {
-            section_title(ui, t, lang, qt::ED_NAME_STYLE.get(lang), true);
-            let (rect, r) = tile(ui, t, egui::vec2(full, WIDE), qt::ED_NAME_STYLE.get(lang));
+            section_title(ui, t, lang, qt::ED_NAME_STYLE.get(lang), true, false);
+            let (rect, r) = tile(ui, t, egui::vec2(full, wide(t)), qt::ED_NAME_STYLE.get(lang));
             // Le nom tel que la carte le montre : couleurs, effet, police.
-            let (galley, backdrop) = cosmetics::styled_line(ui, &name, (t.typography.title * 1.2).round(), look.name_style(), c.bg2, c.text_strong, full - 2.0 * GAP);
+            let (galley, backdrop) = cosmetics::styled_line(ui, &name, (t.typography.title * 1.2).round(), look.name_style(), tile_bg, c.text_strong, full - 2.0 * gap(t));
             cosmetics::paint_styled(ui.painter(), rect.center() - galley.size() / 2.0, galley, backdrop, c.text_strong);
             if !nitro {
                 lock_mark(ui, t, rect);
@@ -275,9 +317,9 @@ impl App {
                 open = Some(Picker::Style);
             }
         }
-        section_title(ui, t, lang, qt::ED_THEME_BANNER.get(lang), true);
+        section_title(ui, t, lang, qt::ED_THEME_BANNER.get(lang), true, false);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = gap(t);
             let (rect, r) = tile(ui, t, square, qt::ED_THEME_COLORS.get(lang));
             let theme = shown.profile.as_ref().and_then(Profile::theme).map(|th| th.map(cosmetics::rgb));
             let inner = rect.shrink(1.0);
@@ -307,7 +349,7 @@ impl App {
             }
         });
         if !e.on_guild {
-            section_title(ui, t, lang, nt::EFFECT.get(lang), false);
+            section_title(ui, t, lang, nt::EFFECT.get(lang), false, false);
             let (rect, r) = tile(ui, t, square, nt::EFFECT.get(lang));
             let cfg = shown.profile.as_ref().and_then(Profile::effect).and_then(|id| self.store.effects.config(id));
             match &cfg {

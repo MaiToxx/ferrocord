@@ -84,6 +84,21 @@ impl Default for Jitter {
 impl Jitter {
     pub fn new() -> Self {
         let slots = (0..SLOTS).map(|_| Slot { full: false, seq: 0, ts: 0, len: 0, data: [0; MAX_PACKET_BYTES] }).collect();
+        Self::with_slots(slots)
+    }
+
+    /// Remet à neuf, en gardant les cases (aucune allocation) : l'état d'une
+    /// gigue qui vient d'être créée, rien de la personne précédente.
+    pub fn reset(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        *self = Self::with_slots(slots);
+    }
+
+    /// Seule liste des champs d'une gigue neuve ; `slots` : les cases, à vider.
+    fn with_slots(mut slots: Vec<Slot>) -> Self {
+        for s in &mut slots {
+            s.full = false;
+        }
         Self {
             slots,
             count: 0,
@@ -103,7 +118,7 @@ impl Jitter {
     }
 
     #[cfg(test)]
-    fn delay(&self) -> usize {
+    pub(super) fn delay(&self) -> usize {
         self.delay
     }
 
@@ -446,6 +461,33 @@ mod tests {
         let d = j.delay();
         let out = drain(&mut j, d);
         assert_eq!(out.iter().flatten().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn reset_rend_l_etat_neuf() {
+        let mut j = Jitter::new();
+        for s in 0..4u16 {
+            j.insert(s, &pkt(s));
+        }
+        drain(&mut j, 4);
+        assert_eq!(j.pop(), Next::Conceal);
+        j.insert(0, &pkt(0));
+        assert_eq!(j.late, 1);
+        assert_eq!(j.delay(), MIN_DELAY + 2);
+        j.insert(9, &pkt(9));
+        j.pop();
+        j.reset();
+        assert_eq!(j.delay(), MIN_DELAY + 1);
+        assert_eq!(j.len(), 0);
+        assert_eq!((j.lost, j.late, j.dropped, j.restarts, j.last_ts), (0, 0, 0, 0, 0));
+        // Mêmes entrées, même suite qu'une gigue neuve.
+        let mut n = Jitter::new();
+        for g in [&mut j, &mut n] {
+            for s in 100..106u16 {
+                g.insert(s, &pkt(s));
+            }
+        }
+        assert_eq!(drain(&mut j, 12), drain(&mut n, 12));
     }
 
     #[test]

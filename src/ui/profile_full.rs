@@ -220,7 +220,7 @@ impl App {
         let mut button = None;
         let mut edit = false;
         let frame = if mobile { egui::Frame::new().fill(t.colors.bg1) } else { egui::Frame::new().fill(t.colors.bg1).stroke(t.border()).corner_radius(t.r_profile()) };
-        let modal = egui::Modal::new(full_id()).frame(frame).show(&ctx, |ui| {
+        let modal = egui::Modal::new(full_id()).frame(frame).backdrop_color(super::widgets::modal_veil(&t)).show(&ctx, |ui| {
             // Place du fond en dégradé, derrière tout le contenu.
             let bg = (ui.painter().clone(), ui.painter().add(egui::Shape::Noop));
             let window_top = Some(ui.cursor().top());

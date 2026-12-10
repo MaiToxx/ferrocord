@@ -159,6 +159,9 @@ pub enum AccountEvent {
     /// `user_guild_settings` du READY ; `partial` : seulement ceux qui ont changé.
     GuildSettings { all: Vec<GuildNotif>, partial: bool },
     GuildSettingsUpdate(GuildNotif),
+    /// Drapeaux de notification du compte (`notification_settings` du READY,
+    /// NOTIFICATION_SETTINGS_UPDATE) ; `from_ready` : venus du READY.
+    NotificationFlags { flags: u64, from_ready: bool },
     GuildWritten { id: u64, guild: Option<u64>, result: Result<Option<GuildNotif>, Problem> },
     Profile(Result<Profile, Problem>),
     ProfileWritten { id: u64, result: Result<(), Problem> },
@@ -264,6 +267,8 @@ pub struct AccountState {
     snapshot: Snapshot,
     pending_proto: Option<PendingProto>,
     pub notifs: Notifs,
+    /// Drapeaux de notification du compte ; `None` : rien reçu.
+    pub notification_flags: Option<u64>,
     /// Les réglages de notification viennent de l'instantané de démarrage
     /// (lot L121) : remplacés à READY, aucune écriture tant qu'ils sont là.
     startup_notifs: bool,
@@ -690,6 +695,7 @@ impl AccountState {
                 self.refresh();
                 return notice;
             }
+            AccountEvent::NotificationFlags { flags, .. } => self.notification_flags = Some(flags),
             AccountEvent::GuildSettings { all, partial } => {
                 if !partial {
                     self.notifs.by_guild.clear();
@@ -1078,5 +1084,13 @@ mod tests {
         assert!(s.take_commands().is_empty(), "rien n'est écrit");
         // Retirer un identifiant d'une liste pleine reste permis.
         s.set_guild_privacy(7, GuildList::JoiningRestricted, false).unwrap();
+    }
+
+    #[test]
+    fn notification_flags_are_kept() {
+        let mut a = AccountState::default();
+        assert_eq!(a.notification_flags, None);
+        assert!(a.apply(AccountEvent::NotificationFlags { flags: 16, from_ready: true }).is_none());
+        assert_eq!(a.notification_flags, Some(16));
     }
 }

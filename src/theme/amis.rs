@@ -16,6 +16,59 @@ pub struct ActiveCard {
     pub gap: f32,
 }
 
+/// Ligne « Explorer » de la page « Ajouter un ami » : boîte, pavé, retraits du texte et de la flèche.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddExplorer {
+    pub height: f32,
+    pub radius: u8,
+    /// Côté du pavé et son rayon.
+    pub tile: f32,
+    pub tile_radius: u8,
+    /// Retrait du pavé et du texte depuis le bord gauche, de la flèche depuis le bord droit.
+    pub tile_x: f32,
+    pub text_x: f32,
+    pub chevron_x: f32,
+    /// Prend la moitié de la colonne (grille de deux colonnes du client).
+    pub half: bool,
+    /// Texte en `text_strong` (avant) ; sinon `text`.
+    pub medium_ink: bool,
+}
+
+/// Mesures de la page « Ajouter un ami » (voir `Tokens::friend_add_page`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddPage {
+    pub title_size: f32,
+    /// Espace ajouté entre un titre et son texte (en plus de l'espacement d'egui).
+    pub title_gap: f32,
+    /// Textes d'explication en graisse moyenne.
+    pub medium_text: bool,
+    /// Corps de l'aide et du compteur ; `None` : le petit corps, comme avant.
+    pub note_size: Option<f32>,
+    /// Le panneau n'a aucune marge : chaque section porte les siennes, le filet de section va d'un bord à l'autre.
+    pub panel_bare: bool,
+    /// Marge d'une section (sans effet quand le panneau a ses marges).
+    pub section: Margin,
+    /// Marge latérale de la grille de la ligne « Explorer ».
+    pub grid_side: i8,
+    /// Marge intérieure de la carte « Ajouter » (12 × 0 dans le client).
+    pub card_margin: Margin,
+    /// Hauteur de la rangée du champ ; `None` : celle de son contenu.
+    pub row: Option<f32>,
+    /// Hauteur minimale du champ.
+    pub field: f32,
+    /// Écart entre le champ et le bouton.
+    pub card_gap: f32,
+    /// Le filet de la carte est au bas de la rangée.
+    pub rule_at_row: bool,
+    /// Espace sous le filet de la carte.
+    pub after_rule: f32,
+    /// Lignes du message facultatif.
+    pub note_rows: usize,
+    /// Espaces : de l'aide au filet de section, du filet au titre, du texte à la ligne « Explorer ».
+    pub gaps: (f32, f32, f32),
+    pub explorer: AddExplorer,
+}
+
 impl Tokens {
     /// Texte discret du client (`#81828a`) aux endroits relevés d'Onyx (entrées et lignes de MP,
     /// seconde ligne des amis, en-tête « Messages privés », colonne « En ligne ») ; `before`
@@ -88,6 +141,78 @@ impl Tokens {
     /// `None` : celui des champs ordinaires.
     pub fn friend_search_edge(&self) -> Option<Color32> {
         self.onyx().then_some(self.colors.selected)
+    }
+
+    // --- Onglet « Ajouter un ami » ---
+
+    /// Encre de l'onglet « Ajouter » une fois choisi : l'encre de marque du client (`#6374f4`) pour Onyx,
+    /// `link` ailleurs.
+    pub fn friend_add_ink(&self) -> Color32 {
+        if self.onyx() { Color32::from_rgb(0x63, 0x74, 0xf4) } else { self.colors.link }
+    }
+
+    /// Mesures de la page « Ajouter un ami » : celles du client dans les préréglages calqués, celles d'avant ailleurs.
+    /// `button` : hauteur d'un bouton, celle du champ avant.
+    pub fn friend_add_page(&self, button: f32) -> AddPage {
+        let (item_y, chat_pad) = (self.spacing.item_y, self.spacing.chat_pad);
+        if !self.calque() {
+            return AddPage {
+                title_size: self.typography.title + 2.0,
+                title_gap: item_y / 2.0,
+                medium_text: false,
+                note_size: None,
+                panel_bare: false,
+                section: Margin::ZERO,
+                grid_side: 0,
+                card_margin: Margin::same(16),
+                row: None,
+                field: button,
+                card_gap: self.spacing.item_x,
+                rule_at_row: false,
+                after_rule: 8.0,
+                note_rows: 3,
+                gaps: (chat_pad, chat_pad, chat_pad),
+                explorer: AddExplorer {
+                    height: 68.0,
+                    radius: 12,
+                    tile: 44.0,
+                    tile_radius: 10,
+                    tile_x: 16.0,
+                    text_x: 76.0,
+                    chevron_x: 16.0,
+                    half: false,
+                    medium_ink: true,
+                },
+            };
+        }
+        AddPage {
+            title_size: self.typography.title + 4.0,
+            title_gap: 4.0,
+            medium_text: true,
+            note_size: Some(14.0),
+            panel_bare: true,
+            section: Margin { left: 30, right: 30, top: 20, bottom: 0 },
+            grid_side: 20,
+            card_margin: Margin::symmetric(12, 0),
+            row: Some(56.0),
+            field: 44.0,
+            card_gap: 16.0,
+            rule_at_row: true,
+            after_rule: 12.0,
+            note_rows: 2,
+            gaps: (16.0, 20.0, 16.0),
+            explorer: AddExplorer { height: 55.33, radius: 8, tile: 36.0, tile_radius: 8, tile_x: 14.67, text_x: 58.67, chevron_x: 22.67, half: true, medium_ink: false },
+        }
+    }
+
+    /// Contour de la ligne « Explorer » : le gris du client à 20 % pour Onyx ; `before` ailleurs.
+    pub fn friend_add_explorer_edge(&self, before: Stroke) -> Stroke {
+        if self.onyx() { Stroke::new(before.width, self.edge_subtle()) } else { before }
+    }
+
+    /// Pavé de la ligne « Explorer » : le vert du client (`#3d9e60`) pour Onyx ; l'aplat vert d'avant ailleurs.
+    pub fn friend_add_explorer_tile(&self) -> Color32 {
+        if self.onyx() { Color32::from_rgb(0x3d, 0x9e, 0x60) } else { self.success_fill() }
     }
 
     // --- Liste d'amis ---
@@ -656,6 +781,76 @@ mod tests {
             let t = p.tokens();
             assert!(!t.menu_icon_leads(), "{}", p.key());
             assert_eq!(t.menu_separator_side(8.0), 8.0, "{}", p.key());
+        }
+    }
+
+    /// Onglet « Ajouter » choisi : l'encre de marque d'Onyx (`#6374f4`), `link` ailleurs ; elle se lit sur le fond teinté.
+    #[test]
+    fn add_tab_ink_is_the_brand_ink_in_onyx_only() {
+        for p in CALQUES.into_iter().chain(AUTRES) {
+            let t = p.tokens();
+            let want = if p == Preset::Onyx { rgb(0x6374f4) } else { t.colors.link };
+            assert_eq!(t.friend_add_ink(), want, "{}", p.key());
+        }
+        let t = Preset::Onyx.tokens();
+        let ground = over(t.accent_tint(), t.colors.bg2);
+        assert!(crate::theme::contrast::contrast_ratio(t.friend_add_ink(), ground) >= crate::theme::contrast::MIN_TEXT);
+    }
+
+    /// Page « Ajouter » : marges 20 × 30, grille à 20, titres de 20, écarts de 4, 16 / 20 / 16, carte 12 × 0 à rangée de 56,
+    /// champ de 44, 16 entre champ et bouton, filet au bas de la rangée, note de deux lignes ; les autres gardent les leurs.
+    #[test]
+    fn add_page_follows_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let a = t.friend_add_page(32.0);
+            assert!(a.panel_bare, "{}", p.key());
+            assert_eq!(a.section, Margin { left: 30, right: 30, top: 20, bottom: 0 }, "{}", p.key());
+            assert_eq!(a.grid_side, 20, "{}", p.key());
+            assert_eq!(a.title_size, t.typography.title + 4.0, "{}", p.key());
+            assert_eq!((a.title_gap, a.medium_text, a.note_size), (4.0, true, Some(14.0)), "{}", p.key());
+            assert_eq!(a.gaps, (16.0, 20.0, 16.0), "{}", p.key());
+            assert_eq!((a.card_margin, a.row, a.field, a.card_gap), (Margin::symmetric(12, 0), Some(56.0), 44.0, 16.0), "{}", p.key());
+            assert_eq!((a.rule_at_row, a.after_rule, a.note_rows), (true, 12.0, 2), "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            let a = t.friend_add_page(32.0);
+            assert!(!a.panel_bare, "{}", p.key());
+            assert_eq!((a.section, a.grid_side), (Margin::ZERO, 0), "{}", p.key());
+            assert_eq!(a.title_size, t.typography.title + 2.0, "{}", p.key());
+            assert_eq!((a.title_gap, a.medium_text, a.note_size), (t.spacing.item_y / 2.0, false, None), "{}", p.key());
+            assert_eq!(a.gaps, (t.spacing.chat_pad, t.spacing.chat_pad, t.spacing.chat_pad), "{}", p.key());
+            assert_eq!((a.card_margin, a.row, a.rule_at_row, a.note_rows), (Margin::same(16), None, false, 3), "{}", p.key());
+        }
+    }
+
+    /// Ligne « Explorer » : 55,33 de haut, rayon 8, pavé de 36 au rayon 8 à 14,67, texte à 58,67 en `text`, flèche à 22,67,
+    /// moitié de la colonne ; en Onyx, contour gris 20 % et pavé `#3d9e60`. Ailleurs, comme avant.
+    #[test]
+    fn explorer_row_follows_the_client() {
+        for p in CALQUES {
+            let t = p.tokens();
+            let e = t.friend_add_page(32.0).explorer;
+            assert_eq!((e.height, e.radius, e.tile, e.tile_radius), (55.33, 8, 36.0, 8), "{}", p.key());
+            assert_eq!((e.tile_x, e.text_x, e.chevron_x, e.half, e.medium_ink), (14.67, 58.67, 22.67, true, false), "{}", p.key());
+        }
+        for p in AUTRES {
+            let t = p.tokens();
+            let e = t.friend_add_page(32.0).explorer;
+            assert_eq!((e.height, e.radius, e.tile, e.tile_radius, e.tile_x, e.text_x, e.chevron_x), (68.0, 12, 44.0, 10, 16.0, 76.0, 16.0), "{}", p.key());
+            assert_eq!((e.half, e.medium_ink), (false, true), "{}", p.key());
+            let before = Stroke::new(1.0, Color32::RED);
+            assert_eq!(t.friend_add_explorer_edge(before), before, "{}", p.key());
+            assert_eq!(t.friend_add_explorer_tile(), t.success_fill(), "{}", p.key());
+        }
+        let o = Preset::Onyx.tokens();
+        assert_eq!(o.friend_add_explorer_edge(Stroke::new(1.0, Color32::RED)).color, crate::theme::client_grey_pct(20));
+        assert_eq!(o.friend_add_explorer_tile(), rgb(0x3d9e60));
+        assert_eq!(o.friend_search_edge(), Some(rgb(0x242426)), "contour de la carte « Ajouter »");
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!(t.friend_add_explorer_tile(), t.success_fill(), "{}", p.key());
         }
     }
 }

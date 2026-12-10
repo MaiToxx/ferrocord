@@ -415,7 +415,7 @@ fn add_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool) -> egui::Re
     let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     crate::sonde!(ui, "amis.ajout", rect, survol = hot, choisi = active);
-    let (fill, ink) = if active { (t.accent_tint(), t.colors.link) } else { (if hot { t.colors.accent.gamma_multiply(0.86) } else { t.colors.accent }, t.colors.on_accent) };
+    let (fill, ink) = if active { (t.accent_tint(), t.friend_add_ink()) } else { (if hot { t.colors.accent.gamma_multiply(0.86) } else { t.colors.accent }, t.colors.on_accent) };
     ui.painter().rect_filled(rect, t.r_control(), fill);
     ui.painter().galley(rect.min + pad, galley, ink);
     super::keys::focus_ring(ui, t, &resp);
@@ -658,13 +658,21 @@ impl App {
         }
 
         let (page_left, page_right) = t.friend_page_margin(PAGE_X);
-        let margin = if mobile { t.chat_head_margin() } else { egui::Margin { left: page_left, right: page_right, top: t.friend_page_top(PAGE_Y), bottom: 0 } };
+        // Page « Ajouter » : le panneau n'a pas de marge, ses sections portent les leurs.
+        let bare = !mobile && self.friends.adding && self.friends.picking.is_none() && t.friend_add_page(32.0).panel_bare;
+        let margin = if bare {
+            egui::Margin::ZERO
+        } else if mobile {
+            t.chat_head_margin()
+        } else {
+            egui::Margin { left: page_left, right: page_right, top: t.friend_page_top(PAGE_Y), bottom: 0 }
+        };
         let (after_field, before_title, after_title) = t.friend_list_gaps(f32::from(PAGE_Y), t.spacing.item_y);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(margin)).show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Chat);
             // Onglet « Ajouter » : sa page remplace la liste.
             if self.friends.adding && self.friends.picking.is_none() {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.add_friend_ui(ui, &t));
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.add_friend_ui(ui, &t, bare));
                 return;
             }
             if self.friends.picking.is_some() {
@@ -858,77 +866,113 @@ impl App {
     /// et phrase, une carte (nom d'utilisateur et bouton, filet, message
     /// facultatif et son compteur), le résultat de l'envoi, puis « Autres
     /// endroits où se faire des amis » et sa ligne vers la découverte.
-    fn add_friend_ui(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    fn add_friend_ui(&mut self, ui: &mut egui::Ui, t: &Tokens, bare: bool) {
         let lang = self.lang;
         let c = &t.colors;
-        let title = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).family(crate::ui::fonts::demi()).strong().size(t.typography.title + 2.0).color(c.text_strong));
-        let head = ui
-            .vertical(|ui| {
-                title(ui, ft::ADD_TAB.get(lang));
-                ui.add_space(t.spacing.item_y / 2.0);
-                ui.add(egui::Label::new(RichText::new(ft::ADD_DETAIL.get(lang)).color(c.text)).wrap());
-            })
-            .response
-            .rect;
-        // Petite illustration à nous, à droite du titre, si la place ne manque pas.
-        let badge = head.height();
-        if head.width() + badge + t.spacing.chat_pad < ui.max_rect().width() {
-            let at = egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - badge - t.spacing.item_x, head.top()), egui::Vec2::splat(badge));
-            ui.painter().circle_filled(at.center(), badge / 2.0, t.accent_tint());
-            icons::paint(Icon::FriendAdd, ui.painter(), at.shrink(badge * 0.26), c.link);
-        }
-        ui.add_space(t.spacing.chat_pad);
-
+        let page = t.friend_add_page(crate::ui::widgets::button_height(t));
+        // Panneau sans marge (client) : chaque section porte les siennes.
+        let section = if bare { page.section } else { egui::Margin::ZERO };
+        let title = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).family(crate::ui::fonts::demi()).strong().size(page.title_size).color(c.text_strong));
+        let explain = |ui: &mut egui::Ui, text: &str| {
+            let text = RichText::new(text).color(c.text);
+            ui.add(egui::Label::new(if page.medium_text { text.family(crate::ui::fonts::medium()) } else { text }).wrap());
+        };
+        // Aide et compteur : 14 dans le client (gris discret), petit corps sinon.
+        let small = |text: RichText| match page.note_size {
+            Some(size) => text.size(size),
+            None => text.small(),
+        };
         let name = username(&self.friends.add_name);
         // Une demande part par clic ; rien ne suit l'écriture en cours côté relations.
         let busy = false;
         let mut send = false;
         let pad = f32::from(PAGE_Y);
-        egui::Frame::new().stroke(t.border()).corner_radius(egui::CornerRadius::same(16)).inner_margin(egui::Margin::same(PAGE_Y)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(section).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Carte étroite : le bouton passe sous le champ, sur toute la largeur
-            // (à côté, il ne laissait pas la place au texte d'aide).
-            let stacked = ui.available_width() < STACK_BELOW;
-            let height = crate::ui::widgets::button_height(t);
-            let field = |ui: &mut egui::Ui, page: &mut FriendsPage| {
-                let edit = ui.add(bare_edit(&mut page.add_name, ft::ADD_NAME_HINT.get(lang), t).char_limit(USERNAME_MAX + 1).min_size(egui::vec2(0.0, height)).align(egui::Align2::LEFT_CENTER));
-                crate::ui::a11y::name(ui.ctx(), edit.id, ft::ADD_NAME_HINT.get(lang));
-                if edit.changed() {
-                    page.add_result = None;
-                }
-                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && name.is_some() && !busy
-            };
-            if stacked {
-                send |= field(ui, &mut self.friends);
-                ui.add_enabled_ui(name.is_some() && !busy, |ui| send |= crate::ui::widgets::button_wide(ui, t, crate::ui::widgets::Kind::Primary, ft::ADD_SEND.get(lang), ui.available_width()).clicked());
-            } else {
-                ui.horizontal(|ui| {
+            let head = ui
+                .vertical(|ui| {
+                    title(ui, ft::ADD_TAB.get(lang));
+                    ui.add_space(page.title_gap);
+                    explain(ui, ft::ADD_DETAIL.get(lang));
+                })
+                .response
+                .rect;
+            // Petite illustration à nous, à droite du titre, si la place ne manque pas.
+            let badge = head.height();
+            if head.width() + badge + t.spacing.chat_pad < ui.max_rect().width() {
+                let at = egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - badge - t.spacing.item_x, head.top()), egui::Vec2::splat(badge));
+                ui.painter().circle_filled(at.center(), badge / 2.0, t.accent_tint());
+                icons::paint(Icon::FriendAdd, ui.painter(), at.shrink(badge * 0.26), c.link);
+            }
+            ui.add_space(t.spacing.chat_pad);
+
+            let edge = t.friend_search_edge().map_or_else(|| t.border(), |c| egui::Stroke::new(1.0, c));
+            egui::Frame::new().stroke(edge).corner_radius(egui::CornerRadius::same(16)).inner_margin(page.card_margin).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Carte étroite : le bouton passe sous le champ, sur toute la largeur
+                // (à côté, il ne laissait pas la place au texte d'aide).
+                let stacked = ui.available_width() < STACK_BELOW;
+                let field = |ui: &mut egui::Ui, page_state: &mut FriendsPage| {
+                    let edit = ui.add(bare_edit(&mut page_state.add_name, ft::ADD_NAME_HINT.get(lang), t).char_limit(USERNAME_MAX + 1).min_size(egui::vec2(0.0, page.field)).align(egui::Align2::LEFT_CENTER));
+                    crate::ui::a11y::name(ui.ctx(), edit.id, ft::ADD_NAME_HINT.get(lang));
+                    if edit.changed() {
+                        page_state.add_result = None;
+                    }
+                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && name.is_some() && !busy
+                };
+                // Bas de la rangée du champ, où le client pose le filet de la carte.
+                let bottom = if stacked {
+                    send |= field(ui, &mut self.friends);
+                    let r = ui.add_enabled_ui(name.is_some() && !busy, |ui| send |= crate::ui::widgets::button_wide(ui, t, crate::ui::widgets::Kind::Primary, ft::ADD_SEND.get(lang), ui.available_width()).clicked());
+                    r.response.rect.bottom()
+                } else {
                     // Le bouton d'abord (à droite), le champ dans la place qui reste.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut row = |ui: &mut egui::Ui| {
                         ui.add_enabled_ui(name.is_some() && !busy, |ui| send |= crate::ui::widgets::button(ui, t, crate::ui::widgets::Kind::Primary, ft::ADD_SEND.get(lang)).clicked());
                         send |= field(ui, &mut self.friends);
-                    });
+                    };
+                    let layout = Layout::right_to_left(Align::Center);
+                    match page.row {
+                        Some(height) => ui
+                            .allocate_ui_with_layout(egui::vec2(ui.available_width(), height), layout, |ui| {
+                                ui.spacing_mut().item_spacing.x = page.card_gap;
+                                row(ui)
+                            })
+                            .response
+                            .rect
+                            .bottom(),
+                        None => ui.horizontal(|ui| ui.with_layout(layout, |ui| row(ui))).response.rect.bottom(),
+                    }
+                };
+                if page.rule_at_row {
+                    // Filet au bas de la rangée, d'un bord à l'autre de la carte ; la note est 12 plus bas.
+                    let side = f32::from(page.card_margin.left);
+                    let line = ui.max_rect();
+                    ui.painter().hline((line.left() - side)..=(line.right() + side), bottom, egui::Stroke::new(1.0, c.separator));
+                    ui.add_space(page.after_rule - ui.spacing().item_spacing.y);
+                } else {
+                    ui.add_space(pad / 2.0);
+                    let line = ui.available_rect_before_wrap();
+                    ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, c.separator));
+                    ui.add_space(pad / 2.0);
+                }
+                // Message facultatif joint à la demande, et ce qu'il reste de caractères.
+                let note = egui::TextEdit::multiline(&mut self.friends.add_note).frame(egui::Frame::NONE).char_limit(NOTE_MAX).desired_rows(page.note_rows).desired_width(f32::INFINITY).hint_text(RichText::new(ft::ADD_NOTE_HINT.get(lang)).color(c.faint));
+                let note = ui.add(note);
+                crate::ui::a11y::name(ui.ctx(), note.id, ft::ADD_NOTE_HINT.get(lang));
+                let left = NOTE_MAX.saturating_sub(self.friends.add_note.chars().count());
+                let count_ink = if left == 0 { c.danger } else if page.note_size.is_some() { c.muted } else { c.faint };
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.label(small(RichText::new(crate::i18n::number(lang, left as u64))).color(count_ink));
                 });
-            }
-            ui.add_space(pad / 2.0);
-            let line = ui.available_rect_before_wrap();
-            ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, c.separator));
-            ui.add_space(pad / 2.0);
-            // Message facultatif joint à la demande, et ce qu'il reste de caractères.
-            let note = egui::TextEdit::multiline(&mut self.friends.add_note).frame(egui::Frame::NONE).char_limit(NOTE_MAX).desired_rows(3).desired_width(f32::INFINITY).hint_text(RichText::new(ft::ADD_NOTE_HINT.get(lang)).color(c.faint));
-            let note = ui.add(note);
-            crate::ui::a11y::name(ui.ctx(), note.id, ft::ADD_NOTE_HINT.get(lang));
-            let left = NOTE_MAX.saturating_sub(self.friends.add_note.chars().count());
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                ui.label(RichText::new(crate::i18n::number(lang, left as u64)).small().color(if left == 0 { c.danger } else { c.faint }));
             });
-        });
-        ui.add_space(t.spacing.item_y);
-        ui.add(egui::Label::new(RichText::new(ft::ADD_NOTE_TIP.get(lang)).small().color(c.muted)).wrap());
-        if let Some((ok, text)) = &self.friends.add_result {
             ui.add_space(t.spacing.item_y);
-            ui.add(egui::Label::new(RichText::new(text).color(if *ok { c.online } else { c.danger })).wrap());
-        }
+            ui.add(egui::Label::new(small(RichText::new(ft::ADD_NOTE_TIP.get(lang))).color(c.muted)).wrap());
+            if let Some((ok, text)) = &self.friends.add_result {
+                ui.add_space(t.spacing.item_y);
+                ui.add(egui::Label::new(RichText::new(text).color(if *ok { c.online } else { c.danger })).wrap());
+            }
+        });
         if send && let Some(username) = name {
             let note = Some(self.friends.add_note.trim().to_string()).filter(|n| !n.is_empty());
             self.friends.add_result = None;
@@ -937,35 +981,47 @@ impl App {
             self.friends.add_note.clear();
         }
 
-        ui.add_space(t.spacing.chat_pad);
+        // Filet de section : d'un bord à l'autre de la colonne.
+        ui.add_space(page.gaps.0);
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, c.separator));
+        ui.add_space(page.gaps.1);
+        egui::Frame::new().inner_margin(egui::Margin { top: 0, ..section }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, ft::ADD_OTHER.get(lang));
+            ui.add_space(page.title_gap);
+            explain(ui, ft::ADD_OTHER_DETAIL.get(lang));
+        });
+        ui.add_space(page.gaps.2);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(page.grid_side, 0)).show(ui, |ui| self.discover_row(ui, t, &page));
         ui.add_space(t.spacing.chat_pad);
-        title(ui, ft::ADD_OTHER.get(lang));
-        ui.add_space(t.spacing.item_y / 2.0);
-        ui.add(egui::Label::new(RichText::new(ft::ADD_OTHER_DETAIL.get(lang)).color(c.text)).wrap());
-        ui.add_space(t.spacing.chat_pad);
-        // Ligne vers la découverte : pavé vert à boussole, texte, chevron.
-        let width = ui.available_width().min(DISCOVER_ROW_WIDTH);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW + 6.0), Sense::click());
+    }
+
+    /// Ligne vers la découverte : pavé vert à boussole, texte, chevron.
+    fn discover_row(&mut self, ui: &mut egui::Ui, t: &Tokens, page: &crate::theme::AddPage) {
+        let (lang, c, ex) = (self.lang, &t.colors, page.explorer);
+        let avail = ui.available_width();
+        // Moitié de la colonne, comme la grille de deux colonnes du client (écart de 16).
+        let width = if ex.half { ((avail - 16.0) / 2.0).max(240.0).min(avail) } else { avail.min(DISCOVER_ROW_WIDTH) };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ex.height), Sense::click());
         let hot = resp.hovered() || resp.has_focus();
-        ui.painter().rect(rect, egui::CornerRadius::same(12), if hot { c.row_hover } else { Color32::TRANSPARENT }, t.border(), egui::StrokeKind::Inside);
-        let tile = egui::Rect::from_center_size(egui::pos2(rect.left() + pad + DISC / 2.0 + 4.0, rect.center().y), egui::Vec2::splat(DISC + 8.0));
-        ui.painter().rect_filled(tile, egui::CornerRadius::same(10), t.success_fill());
-        icons::paint(Icon::Compass, ui.painter(), tile.shrink(10.0), c.on_accent);
-        let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - pad - DISC_ICON / 2.0, rect.center().y), egui::Vec2::splat(DISC_ICON));
+        ui.painter().rect(rect, egui::CornerRadius::same(ex.radius), if hot { c.row_hover } else { Color32::TRANSPARENT }, t.friend_add_explorer_edge(t.border()), egui::StrokeKind::Inside);
+        let tile = egui::Rect::from_center_size(egui::pos2(rect.left() + ex.tile_x + ex.tile / 2.0, rect.center().y), egui::Vec2::splat(ex.tile));
+        ui.painter().rect_filled(tile, egui::CornerRadius::same(ex.tile_radius), t.friend_add_explorer_tile());
+        icons::paint(Icon::Compass, ui.painter(), tile.shrink(ex.tile * 10.0 / 44.0), c.on_accent);
+        let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - ex.chevron_x - DISC_ICON / 2.0, rect.center().y), egui::Vec2::splat(DISC_ICON));
         icons::paint(Icon::ChevronRight, ui.painter(), chevron, c.muted);
-        let room = egui::Rect::from_min_max(egui::pos2(tile.right() + pad, rect.top()), egui::pos2(chevron.left() - t.spacing.item_x, rect.bottom()));
+        let room = egui::Rect::from_min_max(egui::pos2(rect.left() + ex.text_x, rect.top()), egui::pos2(chevron.left() - t.spacing.item_x, rect.bottom()));
         let label = ft::ADD_DISCOVER.get(lang);
-        let galley = WidgetText::from(RichText::new(label).family(crate::ui::fonts::medium()).color(c.text_strong)).into_galley(ui, Some(TextWrapMode::Wrap), room.width(), TextStyle::Body);
+        let ink = if ex.medium_ink { c.text_strong } else { c.text };
+        let galley = WidgetText::from(RichText::new(label).family(crate::ui::fonts::medium()).color(ink)).into_galley(ui, Some(TextWrapMode::Wrap), room.width(), TextStyle::Body);
         let pos = Align2::LEFT_CENTER.align_size_within_rect(galley.size(), room).min;
-        ui.painter().with_clip_rect(rect).galley(pos, galley, c.text_strong);
+        ui.painter().with_clip_rect(rect).galley(pos, galley, ink);
         super::keys::focus_ring(ui, t, &resp);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.show_discovery();
         }
-        ui.add_space(t.spacing.chat_pad);
     }
 
     fn group_pick_ui(&mut self, ui: &mut egui::Ui, t: &Tokens) {

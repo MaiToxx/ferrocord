@@ -137,7 +137,7 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                         gap,
                         off: f32::from(t.compact_indent().left),
                     };
-                    let look = markdown::Look { embed: None, compact: true, hang: Some(&hang) };
+                    let look = markdown::Look { embed: None, compact: true, hang: Some(&hang), fit: false };
                     egui::Frame::new().inner_margin(t.compact_indent()).show(ui, |ui| {
                         markdown::doc_ui_look(ui, t, lang, m.id, shown, &[], edited, versions, look, &mut links);
                         rest(ui, &mut links, &mut hot, acts);
@@ -306,9 +306,10 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
         ui.painter().set(veil, egui::epaint::RectShape::filled(t.message_veil(resp.rect, grouped || compact), t.message_veil_radius(), t.colors.hover.gamma_multiply(k)));
     }
     // Message groupé : son heure dans la marge, à la place de l'avatar, tant qu'il est survolé (V9).
+    // Graisse moyenne dans le client (valeur relevée), normale ailleurs.
     if grouped && avatars && !compact && m.system.is_none() && resp.contains_pointer() {
         let margin = t.message_margin(true);
-        let g = ui.painter().layout_no_wrap(time::clock(lang, ts, false, h24), egui::FontId::proportional((t.typography.small - 1.0).max(8.0)), t.message_time_ink());
+        let g = ui.painter().layout_no_wrap(time::clock(lang, ts, false, h24), { let size = (t.typography.small - 1.0).max(8.0); if t.grouped_stamp_medium() { super::fonts::medium_font(size) } else { egui::FontId::proportional(size) } }, t.message_time_ink());
         let left = resp.rect.left() + f32::from(margin.left);
         let line = ui.text_style_height(&egui::TextStyle::Body);
         // Alignée à droite, à 4 du texte dans le client ; centrée dans le retrait ailleurs.

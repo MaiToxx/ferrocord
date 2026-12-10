@@ -15,7 +15,6 @@ pub mod t {
         SET_CUSTOM_STATUS = "Définir un statut personnalisé", "Set Custom Status";
         EDIT_CUSTOM_STATUS = "Modifier le statut personnalisé", "Edit Custom Status";
         CLEAR_CUSTOM_STATUS = "Retirer le statut personnalisé", "Clear custom status";
-        STATUS_IDLE_HINT = "Vous apparaîtrez comme absent.", "You will appear as away.";
         STATUS_DND_HINT = "Vous ne recevrez aucune notification sur le bureau.", "You will not receive any desktop notifications.";
         STATUS_INVISIBLE_HINT = "Vous n'apparaîtrez pas en ligne, mais garderez l'accès à tout Discord.", "You will not appear online, but will have full access to all of Discord.";
         MANAGE_ACCOUNTS = "Gérer les comptes", "Manage Accounts";

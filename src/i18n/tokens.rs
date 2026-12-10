@@ -283,8 +283,8 @@ token_texts! {
                       ["Image width", "Maximum width of an attached image in the chat"];
         media_height = ["Hauteur des images", "Hauteur maximale d'une image jointe dans la discussion"],
                        ["Image height", "Maximum height of an attached image in the chat"];
-        embed_width = ["Largeur des embeds", "Largeur maximale d'un embed"],
-                      ["Embed width", "Maximum width of an embed"];
+        embed_width = ["Largeur des embeds", "Largeur maximale d'un embed à image\u{a0}; sans image, un embed épouse son texte jusqu'à 89 de plus dans les préréglages aux couleurs du client"],
+                      ["Embed width", "Maximum width of an embed with an image; without one, an embed fits its text up to 89 wider in the client-style presets"];
         embed_thumb = ["Vignettes des embeds", "Côté de la vignette à droite d'un embed"],
                       ["Embed thumbnails", "Size of the thumbnail on the right of an embed"];
         avatar_size = ["Taille des avatars", "Côté des avatars à gauche des messages"],

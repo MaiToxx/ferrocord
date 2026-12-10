@@ -504,3 +504,22 @@ fn masked_and_default_chat_links_stay_links() {
     assert!(matches!(pills("https://discord.com/invite/abc").blocks[0].spans[0].kind, SpanKind::Link(0)));
     assert!(matches!(pills("https://discord.com.evil.test/channels/5/20/300").blocks[0].spans[0].kind, SpanKind::Link(0)));
 }
+
+/// Largeurs d'embed gardées : une case par embed, sous la clé qui les a produites ; la copie est vide.
+#[test]
+fn embed_widths_are_kept_per_slot_and_key() {
+    let d = Doc::default();
+    assert_eq!(d.embed_widths.get(0, 7), None);
+    d.embed_widths.put(0, 7, [120.0, 30.0]);
+    assert_eq!(d.embed_widths.get(0, 7), Some([120.0, 30.0]));
+    assert_eq!(d.embed_widths.get(0, 8), None, "autre clé");
+    assert_eq!(d.embed_widths.get(1, 7), None, "autre embed");
+    d.embed_widths.put(0, 8, [1.0, 2.0]);
+    assert_eq!(d.embed_widths.get(0, 7), None, "la nouvelle clé remplace");
+    d.embed_widths.put(64, 7, [1.0, 1.0]);
+    assert_eq!(d.embed_widths.get(64, 7), None, "au-delà de 64 embeds, rien n'est gardé");
+    assert_eq!(d.clone().embed_widths.get(0, 8), None, "la copie a une case vide");
+    let (a, b) = (Doc::default(), Doc::default());
+    b.embed_widths.put(2, 1, [3.0, 4.0]);
+    assert_eq!(a, b, "la mémoire ne compte pas dans l'égalité");
+}

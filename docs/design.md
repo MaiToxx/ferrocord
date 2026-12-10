@@ -14,7 +14,8 @@ qui restent les nôtres :
 
 1. **Mêmes repères.** Rail des serveurs à gauche, colonne des salons, panneau
    utilisateur en bas, discussion, membres à droite ; paramètres en plein
-   écran, catégories à gauche et « ÉCHAP » à droite.
+   écran, catégories à gauche et « ÉCHAP » à droite (préréglages calqués :
+   fenêtre centrée sur un voile, comme le client).
 2. **Mêmes signaux.** Gris neutres-froids du plus sombre (rail) au plus clair
    (discussion), accent bleu-violet, vert pour ce qui est actif, rouge pour le
    danger et les mentions, pilule blanche au bord du rail.
@@ -234,8 +235,9 @@ compact × 0,6).
 | marge d'une carte, d'un embed | 12 | `embed_pad` |
 | marge d'une fenêtre | 28 | `card_pad` |
 
-Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus (432 contour compris dans les préréglages calqués), page de
-paramètres 660 au plus, colonne des paramètres 218.
+Largeurs : rail 72, salons 240, membres 240, embeds 520 au plus (préréglages calqués : 432 contour compris avec un grand média — image, vidéo, galerie —, sinon la largeur du contenu jusqu'à 521), page de
+paramètres 660 au plus (696 dans les préréglages calqués), colonne des paramètres 218 (220 pour les paramètres
+utilisateur dans les calqués, 264 ailleurs).
 
 ## 5. Formes, élévation
 
@@ -264,7 +266,7 @@ Images jointes : tant qu'une image charge, la case montre un aperçu flou fait d
 | 2 | ce qui flotte (menus, infobulles, barre d'actions, carte de profil, sélecteurs, modales) | contour `border`, ombre `shadow` (`window_frame`, `float_frame`) |
 
 Ombres : menus et infobulles, décalage 0 × 6, flou 18 ; fenêtres, 0 × 12,
-flou 36. Une modale pose en plus le voile `scrim`. Dans les préréglages
+flou 36. Une modale pose en plus un voile noir (alpha 100 ; 184 en Onyx, valeur relevée sur le client, par `modal_veil`), posé aussi sur la barre de titre. Dans les préréglages
 calqués, le menu a l'ombre 0 × 12, flou 24 (Sombre, Onyx) ou 36 (Clair), et
 les ombres sont plus légères (jeton `shadow`, valeurs relevées sur le client).
 Les fenêtres, infobulles et la carte de profil prennent le fond `window_bg`
@@ -586,7 +588,7 @@ Niveau 2 : surface haute, rayon 8 (bande de bannière comprise), ombre de
 menu (Sombre, Onyx, Clair) et, en sombre, contour de 1 px blanc à 8 %. Bannière en 17:6 sur toute la largeur de la carte,
 recadrée au centre (jamais déformée), coins du haut arrondis ; à défaut la
 couleur d'accent du compte, de la même hauteur (0,35 fois la largeur de la carte, soit 105
-pour 300) dans les préréglages calqués, page « Mon compte » comprise. Dans le profil complet, bannière de 0,35 fois la
+pour 300) dans les préréglages calqués. Dans le profil complet, bannière de 0,35 fois la
 largeur (préréglages calqués). Avatar de 80 à cheval sur le bas de la bannière (à 61 du haut de la carte dans les préréglages calqués, 59 et à 14 du bord avec un thème de profil), cerclé du fond de
 la carte, avec sa décoration (1,2 fois le côté de l'avatar). Thème du profil :
 fond en dégradé vertical des deux couleurs sur toute la hauteur de la carte,
@@ -620,6 +622,19 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
 - **Plein écran**, par-dessus l'application ; Échap ferme. Une liste déroulante
   ou un menu ouvert prend Échap d'abord : le premier ferme la liste, le second
   la fenêtre.
+- **Paramètres utilisateur dans les préréglages calqués** (Sombre, Cendre, Onyx, Clair ; valeurs relevées sur le
+  client) : une fenêtre centrée sur un voile (noir à 72 % en Onyx, `widgets::modal_veil`), de 1400 de large au plus,
+  haute de l'écran moins deux marges (72 dès 1600 de large, comptés depuis le haut et le bas de l'écran, barre de titre comprise ; 40 en dessous, comptés depuis la zone sous la barre), rayon 12, filet gris 20 %, ombre
+  `0 12 24` noire à 24 % ; sous 1080 de large : l'écran entier, sans filet ni rayon ni voile. Colonne de 252
+  (contenu de 220 à 12 du bord, 16 sous le haut, filet à droite) ; à droite, un en-tête de 48 avec le fil d'Ariane
+  (nom de la page, 16 en graisse moyenne, à 16 du bord) et le bouton Fermer carré de 31,33 (rayon 8, icône de 16, à 8
+  du bord, gris translucide au survol), filet dessous ; aucun titre de page dans le contenu, qui commence 64 sous
+  l'en-tête, page de 696 centrée, défilant sous l'en-tête. Échap, Fermer et un clic sur le voile ferment la fenêtre.
+  L'interface reste dessinée sous le voile (`App::veiled`) mais compte comme recouverte : vidéos arrêtées sur leur
+  dernière image (comme sous une page opaque), emojis, autocollants, GIF, avatars, points « écrit » et squelettes de
+  l'interface principale figés (`Motion::covered`, limité à la couche de fond : la fenêtre des paramètres joue), aucun
+  réveil pour eux. Les paramètres du serveur et du salon, et les autres préréglages, gardent la page plein écran
+  décrite ci-dessous.
 - **Brouillons protégés** (serveur et salon, comme l'éditeur de profil) : tant
   que la vue d'ensemble du serveur (valeurs changées, image en recadrage ou en
   encodage), un rôle ouvert, la vue d'ensemble ou les permissions d'un salon
@@ -636,14 +651,25 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   forcées (serveur quitté, droit perdu, salon supprimé) ferment toujours. Les
   autres formulaires de la fenêtre du serveur (accueil, intégration, règle
   d'AutoMod, expressions) ont leur propre bouton et restent hors de cette garde.
+- **Raccourcis fixes** (page « Raccourcis clavier »), dans les préréglages
+  calqués : une carte (rayon 12, marge de 16, filet discret, fond des menus) à
+  rangées de 56 séparées par un filet ; chaque segment de la combinaison est
+  une touche de 23 de haut (rayon 4, marge 3, 6, 4, 6, 3 entre touches,
+  capitales de 12 en demi-gras). Les autres préréglages gardent leurs rangées
+  de réglage.
 - **Colonne des catégories** à gauche, sur `bg1` jusqu'au bord de la fenêtre,
   large de 218 et collée contre la page (la colonne et la page sont centrées
   ensemble). Titres de groupe en en-tête de groupe, filets entre les groupes,
   lignes de 32 ; en bas, l'action rouge (« Déconnexion », « Supprimer le
   salon »).
 - **Page** sur `bg2` (le fond du panneau, `panel_bg`, dans les préréglages
-  calqués), large de 660 au plus : titre de page en grand
-  (20, demi-gras), sections titrées (`title`, demi-gras) sous un filet.
+  calqués), large de 660 au plus (696 dans les calqués) : titre de page en grand
+  (20, demi-gras), sections titrées (`title`, demi-gras) sous un filet. Calqués (valeurs relevées sur le
+  client) : colonne de 220, titre de section de 24 en graisse moyenne dans une boîte de 32, 40 de part et d'autre
+  du filet de section, filet de la colonne pleine largeur à 8 dessus et dessous, titres de groupe en encre discrète
+  retrait 8, filet d'un point au bord droit de la colonne ; rangée de réglage de 48 au moins, marge de 8, 24 entre le
+  texte et le contrôle, 4 entre libellé et description (572 au plus), interrupteur au haut du libellé quand une
+  description est montrée, valeur à l'encre du texte.
 - **Fermeture** : bouton rond « X » à 40 à droite de la page, « ÉCHAP »
   dessous (calqués : disque gris 12 % au survol, 16 % à l'appui avec le dessin
   enfoncé de 1, nom de la touche à 6 et de la couleur du trait). La page des
@@ -660,7 +686,14 @@ Un seul gabarit, `ui/settings/shell.rs`, pour les trois fenêtres.
   valeur, bouton. Dans Sombre, Onyx et Clair, l'interrupteur éteint a son
   contour (noir 16 % en Clair), le bouton gris foncé en Clair, un contour
   allumé gris, un fond enfoncé à l'appui et l'anneau du clavier en `focus` ;
-  la description et les notes sont en `muted` (calqués).
+  la description et les notes sont en `muted` (calqués). Dans les préréglages
+  calqués aussi : la valeur d'une rangée en lecture seule (`value_row`) est en
+  graisse moyenne, les titres de section d'Apparence (`appearance::heading`, aussi
+  l'aperçu et les réglages de thème synchronisés) sont en 24 de graisse moyenne,
+  chaque connexion de la page « Comptes liés » est une carte (fond gris 12 %,
+  filet de 0,667, rayon 8, marge 16, 24 entre deux cartes, pastille ronde de 32
+  à l'initiale du service, nom en 16 demi-gras et état en 12 dessous), et 64
+  d'espace (80 sous 1080 de large) suivent le dernier réglage (`shell::page_end`).
 - **Listes déroulantes** (`widgets::combo`) : dans les préréglages calqués, le
   champ de sélection de 40 de haut à chevron fin (retourné quand la liste est
   ouverte), fond et filet du client (Cendre : géométrie seulement, sans anneau
@@ -734,6 +767,16 @@ Tuiles sur `bg3`, rayon 12 (l'image vidéo épouse les coins) ; celle de qui
 parle est cerclée de `online`. Étiquette du nom en bas à gauche sur `scrim`.
 « Regarder » sous l'avatar, jamais dessus. Barre de contrôle : boutons ronds,
 actifs en `accent`, raccrocher en rouge.
+Bandeau d'un MP : `call_band_bg()`. Dans les préréglages calqués, il est sur la surface
+haute du thème sans vidéo (Cendre : `bg2`) et noir avec vidéo ; `call_bg()` reste pour le
+sélecteur de partage et les autres préréglages. Blocs de commandes : dans les calqués,
+rayon 12 et bord de 1 en gris du client à 4, 4, 16 ou 20 % ; cases et chevrons de rayon 8.
+Le fond, les états et le survol restent ceux de Ferrocord. Case « +N » sur `button_bg`.
+Surimpressions d'une tuile (préréglages calqués) : « EN DIRECT » et le compte des spectateurs
+sont en haut à droite, à 8 des bords, les spectateurs à gauche de la pastille ; les boutons de
+survol sont en bas à droite, alignés sur l'étiquette du nom, et la barre de son du direct est à
+leur gauche, ou au-dessus d'eux quand la place manque. La croix du plein écran et l'épingle de
+la fenêtre détachée sont évitées. Les autres préréglages gardent les positions d'origine.
 
 ### Notifications
 Niveau 2 : fond `bg3`, contour, rayon 8, ombre de menu ; en bas de la
@@ -799,6 +842,13 @@ essayée, les autres préréglages gardent leur rendu (`before` ou branche `else
   colonne « En ligne »), et pas si l'utilisateur a réglé `faint`.
 - Page : 12 entre le haut de la page et le champ de recherche (`friend_page_top`) ; l'avatar des
   amis est remonté de 2,75 (`friend_avatar_lift`, texte de 37,5 centré, avatar aligné en haut).
+- Onglet « Ajouter un ami » (`friend_add_page`, valeurs relevées sur le client ; calqués seulement) : panneau
+  sans marge, sections à 30 des côtés et 20 du haut, grille de la ligne « Explorer » à 20 ; titres de 20 et
+  textes en 500 à 8 sous le titre ; carte de marge 12 × 0 (rangée de 56, champ de 44 centré, 16 avant le
+  bouton), filet au bas de la rangée, note de deux lignes, compteur et aide de 14 en `muted` ; écarts de 16,
+  20 et 16 autour du filet de section, qui va d'un bord à l'autre ; ligne « Explorer » de 55,33 à la moitié
+  de la colonne, rayon 8, pavé de 36 (rayon 8) à 14,67, texte en `text` à 58,67, flèche à 22,67. Onyx : onglet
+  choisi en `#6374f4` (`friend_add_ink`), contour de la carte `#242426`, contour de la ligne gris 20 %, pavé `#3d9e60`.
 - Panneau utilisateur : 8 entre boutons. Menus : lignes de 34 (36 avec une icône de 20) qui se
   touchent (pas d'écart entre deux lignes, `menu_row_gap`), icône de ligne à gauche (à 8 du bord,
   texte à 36 ; cases, ronds et chevrons restent à droite), séparateur de 8 + 1 + 8 dont le filet va
@@ -995,9 +1045,13 @@ de durée ni de courbe.
   champ « Envoyer un message à @nom » (« Membre depuis » dans le profil complet). Fenêtre
   complète : avatar `profile_full_avatar()`, croix sur la bannière, onglets
   soulignés `widgets::tab`, connexions en cartes sur deux colonnes.
-- **Mon compte.** Carte extérieure (en-tête de profil, « Modifier le
-  profil ») et carte intérieure des valeurs.
+- **Mon compte.** Préréglages calqués : des rangées (titre, valeur dessous, bouton
+  secondaire moyen de 39,33 à droite ; 63,33 de haut, écart de 8), sans carte de
+  profil, comme le client ; « Modifier le profil » est sur la rangée du nom
+  d'affichage. Autres préréglages : carte extérieure (en-tête de profil,
+  « Modifier le profil ») et carte intérieure des valeurs.
 - **Connexion.** Deux colonnes sur ordinateur : formulaire à gauche, QR à
   droite. Le QR n’est demandé au réseau qu’après « Afficher le QR code ».
-- **Appel.** Fond `call_bg()`, tuiles `r_media`, raccrocher en pilule rouge.
+- **Appel.** Fond `call_bg()` (`call_band_bg()` pour le bandeau d'un MP), tuiles
+  `r_media`, raccrocher en pilule rouge.
 - **Aperçu.** `preview --scene reponse` (bande de réponse).
