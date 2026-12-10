@@ -79,8 +79,6 @@ pub mod t {
         HOIST = "Afficher les membres ayant ce rôle séparément des membres en ligne", "Display role members separately from online members";
         MENTIONABLE = "Permettre à tout le monde de @mentionner ce rôle", "Allow anyone to @mention this role";
         MENTIONABLE_DETAIL = "Les membres qui ont la permission de mentionner @everyone peuvent toujours le mentionner.", "Members with permission to mention @everyone can always ping this role.";
-        UNSAVED = "Attention, il reste des modifications non enregistrées\u{a0}!", "Careful, you have unsaved changes!";
-        RESET = "Réinitialiser", "Reset";
         SAVE = "Enregistrer les modifications", "Save Changes";
         SEARCH_PERMISSIONS = "Rechercher des permissions", "Search permissions";
         CLEAR_PERMISSIONS = "Effacer les permissions", "Clear permissions";

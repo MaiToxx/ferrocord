@@ -34,6 +34,8 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const MAX_MESSAGE: usize = 1 << 20;
 const DISCOVERY_TRIES: u32 = 5;
 const SPEAKING_MICROPHONE: u64 = 1;
+/// Voix prioritaire (drapeau 4 de l'op 5) : les autres voix sont baissées chez ceux qui écoutent.
+const SPEAKING_PRIORITY: u64 = 4;
 /// Son d'un direct (« soundshare ») : l'op 5 de la connexion d'un direct.
 const SPEAKING_SOUNDSHARE: u64 = 2;
 /// Extension RTP des paquets vidéo, préambule en clair (profil `0xBEDE`,
@@ -163,6 +165,10 @@ struct State {
     rtp_ts: u32,
     nonce: u32,
     speaking: bool,
+    /// Ma touche de voix prioritaire est tenue : l'op 5 porte le drapeau 4.
+    priority: bool,
+    /// Personnes dont l'op 5 porte le drapeau 4 (leur voix baisse les autres).
+    priority_users: BTreeSet<u64>,
     ssrcs: HashMap<u32, u64>,
     users: BTreeSet<u64>,
     /// Clé de session reçue : une coupure se répare par une reprise.
@@ -283,6 +289,8 @@ impl State {
                     self.speaking_moved = true;
                 }
             }
+            // Annoncée dans l'op 5 de la reprise (voir `send_speaking`).
+            Some(VoiceCtl::Priority(b)) => self.priority = b,
             Some(VoiceCtl::VideoState { active, width, height, fps }) => self.want_video = active.then_some((width, height, fps)),
             // Retenues par personne ; l'op 15 part à l'op 12 de chacun.
             Some(VoiceCtl::SinkWants(w)) => {
@@ -524,6 +532,16 @@ const SERVER_WANTS_LINES: u32 = 60;
 struct ServerWantsLog {
     written: u32,
     skipped: u32,
+}
+
+/// Drapeaux de l'op 5 que j'envoie : rien si je me tais ; le son d'un direct, ou le micro, auquel s'ajoute le drapeau 4 de la voix prioritaire (jamais sur un direct).
+fn speaking_flags(on: bool, screen: bool, priority: bool) -> u64 {
+    match (on, screen) {
+        (false, _) => 0,
+        (true, true) => SPEAKING_SOUNDSHARE,
+        (true, false) if priority => SPEAKING_MICROPHONE | SPEAKING_PRIORITY,
+        (true, false) => SPEAKING_MICROPHONE,
+    }
 }
 
 fn want_text(v: Option<WantValue>, absent: &str) -> String {
@@ -832,7 +850,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
         // l'ouverture, elles étaient oubliées ici : un direct regardé restait
         // sans image, et une caméra pouvait commencer par une image partielle.
         video.inherit_wants(&mut cx.st.video);
-        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap || !cx.st.pacer.is_empty(), video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
+        cx.st = State { seq_ack: -1, speaking: cx.st.speaking, priority: cx.st.priority, want_video: cx.st.want_video, video, video_gap: cx.st.video_gap || !cx.st.pacer.is_empty(), video_held: cx.st.video_held, key_asked: cx.st.key_asked, told_e2ee: cx.st.told_e2ee, ..State::default() };
         let mut v = json!({"op": 0, "d": {
             "server_id": cx.server_id(),
             "user_id": cx.p.user_id.to_string(),
@@ -935,6 +953,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                     debut = Some(Instant::now());
                     cx.set_speaking(&mut ws, b).await
                 }
+                Some(VoiceCtl::Priority(b)) => cx.set_priority(&mut ws, b).await,
                 Some(VoiceCtl::Video(f)) => {
                     debut = Some(Instant::now());
                     cx.send_video(&f).await
@@ -1099,8 +1118,19 @@ impl Ctx<'_> {
             5 => {
                 if let (Some(user), Some(ssrc)) = (snowflake(&d["user_id"]), d["ssrc"].as_u64().and_then(|s| u32::try_from(s).ok())) {
                     self.st.ssrcs.insert(ssrc, user);
-                    let speaking = d["speaking"].as_u64().unwrap_or(0) != 0;
+                    let flags = d["speaking"].as_u64().unwrap_or(0);
+                    let speaking = flags != 0;
                     self.emit(VoiceEvent::Speaking { user_id: user, speaking }).await?;
+                    // Drapeau 4 : la voix prioritaire d'un autre (jamais d'événement tant qu'aucune ne l'est).
+                    let priority = flags & SPEAKING_PRIORITY != 0;
+                    if priority != self.st.priority_users.contains(&user) {
+                        if priority {
+                            self.st.priority_users.insert(user);
+                        } else {
+                            self.st.priority_users.remove(&user);
+                        }
+                        self.emit(VoiceEvent::Priority { user_id: user, on: priority }).await?;
+                    }
                 }
             }
             6 => {
@@ -1167,6 +1197,10 @@ impl Ctx<'_> {
             13 => {
                 if let Some(id) = snowflake(&d["user_id"]) {
                     self.st.ssrcs.retain(|_, u| *u != id);
+                    // Parti en voix prioritaire : les autres voix remontent.
+                    if self.st.priority_users.remove(&id) {
+                        self.emit(VoiceEvent::Priority { user_id: id, on: false }).await?;
+                    }
                     self.st.video.user_left(id);
                     if self.st.users.remove(&id) {
                         self.emit(VoiceEvent::UserLeft(id)).await?;
@@ -1389,12 +1423,20 @@ impl Ctx<'_> {
     }
 
     async fn send_speaking(&mut self, ws: &mut Ws, on: bool) -> Step {
-        let flags = match (on, self.st.video.screen()) {
-            (false, _) => 0,
-            (true, true) => SPEAKING_SOUNDSHARE,
-            (true, false) => SPEAKING_MICROPHONE,
-        };
+        let flags = speaking_flags(on, self.st.video.screen(), self.st.priority);
         Self::send(ws, json!({"op": 5, "d": {"speaking": flags, "delay": 0, "ssrc": self.st.ssrc}})).await
+    }
+
+    /// La voix prioritaire change : si je parle, l'op 5 est redite avec (ou sans) le drapeau 4.
+    async fn set_priority(&mut self, ws: &mut Ws, on: bool) -> Step {
+        if on == self.st.priority {
+            return Ok(());
+        }
+        self.st.priority = on;
+        if self.st.speaking && self.st.cipher.is_some() && !self.st.video.screen() {
+            self.send_speaking(ws, true).await?;
+        }
+        Ok(())
     }
 
     async fn set_speaking(&mut self, ws: &mut Ws, on: bool) -> Step {
@@ -1789,6 +1831,28 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    /// Drapeaux de l'op 5 : 0 si je me tais, 1 le micro, 5 le micro en voix prioritaire (4 | 1),
+    /// 2 le son d'un direct, sans jamais le drapeau 4 (la voix prioritaire est celle du micro).
+    #[test]
+    fn speaking_flags_add_the_priority_bit_to_the_microphone_only() {
+        assert_eq!(speaking_flags(false, false, false), 0);
+        assert_eq!(speaking_flags(false, false, true), 0, "je me tais : pas de drapeau, prioritaire ou non");
+        assert_eq!(speaking_flags(true, false, false), 1);
+        assert_eq!(speaking_flags(true, false, true), 5);
+        assert_eq!(speaking_flags(true, true, true), 2, "le son d'un direct reste « son partagé »");
+        assert_eq!(speaking_flags(true, true, false), 2);
+    }
+
+    /// Hors session, la voix prioritaire demandée est retenue pour l'op 5 de la reprise.
+    #[test]
+    fn priority_asked_while_the_connection_is_down_is_kept() {
+        let mut st = State::default();
+        assert_eq!(st.idle(Some(VoiceCtl::Priority(true))), None);
+        assert!(st.priority);
+        assert_eq!(st.idle(Some(VoiceCtl::Priority(false))), None);
+        assert!(!st.priority);
+    }
 
     /// Hors session, rien n'est perdu de ce qui compte : « je me tais », la
     /// vidéo voulue, l'arrêt. Le son et les images à envoyer sont jetés.

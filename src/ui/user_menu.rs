@@ -271,6 +271,11 @@ impl App {
                 self.run_user_command(id, user_id);
             }
         }
+        // Signaler la personne (lot L47) : le formulaire est celui de Discord, sur son profil, dans le navigateur.
+        // Jamais pour soi-même : ce cas est sorti plus haut.
+        if user_id != 0 && menu::item(ui, &t, crate::i18n::table::messages::t::REPORT.get(lang), Some(Icon::Flag), false).clicked() {
+            super::links::open_in_browser(&ctx, &super::links::user_report_url(user_id));
+        }
         if copy_id {
             menu::separator(ui, &t);
             if menu::item(ui, &t, pt::MENU_COPY_ID.get(lang), Some(Icon::Id), false).clicked() {

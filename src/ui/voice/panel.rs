@@ -182,7 +182,7 @@ impl App {
 
     /// Clic sur la ligne « salon / serveur » : ouvre la vue de l'appel, le salon vocal dans
     /// son serveur ou la conversation privée de l'appel.
-    fn voice_open_place(&mut self, my: crate::state::voice::MyVoice) {
+    pub(in crate::ui) fn voice_open_place(&mut self, my: crate::state::voice::MyVoice) {
         // Le serveur de l'appel (aucun pour un MP), puis son salon.
         self.store.guild = my.guild_id;
         self.store.select_channel(my.channel_id);

@@ -128,6 +128,9 @@ impl VideoStates {
     }
 }
 
+/// Taille au plus de l'image d'aperçu envoyée, en octets.
+pub const MAX_PREVIEW_JPEG: usize = 256 * 1024;
+
 /// Directs abandonnés retenus au plus.
 const GAVE_UP_KEPT: usize = 16;
 
@@ -252,6 +255,20 @@ impl Store {
             return false;
         }
         self.push_command(Cmd::Stream(super::stream::StreamCmd::Preview { key: key.to_string() }));
+        true
+    }
+
+    /// Envoie l'image d'aperçu de mon propre direct (JPEG tiré de la dernière image
+    /// encodée, voir `voice::video`). Rien ne part sans partage en cours, pour un
+    /// appel privé (pas d'aperçu public), hors ligne, ni pour une image vide ou
+    /// plus grosse que [`MAX_PREVIEW_JPEG`]. Rend vrai si la requête part.
+    pub fn video_upload_preview(&mut self, jpeg: Vec<u8>) -> bool {
+        let Some(key) = self.video.share.as_ref().map(|s| s.key.clone()) else { return false };
+        let guild = parse_key(&key).is_some_and(|p| p.guild_id.is_some());
+        if !guild || jpeg.is_empty() || jpeg.len() > MAX_PREVIEW_JPEG || self.me.is_none() || self.offline_shown().is_some() {
+            return false;
+        }
+        self.push_command(Cmd::Stream(super::stream::StreamCmd::UploadPreview { key, jpeg }));
         true
     }
 

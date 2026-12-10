@@ -113,7 +113,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, guild: u64) {
     // Bannissement en masse : seulement depuis une liste écrite et confirmée.
     section(ui, &t, tx::BULK_BAN.get(lang));
     note(ui, &t, tx::BULK_BAN_TIP.get(lang));
-    ui.add(egui::TextEdit::multiline(&mut st.bulk).desired_rows(3).desired_width(f32::INFINITY));
+    ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut st.bulk).desired_rows(3).desired_width(f32::INFINITY)));
     let ids = parse_ids(&st.bulk);
     if ids.is_none() {
         ui.label(RichText::new(tx::BULK_BAN_BAD.get(lang)).small().color(t.colors.danger));

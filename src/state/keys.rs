@@ -63,11 +63,20 @@ pub enum Action {
     CreateGroup,
     // Couper le micro tant que la touche est tenue (fin de liste : ordre de `keys.toml` gardé).
     PushToMute,
+    // Voix prioritaire tant que la touche est tenue (ouvre aussi le micro) ; bascule du mode d'entrée.
+    PushToTalkPriority,
+    ToggleInputMode,
+    // Mode streamer, tableau de sons, retour au salon vocal et non-lus avec mention.
+    ToggleStreamer,
+    Soundboard,
+    ReturnToVoice,
+    PrevMentionUnread,
+    NextMentionUnread,
 }
 
 impl Action {
     /// Toutes les actions, dans l'ordre de la page des réglages.
-    pub const ALL: [Action; 43] = [
+    pub const ALL: [Action; 50] = [
         Action::QuickSwitcher,
         Action::Inbox,
         Action::Shortcuts,
@@ -111,6 +120,13 @@ impl Action {
         Action::StartCall,
         Action::CreateGroup,
         Action::PushToMute,
+        Action::PushToTalkPriority,
+        Action::ToggleInputMode,
+        Action::ToggleStreamer,
+        Action::Soundboard,
+        Action::ReturnToVoice,
+        Action::PrevMentionUnread,
+        Action::NextMentionUnread,
     ];
 
     /// Nom de l'action dans `keys.toml`.
@@ -159,6 +175,13 @@ impl Action {
             Action::StartCall => "appel_demarrer",
             Action::CreateGroup => "creer_groupe",
             Action::PushToMute => "vocal_appui_pour_couper",
+            Action::PushToTalkPriority => "vocal_voix_prioritaire",
+            Action::ToggleInputMode => "vocal_mode_entree",
+            Action::ToggleStreamer => "mode_streamer",
+            Action::Soundboard => "tableau_de_sons",
+            Action::ReturnToVoice => "retour_salon_vocal",
+            Action::PrevMentionUnread => "non_lu_mention_precedent",
+            Action::NextMentionUnread => "non_lu_mention_suivant",
         }
     }
 
@@ -175,9 +198,9 @@ impl Action {
         matches!(self, Action::AnswerCall | Action::DeclineCall)
     }
 
-    /// Action qui se lit touche tenue (appui-pour-parler, appui-pour-couper) : jamais un raccourci qui se déclenche.
+    /// Action qui se lit touche tenue (appui-pour-parler, appui-pour-couper, voix prioritaire) : jamais un raccourci qui se déclenche.
     pub fn is_hold(self) -> bool {
-        matches!(self, Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute)
+        matches!(self, Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute | Action::PushToTalkPriority)
     }
 
     pub fn from_key(k: &str) -> Option<Action> {
@@ -211,7 +234,13 @@ impl Action {
             Action::Members => c(true, false, false, "U"),
             Action::ToggleMute => c(true, false, true, "M"),
             Action::ToggleDeafen => c(true, false, true, "D"),
-            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute => return None,
+            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute | Action::PushToTalkPriority => return None,
+            // Sans combinaison par défaut : Discord les laisse à choisir.
+            Action::ToggleInputMode | Action::ToggleStreamer | Action::Soundboard => return None,
+            // Revenir au salon audio connecté, puis non-lus avec mention.
+            Action::ReturnToVoice => c(true, true, false, "A"),
+            Action::PrevMentionUnread => c(true, true, true, "Up"),
+            Action::NextMentionUnread => c(true, true, true, "Down"),
             // Comme Discord, message choisi au clavier.
             Action::MsgReply => c(false, false, false, "R"),
             Action::MsgEdit => c(false, false, false, "E"),
@@ -326,6 +355,12 @@ impl Bindings {
         [Action::PushToTalk, Action::PushToTalk2].into_iter().any(|a| self.get(a).is_some_and(|c| c.key == key))
     }
 
+    /// Le raccourci de la voix prioritaire est cette touche (ou ce bouton de souris).
+    /// Sa case est active dans tous les modes d'entrée.
+    pub fn priority_uses(&self, key: &str) -> bool {
+        self.get(Action::PushToTalkPriority).is_some_and(|c| c.key == key)
+    }
+
     /// Le raccourci d'appui-pour-couper est cette touche (ou ce bouton de souris).
     pub fn mute_uses(&self, key: &str) -> bool {
         self.get(Action::PushToMute).is_some_and(|c| c.key == key)
@@ -432,6 +467,39 @@ mod tests {
         assert_eq!(b.actions_of(&esc).collect::<Vec<_>>(), vec![Action::DeclineCall, Action::MarkRead]);
         assert!(Chord::parse("Shift+PageUp").is_some_and(|c| !c.disturbs_typing()));
         assert_eq!(b.to_toml().lines().filter(|l| !l.starts_with('#') && l.contains('=')).count(), 0, "rien de changé, rien d'écrit");
+    }
+
+    /// Actions du lot « raccourcis globaux » : défauts, nature (tenue, globale) et écriture dans `keys.toml`.
+    #[test]
+    fn global_and_navigation_actions_are_known_to_the_file() {
+        let b = Bindings::default();
+        assert_eq!(b.get(Action::ReturnToVoice).map(Chord::to_text).as_deref(), Some("Ctrl+Alt+A"));
+        assert_eq!(b.get(Action::PrevMentionUnread).map(Chord::to_text).as_deref(), Some("Ctrl+Alt+Shift+Up"));
+        assert_eq!(b.get(Action::NextMentionUnread).map(Chord::to_text).as_deref(), Some("Ctrl+Alt+Shift+Down"));
+        for a in [Action::PushToTalkPriority, Action::ToggleInputMode, Action::ToggleStreamer, Action::Soundboard] {
+            assert_eq!(b.get(a), None, "{a:?} : à choisir");
+        }
+        assert!(Action::PushToTalkPriority.is_hold() && !Action::ToggleStreamer.is_hold());
+        assert!(!b.ptt_uses("Mouse4") && !b.priority_uses("Mouse4"));
+        let mut c = Bindings::default();
+        c.set(Action::PushToTalkPriority, Chord::parse("Mouse4"));
+        assert!(c.priority_uses("Mouse4") && !c.ptt_uses("Mouse4"), "la voix prioritaire garde le bouton latéral, dans tous les modes : il ne navigue plus");
+        // Écrites puis relues : les noms du fichier sont stables.
+        for (a, name, text) in [
+            (Action::PushToTalkPriority, "vocal_voix_prioritaire", "Ctrl+P"),
+            (Action::ToggleInputMode, "vocal_mode_entree", "Ctrl+Alt+I"),
+            (Action::ToggleStreamer, "mode_streamer", "F10"),
+            (Action::Soundboard, "tableau_de_sons", "Ctrl+Shift+B"),
+        ] {
+            assert_eq!(a.key(), name);
+            let mut b = Bindings::default();
+            b.set(a, Chord::parse(text));
+            let file = b.to_toml();
+            assert!(file.contains(&format!("{name} = \"{text}\"")), "{file}");
+            assert_eq!(Bindings::parse(&file).0.get(a).map(Chord::to_text).as_deref(), Some(text));
+        }
+        // Les combinaisons par défaut ne sont pas écrites : rien dans un fichier neuf.
+        assert_eq!(Bindings::default().to_toml().lines().filter(|l| !l.starts_with('#') && l.contains('=')).count(), 0);
     }
 
     #[test]

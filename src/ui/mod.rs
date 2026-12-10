@@ -53,6 +53,7 @@ mod inbox;
 mod inbox_cards;
 mod keys;
 // Liens Discord, instance unique, démarrage et mises à jour (lot C6).
+mod gift_card;
 mod links;
 /// Personnalisation du client (lot PERSO).
 mod look;
@@ -2220,19 +2221,18 @@ mod tests {
         out
     }
 
-    /// Rectangle d'un texte affiché (étiquette ou valeur du nœud) contenant `text` : les textes simples
-    /// n'ont pas de nom dans l'arbre, ils portent leur texte en valeur.
-    pub(super) fn find_text(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
-        let update = out.platform_output.accesskit_update.as_ref()?;
-        let (_, node) = update.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.contains(text)) || n.value().is_some_and(|v| v.contains(text)))?;
-        let b = node.bounds()?;
-        Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-    }
-
     /// Rectangle de l'élément dont le nom accessible contient `label`.
     pub(super) fn find(out: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
         let update = out.platform_output.accesskit_update.as_ref()?;
         let (_, node) = update.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.contains(label)))?;
+        let b = node.bounds()?;
+        Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+    }
+
+    /// Rectangle du texte `text` : un nom accessible ou, pour une étiquette de texte (dont le contenu est une valeur), son contenu.
+    pub(super) fn find_text(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        let update = out.platform_output.accesskit_update.as_ref()?;
+        let (_, node) = update.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.contains(text)) || n.value().is_some_and(|v| v.contains(text)))?;
         let b = node.bounds()?;
         Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
     }
@@ -2519,8 +2519,14 @@ mod tests {
         }
         assert_eq!(h.app.video_textures(), 1);
         let woken = wakes.load(Ordering::Relaxed);
-        // Autre écran que l'appel : plus de tuile, plus de texture.
+        // Autre écran que l'appel, mais toujours dans l'appel : la caméra flotte en
+        // tuile incrustée (L36), elle garde donc sa texture et reste affichée.
         h.app.store.channel = None;
+        h.frame();
+        assert_eq!(h.app.video_textures(), 1, "la tuile incrustée garde sa texture");
+        assert!(sink.is_visible(&Tile::Camera(7)));
+        // Appel quitté : plus de tuile, plus de texture.
+        h.app.store.voice_leave();
         h.frame();
         assert_eq!(h.app.video_textures(), 0);
         assert!(!sink.is_visible(&Tile::Camera(7)));

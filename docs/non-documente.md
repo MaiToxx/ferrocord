@@ -59,7 +59,7 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 | **Boutique en consultation** (catégories, produits, images) | resources/collectibles, Get Collectibles Categories | `GET /collectibles-categories` | faible | **fait (lot ND)** : page « Boutique » ; « Voir dans Discord » ouvre le navigateur ; prix de base affiché à titre indicatif (resources/store, Subscription Prices Structure) |
 | Achat (boutique, Nitro, boosts, cadeaux à offrir, Orbes dépensées) | resources/store, billing | `POST …/purchase`, moyens de paiement | fort | **écarté** : aucune requête de paiement, jamais |
 | Inventaire : droits possédés, cadeaux reçus | resources/entitlement | `GET /users/@me/entitlements`, `GET /users/@me/entitlements/gifts` | faible | **fait (lot ND)** : onglet « Inventaire » de la boutique, lecture seule |
-| Accepter un lien cadeau | resources/entitlement, Redeem Gift Code | `POST /entitlements/gift-codes/{code}/redeem` | moyen à fort (souvent derrière un captcha) | à trancher ; par défaut la carte du lien ouvre le navigateur |
+| Accepter un lien cadeau | resources/entitlement, Redeem Gift Code | `POST /entitlements/gift-codes/{code}/redeem` | moyen à fort (souvent derrière un captcha) | **tranché (lot L47)** : jamais utilisé par Ferrocord ; un lien `discord.gift/{code}` ou `/gifts/{code}` ouvre une carte en lecture seule (`GET /entitlements/gift-codes/{code}` : nom, offrant, état, échéance) et « Accepter » ouvre la page du cadeau dans le navigateur |
 | État de l'abonnement Nitro, emplacements de boost | resources/billing, premium | `GET /users/@me/billing/subscriptions`, `GET /users/@me/guilds/premium/subscription-slots` | moyen (pages de facturation) | écarté pour l'instant : lien vers les réglages de Discord ; la liste des boosts d'un serveur existe déjà (lot A8) |
 | Promotions partenaires, parrainage Nitro | resources/promotion, premium-referral | `GET /outbound-promotions`, … | moyen | écarté : sans intérêt hors du client officiel |
 
@@ -81,7 +81,7 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 | Rejoindre un serveur trouvé | resources/invite, guild | `POST /invites/{code}`, `PUT /guilds/{id}/members/@me` | moyen (captcha fréquent) | par invitation : déjà fait ; captcha : arrêt |
 | Vérification des membres (règles à accepter) | resources/guild, Member Verification | `GET /guilds/{id}/member-verification`, `PUT /guilds/{id}/requests/@me` | moyen | fait (lots ND et L45) : fenêtre « Règles et vérification », lecture puis envoi au clic ; modification du formulaire (`PATCH /guilds/{id}/member-verification`, MANAGE_GUILD) |
 | Demandes d'adhésion (côté modération) | resources/guild, Join Requests | `GET /guilds/{id}/requests`, `PATCH …/requests/id/{id}` | moyen | fait (lot ND) : même fenêtre, une décision par clic, pas d'action groupée |
-| Onboarding, guide du serveur, écran de bienvenue | documentés par Discord en partie | `GET /guilds/{id}/onboarding`, … | faible | déjà fait (lots A7, intégration) ; guide du serveur (« home ») : non fait (hors de la liste du lot ND) |
+| Onboarding, guide du serveur, écran de bienvenue | documentés par Discord en partie | `GET /guilds/{id}/onboarding`, … | faible | déjà fait (lots A7, intégration) ; guide du serveur (« home », `/guilds/{id}/new-member-welcome`) : fait au lot L45 |
 | Parcourir les salons, salons suivis | resources/user-settings | `PATCH /users/@me/guilds/{id}/settings` | moyen | déjà fait |
 | Dossiers de serveurs, ordre, réglages synchronisés | resources/user-settings-proto | `GET`/`PATCH /users/@me/settings-proto/{1,2}` | moyen | déjà fait |
 | Tag de serveur (côté administration) | resources/guild, clan | `PATCH /guilds/{id}/…` | moyen | non fait : écriture d'administration, hors de la liste du lot ND |
@@ -162,9 +162,9 @@ Les filtres de contenu étaient déjà en place (réglages synchronisés).
 Écarté faute de source : l'activité récente d'un profil (aucune page
 publique ne décrit `content-inventory`).
 
-Reste, hors de la liste traitée : le guide du serveur (« home », ligne de
-la section 4). Le tag de serveur côté administration (texte) est fait au lot L45 ;
-son badge et ses couleurs restent à faire. Plus aucune ligne
+Le guide du serveur (« home », ligne de la section 4) et le tag de serveur côté
+administration (texte) sont faits au lot L45 ; le badge et les couleurs du tag
+restent à faire. Plus aucune ligne
 n'est marquée « à relire ».
 
 ## Réponses compressées de l'API (lot L124)

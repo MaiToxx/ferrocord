@@ -3,6 +3,9 @@
 //! ordinaire : mêmes en-têtes, mêmes limites et même mémoire négative que
 //! les autres (`net::rest`).
 //!
+//! L'aperçu de MON direct part dans l'autre sens : `POST /streams/{clé}/preview`
+//! avec `{ "thumbnail": "data:image/jpeg;base64,…" }` (voir [`upload`]).
+//!
 //! La réponse est `{ "url": … }` ; l'adresse n'est gardée que si elle est
 //! celle d'une image de ce direct sur le CDN de Discord (voir
 //! [`preview_url`]). Sinon, aucune image : la carte reste sans aperçu.
@@ -47,7 +50,35 @@ pub(super) fn preview_url(body: &str, key: &str) -> Option<String> {
 }
 
 pub(super) async fn run(ctx: Arc<Ctx>, cmd: StreamCmd) {
-    let StreamCmd::Preview { key } = cmd;
+    match cmd {
+        StreamCmd::Preview { key } => fetch(ctx, key).await,
+        StreamCmd::UploadPreview { key, jpeg } => upload(ctx, key, jpeg).await,
+    }
+}
+
+/// Corps de l'envoi : `{ "thumbnail": "data:image/jpeg;base64,…" }`.
+pub(super) fn upload_body(jpeg: &[u8]) -> serde_json::Value {
+    serde_json::json!({ "thumbnail": format!("data:image/jpeg;base64,{}", crate::theme::share::base64_encode(jpeg)) })
+}
+
+/// `POST /streams/{clé}/preview` : l'image d'aperçu de MON direct de serveur.
+/// Même limiteur que les autres routes ; aucune réponse n'est attendue (un
+/// échec n'est dit que dans le journal du partage, le suivant part 5 minutes plus tard).
+async fn upload(ctx: Arc<Ctx>, key: String, jpeg: Vec<u8>) {
+    let Some(parts) = parse_key(&key).filter(|p| p.guild_id.is_some()) else { return };
+    if jpeg.is_empty() || jpeg.len() > crate::state::video::MAX_PREVIEW_JPEG {
+        return;
+    }
+    let route = Route { template: "POST /streams/{}/preview", major: parts.channel_id };
+    let target = format!("{}/streams/{key}/preview", ctx.api_root);
+    let body = upload_body(&jpeg);
+    match api_req(&ctx, route, Method::POST, &target, |rb| rb.json(&body), std::time::Duration::from_secs(20), std::future::pending()).await {
+        Ok(_) => crate::sharelog::line(format_args!("aperçu du direct envoyé ({} octets)", jpeg.len())),
+        Err(_) => crate::sharelog::line(format_args!("aperçu du direct : envoi refusé ou sans réponse")),
+    }
+}
+
+async fn fetch(ctx: Arc<Ctx>, key: String) {
     // Seuls les directs de serveur ont un aperçu public.
     let url = match parse_key(&key).filter(|p| p.guild_id.is_some()) {
         Some(parts) => {
@@ -72,6 +103,13 @@ mod tests {
 
     fn body(url: &str) -> String {
         serde_json::json!({ "url": url }).to_string()
+    }
+
+    #[test]
+    fn l_envoi_est_une_image_jpeg_en_base64() {
+        let body = upload_body(&[0xff, 0xd8, 0xff, 0xd9]);
+        assert_eq!(body["thumbnail"], "data:image/jpeg;base64,/9j/2Q==");
+        assert_eq!(body.as_object().map(|o| o.len()), Some(1));
     }
 
     #[test]

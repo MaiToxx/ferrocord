@@ -115,7 +115,7 @@ fn documented() -> Permissions {
 pub(super) fn show(ui: &mut egui::Ui, t: &Tokens, lang: Lang, perms: &mut Permissions, grantable: Permissions, editable: bool, search: &mut String) {
     crate::ui::mobile::row(ui, |ui| {
         let w = (ui.available_width() * 0.6).max(t.layout.button_height);
-        ui.add(egui::TextEdit::singleline(search).hint_text(rt::SEARCH_PERMISSIONS.get(lang)).desired_width(w));
+        ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(search).hint_text(rt::SEARCH_PERMISSIONS.get(lang)).desired_width(w)));
         // Efface ce que je peux retirer ; le reste et les bits inconnus restent.
         let clearable = *perms & grantable & documented();
         if editable && ui.add_enabled(clearable != Permissions::NONE, crate::ui::form::btn(t, rt::CLEAR_PERMISSIONS.get(lang))).clicked() {

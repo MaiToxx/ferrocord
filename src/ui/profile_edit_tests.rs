@@ -129,14 +129,14 @@ fn window_shows_columns_card_and_save_bar() {
     for want in ["Profil principal", "Plaque nominative", "Avatar et décoration", "Style du pseudonyme", "Thème et bannière", "Effet de profil", "Moi Fictif", "moi.fictif", "iel", "Envoyer un message", "Bio", "Bio du compte.", "Membre depuis", "Tableau", "Liste de souhaits", "Tes widgets", "Jeux du moment", "Jeu favori", "Mon préféré.", "Ajoute jusqu'à 5 jeux", "Définir un statut"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
-    for absent in ["Attention, des modifications", "Enregistrer", "Réinitialiser", "Réservé à Nitro"] {
+    for absent in ["Attention, il reste des modifications", "Enregistrer", "Réinitialiser", "Réservé à Nitro"] {
         assert!(!has(&texts, absent), "« {absent} » ne devrait pas être là : {texts:?}");
     }
     // La carte suit le brouillon, à l'image même ; la barre apparaît.
     main_draft(&mut app).bio = "Nouvelle bio.".into();
     main_draft(&mut app).global_name = "Autre Nom".into();
     let texts = frame(&mut app, Vec::new());
-    for want in ["Attention, des modifications n'ont pas été enregistrées", "Réinitialiser", "Enregistrer", "Nouvelle bio.", "13/190", "Autre Nom"] {
+    for want in ["Attention, il reste des modifications non enregistrées\u{a0}!", "Réinitialiser", "Enregistrer", "Nouvelle bio.", "13/190", "Autre Nom"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
     // « Réinitialiser » rend le profil enregistré et retire la barre.
@@ -223,7 +223,7 @@ fn save_sends_one_write_at_a_time_and_keeps_the_window() {
     editor(&mut app).tag = Some(Some(GUILD));
     let style = StyleEdit { font_id: 11, effect_id: 1, colors: vec![0xff0000] };
     editor(&mut app).style = Some(Some(style.clone()));
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     // Profil du compte d'abord, seul.
     let cmds = sent(&mut app);
     let [AccountCmd::PatchProfile { id, edit }] = cmds.as_slice() else { panic!("{cmds:?}") };
@@ -254,7 +254,7 @@ fn save_sends_one_write_at_a_time_and_keeps_the_window() {
     let texts = frame(&mut app, Vec::new());
     // Tout est passé : la fenêtre reste, comme dans Discord, sans rien à enregistrer.
     assert!(app.profile_editor_open() && editor(&mut app).steps().is_empty());
-    assert!(!has(&texts, "Attention, des modifications") && !has(&texts, "Enregistrer"), "{texts:?}");
+    assert!(!has(&texts, "Attention, il reste des modifications") && !has(&texts, "Enregistrer"), "{texts:?}");
     assert_eq!(app.toast.as_ref().map(|t| t.text.as_ref()), Some("Profil enregistré."));
     assert!(app.store.take_commands().is_empty());
     // Ce que Ferrocord garde de mon profil a suivi, sans nouvelle demande.
@@ -272,7 +272,7 @@ fn refusal_is_shown_in_place_and_keeps_the_draft() {
     main_draft(&mut app).global_name = "Autre Nom".into();
     main_draft(&mut app).bio = "Nouvelle bio.".into();
     editor(&mut app).images.insert(ImageTarget { kind: ImageKind::Avatar, guild: None }, ImageEdit::Remove);
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     let cmds = sent(&mut app);
     let [AccountCmd::PatchProfile { id, .. }] = cmds.as_slice() else { panic!("{cmds:?}") };
     account(&mut app, AccountEvent::ProfileWritten { id: *id, result: Err(Problem::Profile(ProfileRefusal::NameRateLimit)) });
@@ -287,7 +287,7 @@ fn refusal_is_shown_in_place_and_keeps_the_draft() {
     assert!(has(&frame(&mut app, Vec::new()), "Not saved: You are changing your name too often"));
     // Nouvel essai : tout repart (le profil a été rétabli par le refus).
     app.lang = Lang::Fr;
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     assert!(matches!(sent(&mut app).as_slice(), [AccountCmd::PatchProfile { .. }]));
 }
 
@@ -304,7 +304,7 @@ fn captcha_stops_the_save_and_says_so() {
     let wanted: Vec<GameWidget> = editor(&mut app).widgets.clone().unwrap_or_default();
     assert_eq!(editor(&mut app).steps(), vec![Step::Tag(Some(GUILD)), Step::Widgets(wanted.clone())]);
     app.store.take_commands();
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     assert_eq!(app.store.take_commands(), vec![Cmd::Tags(TagCmd::Set { guild: Some(GUILD) })]);
     event(&mut app, Event::Tags(TagEvent::Set { guild: Some(GUILD), result: Err(Refused::Captcha) }));
     let texts = frame(&mut app, Vec::new());
@@ -313,7 +313,7 @@ fn captcha_stops_the_save_and_says_so() {
     assert_eq!(editor(&mut app).steps().len(), 2, "brouillon gardé");
     // Sans le tag, les widgets s'enregistrent : la réponse de Discord devient la base.
     editor(&mut app).tag = None;
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     assert_eq!(app.store.take_commands(), vec![Cmd::Widgets(WidgetCmd::Save { widgets: wanted.clone() })]);
     event(&mut app, Event::Widgets(WidgetEvent::Saved(Ok(wanted.clone()))));
     frame(&mut app, Vec::new());
@@ -380,7 +380,7 @@ fn picked_image_is_cropped_encoded_then_sent() {
     let texts = frame(&mut app, Vec::new());
     assert!(has(&texts, "Nouvelle image, envoyée à l'enregistrement.") && has(&texts, "Garder l'actuelle"), "{texts:?}");
     editor(&mut app).picker = None;
-    click(&mut app, "Enregistrer");
+    click(&mut app, "Enregistrer les modifications");
     assert!(sent(&mut app).is_empty(), "codage en cours : rien n'est encore parti");
     // Le fil de codage rend l'image (attendu ici sans dormir : on le relit).
     let mut cmds = Vec::new();
@@ -599,4 +599,83 @@ fn style_picker_offers_the_font_table_and_only_writable_effects() {
     click(&mut app, "Néon");
     click(&mut app, "Sakura");
     assert_eq!(editor(&mut app).style.clone().flatten().map(|s| (s.font_id, s.effect_id, s.colors.len())), Some((3, 3, 1)));
+}
+
+/// Une image à l'écran `size` : les formes peintes (éditeur seul).
+fn shapes_at(app: &mut App, size: egui::Vec2) -> Vec<egui::epaint::ClippedShape> {
+    let ctx = app.ctx.clone();
+    let input = egui::RawInput { time: Some(ctx.cumulative_frame_nr() as f64 / 10.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+    let mut out = ctx.run_ui(input, |ui| {
+        super::super::profile::install(ui.ctx(), &app.store.people);
+        app.profile_editor_ui(ui);
+        app.store.people.lock().end_frame();
+    });
+    out.textures_delta.clear();
+    out.shapes
+}
+
+fn flat<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+    match s {
+        egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, out)),
+        s => out.push(s),
+    }
+}
+
+/// La barre de l'éditeur suit son texte : à toute largeur, avec un brouillon modifié puis le message
+/// du captcha (bien plus long que le rappel), les textes restent dans la barre.
+#[test]
+fn bar_grows_with_its_text_and_keeps_it_inside() {
+    use crate::theme::Preset;
+    for preset in [Preset::Sombre, Preset::Clair, Preset::Rouille] {
+        for width in [1000.0_f32, 800.0, 640.0, 560.0] {
+            for captcha in [false, true] {
+                let mut app = opened(2, false);
+                app.theme = preset.tokens();
+                main_draft(&mut app).bio = "Nouvelle bio.".into();
+                if captcha {
+                    editor(&mut app).error = Some(Fail::Captcha);
+                }
+                let size = egui::vec2(width, 900.0);
+                shapes_at(&mut app, size);
+                let shapes = shapes_at(&mut app, size);
+                let mut flat_shapes = Vec::new();
+                shapes.iter().for_each(|c| flat(&c.shape, &mut flat_shapes));
+                let t = app.theme.clone();
+                let who = format!("{} {width} captcha={captcha}", preset.key());
+                // La barre : le plus petit fond arrondi à filet qui entoure « Enregistrer les modifications ».
+                let save = flat_shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        egui::Shape::Text(x) if x.galley.job.text == "Enregistrer les modifications" => Some(x.galley.rect.translate(x.pos.to_vec2())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{who} : bouton non peint"));
+                let bar = flat_shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.fill == t.colors.bg0 && r.stroke.width > 0.0 && r.rect.contains(save.center()) => Some(r.rect),
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .unwrap_or_else(|| panic!("{who} : barre introuvable"));
+                let message = qt::ED_CAPTCHA.get(Lang::Fr);
+                let wanted: Vec<&str> = if captcha { vec![message, "Réinitialiser", "Enregistrer les modifications"] } else { vec!["Attention, il reste des modifications non enregistrées\u{a0}!", "Réinitialiser", "Enregistrer les modifications"] };
+                for want in wanted {
+                    let all: Vec<egui::Rect> = flat_shapes
+                        .iter()
+                        .filter_map(|s| match s {
+                            egui::Shape::Text(x) if x.galley.job.text == want => Some(x.galley.rect.translate(x.pos.to_vec2())),
+                            _ => None,
+                        })
+                        .collect();
+                    // Le texte de la barre : celui qui la touche (la colonne de gauche porte un « Réinitialiser » aussi).
+                    let r = all.iter().copied().find(|r| r.center().y > bar.top() - 40.0).unwrap_or_else(|| panic!("{who} : « {want} » non peint ({all:?}, barre {bar:?})"));
+                    assert!(bar.expand(0.5).contains_rect(r), "{who} : « {want} » ({r:?}) sort de la barre ({bar:?})");
+                }
+                if captcha && width <= 640.0 {
+                    assert!(bar.height() > 52.0, "{who} : le message long fait grandir la barre ({bar:?})");
+                }
+            }
+        }
+    }
 }

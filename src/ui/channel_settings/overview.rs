@@ -85,6 +85,11 @@ impl Draft {
         self.slowmode = s;
     }
 
+    /// Aperçu : un mode lent changé suffit à rendre le brouillon modifié.
+    pub(super) fn preview_change(&mut self) {
+        self.slowmode = if self.slowmode == 30 { 60 } else { 30 };
+    }
+
     /// Ce qui diffère de ce que Discord a donné.
     pub(super) fn patch(&self) -> Patch {
         let b = &self.base;
@@ -157,9 +162,6 @@ impl App {
             e.overview = Some(Draft::new(&details));
         }
         let Some(d) = e.overview.as_mut() else { return };
-        if std::mem::take(&mut e.preview) {
-            d.name.push_str("-modifie");
-        }
         let k = d.base.kind;
         let category = k == CATEGORY;
         let textual = matches!(k, TEXT | ANNOUNCEMENT | FORUM | MEDIA);
@@ -223,7 +225,7 @@ impl App {
             return;
         }
         let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, tx::SAVE.get(lang), guard, None);
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, None, guard, None);
         if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
             e.guard.clear();
         }

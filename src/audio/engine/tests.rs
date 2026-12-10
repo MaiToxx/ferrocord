@@ -104,6 +104,54 @@ fn volume_muet_et_sourdine() {
     assert!(play(&mut e, &[(1, &pk)], 60).iter().all(|x| *x == 0.0));
 }
 
+/// Voix prioritaire : tant qu'une personne parle avec le drapeau 4, les autres voix sont baissées du
+/// facteur fixe, la sienne reste intacte ; le drapeau retiré (ou la personne partie), tout revient.
+/// Une personne rendue muette pour moi ne baisse personne.
+#[test]
+fn voix_prioritaire_baisse_les_autres() {
+    let a = packets(300.0, 0.2, 60);
+    let b = packets(500.0, 0.2, 60);
+    let alone_a = play(&mut Engine::new(), &[(1, &a)], 60);
+    let alone_b = play(&mut Engine::new(), &[(2, &b)], 60);
+    let both = |e: &mut Engine| play(e, &[(1, &a), (2, &b)], 60);
+
+    // Personne n'est prioritaire : la somme habituelle.
+    let plain = both(&mut Engine::new());
+    // 2 est prioritaire : 1 est baissée, 2 reste telle quelle (au bout du glissement de 20 ms).
+    let mut e = Engine::new();
+    e.play.set_user_priority(2, true);
+    let out = both(&mut e);
+    let tail = FRAME * 2 * 20..;
+    let worst = out[tail.clone()].iter().zip(alone_a[tail.clone()].iter().zip(&alone_b[tail.clone()])).map(|(m, (x, y))| (m - x * PRIORITY_DUCK - y).abs()).fold(0.0, f32::max);
+    assert!(worst < 1e-3, "écart {worst}");
+    assert!(rms(&out[tail.clone()]) < rms(&plain[tail.clone()]), "plus bas qu'à l'ordinaire");
+
+    // Drapeau retiré : comme avant.
+    let mut e = Engine::new();
+    e.play.set_user_priority(2, true);
+    e.play.set_user_priority(2, false);
+    assert_eq!(both(&mut e), plain);
+    // Retiré par la remise à zéro d'une connexion reprise.
+    let mut e = Engine::new();
+    e.play.set_user_priority(2, true);
+    e.play.clear_priority();
+    assert_eq!(both(&mut e), plain);
+    // Prioritaire mais muet pour moi : personne n'est baissé.
+    let mut e = Engine::new();
+    e.play.set_user_priority(2, true);
+    e.set_user_muted(2, true);
+    assert!(!e.play.priority_active());
+    let out = both(&mut e);
+    let worst = out.iter().zip(&alone_a).map(|(m, x)| (m - x).abs()).fold(0.0, f32::max);
+    assert!(worst < 1e-4, "la voix 1 reste entière : {worst}");
+    // Borné : au-delà du plafond, la liste ne grossit plus.
+    let mut e = Engine::new();
+    for u in 0..64 {
+        e.play.set_user_priority(u, true);
+    }
+    assert!(e.play.priority.len() <= MAX_PRIORITY);
+}
+
 /// Volume à 200 % et égaliseur poussé à fond : le limiteur, placé après
 /// eux, garde la sortie sous la saturation.
 #[test]

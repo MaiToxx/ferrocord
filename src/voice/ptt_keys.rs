@@ -181,18 +181,28 @@ pub fn mouse_step(t: &Target, held: bool, down: bool, mods: impl FnOnce() -> Mod
     down && (held || mods_ok_lazy(t, mods))
 }
 
-/// Les trois raccourcis du vocal : appui-pour-parler (principal et second), puis appui-pour-couper.
-pub type Targets = [Option<Target>; 3];
+/// Cases du vocal dans [`Slots`] : appui-pour-parler (principal et second),
+/// appui-pour-couper, voix prioritaire ; les suivantes sont les bascules.
+pub const VOICE_SLOTS: usize = 4;
 
-/// Les deux bascules globales de l'interface (lot L118) : « Couper le micro »,
-/// « Couper le casque », sur une touche seule ou un bouton de souris.
-pub type Toggles = [Option<Target>; 2];
+/// Bascules globales de l'interface : micro, casque, mode d'entrée, mode
+/// streamer, tableau de sons.
+pub const TOGGLE_SLOTS: usize = 5;
 
-/// Les cinq cases du crochet : les trois du vocal, puis les deux bascules.
-pub type Slots = [Option<Target>; 5];
+/// Toutes les cases du crochet : le vocal, puis les bascules.
+pub const SLOTS: usize = VOICE_SLOTS + TOGGLE_SLOTS;
 
-/// Cases du vocal dans [`Slots`] ; les suivantes sont les bascules.
-pub const VOICE_SLOTS: usize = 3;
+/// Les raccourcis du vocal, tenus : appui-pour-parler (principal et second),
+/// appui-pour-couper, voix prioritaire.
+pub type Targets = [Option<Target>; VOICE_SLOTS];
+
+/// Les bascules globales de l'interface (lot L118) : « Couper le micro »,
+/// « Couper le casque », mode d'entrée, mode streamer, tableau de sons, sur
+/// une touche seule, une combinaison ou un bouton de souris.
+pub type Toggles = [Option<Target>; TOGGLE_SLOTS];
+
+/// Les cases du crochet : celles du vocal, puis les bascules.
+pub type Slots = [Option<Target>; SLOTS];
 
 /// Âge (ms) en dessous duquel un appui n'est jamais jugé périmé : Windows
 /// appelle le crochet AVANT de mettre à jour l'état asynchrone de la touche,

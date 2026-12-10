@@ -53,6 +53,11 @@ const MAX_PEERS: usize = 128;
 /// Personnes purgées gardées en vue d'être reprises sans allocation.
 const MAX_SPARE: usize = 16;
 const MAX_PREFS: usize = 1024;
+/// Personnes en voix prioritaire retenues à la fois (au-delà, ignorées).
+const MAX_PRIORITY: usize = 16;
+/// Facteur appliqué aux autres voix tant qu'une personne parle en voix
+/// prioritaire (environ -10 dB), glissé sur 20 ms comme tout changement de volume.
+pub const PRIORITY_DUCK: f32 = 0.3;
 
 /// Prise sur le micro (enregistrement local d'un appel, lot E4) : chaque
 /// trame telle qu'elle est émise ; une tranche vide quand rien ne part
@@ -666,6 +671,8 @@ pub struct Playback {
     /// Personnes purgées, prêtes à être reprises (au plus [`MAX_SPARE`]).
     spare: Vec<Peer>,
     prefs: HashMap<u64, Prefs>,
+    /// Personnes qui parlent en voix prioritaire : les autres voix sont baissées de [`PRIORITY_DUCK`].
+    priority: Vec<u64>,
     mix: Vec<f32>,
     mix_pos: usize,
     scratch: Vec<f32>,
@@ -699,6 +706,7 @@ impl Playback {
             peers: HashMap::with_capacity(MAX_PEERS),
             spare: Vec::with_capacity(MAX_SPARE),
             prefs: HashMap::new(),
+            priority: Vec::with_capacity(MAX_PRIORITY),
             mix: vec![0.0; FRAME * 2],
             mix_pos: FRAME * 2,
             scratch: vec![0.0; FRAME * 2],
@@ -758,6 +766,7 @@ impl Playback {
     fn render_mix(&mut self) {
         let start = sante::chronometre();
         let mut decoding = 0u64;
+        let ducking = self.priority_active();
         self.mix.fill(0.0);
         for (id, peer) in self.peers.iter_mut() {
             let p = self.prefs.get(id).copied().unwrap_or_default();
@@ -787,7 +796,9 @@ impl Playback {
                 peer.gain.mute();
                 continue;
             }
-            peer.gain.add(&mut self.mix, &self.scratch, p.volume);
+            // Une voix prioritaire est entendue : les autres sont baissées (la sienne reste telle quelle).
+            let duck = if !ducking || self.priority.contains(id) { 1.0 } else { PRIORITY_DUCK };
+            peer.gain.add(&mut self.mix, &self.scratch, p.volume * duck);
         }
         for peer in self.peers.values_mut() {
             peer.drain(&mut self.stats);
@@ -870,6 +881,29 @@ impl Playback {
 
     pub fn set_user_muted(&mut self, user_id: u64, b: bool) {
         self.update_prefs(user_id, |p| p.muted = b);
+    }
+
+    /// Cette personne parle (ou ne parle plus) en voix prioritaire : tant qu'une
+    /// l'est, les autres voix sont baissées. Une personne rendue muette pour moi
+    /// ne baisse personne : on ne l'entend pas.
+    pub fn set_user_priority(&mut self, user_id: u64, on: bool) {
+        match (on, self.priority.iter().position(|u| *u == user_id)) {
+            (true, None) if self.priority.len() < MAX_PRIORITY => self.priority.push(user_id),
+            (false, Some(i)) => {
+                self.priority.swap_remove(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// Personne ne parle plus en voix prioritaire (connexion reprise).
+    pub fn clear_priority(&mut self) {
+        self.priority.clear();
+    }
+
+    /// Une voix prioritaire est en cours (pour les essais et l'affichage).
+    pub fn priority_active(&self) -> bool {
+        self.priority.iter().any(|u| !self.prefs.get(u).is_some_and(|p| p.muted))
     }
 
     fn update_prefs(&mut self, user_id: u64, f: impl FnOnce(&mut Prefs)) {

@@ -6,7 +6,8 @@ use crate::ui::{form, widgets};
 use super::{choice, note, section, toggle, value_row, App};
 use crate::i18n::table::s::{f as sf, t as st};
 use crate::i18n::{self, time, Choice, Text};
-use crate::state::usersettings::schema::{CustomStatus, Key, SValue, FRIEND_MUTUAL_FRIENDS, FRIEND_MUTUAL_GUILDS, FRIEND_NO_RELATION};
+use crate::state::local::TtsNotifs;
+use crate::state::usersettings::schema::{CustomStatus, Key, SValue, SpoilerMode, SPOILERS_ALWAYS, SPOILERS_IF_MODERATOR, SPOILERS_ON_CLICK, FRIEND_MUTUAL_FRIENDS, FRIEND_MUTUAL_GUILDS, FRIEND_NO_RELATION};
 use crate::state::usersettings::ProtoState;
 use crate::theme::{MessageMode, Preset, Tokens};
 use eframe::egui::{self, RichText};
@@ -88,6 +89,8 @@ const REDACTION: [(u64, Text); 4] = [(0, st::DEFAULT), (1, st::REDACT_SHOW), (2,
 const SPAM: [(u64, Text); 4] = [(0, st::DEFAULT), (1, st::SPAM_OFF), (2, st::SPAM_NON_FRIENDS), (3, st::SPAM_ALL)];
 
 /// Autocollants animés (`animate_stickers`).
+const SPOILERS: [(SpoilerMode, Text); 3] = [(SpoilerMode::OnClick, st::SPOILERS_ON_CLICK), (SpoilerMode::IfModerator, st::SPOILERS_IF_MODERATOR), (SpoilerMode::Always, st::SPOILERS_ALWAYS)];
+const TTS_NOTIFS: [(TtsNotifs, Text); 3] = [(TtsNotifs::All, st::TTS_ALL_CHANNELS), (TtsNotifs::Current, st::TTS_CURRENT_CHANNEL), (TtsNotifs::Never, st::TTS_NEVER)];
 const STICKERS: [(u32, Text); 3] = [(0, st::STICKERS_ALWAYS), (1, st::STICKERS_HOVER), (2, st::STICKERS_NEVER)];
 
 /// Thème du compte (`AppearanceSettings.theme`).
@@ -303,6 +306,16 @@ impl App {
         self.synced_toggle(ui, Key::InlineAttachments, st::INLINE_ATTACHMENTS, st::INLINE_ATTACHMENTS_TIP, false);
         self.synced_toggle(ui, Key::InlineEmbeds, st::INLINE_EMBEDS, st::INLINE_EMBEDS_TIP, false);
         self.synced_toggle(ui, Key::ImageDescriptions, st::IMAGE_DESCRIPTIONS, st::IMAGE_DESCRIPTIONS_TIP, false);
+        let enabled = !self.store.account.proto_busy();
+        let mode = self.store.account.value(Key::RenderSpoilers).map(|_| self.store.account.spoilers());
+        if let Some(m) = choice(ui, lang, "spoilers", (st::SPOILERS.get(lang), st::SPOILERS_TIP.get(lang)), &SPOILERS, mode, enabled) {
+            let value = match m {
+                SpoilerMode::OnClick => SPOILERS_ON_CLICK,
+                SpoilerMode::IfModerator => SPOILERS_IF_MODERATOR,
+                SpoilerMode::Always => SPOILERS_ALWAYS,
+            };
+            self.write_setting(Key::RenderSpoilers, SValue::Str(value.into()));
+        }
         section(ui, t, st::SECTION_EMBEDS.get(lang));
         self.synced_toggle(ui, Key::RenderEmbeds, st::RENDER_EMBEDS, st::RENDER_EMBEDS_TIP, false);
         section(ui, t, st::SECTION_EMOJI.get(lang));
@@ -321,6 +334,16 @@ impl App {
         section(ui, t, st::SECTION_COMMANDS.get(lang));
         self.synced_toggle(ui, Key::CommandSuggestions, st::COMMAND_SUGGESTIONS, st::COMMAND_SUGGESTIONS_TIP, false);
         self.synced_toggle(ui, Key::TtsCommand, st::TTS, st::TTS_TIP, false);
+    }
+
+    /// « Notifications lues à voix haute » : réglage de cet ordinateur, dans la section Bureau.
+    pub(in crate::ui) fn tts_notifs_row(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let mut p = self.local.prefs.clone();
+        if let Some(v) = choice(ui, lang, "tts-notifs", (st::TTS_NOTIFS.get(lang), st::TTS_NOTIFS_TIP.get(lang)), &TTS_NOTIFS, Some(p.tts_notifs), true) {
+            p.tts_notifs = v;
+        }
+        self.set_local_prefs(p);
     }
 
     pub(super) fn page_notifications(&mut self, ui: &mut egui::Ui, t: &Tokens) {

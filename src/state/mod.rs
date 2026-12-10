@@ -116,12 +116,14 @@ pub mod windows;
 pub mod local_index;
 // Export d'une conversation (plugin, lot E1).
 pub mod export;
+pub mod gifts;
 pub mod inventory;
 pub mod discovery;
 pub mod chat_link;
 pub mod guild_profile;
 pub mod summaries;
 pub mod verification;
+pub mod home;
 pub mod appdir;
 pub mod safety;
 pub mod saved;

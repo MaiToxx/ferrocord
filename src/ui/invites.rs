@@ -46,25 +46,77 @@ pub(super) fn drain(ctx: &egui::Context) -> (Vec<String>, Vec<String>) {
     ctx.data_mut(|d| (d.remove_temp::<Vec<String>>(codes_id()).unwrap_or_default(), d.remove_temp::<Vec<String>>(urls_id()).unwrap_or_default()))
 }
 
+/// Marge intérieure, côté de l'icône, écart sous l'en-tête et entre les comptes, côté des pastilles :
+/// valeurs relevées sur le client, préréglages calqués.
+const CARD_PAD: f32 = 16.0;
+const CARD_ICON: f32 = 48.0;
+const HEAD_GAP: f32 = 12.0;
+const COUNT_GAP: f32 = 12.0;
+const DOT: f32 = 8.0;
+
+/// Cadre d'une carte d'invitation et largeur de son contenu : dans les calqués, 432 au plus, 16 de
+/// marge, sur la surface des embeds ; ailleurs, la carte de connexion et la marge des cartes.
+fn shell(ui: &egui::Ui, t: &Tokens) -> (egui::Frame, f32) {
+    if t.calque() {
+        let width = ui.available_width().min(t.layout.embed_width);
+        (t.content_card_frame().inner_margin(egui::Margin::same(CARD_PAD as i8)), width - 2.0 * (CARD_PAD + t.shapes.border))
+    } else {
+        (t.content_card_frame(), ui.available_width().min(t.layout.card_width) - t.embed_margin().sum().x)
+    }
+}
+
+/// En-tête de la carte : en gras et en `muted` (couleur du texte interactif du client) avec 12 dessous
+/// dans les calqués ; petit et discret ailleurs.
+fn head_label(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    if t.calque() {
+        ui.label(RichText::new(text).size(t.typography.small).family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
+        ui.add_space(HEAD_GAP - ui.spacing().item_spacing.y);
+    } else {
+        ui.label(RichText::new(text).size(t.typography.small).family(crate::ui::fonts::demi()).strong().color(t.colors.faint));
+    }
+}
+
+/// Côté de l'icône de la carte.
+fn icon_side(t: &Tokens) -> f32 {
+    if t.calque() { CARD_ICON } else { t.layout.avatar_size }
+}
+
+/// Comptes d'un serveur (en ligne, membres) précédés chacun d'une pastille de 8, à 12 l'un de l'autre.
+fn counts_row(ui: &mut egui::Ui, t: &Tokens, parts: &[(egui::Color32, &str)]) {
+    ui.horizontal(|ui| {
+        for (i, (color, text)) in parts.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(COUNT_GAP - ui.spacing().item_spacing.x);
+            }
+            let line = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(t.typography.small)));
+            let (dot, _) = ui.allocate_exact_size(Vec2::new(DOT, line), Sense::hover());
+            ui.painter().circle_filled(dot.center(), DOT / 2.0, *color);
+            ui.add(egui::Label::new(RichText::new(*text).size(t.typography.small).color(t.colors.muted)).truncate());
+        }
+    });
+}
+
 /// Carte d'une invitation. Sa hauteur ne dépend pas de son état (chargement,
 /// prête, invalide) : la mesure du message reste juste quand elle arrive.
-pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, code: &str, acts: &mut Acts) {
+pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, code: &str, acts: &mut Acts, first: bool) {
     let live = images.is_some();
     let state = acts.store.invites.get(code);
     if live && state.is_none() {
         note(ui.ctx(), codes_id(), code);
     }
-    ui.add_space(t.spacing.media_gap);
-    let width = ui.available_width().min(t.layout.card_width);
-    t.card_frame().show(ui, |ui| {
-        ui.set_width(width - t.embed_margin().sum().x);
+    ui.add_space(super::attachments::lead_gap(ui, t, first));
+    let (frame, inner) = shell(ui, t);
+    frame.show(ui, |ui| {
+        ui.set_width(inner);
         let head = match state {
             Some(InviteState::Ready(inv)) if inv.kind == 1 => tx::INVITE_GROUP,
             Some(InviteState::Ready(inv)) if inv.kind == 2 => tx::INVITE_FRIEND,
             _ => tx::INVITE_HEAD,
         };
-        ui.label(RichText::new(head.get(lang)).size(t.typography.small).family(crate::ui::fonts::demi()).strong().color(t.colors.faint));
-        let side = t.layout.avatar_size;
+        head_label(ui, t, head.get(lang));
+        let side = icon_side(t);
+        // Comptes à pastilles (calqués) : les deux textes, en ligne puis membres.
+        let mut dots: [Option<String>; 2] = [None, None];
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
             let (name, line, color) = match state {
@@ -74,10 +126,15 @@ pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Opt
                     if !drawn {
                         super::util::paint_initials(ui, t, icon, t.placeholder_avatar(), &inv.name);
                     }
-                    let counts = match (inv.online, inv.members) {
-                        (Some(o), Some(m)) => format!("{} · {}", p::online(lang, u64::from(o)), p::members(lang, u64::from(m))),
-                        (None, Some(m)) => p::members(lang, u64::from(m)),
-                        _ => String::new(),
+                    let counts = if t.calque() {
+                        dots = [inv.online.map(|o| p::online(lang, u64::from(o))), inv.members.map(|m| p::members(lang, u64::from(m)))];
+                        String::new()
+                    } else {
+                        match (inv.online, inv.members) {
+                            (Some(o), Some(m)) => format!("{} · {}", p::online(lang, u64::from(o)), p::members(lang, u64::from(m))),
+                            (None, Some(m)) => p::members(lang, u64::from(m)),
+                            _ => String::new(),
+                        }
                     };
                     (inv.name.clone(), counts, t.colors.muted)
                 }
@@ -97,7 +154,12 @@ pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Opt
             };
             ui.vertical(|ui| {
                 ui.add(egui::Label::new(RichText::new(name).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).truncate());
-                ui.add(egui::Label::new(RichText::new(if line.is_empty() { " ".to_string() } else { line }).size(t.typography.small).color(color)).truncate());
+                if dots.iter().any(Option::is_some) {
+                    let parts: Vec<(egui::Color32, &str)> = [t.colors.online, t.colors.faint].into_iter().zip(&dots).filter_map(|(c, s)| s.as_deref().map(|s| (c, s))).collect();
+                    counts_row(ui, t, &parts);
+                } else {
+                    ui.add(egui::Label::new(RichText::new(if line.is_empty() { " ".to_string() } else { line }).size(t.typography.small).color(color)).truncate());
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let Some(InviteState::Ready(inv)) = state else { return };
@@ -128,19 +190,19 @@ pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Opt
 /// Carte d'une invitation de jeu (`activity` du message) : le nom du jeu et
 /// « Rejoindre », qui ouvre le message dans le client web, seul endroit où
 /// l'invitation peut aboutir (Ferrocord ne répond pas à ACTIVITY_JOIN).
-pub(super) fn game_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, g: &GameInvite, url: String, acts: &mut Acts) {
-    ui.add_space(t.spacing.media_gap);
-    let width = ui.available_width().min(t.layout.card_width);
-    t.card_frame().show(ui, |ui| {
-        ui.set_width(width - t.embed_margin().sum().x);
+pub(super) fn game_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, g: &GameInvite, url: String, acts: &mut Acts, first: bool) {
+    ui.add_space(super::attachments::lead_gap(ui, t, first));
+    let (frame, inner) = shell(ui, t);
+    frame.show(ui, |ui| {
+        ui.set_width(inner);
         let head = match g.kind {
             GameInviteKind::Join => tx::GAME_JOIN,
             GameInviteKind::Spectate => tx::GAME_SPECTATE,
             GameInviteKind::Listen => tx::GAME_LISTEN,
             GameInviteKind::JoinRequest => tx::GAME_JOIN_REQUEST,
         };
-        ui.label(RichText::new(head.get(lang)).size(t.typography.small).family(crate::ui::fonts::demi()).strong().color(t.colors.faint));
-        let side = t.layout.avatar_size;
+        head_label(ui, t, head.get(lang));
+        let side = icon_side(t);
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
             ui.painter().rect_filled(icon, t.r_avatar(side), t.colors.bg3);
@@ -177,6 +239,29 @@ fn button_rect(ui: &mut egui::Ui, t: &Tokens, text: &str) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calqués : carte de 432 sur la surface des embeds, marge 16, icône de 48 ; ailleurs, la carte de connexion de 440.
+    #[test]
+    fn invite_card_follows_the_client() {
+        use crate::theme::Preset;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 400.0))), ..Default::default() };
+        let mut got = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            for p in [Preset::Sombre, Preset::Onyx, Preset::Clair, Preset::Rouille] {
+                let t = p.tokens();
+                let (frame, inner) = shell(ui, &t);
+                got.push((p, frame.fill, frame.inner_margin, inner, icon_side(&t)));
+            }
+        });
+        out.textures_delta.clear();
+        for (p, fill, margin, inner, icon) in &got[..3] {
+            let t = p.tokens();
+            assert_eq!((*fill, *margin, *inner, *icon), (t.colors.window_bg, egui::Margin::same(16), 432.0 - 32.0 - 2.0 * t.shapes.border, 48.0), "{}", p.key());
+        }
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!((got[3].3, got[3].4), (rouille.layout.card_width - rouille.embed_margin().sum().x, rouille.layout.avatar_size), "hors calque : inchangé");
+    }
 
     #[test]
     fn collections_are_bounded_and_drained_once() {

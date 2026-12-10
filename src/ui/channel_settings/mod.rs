@@ -61,9 +61,6 @@ pub(super) struct EditWindow {
     perms: Option<permissions::Draft>,
     /// Fenêtre étroite : la liste des pages est affichée à la place de la page.
     nav_shown: bool,
-    /// Aperçu : le brouillon de la page prend une modification dès qu'il existe (`Some(true)` : sur les
-    /// permissions, l'avertissement de perte d'accès est déjà montré).
-    preview: bool,
     /// Fermeture refusée à cause d'un brouillon : la barre rougit et tremble.
     guard: shell::Guard,
 }
@@ -110,15 +107,15 @@ pub(super) fn channel_link(guild: u64, channel: u64) -> String {
 /// Bandeau « modifications non enregistrées » : (réinitialiser, enregistrer). Préréglages calqués :
 /// la barre commune des paramètres, flottante au bas de la page (`warning` remplace le texte, en
 /// rouge) ; ailleurs, le bandeau du panneau du bas.
-fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: &str, guard: shell::Guard, warning: Option<&str>) -> (bool, bool) {
+fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: Option<&str>, guard: shell::Guard, warning: Option<&str>) -> (bool, bool) {
     if t.calque() {
         let notice = shell::Notice {
-            text: warning.unwrap_or_else(|| shell::notice_text(lang)),
-            ink: warning.map(|_| t.colors.danger),
-            reset: shell::notice_reset(lang),
-            save: if busy { shell::notice_save(lang, true) } else { save_label },
+            lang,
+            message: warning.map(|w| (w, t.colors.danger)),
+            save: save_label,
             busy,
             can_save: true,
+            can_reset: true,
             guard,
         };
         return shell::unsaved_notice(ui, t, shell::notice_view(ui), &notice);
@@ -131,9 +128,9 @@ fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label
     let shift = guard.offset(ui.ctx());
     egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
-            reset = ui.add_enabled(!busy, egui::Button::new(tx::RESET.get(lang)).frame(false)).clicked();
-            save = ui.add_enabled(!busy, form::page_accent(t, save_label)).clicked();
+            ui.label(RichText::new(crate::i18n::table::s::t::NOTICE_TEXT.get(lang)).color(guard.ink(t)));
+            reset = ui.add_enabled(!busy, form::page_link(t, crate::i18n::table::s::t::NOTICE_RESET.get(lang))).clicked();
+            save = ui.add_enabled(!busy, form::page_accent(t, save_label.unwrap_or_else(|| crate::i18n::table::s::t::NOTICE_SAVE.get(lang)))).clicked();
             if busy {
                 crate::ui::spinner::spinner(ui);
             }
@@ -150,7 +147,7 @@ impl App {
         }
         let same = self.chan_ui.edit.as_ref().is_some_and(|e| e.channel == channel);
         if !same {
-            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false, preview: false, guard: Default::default() });
+            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false, guard: Default::default() });
             self.store.load_channel(channel);
             // Salon vocal : sa page propose les régions.
             if self.store.voice.channel(channel).is_some() {
@@ -160,13 +157,6 @@ impl App {
             e.page = page;
         }
         true
-    }
-
-    /// Aperçu : un brouillon modifié dans « Modifier le salon » (la barre des modifications s'affiche).
-    pub fn preview_channel_draft(&mut self) {
-        if let Some(e) = self.chan_ui.edit.as_mut() {
-            e.preview = true;
-        }
     }
 
     /// « Modifier le salon » sur une page (aperçu, tests) : « vue », « permissions », « invitations ».
@@ -180,6 +170,26 @@ impl App {
         let ok = self.open_channel_settings(channel, p);
         self.flush_commands();
         ok
+    }
+
+    /// Aperçu : un brouillon modifié sur la page ouverte (salon, serveur, rôle ou Profils), de quoi
+    /// montrer la barre commune des modifications non enregistrées. `refuse` : la fermeture est refusée
+    /// (filet et texte rouges, tremblement) ; `lose` : permissions du salon qui retirent l'accès, avec
+    /// l'avertissement. Renvoie `false` tant que le brouillon n'existe pas (à rappeler).
+    pub fn preview_unsaved(&mut self, refuse: bool, lose: bool) -> bool {
+        if let Some(e) = self.chan_ui.edit.as_mut() {
+            let ctx = &self.ctx;
+            let done = match e.page {
+                Page::Overview => e.overview.as_mut().map(|d| d.preview_change()).is_some(),
+                Page::Permissions => e.perms.as_mut().map(|d| d.preview_change(lose)).is_some(),
+                _ => false,
+            };
+            if done && refuse {
+                e.guard.refuse(ctx);
+            }
+            return done;
+        }
+        self.preview_role_draft(refuse) || self.preview_profile_draft() || self.preview_guild_unsaved(refuse)
     }
 
     /// Fenêtres des salons et messages de fin des actions (chaque image).
@@ -546,33 +556,21 @@ mod tests {
         a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), topic: "Bienvenue".into(), ..Details::default() })));
         let out = shown(&mut a);
         assert!(find(&out, tx::ANNOUNCEMENT.get(Lang::Fr)).is_some(), "page affichée : {:?}", labels(&out));
-        assert!(find(&out, tx::UNSAVED.get(Lang::Fr)).is_none(), "rien de modifié");
+        assert!(find(&out, crate::i18n::table::s::t::NOTICE_TEXT.get(Lang::Fr)).is_none(), "rien de modifié");
         // Mode lent changé : le bandeau apparaît, l'enregistrement n'envoie que lui.
         if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
             d.set_slowmode(30);
+        }
+        // Même texte et mêmes boutons que le serveur, le rôle et Profils.
+        let out = shown(&mut a);
+        assert!(crate::ui::tests::find_text(&out, crate::i18n::table::s::t::NOTICE_TEXT.get(Lang::Fr)).is_some(), "texte commun absent de la barre du salon : {:?}", labels(&out));
+        for common in [crate::i18n::table::s::t::NOTICE_RESET, crate::i18n::table::s::t::NOTICE_SAVE] {
+            assert!(find(&out, common.get(Lang::Fr)).is_some(), "« {} » absent de la barre du salon", common.get(Lang::Fr));
         }
         click_exact(&mut a, tx::SAVE.get(Lang::Fr));
         let cmds = sent(&net);
         let [ChanCmd::Modify { channel_id: TEXT, patch }] = cmds.as_slice() else { panic!("{cmds:?}") };
         assert_eq!((patch.slowmode, patch.name.clone(), patch.topic.clone()), (Some(30), None, None));
-    }
-
-    /// Brouillon sale dans les préréglages calqués : le texte et les boutons sont ceux des autres barres
-    /// (rôle, serveur, profil), « Enregistrer les modifications » compris.
-    #[test]
-    fn dirty_draft_shows_the_common_bar_texts() {
-        let mut a = app(Online::default());
-        a.set_theme(crate::theme::Preset::Sombre.tokens());
-        assert!(a.show_channel_settings(TEXT, "vue"));
-        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
-        shown(&mut a);
-        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
-            d.set_slowmode(30);
-        }
-        let out = shown(&mut a);
-        assert!(super::super::tests::find_text(&out, shell::notice_text(Lang::Fr)).is_some(), "texte commun : {:?}", labels(&out));
-        assert!(find(&out, shell::notice_reset(Lang::Fr)).is_some());
-        assert!(find(&out, shell::notice_save(Lang::Fr, false)).is_some());
     }
 
     /// « Intégrations » ferme la fenêtre : avec un brouillon sale, le choix de la page est refusé.
@@ -624,7 +622,7 @@ mod tests {
         assert!(e.guard.warned, "la barre est avertie");
         assert!(e.overview.as_ref().is_some_and(|d| !d.patch().is_empty()), "brouillon intact");
         // « Réinitialiser » libère, puis Échap ferme.
-        click_exact(&mut a, tx::RESET.get(Lang::Fr));
+        click_exact(&mut a, crate::i18n::table::s::t::NOTICE_RESET.get(Lang::Fr));
         assert!(a.chan_ui.edit.as_ref().is_some_and(|e| !e.guard.warned));
         frame(&mut a, esc());
         assert!(a.chan_ui.edit.is_none());

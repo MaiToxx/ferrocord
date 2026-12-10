@@ -703,7 +703,7 @@ pub(crate) fn ring_pulse(ui: &Ui, rect: Rect, round: bool, radius: f32, width: f
         p.rect_stroke(out, radius + (out.width() - rect.width()) / 2.0, egui::Stroke::new(width, c), egui::StrokeKind::Middle);
     }
     if lv != Level::None {
-        ui.ctx().request_repaint_after(Duration::from_millis(dur::FRAME_MS));
+        beat(ui.ctx());
     }
 }
 
@@ -1176,7 +1176,7 @@ mod tests {
         let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(48.0, 48.0));
         let ctx = ctx_at(Level::Full);
         let d = frame(&ctx, 0.0, |ui| ring_pulse(ui, rect, true, 24.0, 3.0, Color32::WHITE));
-        assert_eq!(d, Duration::from_millis(dur::FRAME_MS));
+        assert_on_beat(d, dur::FRAME_MS);
         assert!(frame(&ctx, 0.1, |_| {}) >= REST, "personne ne sonne : aucune image");
         let away = rect.translate(egui::vec2(0.0, 1.0e6));
         assert!(frame(&ctx, 0.2, |ui| ring_pulse(ui, away, true, 24.0, 3.0, Color32::WHITE)) >= REST, "hors de la vue : rien");

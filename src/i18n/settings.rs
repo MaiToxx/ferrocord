@@ -41,6 +41,10 @@ pub mod t {
         LOADING = "Chargement…", "Loading…";
         SAVING = "Enregistrement…", "Saving…";
         SAVE = "Enregistrer", "Save";
+        // Barre commune des modifications non enregistrées (salon, serveur, rôle, profil) : un seul texte, deux boutons.
+        NOTICE_TEXT = "Attention, il reste des modifications non enregistrées\u{a0}!", "Careful — you have unsaved changes!";
+        NOTICE_RESET = "Réinitialiser", "Reset";
+        NOTICE_SAVE = "Enregistrer les modifications", "Save Changes";
         CANCEL = "Annuler", "Cancel";
         REFRESH = "Actualiser", "Refresh";
         YES = "Oui", "Yes";
@@ -53,7 +57,7 @@ pub mod t {
         NOT_LOADED = "Réglages du compte pas encore reçus\u{a0}: rien n'a été modifié.", "Account settings not received yet: nothing was changed.";
         OPEN_IN_DISCORD = "Ouvrir dans Discord", "Open in Discord";
         IN_DISCORD_ONLY = "Dans Discord seulement", "In Discord only";
-        IN_DISCORD_ONLY_TIP = "Ces actions demandent votre mot de passe, un code de vérification ou un paiement\u{a0}: Ferrocord ne les fait pas. Le bouton ouvre Discord dans le navigateur (Paramètres utilisateur).", "These actions need your password, a verification code or a payment: Ferrocord doesn't do them. The button opens Discord in the browser (User Settings).";
+        IN_DISCORD_ONLY_TIP = "Ces actions se font dans Discord, le plus souvent avec votre mot de passe, un code de vérification ou un paiement\u{a0}: Ferrocord ne les fait pas. Chaque bouton ouvre Discord dans le navigateur.", "These actions are done in Discord, mostly with your password, a verification code or a payment: Ferrocord doesn't do them. Each button opens Discord in the browser.";
         NEEDS_PASSWORD = "Demande votre mot de passe\u{a0}: à faire dans Discord.", "Needs your password: do it in Discord.";
         NEEDS_CODE = "Demande un code de vérification\u{a0}: à faire dans Discord.", "Needs a verification code: do it in Discord.";
         SYNCED_TIP = "Réglages de votre compte Discord\u{a0}: ils valent aussi sur vos autres appareils.", "Your Discord account settings: they also apply on your other devices.";
@@ -228,6 +232,19 @@ pub mod t {
         COMMAND_SUGGESTIONS_TIP = "Proposer les commandes des applications pendant la saisie", "Suggest app commands while typing";
         TTS = "Commande /tts", "/tts command";
         TTS_TIP = "Lire à voix haute les messages envoyés avec /tts", "Read aloud messages sent with /tts";
+        TTS_NOTIFS = "Notifications lues à voix haute", "Text-to-speech notifications";
+        TTS_NOTIFS_TIP = "Quels messages reçus la voix de Windows lit à voix haute. «\u{a0}Tous les salons\u{a0}» lit ceux qui produisent une notification (salons muets et niveaux respectés), «\u{a0}Le salon affiché\u{a0}» lit chaque nouveau message du salon ouvert. La fenêtre doit être au premier plan. Réglage de cet ordinateur\u{a0}: il ne part pas chez Discord.", "Which received messages the Windows voice reads aloud. \"All channels\" reads those that produce a notification (muted channels and levels respected), \"The channel being viewed\" reads every new message of the open channel. The window must be in the foreground. Setting of this computer: it is not sent to Discord.";
+        TTS_ALL_CHANNELS = "Tous les salons", "All channels";
+        TTS_CURRENT_CHANNEL = "Le salon affiché", "The channel being viewed";
+        TTS_NEVER = "Jamais", "Never";
+        SEND_BUTTON = "Bouton d'envoi", "Send button";
+        SEND_BUTTON_TIP = "Affiche un bouton d'envoi à droite de la saisie, pour envoyer au clic en plus de la touche Entrée. Réglage de cet ordinateur.", "Shows a send button to the right of the message box, to send with a click as well as the Enter key. Setting of this computer.";
+        SEND_MESSAGE = "Envoyer le message", "Send message";
+        SPOILERS = "Afficher le contenu masqué", "Show spoiler content";
+        SPOILERS_TIP = "Texte et images marqués comme spoilers\u{a0}: «\u{a0}Toujours\u{a0}» les ouvre d'emblée (les images seulement si les médias se chargent seuls). Réglage du compte, partagé avec Discord.", "Text and images marked as spoilers: \"Always\" opens them straight away (images only when media loads by itself). Account setting, shared with Discord.";
+        SPOILERS_ON_CLICK = "Au clic", "On click";
+        SPOILERS_IF_MODERATOR = "Sur les serveurs que je modère", "On servers I moderate";
+        SPOILERS_ALWAYS = "Toujours", "Always";
 
         // Notifications.
         SERVER_NOTIFICATIONS = "Par serveur et par salon", "Per server and channel";

@@ -109,6 +109,9 @@ pub enum VideoUp {
     /// afficher) : l'ancienne capture continue. `wanted` : ce qui était demandé ;
     /// `kept` : ce qui est resté en service (identifiant, qualité).
     SwitchFailed { why: String, wanted: (String, Quality), kept: (String, Quality) },
+    /// Image JPEG de la dernière image encodée de mon partage, à envoyer comme
+    /// aperçu de mon direct (une toutes les 5 minutes, voir `voice::video`).
+    PreviewImage(Vec<u8>),
 }
 
 /// Qualité à demander (op 15, 0 à 100) pour une tuile affichée à cette
@@ -192,6 +195,10 @@ impl Store {
                 }
                 None
             }
+            VideoUp::PreviewImage(jpeg) => {
+                self.video_upload_preview(jpeg);
+                None
+            }
         }
     }
 }
@@ -242,6 +249,31 @@ mod tests {
         assert!(s.video.share.is_none());
         assert!(s.stream.get(&key).is_none());
         assert_eq!(video_cmds(&mut s), vec![crate::state::video::VideoCmd::StopShare]);
+    }
+
+    /// Aperçu de mon direct de serveur : une requête par image reçue de la vidéo ;
+    /// rien sans partage, ni pour une image vide ou trop grosse.
+    #[test]
+    fn the_preview_of_my_stream_is_uploaded_once_per_image() {
+        let uploads = |s: &mut Store| s.take_commands().into_iter().filter_map(|c| if let crate::state::Cmd::Stream(c) = c { Some(c) } else { None }).collect::<Vec<_>>();
+        let mut s = store();
+        assert_eq!(s.apply_video_up(VideoUp::PreviewImage(vec![1, 2, 3])), None);
+        assert!(uploads(&mut s).is_empty(), "pas de partage : rien ne part");
+        assert!(s.video_start_share("src", "Écran", Quality { width: 1280, height: 720, fps: 30 }, false));
+        let key = s.video.share.as_ref().map(|x| x.key.clone()).unwrap_or_default();
+        s.take_commands();
+        s.apply_video_up(VideoUp::PreviewImage(vec![0xff, 0xd8]));
+        assert_eq!(uploads(&mut s), vec![crate::state::stream::StreamCmd::UploadPreview { key, jpeg: vec![0xff, 0xd8] }]);
+        s.apply_video_up(VideoUp::PreviewImage(Vec::new()));
+        s.apply_video_up(VideoUp::PreviewImage(vec![0; crate::state::video::MAX_PREVIEW_JPEG + 1]));
+        assert!(uploads(&mut s).is_empty(), "image vide ou trop grosse");
+        // Appel privé : pas d'aperçu public.
+        let mut s = store();
+        s.voice.me = Some(crate::state::voice::MyVoice { guild_id: None, channel_id: VOC });
+        assert!(s.video_start_share("src", "Écran", Quality { width: 1280, height: 720, fps: 30 }, false));
+        s.take_commands();
+        s.apply_video_up(VideoUp::PreviewImage(vec![1]));
+        assert!(uploads(&mut s).is_empty());
     }
 
     #[test]

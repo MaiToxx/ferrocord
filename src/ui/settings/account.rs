@@ -52,8 +52,6 @@ pub(in crate::ui) struct Drafts {
     nick: String,
     show_email: bool,
     show_phone: bool,
-    /// Aperçu : texte ajouté à la bio dès que le brouillon du profil existe (la barre s'affiche).
-    preview_bio: Option<String>,
 }
 
 /// Brouillon du profil du compte, partagé par la page Profils et par
@@ -227,21 +225,23 @@ impl App {
             if t.calque() {
                 ui.spacing_mut().item_spacing.y = ROW_GAP;
             }
-            for (label, tip) in [
-                (st::CHANGE_USERNAME, st::NEEDS_PASSWORD),
-                (st::CHANGE_EMAIL, st::NEEDS_PASSWORD),
-                (st::CHANGE_PASSWORD, st::NEEDS_PASSWORD),
-                (st::MFA_MANAGE, st::NEEDS_CODE),
-                (st::DELETE_ACCOUNT, st::NEEDS_PASSWORD),
+            for (label, tip, url) in [
+                (st::CHANGE_USERNAME, st::NEEDS_PASSWORD, super::DISCORD_WEB),
+                (st::CHANGE_EMAIL, st::NEEDS_PASSWORD, super::DISCORD_WEB),
+                (st::CHANGE_PASSWORD, st::NEEDS_PASSWORD, super::DISCORD_WEB),
+                (st::MFA_MANAGE, st::NEEDS_CODE, super::DISCORD_WEB),
+                (st::DELETE_ACCOUNT, st::NEEDS_PASSWORD, super::DISCORD_WEB),
+                // Centre familial (lot L47) : parents et adolescents liés, tout se règle dans Discord.
+                (crate::i18n::table::messages::t::FAMILY_CENTER, crate::i18n::table::messages::t::FAMILY_CENTER_TIP, crate::ui::links::FAMILY_CENTER_URL),
             ] {
                 if t.calque() {
                     // Comme le client : titre, explication, bouton moyen à droite.
                     let open = account_row(ui, t, label.get(lang), Line::Note(tip.get(lang)), "", |ui| row_button(ui, t, st::OPEN_IN_DISCORD.get(lang)).clicked());
                     if open {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(super::DISCORD_WEB));
+                        crate::ui::links::open_in_browser(ui.ctx(), url);
                     }
                 } else {
-                    in_discord(ui, t, lang, label.get(lang), tip.get(lang));
+                    super::in_discord_at(ui, t, lang, label.get(lang), tip.get(lang), url);
                 }
             }
         });
@@ -308,6 +308,13 @@ impl App {
         }
     }
 
+    /// Aperçu : le nom d'affichage du profil est changé (brouillon modifié) ; `false` sans brouillon.
+    pub(in crate::ui) fn preview_profile_draft(&mut self) -> bool {
+        let Some((_, draft)) = &mut self.params.drafts.profile else { return false };
+        draft.global_name.push_str(" (modifié)");
+        true
+    }
+
     /// Barre commune des modifications non enregistrées du profil, flottante au bas de la page
     /// (préréglages calqués) : « Réinitialiser » reprend le profil reçu, « Enregistrer » l'envoie.
     fn profile_bar(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -319,12 +326,12 @@ impl App {
             return;
         }
         let notice = super::shell::Notice {
-            text: super::shell::notice_text(lang),
-            ink: None,
-            reset: super::shell::notice_reset(lang),
-            save: super::shell::notice_save(lang, busy),
+            lang,
+            message: None,
+            save: busy.then(|| st::SAVING.get(lang)),
             busy,
             can_save: !edit.is_empty(),
+            can_reset: true,
             guard: super::shell::Guard::default(),
         };
         let (reset, save) = super::shell::unsaved_notice(ui, t, super::shell::notice_view(ui), &notice);
@@ -332,11 +339,6 @@ impl App {
             *draft = ProfileDraft::of(base, None);
         }
         self.send_profile(save.then_some(edit));
-    }
-
-    /// Aperçu : le brouillon du profil reçoit un texte de plus dans la bio (la barre des modifications s'affiche).
-    pub fn preview_profile_draft(&mut self, text: &str) {
-        self.params.drafts.preview_bio = Some(text.to_string());
     }
 
     pub(super) fn page_profile(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -358,11 +360,6 @@ impl App {
             };
             if reset {
                 d.profile = Some((p.clone(), ProfileDraft::of(&p, None)));
-            }
-            if let Some(text) = d.preview_bio.take()
-                && let Some((_, draft)) = &mut d.profile
-            {
-                draft.bio.push_str(&text);
             }
             let mut save = None;
             if let Some((base, draft)) = &mut d.profile {
@@ -816,7 +813,7 @@ mod tests {
     #[test]
     fn profile_page_shows_the_common_bar_in_calque_presets() {
         use crate::ui::tests::{find, frame};
-        let (reset_text, save_text, notice) = (super::super::shell::notice_reset(Lang::Fr), super::super::shell::notice_save(Lang::Fr, false), super::super::shell::notice_text(Lang::Fr));
+        let (reset_text, save_text) = (st::NOTICE_RESET.get(Lang::Fr), st::NOTICE_SAVE.get(Lang::Fr));
         for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Clair, crate::theme::Preset::Rouille] {
             let mut app = crate::ui::keys::tests::app();
             app.theme = preset.tokens();
@@ -832,7 +829,7 @@ mod tests {
             if preset.tokens().calque() {
                 let reset = find(&out, reset_text).unwrap_or_else(|| panic!("{preset:?} : « Réinitialiser » introuvable"));
                 let save = find(&out, save_text).unwrap_or_else(|| panic!("{preset:?} : « Enregistrer » introuvable"));
-                assert!(crate::ui::tests::find_text(&out, notice).is_some(), "{preset:?} : texte commun de la barre introuvable");
+                assert!(crate::ui::tests::find_text(&out, st::NOTICE_TEXT.get(Lang::Fr)).is_some(), "{preset:?} : texte commun absent");
                 assert!(reset.bottom() <= 720.0 - 20.0 && save.bottom() <= 720.0 - 20.0, "{preset:?} : barre flottante en bas ({save:?})");
             }
         }

@@ -40,8 +40,10 @@ pub struct AudioPrefs {
     pub noise_suppression: bool,
     pub echo_cancellation: bool,
     pub auto_gain: bool,
-    /// « Couper le micro » et « Couper le casque » marchent hors de la fenêtre
-    /// (raccourcis globaux de Windows, combinaisons de `keys.toml`).
+    /// Les raccourcis du micro, du casque, du mode d'entrée, du mode streamer et
+    /// du tableau de sons marchent hors de la fenêtre, pendant un appel (crochet
+    /// clavier partagé avec l'appui-pour-parler, combinaisons de `keys.toml`).
+    /// Actif par défaut : le crochet ne retire aucune touche aux autres applications.
     pub global_keys: bool,
     /// Annonce aux appels que cet ordinateur décode aussi VP9 et AV1 (quand
     /// Windows a les extensions). Coupé par défaut : pas encore éprouvé sur
@@ -66,7 +68,7 @@ impl Default for AudioPrefs {
             noise_suppression: true,
             echo_cancellation: true,
             auto_gain: true,
-            global_keys: false,
+            global_keys: true,
             extra_codecs: false,
             warn_silent_mic: true,
         }

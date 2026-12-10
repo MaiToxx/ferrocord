@@ -26,6 +26,8 @@ enum Page {
     Plain,
     /// Le bouton d'egui rempli de la couleur d'accent.
     Accent,
+    /// Le bouton d'egui sans cadre (action discrète : « Réinitialiser »).
+    Frameless,
 }
 
 impl egui::Widget for Btn<'_> {
@@ -34,6 +36,7 @@ impl egui::Widget for Btn<'_> {
             match self.page {
                 Page::No => {}
                 Page::Plain => return ui.add(egui::Button::new(self.text)),
+                Page::Frameless => return ui.add(egui::Button::new(self.text).frame(false)),
                 Page::Accent => return ui.add(egui::Button::new(RichText::new(self.text).color(self.t.colors.on_accent)).fill(self.t.colors.accent)),
             }
         }
@@ -76,6 +79,12 @@ pub(crate) fn page_primary<'a>(t: &'a Tokens, text: &'a str) -> Btn<'a> {
 /// d'accent.
 pub(crate) fn page_accent<'a>(t: &'a Tokens, text: &'a str) -> Btn<'a> {
     Btn { t, kind: Kind::Primary, text, page: Page::Accent }
+}
+
+/// Action discrète d'une page de paramètres : texte seul dans les préréglages calqués, bouton
+/// d'egui sans cadre dans les autres.
+pub(crate) fn page_link<'a>(t: &'a Tokens, text: &'a str) -> Btn<'a> {
+    Btn { t, kind: Kind::Link, text, page: Page::Frameless }
 }
 
 /// Action destructrice d'une page de paramètres (voir [`page`]).

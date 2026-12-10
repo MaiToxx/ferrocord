@@ -1037,21 +1037,48 @@ en-têtes ni les capacités du client officiel, présence réelle de
 | Requête | Corps | Quand | Documentée |
 |---|---|---|---|
 | `GET /streams/{clé}/preview` | — | à l'ouverture de la carte d'un direct de serveur (survol de la ligne de qui diffuse), une seule à la fois | non |
+| `POST /streams/{clé}/preview` | `{ "thumbnail": "data:image/jpeg;base64,…" }` | pendant MON partage dans un salon de serveur : 10 s après son début, puis toutes les 5 min | non |
 
 La route est ordinaire (même limiteur, mêmes en-têtes que les autres). Elle ne
 part ni pour un appel privé (clé `call:`, pas d'aperçu public), ni hors ligne,
 ni sans VIEW_CHANNEL et CONNECT connus sur le salon ; la réponse (ou l'échec) est
-gardée 60 s par clé, sans rafraîchissement périodique. La réponse est
+gardée 5 min par clé, sans rafraîchissement périodique. La réponse est
 `{ "url": … }`, bornée à 4 Kio ; l'adresse n'est gardée que si elle est sous
 `https://cdn.discordapp.com/streams/{clé}/` ou
 `https://media.discordapp.net/streams/{clé}/` (la clé de CE direct), si
 l'empreinte qui suit est hexadécimale de 16 à 128 caractères (suffixe `.png` et
 paramètres permis), sans caractère de contrôle ni barre oblique inverse, et si
-elle fait 2 048 octets au plus. Sinon, la carte reste sans image. Ferrocord
-n'envoie pas d'aperçu de son propre direct.
+elle fait 2 048 octets au plus. Sinon, la carte reste sans image.
 
-**Non vérifié sans le vrai compte** : la forme exacte de la réponse et la
-durée de validité de l'adresse.
+Envoi de l'aperçu de MON direct : le fil d'envoi de la vidéo (partage d'écran
+seulement, jamais la caméra) copie la dernière image encodée, et un fil à part
+la réduit à 640 × 360 au plus (proportions gardées) et la compresse en JPEG
+(qualité 70, 256 Kio au plus) ; rien ne tourne sur le fil d'envoi ni sur le fil
+d'interface. La requête part par le limiteur commun, une seule fois par
+échéance (10 s après le début, puis toutes les 5 min environ) ; sa réponse n'est
+pas attendue, et un refus ou une absence de réponse n'est dit que dans le
+journal du partage (`partage.log`, sans nom). Rien ne part pour un appel privé
+(clé `call:`), hors ligne, ni sans partage en cours. Jeux d'essai :
+`state::video_link::tests::the_preview_of_my_stream_is_uploaded_once_per_image`,
+`voice::video::tests::the_stream_preview_is_a_small_jpeg_of_the_encoded_frame`,
+`voice::video::tests::the_stream_preview_is_due_after_ten_seconds_then_every_five_minutes`,
+`net::stream_preview::tests::l_envoi_est_une_image_jpeg_en_base64`.
+
+Forme tirée de docs.discord.food (« Get Stream Preview », « Upload Stream
+Preview »). **Non vérifié sans le vrai compte** : la forme
+exacte des réponses, la durée de validité de l'adresse reçue, la taille
+maximale acceptée à l'envoi et la fréquence que Discord tolère.
+
+Liste des spectateurs : pas de requête. Les identifiants viennent de `viewer_ids`
+(STREAM_CREATE, STREAM_UPDATE) et leurs noms des états vocaux déjà reçus ; le
+badge d'une tuile de direct en montre la liste dans une bulle au survol
+(12 noms au plus, puis « … et N autres »).
+
+Tuile incrustée : hors de la vue d'appel, un direct regardé (ou, à défaut, la
+caméra d'une autre personne) flotte au coin bas-droit, déplaçable, en 320 × 180
+points ; elle ne demande donc que la plus basse définition. Un clic ramène à
+l'appel, la croix arrête de regarder (ou ferme la caméra incrustée). Aucune
+requête ni opcode de plus.
 
 ## Vidéo dans la connexion vocale (lot M1, phase 5)
 
@@ -2352,6 +2379,37 @@ Aperçu : `--scene parametres-serveur-tag`.
 sous `choices` et sous `values` ; la durée réelle d'indexation d'un serveur
 neuf pour `members-search` (une seule relance est faite).
 
+## Guide du serveur (lot L45)
+
+Source (docs.discord.food, resources/guild, « Guild Home Settings » : « Get Guild
+New Member Welcome », « Modify Guild New Member Welcome ») : le même site que
+pour la vérification des membres, la recherche des membres et le tag du serveur.
+Aucune mesure sur un compte réel n'a été faite : les formes sont celles de la source,
+lues sur des jeux d'essai synthétiques.
+
+| Requête | Corps | Quand | Documentée |
+|---|---|---|---|
+| `GET /guilds/{id}/new-member-welcome` | aucun | ouverture de la page « Guide du serveur » (paramètres du serveur) ; relecture après chaque enregistrement | non (discord.food) |
+| `PATCH /guilds/{id}/new-member-welcome` | `{ "enabled": bool, "welcome_message"?: { "author_ids": [...], "message": "<texte>" } ou nul, "new_member_actions": [{ "channel_id", "action_type" (0 lire, 1 écrire), "title", "description", + clés reçues }], "resource_channels": [{ "channel_id", "title", + clés reçues }] }` | clic sur « Enregistrer » (droit « Gérer le serveur ») ; une requête à la fois | non (idem) |
+
+Les deux passent par le limiteur de requêtes (routes `GET` et `PATCH
+/guilds/{}/new-member-welcome`, seau du serveur). Bot : aucune requête. Un `404` à la
+lecture veut dire « pas de guide » : la page s'ouvre vide, prête à être remplie.
+Tailles retenues (source) : message 300 caractères, titre et précision 50, cinq
+tâches, sept salons ressources ; chaque entrée a un salon. Le message est signé par
+ses auteurs d'origine ; un message neuf est signé par le compte. Les clés que la
+page ne modifie pas (emoji, icône, clés inconnues) repartent telles que reçues. Un
+message vidé part en `welcome_message: null` s'il y en avait un, et n'est pas
+envoyé sinon. La réponse du `PATCH` n'est pas prise telle quelle : le guide est
+relu. Jeu synthétique `tests/fixtures/nd/rest_new_member_welcome.json` ; tests
+`net::home::tests`, `state::home::tests` et, de bout en bout,
+`server_guide_is_read_then_written_by_one_request_and_read_again` (`tests/e2e/nd.rs`).
+Aperçu : `--scene parametres-guide`.
+
+**À vérifier sur un vrai compte** : les noms de champs et les tailles ci-dessus ;
+que `PATCH` accepte les entrées renvoyées avec leurs clés d'origine ; que
+`welcome_message: null` retire le message.
+
 ## Répertoire d'applications (lot ND)
 
 Source (lue le 15 novembre 2026) : https://docs.discord.food/resources/application-directory,
@@ -2510,6 +2568,19 @@ Lu sans requête, dans ce qui est déjà reçu :
 - `tts` d'un message (documenté) : lu par la synthèse vocale de Windows dans
   le salon affiché, si le réglage du compte « Commande /tts » le demande
   (F27). Rien n'est envoyé.
+- Réglage de cet ordinateur « Notifications lues à voix haute » (`local.toml`,
+  `notifications_vocales` : `tous`, `salon_affiche`, `jamais` par défaut ; page
+  Notifications) : la synthèse de Windows lit les messages reçus. « Le salon
+  affiché » lit chaque nouveau message de ce salon (pas les miens, pas ceux
+  d'une personne bloquée) ; « Tous les salons » lit ceux qui produisent une
+  notification, salons muets et niveaux de notification respectés. La fenêtre
+  doit être au premier plan. Rien n'est envoyé.
+- `text_and_images.render_spoilers` (champ 4, `StringValue`, valeurs
+  `ON_CLICK`, `IF_MODERATOR`, `ALWAYS`) : réglage « Afficher le contenu masqué »
+  de la page Texte et images, écrit comme les autres réglages synchronisés
+  (champs inconnus gardés). Le texte et les images en spoiler s'ouvrent sans
+  clic selon sa valeur ; « sur les serveurs que je modère » vaut pour le salon
+  affiché, quand je peux y supprimer les messages des autres.
 
 Restent locaux : les recherches récentes (mémoire de la session), les
 domaines de confiance (fichier du dossier de configuration), le volume par

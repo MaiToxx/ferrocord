@@ -9,6 +9,9 @@ use eframe::egui::{pos2, CornerRadius, Rect, Vec2};
 
 /// Hauteur d'une rangée de la mosaïque, au plus (valeur relevée sur le client).
 pub(super) const MAX_ROW: f32 = 280.0;
+/// Hauteur totale d'une mosaïque de 3 ou 4 images, au plus (valeur relevée sur
+/// le client : plafond de la grille, comme l'image seule).
+pub(super) const MAX_GRID: f32 = 350.0;
 /// Rayon des coins intérieurs d'une case, entre deux cases voisines.
 pub(super) const INNER_RADIUS: u8 = 2;
 
@@ -32,11 +35,13 @@ pub(super) fn layout(n: usize, width: f32, gap: f32, outer: u8) -> (Vec2, Vec<Ce
     let mut cells: Vec<Cell> = Vec::with_capacity(n);
     let mut put = |rect: Rect| cells.push(Cell { rect, radius: CornerRadius::ZERO });
     let mut y = 0.0_f32;
+    // Quatre images en 2 × 2 : les deux rangées et l'écart tiennent sous le plafond de la grille.
+    let row_cap = if n == 4 { ((MAX_GRID - gap) / 2.0).floor().max(1.0) } else { MAX_ROW };
     if n == 3 {
         // Une grande à gauche (deux tiers), deux empilées à droite.
         let left = ((width - gap) * 2.0 / 3.0).floor().max(1.0);
         let right = (width - gap - left).max(1.0);
-        let h = left.min(MAX_ROW);
+        let h = left.min(MAX_GRID);
         let top = ((h - gap) / 2.0).floor().max(1.0);
         put(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(left, h)));
         put(Rect::from_min_size(pos2(left + gap, 0.0), Vec2::new(right, top)));
@@ -49,7 +54,7 @@ pub(super) fn layout(n: usize, width: f32, gap: f32, outer: u8) -> (Vec2, Vec<Ce
             }
             let usable = (width - gap * (cols as f32 - 1.0)).max(cols as f32);
             // Une rangée pleine largeur est moins haute qu'une case carrée.
-            let h = if cols == 1 { (width / 2.0).floor().min(MAX_ROW) } else { (usable / cols as f32).floor().min(MAX_ROW) }.max(1.0);
+            let h = if cols == 1 { (width / 2.0).floor().min(row_cap) } else { (usable / cols as f32).floor().min(row_cap) }.max(1.0);
             // Largeurs entières dont la somme est exactement la largeur utile.
             let edge = |i: usize| (usable * i as f32 / cols as f32).floor();
             for i in 0..cols {
@@ -177,15 +182,21 @@ mod tests {
         let (size, c) = layout(2, 550.0, 4.0, 8);
         assert_eq!(c[0].rect.width(), c[1].rect.width());
         assert!(size.y <= MAX_ROW);
-        // 3 : une grande à gauche (deux tiers), deux empilées à droite, 280 au plus.
+        // 3 : une grande à gauche (deux tiers), deux empilées à droite, 350 au plus.
         let (size, c) = layout(3, 550.0, 4.0, 8);
-        assert!(size.y <= MAX_ROW && size.y > 200.0, "{size:?}");
+        assert_eq!(size.y, 350.0, "{size:?}");
         assert_eq!(c[0].rect.height(), size.y);
         assert_eq!(c[0].rect.min, egui_pos(0.0, 0.0));
         assert!(c[0].rect.width() > 1.9 * c[1].rect.width() && c[0].rect.width() < 2.1 * c[1].rect.width(), "{:?}", c);
         assert_eq!((c[1].rect.min.x, c[2].rect.min.x), (c[0].rect.max.x + 4.0, c[0].rect.max.x + 4.0));
         assert_eq!(c[2].rect.min.y, c[1].rect.max.y + 4.0);
         assert_eq!(c[2].rect.max.y, size.y);
+        // 4 : deux rangées de 173 et l'écart, 350 au plus (et non 550).
+        let (size, c) = layout(4, 550.0, 4.0, 8);
+        assert_eq!(size.y, 350.0, "{size:?}");
+        assert!(c.iter().all(|c| c.rect.height() == 173.0), "{c:?}");
+        // Cinq images ou plus : rangées de 280 au plus, inchangées.
+        assert!(layout(5, 550.0, 4.0, 8).1.iter().all(|c| c.rect.height() <= MAX_ROW));
         // Plus étroit, plus bas : les hauteurs suivent la largeur.
         assert!(layout(4, 300.0, 4.0, 8).0.y < layout(4, 550.0, 4.0, 8).0.y);
     }

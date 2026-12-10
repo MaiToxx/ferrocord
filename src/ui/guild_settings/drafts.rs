@@ -207,7 +207,7 @@ fn reset_drops_an_image_only_draft() {
     tall(&mut app, Vec::new());
     tall(&mut app, Vec::new());
     let out = tall(&mut app, Vec::new());
-    let at = super::super::tests::find(&out, crate::i18n::table::admin::t::RESET.get(Lang::Fr)).expect("« Réinitialiser » introuvable").center();
+    let at = super::super::tests::find(&out, crate::i18n::table::s::t::NOTICE_RESET.get(Lang::Fr)).expect("« Réinitialiser » introuvable").center();
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     tall(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
     tall(&mut app, vec![button(false)]);
@@ -270,13 +270,11 @@ fn overview_save_button_is_visible_without_scrolling() {
         app.guild_settings.win = Some(GuildSettings { page: Page::Overview, ..win });
         let out = settled(&mut app);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
-        let save = find(&out, crate::i18n::table::admin::t::SAVE.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Enregistrer » introuvable", preset.key()));
-        let reset = find(&out, crate::i18n::table::admin::t::RESET.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Réinitialiser » introuvable", preset.key()));
+        let save = find(&out, crate::i18n::table::s::t::NOTICE_SAVE.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Enregistrer » introuvable", preset.key()));
+        let reset = find(&out, crate::i18n::table::s::t::NOTICE_RESET.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Réinitialiser » introuvable", preset.key()));
         assert!(screen.contains_rect(save) && screen.contains_rect(reset), "{} : boutons hors de l'écran ({save:?})", preset.key());
+        assert!(super::super::tests::find_text(&out, crate::i18n::table::s::t::NOTICE_TEXT.get(Lang::Fr)).is_some(), "{} : texte commun absent", preset.key());
         if app.theme.calque() {
-            use super::super::settings::shell::{notice_save, notice_text};
-            assert!(super::super::tests::find_text(&out, notice_text(Lang::Fr)).is_some(), "{} : texte commun de la barre introuvable", preset.key());
-            assert!(find(&out, notice_save(Lang::Fr, false)).is_some(), "{} : « Enregistrer les modifications » introuvable", preset.key());
             assert!(save.bottom() <= 700.0 - 20.0 && reset.bottom() <= 700.0 - 20.0, "{} : barre flottante à 20 du bas", preset.key());
         }
     }
@@ -288,7 +286,7 @@ fn overview_save_button_is_visible_without_scrolling() {
 #[test]
 fn overview_bar_is_not_shown_without_edits_on_the_first_frame() {
     use crate::theme::Preset;
-    let reset = crate::i18n::table::admin::t::RESET.get(Lang::Fr);
+    let reset = crate::i18n::table::s::t::NOTICE_RESET.get(Lang::Fr);
     for preset in [Preset::Minuit, Preset::Rouille, Preset::Sombre] {
         let mut app = app();
         app.theme = preset.tokens();
@@ -316,7 +314,8 @@ fn role_editor_does_not_move_when_the_draft_turns_dirty() {
     let find = super::super::tests::find;
     let tab = crate::i18n::table::roles::t::TAB_PERMISSIONS.get(Lang::Fr);
     let note = crate::i18n::table::roles::t::P_ADMINISTRATOR.get(Lang::Fr);
-    let reset = crate::i18n::table::roles::t::RESET.get(Lang::Fr);
+    use crate::i18n::table::s::t::{NOTICE_SAVE, NOTICE_TEXT};
+    let reset = crate::i18n::table::s::t::NOTICE_RESET.get(Lang::Fr);
     for preset in [Preset::Sombre, Preset::Clair, Preset::Rouille, Preset::Compact] {
         let mut app = app();
         app.theme = preset.tokens();
@@ -331,11 +330,9 @@ fn role_editor_does_not_move_when_the_draft_turns_dirty() {
         assert_eq!(find(&after, tab), Some(tab0), "{} : l'onglet ne bouge pas", preset.key());
         assert_eq!(find(&after, note), Some(note0), "{} : un interrupteur ne bouge pas", preset.key());
         let bar = find(&after, reset).unwrap_or_else(|| panic!("{} : barre absente", preset.key()));
-        if app.theme.calque() {
-            use super::super::settings::shell::{notice_save, notice_text};
-            assert!(super::super::tests::find_text(&after, notice_text(Lang::Fr)).is_some(), "{} : texte commun de la barre introuvable", preset.key());
-            assert!(find(&after, notice_save(Lang::Fr, false)).is_some(), "{} : « Enregistrer les modifications » introuvable", preset.key());
-        }
+        // Même texte et mêmes boutons que le serveur, le salon et Profils.
+        assert!(super::super::tests::find_text(&after, NOTICE_TEXT.get(Lang::Fr)).is_some(), "{} : texte commun absent de la barre du rôle", preset.key());
+        assert!(find(&after, NOTICE_SAVE.get(Lang::Fr)).is_some(), "{} : « Enregistrer les modifications » absent de la barre du rôle", preset.key());
         assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)).contains_rect(bar), "{} : barre hors de l'écran", preset.key());
     }
 }

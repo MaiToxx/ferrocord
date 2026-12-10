@@ -723,11 +723,15 @@ pub struct Store {
     pub shop: super::shop::Shop,
     /// Inventaire du compte (lot ND).
     pub inventory: super::inventory::Inventory,
+    /// Carte du code cadeau ouvert (lot L47).
+    pub gift: super::gifts::Gifts,
     pub suggestions: super::suggestions::Suggestions,
     pub saved: super::saved::SavedMessages,
     pub safety_hub: super::usersettings::Remote<super::safety::SafetyHub>,
     pub appdir: super::appdir::AppDir,
     pub verification: super::verification::Verification,
+    /// Guide du serveur (lot L45).
+    pub home: super::home::Home,
     pub summaries: super::summaries::Summaries,
     pub discovery: super::discovery::Discovery,
     /// Profils de serveur de la carte d'un tag (lot L117).
@@ -842,7 +846,7 @@ impl Store {
         part!(
             guilds, dms, chans, unread, mentioned, mention_counts, outbox, access, chan_guild, unread_index, unread_from, unsent, sending, social, typing, last_sent, people, members, account, relations, reads, uploads, threads,
             stickers, servers, search, inbox, interactions, polls, invites, announce, guild_admin, chan_admin, roles_admin, moderation, events, community, expressions, voice, calls, stage, video, stream, activity, gifs, effects,
-            tags, widgets, shop, inventory, suggestions, saved, safety_hub, appdir, verification, summaries, discovery, guild_profiles, quests,
+            tags, widgets, shop, inventory, gift, suggestions, saved, safety_hub, appdir, verification, home, summaries, discovery, guild_profiles, quests,
         );
     }
 
@@ -912,11 +916,13 @@ impl Store {
         self.widgets.clear();
         self.shop.clear();
         self.inventory.clear();
+        self.gift.clear();
         self.suggestions.clear();
         self.saved.clear();
         self.safety_hub = super::usersettings::Remote::Idle;
         self.appdir.clear();
         self.verification.clear();
+        self.home.clear();
         self.summaries.clear();
         self.discovery.clear();
         self.guild_profiles.clear();
@@ -1551,11 +1557,13 @@ impl Store {
             Event::Widgets(e) => self.apply_widgets(e),
             Event::Shop(e) => self.apply_shop(e),
             Event::Inventory(e) => self.apply_inventory(e),
+            Event::Gift(e) => self.apply_gift(e),
             Event::Suggestions(e) => self.apply_suggestions(e),
             Event::Saved(e) => self.apply_saved(e),
             Event::SafetyHub(e) => self.apply_safety_hub(e),
             Event::AppDir(e) => self.apply_appdir(e),
             Event::Verification(e) => self.apply_verification(e),
+            Event::Home(e) => self.apply_home(e),
             Event::Summaries(e) => self.apply_summaries(e),
             Event::Discovery(e) => self.apply_discovery(e),
             Event::GuildProfile(e) => self.apply_guild_profile(e),

@@ -11,7 +11,8 @@
 //! dit une seule fois dans le journal du partage.
 //!
 //! À appeler une fois par fil, au premier rappel : jamais sur le fil de
-//! contrôle. L'inscription prend fin avec le fil, rien n'est à rendre.
+//! contrôle. L'inscription est rendue (`AvRevertMmThreadCharacteristics`) par
+//! une garde rangée dans le fil, à sa destruction.
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,24 @@ fn dire_une_fois(niveau: Niveau) {
     }
 }
 
+/// Inscription MMCSS du fil courant, rendue quand le fil se termine.
+#[cfg(windows)]
+struct Inscription(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for Inscription {
+    fn drop(&mut self) {
+        // SAFETY: handle rendu par `AvSetMmThreadCharacteristicsW` pour ce fil,
+        // rendu une seule fois ici ; un refus n'a pas de suite.
+        let _ = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static INSCRIPTION: std::cell::RefCell<Option<Inscription>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Inscrit le fil courant à MMCSS « Pro Audio ».
 #[cfg(windows)]
 pub fn elever_fil_audio() -> Niveau {
@@ -48,13 +67,19 @@ pub fn elever_fil_audio() -> Niveau {
     let mut index = 0u32;
     // SAFETY: le nom est une chaîne large terminée par zéro qui vit pendant
     // l'appel ; `index` est une variable locale valide pour l'écriture. Le
-    // handle rendu appartient à MMCSS et prend fin avec le fil.
+    // handle rendu est gardé dans le fil et rendu à sa destruction.
     let niveau = match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) } {
         Ok(h) => {
             // SAFETY: handle que MMCSS vient de rendre pour ce fil. Un refus
             // laisse la priorité normale de la tâche « Pro Audio » : déjà
             // celle d'un fil audio.
             let _ = unsafe { AvSetMmThreadPriority(h, AVRT_PRIORITY_HIGH) };
+            // Un fil déjà inscrit garde sa première inscription : la seconde est rendue tout de suite.
+            if INSCRIPTION.with(|i| i.borrow().is_some()) {
+                drop(Inscription(h));
+            } else {
+                INSCRIPTION.with(|i| *i.borrow_mut() = Some(Inscription(h)));
+            }
             Niveau::Mmcss
         }
         Err(_) => {

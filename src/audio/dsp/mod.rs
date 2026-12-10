@@ -57,6 +57,12 @@ impl Default for DspSettings {
 }
 
 impl DspSettings {
+    /// Tous les étages coupés (son d'un partage) : un étage ajouté plus tard
+    /// doit être éteint ici, pas oublié dans un littéral de plus.
+    pub const fn none() -> Self {
+        DspSettings { high_pass: false, noise_suppression: false, echo_cancellation: false, auto_gain: false, rnnoise: 0, dfn: 0, dfn_auto: false }
+    }
+
     /// Rangés dans un mot (réglage partagé avec le fil audio par un atomique).
     pub fn bits(self) -> u16 {
         u16::from(self.high_pass) | u16::from(self.noise_suppression) << 1 | u16::from(self.echo_cancellation) << 2 | u16::from(self.auto_gain) << 3 | u16::from(self.dfn.min(dfn::stage::LEVELS)) << 4 | u16::from(self.dfn_auto) << 7 | u16::from(self.rnnoise.min(100)) << 8

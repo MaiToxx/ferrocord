@@ -120,6 +120,17 @@ impl Draft {
         self.confirm_loss = false;
     }
 
+    /// Aperçu : une permission changée pour @everyone ; `lose` retire « Voir le salon » et montre
+    /// l'avertissement de perte d'accès (le clic suivant enregistre).
+    pub(super) fn preview_change(&mut self, lose: bool) {
+        if lose {
+            self.set(P::VIEW_CHANNEL, Tri::Deny);
+            self.confirm_loss = true;
+        } else {
+            self.set(P::SEND_MESSAGES, Tri::Allow);
+        }
+    }
+
     fn add(&mut self, target: Target) {
         if !self.list.iter().any(|o| (o.kind, o.id) == target) {
             self.list.push(Overwrite { id: target.1, kind: target.0, allow: P::NONE, deny: P::NONE });
@@ -237,11 +248,6 @@ impl App {
         // Dérogations changées par CHANNEL_UPDATE : brouillon refait s'il n'a pas été touché.
         if e.perms.as_ref().is_none_or(|d| !d.changed() && sorted(&d.base) != sorted(&base)) {
             e.perms = Some(Draft::new(&base, guild));
-        }
-        if std::mem::take(&mut e.preview)
-            && let Some(d) = e.perms.as_mut()
-        {
-            d.set(P::VIEW_CHANNEL, Tri::Deny);
         }
         let Some(list) = e.perms.as_ref().map(|d| d.list.clone()) else { return };
         let adding = e.perms.as_ref().is_some_and(|d| d.adding);
@@ -368,9 +374,9 @@ impl App {
         let confirm = d.confirm_loss;
         let loses = self.store.would_lose_access(channel, &new_list);
         let warning = (loses && confirm).then(|| tx::LOSE_ACCESS.get(lang));
-        let label = if loses && confirm { tx::SAVE_ANYWAY } else { tx::SAVE };
+        let label = (loses && confirm).then(|| tx::SAVE_ANYWAY.get(lang));
         let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, label.get(lang), guard, warning);
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, label, guard, warning);
         if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
             e.guard.clear();
         }
@@ -433,6 +439,10 @@ mod tests {
         // Premier clic : avertissement, rien ne part.
         super::super::tests::click_exact(&mut a, tx::SAVE.get(Lang::Fr));
         assert!(sent(&net).is_empty());
+        // L'avertissement de perte d'accès (plusieurs lignes) tient dans l'écran, à côté du bouton, sans le recouvrir.
+        let out = super::super::tests::shown(&mut a);
+        let (warn, anyway) = (crate::ui::tests::find_text(&out, tx::LOSE_ACCESS.get(Lang::Fr)).expect("avertissement"), crate::ui::tests::find(&out, tx::SAVE_ANYWAY.get(Lang::Fr)).expect("bouton"));
+        assert!(warn.right() <= anyway.left() + 1.0 && warn.bottom() <= 720.0 - 20.0 && warn.top() >= 0.0, "{warn:?} / {anyway:?}");
         super::super::tests::click_exact(&mut a, tx::SAVE_ANYWAY.get(Lang::Fr));
         let cmds = sent(&net);
         let [ChanCmd::Modify { patch, .. }] = cmds.as_slice() else { panic!("{cmds:?}") };

@@ -172,7 +172,7 @@ pub(super) fn show(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images) {
         // la copie à la taille de la fenêtre.
         let shown = if v.animated {
             let play = super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(super::motion::hovered(ui, bg));
-            match images.get_media_moving(v.image, &v.fetch, wanted, play) {
+            match images.get_media_moving(v.image, &v.fetch, wanted, play, crate::images::anim::MAX_ANIM_BYTES) {
                 Image::Pending => images.get_media(v.image, &v.fetch, wanted),
                 other => other,
             }

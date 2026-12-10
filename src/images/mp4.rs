@@ -37,17 +37,17 @@ pub fn acceptable(bytes: &[u8]) -> bool {
 /// Images du MP4 `bytes`, ajustées à `fit`, au plus `max`. Aucun côté de la
 /// source ne dépasse `max_side`. `Unsupported` : pas de décodeur sur cette
 /// machine, ou pas de piste vidéo lisible.
-pub fn frames(bytes: &[u8], max_side: u32, fit: Fit, max: usize) -> Result<Frames, DecodeError> {
+pub fn frames(bytes: &[u8], max_side: u32, fit: Fit, max: usize, budget: usize) -> Result<Frames, DecodeError> {
     if !acceptable(bytes) {
         return Err(DecodeError::Unsupported);
     }
     #[cfg(windows)]
     {
-        read::frames(bytes, max_side, fit, max)
+        read::frames(bytes, max_side, fit, max, budget)
     }
     #[cfg(not(windows))]
     {
-        let _ = (max_side, fit, max);
+        let _ = (max_side, fit, max, budget);
         Err(DecodeError::Unsupported)
     }
 }
@@ -93,7 +93,7 @@ mod read {
         Ok(n)
     }
 
-    pub(super) fn frames(bytes: &[u8], max_side: u32, fit: Fit, max: usize) -> Result<Frames, DecodeError> {
+    pub(super) fn frames(bytes: &[u8], max_side: u32, fit: Fit, max: usize, budget: usize) -> Result<Frames, DecodeError> {
         let max_side = max_side.clamp(1, super::super::decode::MAX_SIDE);
         let mut r = open(bytes)?;
         let info = r.info();
@@ -109,10 +109,10 @@ mod read {
         // Comme pour un GIF : comptée d'avance seulement si `max` images à la
         // taille demandée ne tiennent pas dans le plafond.
         let (fw, fh) = anim::fitted_size(w, h, fit);
-        let counted = if (fw as usize * fh as usize * 4).saturating_mul(max) > anim::MAX_ANIM_BYTES { Some(count(bytes)?) } else { None };
+        let counted = if (fw as usize * fh as usize * 4).saturating_mul(max) > budget { Some(count(bytes)?) } else { None };
         let (fit, step, limit) = match counted {
             Some(n) => {
-                let (fit, step) = anim::plan(n, fit, (w, h), max);
+                let (fit, step) = anim::plan(n, fit, (w, h), max, budget);
                 (fit, step, anim::COUNT_LIMIT)
             }
             None => (fit, 1, max),
@@ -154,7 +154,7 @@ mod read {
             let img = image::RgbaImage::from_raw(fw, fh, rgba).ok_or_else(|| DecodeError::Corrupt("image décodée incohérente".into()))?;
             let img = anim::fit_frame(DynamicImage::ImageRgba8(img), fit);
             let size = img.size[0] * img.size[1] * 4;
-            if !out.is_empty() && total + size > anim::MAX_ANIM_BYTES {
+            if !out.is_empty() && total + size > budget {
                 complete = false;
                 break;
             }

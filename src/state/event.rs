@@ -157,6 +157,8 @@ pub enum Event {
     Shop(super::shop::ShopEvent),
     /// Inventaire du compte, en lecture (lot ND, `state::inventory`).
     Inventory(super::inventory::InventoryEvent),
+    /// Carte d'un code cadeau, en lecture (lot L47, `state::gifts`).
+    Gift(super::gifts::GiftEvent),
     /// Suggestions d'amis (lot ND, `state::suggestions`).
     Suggestions(super::suggestions::SuggestionEvent),
     /// Messages enregistrés et rappels (lot ND, `state::saved`).
@@ -167,6 +169,8 @@ pub enum Event {
     AppDir(super::appdir::AppDirEvent),
     /// Vérification des membres et demandes d'adhésion (lot ND, `state::verification`).
     Verification(super::verification::VerifyEvent),
+    /// Guide du serveur (lot L45, `state::home`).
+    Home(super::home::HomeEvent),
     /// Résumés de salon, en lecture (lot ND, `state::summaries`).
     Summaries(super::summaries::SummaryEvent),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).
@@ -261,6 +265,8 @@ pub enum Cmd {
     Shop(super::shop::ShopCmd),
     /// Inventaire du compte, en lecture (lot ND, `state::inventory`).
     Inventory(super::inventory::InventoryCmd),
+    /// Lecture d'un code cadeau (lot L47, `state::gifts`).
+    Gift(super::gifts::GiftCmd),
     /// Suggestions d'amis (lot ND, `state::suggestions`).
     Suggestions(super::suggestions::SuggestionCmd),
     /// Messages enregistrés et rappels (lot ND, `state::saved`).
@@ -271,6 +277,8 @@ pub enum Cmd {
     AppDir(super::appdir::AppDirCmd),
     /// Vérification des membres et demandes d'adhésion (lot ND, `state::verification`).
     Verification(super::verification::VerifyCmd),
+    /// Guide du serveur (lot L45, `state::home`).
+    Home(super::home::HomeCmd),
     /// Résumés de salon, en lecture (lot ND, `state::summaries`).
     Summaries(super::summaries::SummaryCmd),
     /// Découverte de serveurs, en lecture (lot ND, `state::discovery`).

@@ -439,13 +439,27 @@ pub struct ScanConfig {
     pub enabled: bool,
     pub index: Option<Arc<GameIndex>>,
     pub manual: Vec<ManualGame>,
+    /// Chercher aussi un logiciel de diffusion (mode streamer automatique),
+    /// même quand la détection des jeux est coupée.
+    pub streamer: bool,
 }
 
 impl ScanConfig {
     /// Rien à chercher : le sondage s'arrête (aucun relevé des programmes).
     pub fn idle(&self) -> bool {
-        !self.enabled || (self.index.as_ref().is_none_or(|i| i.is_empty()) && self.manual.is_empty())
+        !self.streamer && (!self.enabled || (self.index.as_ref().is_none_or(|i| i.is_empty()) && self.manual.is_empty()))
     }
+}
+
+/// Noms de fichier (minuscules) des logiciels de diffusion dont l'apparition
+/// active le mode streamer automatique : OBS Studio, XSplit et Streamlabs.
+pub const STREAMING_EXES: [&str; 8] = ["obs64.exe", "obs32.exe", "xsplit.core.exe", "xsplit.gamecaster.exe", "xsplitbroadcaster.exe", "streamlabs desktop.exe", "streamlabs obs.exe", "slobs.exe"];
+
+/// Le nom de fichier d'un programme (UTF-16, sans la casse) est celui d'un
+/// logiciel de diffusion. Sans allocation : appelé pour chaque programme à
+/// chaque relevé.
+pub fn is_streaming_exe(name: &[u16]) -> bool {
+    STREAMING_EXES.iter().any(|exe| exe.len() == name.len() && exe.bytes().zip(name).all(|(b, c)| u16::from(b) == *c || (*c < 128 && (*c as u8).to_ascii_lowercase() == b)))
 }
 
 impl PartialEq for ScanConfig {
@@ -455,7 +469,7 @@ impl PartialEq for ScanConfig {
             (None, None) => true,
             _ => false,
         };
-        self.enabled == o.enabled && same_index && self.manual == o.manual
+        self.enabled == o.enabled && same_index && self.manual == o.manual && self.streamer == o.streamer
     }
 }
 
@@ -559,6 +573,8 @@ pub enum ActivityEvent {
     DetectableFailed,
     /// Jeux en cours (envoyé seulement quand la liste change).
     Running(Vec<RunningGame>),
+    /// Un logiciel de diffusion (OBS, XSplit, Streamlabs) tourne, ou ne tourne plus.
+    Streamer(bool),
     /// Adresse du bouton, à ouvrir dans le navigateur.
     ButtonUrl(String),
     ButtonFailed,
@@ -591,6 +607,17 @@ pub struct Activities {
     /// Absent depuis le délai d'inactivité des notifications push (`afk`), sans être inactif.
     pub away: bool,
     pub manual: Vec<ManualGame>,
+    /// Chercher un logiciel de diffusion (réglage « Activation automatique » du mode streamer).
+    pub watch_streamer: bool,
+    /// Un logiciel de diffusion tourne (dernier relevé) ; `None` tant qu'aucun
+    /// relevé n'a eu lieu depuis la session : l'état est alors inconnu et le
+    /// mode streamer n'est pas touché (une fermeture de session ne doit pas
+    /// couper un mode activé par le logiciel pendant la diffusion).
+    pub streamer_software: Option<bool>,
+    /// Le logiciel de diffusion tournait au dernier pas de [`Activities::streamer_step`].
+    streamer_prev: bool,
+    /// Le mode streamer a été activé par l'apparition d'un logiciel de diffusion.
+    streamer_by_auto: bool,
     load_asked: bool,
     /// Dernier échec du chargement de la liste (ni réponse ni cache).
     failed_at: Option<std::time::Instant>,
@@ -624,6 +651,7 @@ impl Activities {
         self.sent_scan = None;
         self.sent_presence = None;
         self.running.clear();
+        self.streamer_software = None;
         self.idle_since = None;
         self.away = false;
         self.sent_idle = None;
@@ -664,6 +692,7 @@ impl Activities {
                 self.failed_at = Some(std::time::Instant::now());
             }
             ActivityEvent::Running(r) => self.running = r,
+            ActivityEvent::Streamer(on) => self.streamer_software = Some(on),
             ActivityEvent::Idle(since) => self.idle_since = since,
             ActivityEvent::Away(away) => self.away = away,
             ActivityEvent::ButtonUrl(u) => {
@@ -674,6 +703,38 @@ impl Activities {
             }
             ActivityEvent::ButtonFailed => self.button_busy = false,
         }
+    }
+
+    /// Mode streamer automatique : d'après l'apparition ou le départ d'un
+    /// logiciel de diffusion, rend le nouvel état du mode (`on` : l'état
+    /// actuel) s'il doit changer. Il s'active à l'apparition et ne se coupe
+    /// au départ que s'il a été activé ainsi : un mode réglé à la main, ou
+    /// coupé à la main pendant la diffusion, n'est jamais touché.
+    pub fn streamer_step(&mut self, auto: bool, on: bool) -> Option<bool> {
+        if !on || !auto {
+            self.streamer_by_auto = false;
+        }
+        // Réglage coupé : le pas précédent est oublié, même si l'état est inconnu ;
+        // remis ensuite, le logiciel déjà présent compte comme une apparition.
+        if !auto {
+            self.streamer_prev = false;
+        }
+        // État inconnu (session neuve, pas encore de relevé) : rien ne change
+        // et le pas précédent est gardé.
+        let software = self.streamer_software?;
+        let (prev, now) = (self.streamer_prev, software && auto);
+        self.streamer_prev = now;
+        if !auto {
+            return None;
+        }
+        if now && !prev && !on {
+            self.streamer_by_auto = true;
+            return Some(true);
+        }
+        if !now && prev && on && std::mem::take(&mut self.streamer_by_auto) {
+            return Some(false);
+        }
+        None
     }
 
     pub fn set_manual(&mut self, mut list: Vec<ManualGame>) {
@@ -737,10 +798,13 @@ impl Activities {
         }
         // Le sondage d'une connexion neuve est déjà à l'arrêt : une
         // configuration inactive ne part que pour en arrêter un en cours.
-        let scan = ScanConfig { enabled, index: self.index.clone(), manual: self.manual.clone() };
+        let scan = ScanConfig { enabled, index: self.index.clone(), manual: self.manual.clone(), streamer: DETECTION && self.watch_streamer };
         if self.sent_scan.as_ref() != Some(&scan) && (self.sent_scan.is_some() || !scan.idle()) {
             if scan.idle() {
                 self.running.clear();
+            }
+            if !scan.streamer {
+                self.streamer_software = Some(false);
             }
             self.sent_scan = Some(scan.clone());
             out.push(ActivityCmd::Scan(scan));
@@ -1051,6 +1115,106 @@ mod tests {
         a.session_reset();
         assert!(a.commands(true, Some(false), None).is_empty(), "session neuve, sondage inactif : rien");
         assert_eq!(a.commands(true, Some(true), None).len(), 1, "session neuve : configuration active renvoyée");
+    }
+
+    /// Le sondage cherche aussi un logiciel de diffusion tant que le mode automatique le veut,
+    /// même quand les jeux ne sont pas détectés ; il s'arrête avec le réglage.
+    #[test]
+    fn the_scan_also_looks_for_streaming_software_when_asked() {
+        if !DETECTION {
+            return;
+        }
+        let mut a = Activities::default();
+        // Jeux coupés, mode automatique coupé : rien à chercher, rien d'envoyé.
+        assert!(a.commands(true, Some(false), None).is_empty());
+        a.watch_streamer = true;
+        let c = a.commands(true, Some(false), None);
+        assert!(matches!(&c[..], [ActivityCmd::Scan(c)] if !c.idle() && c.streamer && !c.enabled), "{c:?}");
+        assert!(a.commands(true, Some(false), None).is_empty(), "rien de neuf");
+        a.apply(ActivityEvent::Streamer(true));
+        assert_eq!(a.streamer_software, Some(true));
+        a.watch_streamer = false;
+        let c = a.commands(true, Some(false), None);
+        assert!(matches!(&c[..], [ActivityCmd::Scan(c)] if c.idle()), "le sondage s'arrête");
+        assert_eq!(a.streamer_software, Some(false), "plus de logiciel vu quand on ne le cherche plus");
+    }
+
+    #[test]
+    fn streaming_exe_names_match_exactly_and_without_case() {
+        let u = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for n in ["obs64.exe", "OBS64.EXE", "obs32.exe", "XSplit.Core.exe", "Streamlabs Desktop.exe", "slobs.exe"] {
+            assert!(is_streaming_exe(&u(n)), "{n}");
+        }
+        for n in ["obs.exe", "obs64.exe ", "xobs64.exe", "obs64.ex", "explorer.exe", "ÓBS64.exe", ""] {
+            assert!(!is_streaming_exe(&u(n)), "{n}");
+        }
+    }
+
+    /// Activé à l'apparition ; coupé au départ seulement s'il a été activé ainsi.
+    #[test]
+    fn streamer_mode_follows_the_software_only_when_it_turned_the_mode_on() {
+        let mut a = Activities { streamer_software: Some(true), ..Activities::default() };
+        // Réglage coupé : jamais rien.
+        assert_eq!(a.streamer_step(false, false), None);
+        // Apparition, réglage actif : le mode s'active, puis le départ le coupe.
+        a.streamer_software = Some(false);
+        assert_eq!(a.streamer_step(true, false), None);
+        a.streamer_software = Some(true);
+        assert_eq!(a.streamer_step(true, false), Some(true));
+        assert_eq!(a.streamer_step(true, true), None, "toujours là : rien");
+        a.streamer_software = Some(false);
+        assert_eq!(a.streamer_step(true, true), Some(false), "parti : le mode s'éteint");
+        assert_eq!(a.streamer_step(true, false), None);
+        // Mode réglé à la main avant l'apparition : le départ ne le touche pas.
+        a.streamer_software = Some(true);
+        assert_eq!(a.streamer_step(true, true), None);
+        a.streamer_software = Some(false);
+        assert_eq!(a.streamer_step(true, true), None, "activé à la main : gardé");
+        // Coupé à la main pendant la diffusion, puis réactivé à la main : le départ ne le touche pas.
+        a.streamer_software = Some(true);
+        assert_eq!(a.streamer_step(true, false), Some(true));
+        assert_eq!(a.streamer_step(true, false), None, "l'utilisateur l'a coupé à la main : pas de réactivation");
+        assert_eq!(a.streamer_step(true, true), None, "réactivé à la main");
+        a.streamer_software = Some(false);
+        assert_eq!(a.streamer_step(true, true), None, "plus activé par le logiciel : gardé");
+        // Réglage coupé en cours de route : le mode activé automatiquement reste tel quel.
+        a.streamer_software = Some(true);
+        assert_eq!(a.streamer_step(true, false), Some(true));
+        assert_eq!(a.streamer_step(false, true), None);
+        a.streamer_software = Some(false);
+        assert_eq!(a.streamer_step(true, true), None);
+    }
+
+    /// Une fermeture de session ne coupe pas le mode activé par le logiciel :
+    /// l'état est inconnu jusqu'au premier relevé de la session suivante.
+    #[test]
+    fn a_session_reset_does_not_turn_the_automatic_streamer_mode_off() {
+        let mut a = Activities { streamer_software: Some(true), ..Activities::default() };
+        assert_eq!(a.streamer_step(true, false), Some(true));
+        a.session_reset();
+        assert_eq!(a.streamer_software, None);
+        assert_eq!(a.streamer_step(true, true), None, "inconnu : le mode reste");
+        assert_eq!(a.streamer_step(true, true), None);
+        // Le logiciel tourne toujours au premier relevé : rien.
+        a.apply(ActivityEvent::Streamer(true));
+        assert_eq!(a.streamer_step(true, true), None);
+        // Il est parti pendant la déconnexion : le premier relevé coupe le mode.
+        a.session_reset();
+        a.apply(ActivityEvent::Streamer(false));
+        assert_eq!(a.streamer_step(true, true), Some(false));
+    }
+
+    /// Réglage coupé puis remis pendant que l'état est inconnu : le logiciel déjà présent
+    /// au premier relevé active le mode, le pas précédent n'est pas resté périmé.
+    #[test]
+    fn turning_the_setting_off_and_on_while_unknown_forgets_the_previous_step() {
+        let mut a = Activities { streamer_software: Some(true), ..Activities::default() };
+        assert_eq!(a.streamer_step(true, false), Some(true));
+        a.session_reset();
+        assert_eq!(a.streamer_step(false, true), None, "réglage coupé, état inconnu");
+        assert_eq!(a.streamer_step(true, false), None, "remis, toujours inconnu");
+        a.apply(ActivityEvent::Streamer(true));
+        assert_eq!(a.streamer_step(true, false), Some(true));
     }
 
     #[test]

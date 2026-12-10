@@ -111,6 +111,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::MyAccount, st::CHANGE_PASSWORD),
     (Page::MyAccount, st::CHANGE_EMAIL),
     (Page::MyAccount, st::DELETE_ACCOUNT),
+    (Page::MyAccount, crate::i18n::table::messages::t::FAMILY_CENTER),
     (Page::MyAccount, st::SAVED_ACCOUNTS),
     (Page::Profile, st::DISPLAY_NAME),
     (Page::Profile, st::PRONOUNS),
@@ -146,6 +147,9 @@ const INDEX: &[(Page, Text)] = &[
     (Page::TextImages, st::IMAGE_DESCRIPTIONS),
     (Page::TextImages, st::COMMAND_SUGGESTIONS),
     (Page::TextImages, st::TTS),
+    (Page::Notifications, st::TTS_NOTIFS),
+    (Page::Accessibility, st::SEND_BUTTON),
+    (Page::TextImages, st::SPOILERS),
     (Page::Notifications, st::IN_APP_NOTIFICATIONS),
     (Page::Notifications, st::GO_LIVE),
     (Page::Notifications, st::BURST_REACTIONS),
@@ -172,6 +176,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Accessibility, s2::ROLE_COLORS),
     (Page::Accessibility, s2::INSTANT_TIPS),
     (Page::Streamer, s2::STREAMER_ON),
+    (Page::Streamer, s2::STREAMER_AUTO),
     (Page::Streamer, s2::HIDE_PERSONAL),
     (Page::Streamer, s2::HIDE_INVITES),
     (Page::Streamer, s2::MUTE_SOUNDS),
@@ -685,10 +690,17 @@ pub(in crate::ui) fn row_btn(ui: &mut egui::Ui, t: &Tokens, enabled: bool, text:
 
 /// Ligne « ceci se fait dans Discord » : ouvre l'application web officielle.
 pub(super) fn in_discord(ui: &mut egui::Ui, t: &Tokens, lang: Lang, label: &str, detail: &str) {
+    in_discord_at(ui, t, lang, label, detail, DISCORD_WEB);
+}
+
+/// Comme [`in_discord`], vers la page `url` de Discord. Le navigateur s'ouvre
+/// pour de bon : passé par les liens de Ferrocord, un lien de Discord se
+/// serait ouvert dans Ferrocord même.
+pub(super) fn in_discord_at(ui: &mut egui::Ui, t: &Tokens, lang: Lang, label: &str, detail: &str, url: &str) {
     shell::settings_row(ui, label, detail, true, |ui| {
         let label = st::OPEN_IN_DISCORD.get(lang);
         if row_btn(ui, t, true, label).on_hover_text(detail).clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(DISCORD_WEB));
+            crate::ui::links::open_in_browser(ui.ctx(), url);
         }
     });
 }

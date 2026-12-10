@@ -60,8 +60,11 @@ lancé pour cet audit.
 | **Marquer comme non lu** | **fait** | entrée « Marquer comme non lu » du menu du message (`Action::MarkUnread`, `RelationsCmd::Unack`, lot M) |
 | Menu « ⋯ » de la barre de survol, réactions rapides (3 emojis récents) dans la barre et en tête du menu | **fait** | réactions rapides et bouton « ⋯ » (`ui/msg_actions.rs`, lot M) |
 | Supprimer les intégrations d'un message (`SUPPRESS_EMBEDS`) | **fait** | `SocialCmd::SuppressEmbeds` (lot M) |
-| Lire le message à voix haute (synthèse vocale), commande `/tts` | partiel | « Lire le message à voix haute » du menu du message : synthèse de Windows, locale (`platform/speech.rs`, lot R) ; pas de lecture automatique des messages `/tts` |
-| Signaler un message | renvoyé | « Signaler » ouvre le message dans le navigateur (`ui/msg_actions.rs`) |
+| Lire le message à voix haute (synthèse vocale), commande `/tts` | partiel | « Lire le message à voix haute » du menu du message : synthèse de Windows, locale (`platform/speech.rs`, lot R) ; lecture automatique des messages `/tts` du salon affiché, selon « Commande /tts » du compte |
+| Notifications lues à voix haute (tous les salons, salon affiché, jamais) | **fait** | réglage local de la page Notifications (`state/notify.rs::spoken`), coupé par défaut |
+| Bouton d'envoi à droite de la saisie | **fait** | réglage local de la page Accessibilité, absent par défaut (`ui/composer.rs`) |
+| Afficher le contenu masqué (spoilers : au clic, sur les serveurs que je modère, toujours) | **fait** | réglage synchronisé de la page Texte et images (`render_spoilers`) ; les images en spoiler ne s'ouvrent d'emblée que si les médias se chargent seuls |
+| Signaler un message | renvoyé | « Signaler » ouvre le message dans le navigateur, pour de bon (`ui/msg_actions.rs`, `ui/links.rs::open_in_browser`) |
 | Types de messages système (arrivée, boost, épinglage, fil créé, appel, AutoMod, rappel d'invitation, découverte…) | fait | `ui/system_msgs.rs`, `state/system_msgs.rs` |
 | Messages `@silent` (drapeau `SUPPRESS_NOTIFICATIONS`) | absent | le drapeau n'est ni lu, ni posé à l'envoi (`@silent`), ni signalé |
 | Texte collé trop long converti en fichier `message.txt` | absent | seule l'erreur `MESSAGE_TOO_LONG` existe |
@@ -69,7 +72,7 @@ lancé pour cet audit.
 | Fichiers copiés dans l'Explorateur, collés par Ctrl+V ou « Coller » du clic droit | fait | `platform/clipboard_files.rs` (dix fichiers au plus, dossiers ignorés avec une note) ; Ctrl+V est vu aussi à son relâchement, Ctrl relâché avant V ne déclenche rien : refaire Ctrl+V |
 | Double-clic sur « + » : choix de fichiers direct | fait | `ui/composer_plus.rs` |
 | Réglage « Convertir les émoticônes » (`:)` → 🙂, `<3` → ❤️…) | fait | `state/emoticons.rs`, appliqué à l'envoi et à la modification (le brouillon n'est pas réécrit pendant la frappe) |
-| Images, GIF, WebP, APNG animés, visionneuse | fait | `ui/attachments.rs`, `ui/viewer.rs` ; un GIF joint joue toute sa boucle (taille réduite d'au plus la moitié des pixels, puis une image sur `n` avec les durées cumulées, `images/anim.rs`) ; la visionneuse anime un GIF comme le fil (toujours, ou au survol selon le réglage ; fenêtre inactive, seulement sous le pointeur), l'image fixe tenant la place pendant le décodage (audit 2, lot L11) |
+| Images, GIF, WebP, APNG animés, visionneuse | fait | `ui/attachments.rs`, `ui/viewer.rs` ; un GIF joint joue toute sa boucle (taille réduite d'au plus la moitié des pixels, puis une image sur `n` avec les durées cumulées, `images/anim.rs` ; budget par animation de 6 Mio dans le fil, 2 Mio dans une case de sélecteur de GIF, 12 Mio dans la visionneuse ; au-delà du plafond de textures, une réserve des images récemment montrées est gardée) ; la visionneuse anime un GIF comme le fil (toujours, ou au survol selon le réglage ; fenêtre inactive, seulement sous le pointeur), l'image fixe tenant la place pendant le décodage (audit 2, lot L11) |
 | Effets de profil : couches mises en cache | fait | mémoire (16 Mio, cinq minutes) puis disque commun (`Images::fetch_cached`) : rouvrir la carte ne retélécharge rien (audit 2, lot L11) |
 | Visionneuse : zoom, copier l'image, enregistrer l'image, ouvrir dans le navigateur | fait | `ui/viewer.rs`, `ui/image_ops.rs` (lot VID) |
 | Fichier joint (pas une image) : « Télécharger » ouvre la boîte « Enregistrer sous » (nom sûr pour Windows, `CON.png` devient `_CON.png`), télécharge en flux dans un fichier voisin renommé à la fin ; clic droit : enregistrer, copier le lien, ouvrir le lien | fait | `ui/attachments.rs`, `ui/image_ops.rs`, `platform/save.rs`, `net/cdn.rs` (`fetch_to`) (audit 2, lot L122) |
@@ -175,13 +178,13 @@ lancé pour cet audit.
 | Rail, dossiers (nom, couleur), glisser-déposer, rejoindre, quitter, créer, modèles | fait | `ui/rail.rs`, `ui/rail_dnd.rs`, `ui/guild_create.rs` |
 | Découverte de serveurs | fait (consultation) | page « Découvrir des serveurs » (lot ND, `ui/discovery.rs`) : recherche, catégories ; rejoindre par la fenêtre d'invitation ou le navigateur |
 | Menu du serveur (en-tête et clic droit) : inviter, paramètres, marquer comme lu, quitter, notifications, événements, parcourir | fait | — |
-| Menu du serveur : créer un salon, une catégorie, un événement ; modifier son profil de serveur ; masquer les salons muets ; afficher tous les salons ; signaler | partiel | création et profil existent ailleurs (clic droit dans la liste, paramètres) ; signalement absent (masquer les salons muets : **fait**) |
+| Menu du serveur : créer un salon, une catégorie, un événement ; modifier son profil de serveur ; masquer les salons muets ; afficher tous les salons ; signaler | partiel | création et profil existent ailleurs (clic droit dans la liste, paramètres) ; « Signaler le serveur » (hors du sien) ouvre la page du serveur dans le navigateur (lot L47) (masquer les salons muets : **fait**) |
 | **Replier une catégorie**, état gardé et synchronisé | **fait** | `state/chanlist.rs`, synchronisé par les réglages du compte (lot S) ; synchronisation à vérifier sur le compte |
 | Masquer les salons muets | **fait** | entrée du menu du serveur (`ui/rail.rs`, `state/chanlist.rs`, lot S) |
 | Confidentialité par serveur (messages privés, demandes de messages, activité, rejoindre l'activité) | **fait** | entrée « Paramètres de confidentialité » du menu du serveur, fenêtre à quatre interrupteurs (`ui/server_privacy.rs`, `state/usersettings`) : une écriture par interrupteur, listes de serveurs des réglages synchronisés ; « Demandes de messages » grisé tant que les messages privés du serveur sont refusés |
 | Fenêtre « Inviter des amis » (liste d'amis avec bouton Inviter, lien, réglages du lien) | partiel | création et copie du lien, réglages ; pas de liste d'amis dans la fenêtre ; « Inviter sur le serveur » du menu d'une personne envoie le lien en MP (lot U) |
 | Intégration des nouveaux membres (questions), écran de bienvenue | fait | `ui/welcome.rs`, `ui/guild_settings/onboarding.rs` |
-| Guide du serveur (page d'accueil, tâches, ressources) | absent | — |
+| Guide du serveur (page d'accueil, tâches, ressources) | fait | page « Guide du serveur » des paramètres du serveur (`ui/guild_settings/home.rs`, `GET` et `PATCH /guilds/{id}/new-member-welcome`) |
 | Parcourir les salons, « Salons et rôles » | fait | `ui/browse.rs` |
 | Lignes fixes en tête de la liste : Événements, Parcourir, Membres, Boosts | partiel | « Événements » seulement ; le reste est dans le menu |
 | Vérification des membres (règles à accepter avant de parler) | fait | fenêtre « Règles et vérification » du menu du serveur, demandes d'adhésion pour la modération (lot ND, `ui/verification.rs`) ; l'état « en attente » du compte n'est pas affiché à l'avance |
@@ -199,7 +202,8 @@ lancé pour cet audit.
 | Rejoindre, quitter, muet, sourdine, volume par personne, muet local, modération vocale, déplacer, déconnecter | fait | `ui/voice/` |
 | Détection de voix, appui-pour-parler (global : touche, ponctuation par son code réel (² en AZERTY), modificateur seul, pavé numérique ou bouton de souris, deux raccourcis, choisis de la même façon depuis « Voix et vidéo » et « Raccourcis clavier » ; les modificateurs tenus en plus ne gênent pas), suppression de bruit (celle de WebRTC ; en repli de WebRTC, le plugin RNNoise ou DeepFilterNet seulement : sans lui, le profil « Isolation de la voix » n'est pas présenté comme actif et le menu du panneau dit qu'il faut le plugin), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
 | Parole en appel : appui-pour-parler exigé dans un salon sans « Utiliser la détection de la voix » (mention dans le panneau, lien vers les raccourcis si aucune touche), écoute seule sans droit de parler ou en auditeur de conférence (le micro n'est ni choisi ni ouvert), appui-pour-couper (raccourci « Appui pour couper le micro », sans combinaison par défaut, global comme l'appui-pour-parler : le crochet clavier n'avale aucune touche et reste posé pendant tout appel, sans regarder « touches globales »), débit de la voix réglé sur celui du salon (8 à 510 kb/s, 64 kb/s en appel privé), avertissement « le micro n'envoie aucun son » (niveau brut sous −90 dBFS pendant 5 s, micro ouvert ; jamais micro coupé, casque coupé ni volume d'entrée à zéro ; une fois par appel, bandeau du panneau vocal avec un lien vers Voix et vidéo ; réglage « Avertir quand le micro n'envoie aucun son », actif par défaut, `audio::engine::SilentMic`), bulle de détails de la connexion au clic sur la latence (graphique des 60 dernières mesures, moyenne, dernière, hôte du serveur vocal, part de paquets de son perdue d'après le dernier rapport de réception du serveur (RTCP, une fois un rapport arrivé), état du chiffrement de bout en bout), son d'invitation à parler dans une conférence | fait | `src/state/voice.rs`, `src/voice/`, `src/audio/engine/codec.rs` |
-| Atténuation des autres applications, priorité de parole | absent | — |
+| Atténuation des autres applications | absent | — |
+| Voix prioritaire : touche « Voix prioritaire » (tenue, ouvre le micro, annonce le drapeau 4 de l'op 5 si la permission « Voix prioritaire » est là dans le salon), et les autres voix baissées chez moi (environ -10 dB, facteur à confirmer sur un vrai appel) tant qu'une personne parle avec ce drapeau | fait | `voice/ptt_hook.rs`, `net/voice/conn.rs`, `audio/engine/mod.rs` |
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
 | Statut « traîne » (hang status) | absent | — |
@@ -244,12 +248,13 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 | Ctrl+F (recherche) | **fait** |
 | Ctrl+Maj+N (créer ou rejoindre un serveur), Ctrl+Maj+T (créer un groupe) | **fait** |
 | Ctrl+Maj+I ou Ctrl+T (fils), Ctrl+Maj+H (aide) | **fait** — Ctrl+T (fils) et Ctrl+Maj+H (aide) ; Ctrl+Maj+I absent |
-| Ctrl+Alt+A (répondre à un appel), Ctrl+Entrée et Échap (accepter, refuser un appel), Ctrl+' (appeler) | partiel — Ctrl+Entrée, Échap, Ctrl+' faits ; Ctrl+Alt+A absent |
+| Ctrl+Alt+A (revenir au salon audio connecté), Ctrl+Entrée et Échap (accepter, refuser un appel), Ctrl+' (appeler) | **fait** — `Action::ReturnToVoice` ouvre la vue d'appel du salon où je suis ; Ctrl+Entrée, Échap, Ctrl+' faits |
+| Ctrl+Alt+Maj+↑ et ↓ (non-lu avec mention précédent, suivant) | **fait** — `Action::PrevMentionUnread` et `NextMentionUnread`, parmi les salons où l'on m'a mentionné |
 | Ctrl+Maj+Alt+V (annuler le dernier son), Ctrl+1 à 9 (aller au serveur n) | partiel — Ctrl+1 à 9 fait ; annuler le dernier son absent |
 | Maj+Page précédente (aller au plus ancien non lu), Maj+Échap fait | **fait** — `Action::OldestUnread` |
 | Ctrl+B, Ctrl+I, Ctrl+U dans la saisie (gras, italique, souligné sur la sélection) | **fait** — `ui/composer.rs` |
 | Tab, F6 entre les zones, navigation complète au clavier | **fait** — Tab et le contour du clavier (lot C5) ; F6 et Maj+F6 parcourent serveurs, salons, messages et membres, et la touche Menu (ou Maj+F10) ouvre le menu de l'élément qui a le clavier (0.1.59, `ui/zones.rs`). Jusqu'à la 0.1.58, F6 était annoncé dans l'aide sans être traité |
-| Raccourcis globaux réglables (hors appui-pour-parler) | absent |
+| Raccourcis globaux réglables (hors appui-pour-parler) | **fait** — micro, casque, mode d'entrée, mode streamer, tableau de sons, plus l'appui-pour-couper et la voix prioritaire tenus ; lus par le crochet clavier de l'appui-pour-parler, posé pendant un appel seulement, qui ne retire aucune touche aux autres applications (actif par défaut, `ui/global_keys.rs`). Le menu de l'icône a « Couper le micro » et « Couper le casque » (cases à cocher). Seuls répondre et refuser un appel, pendant la sonnerie, inscrivent encore leur combinaison (Ctrl, Alt ou touche de fonction) ; hors d'un appel, Ctrl+Maj+M et Ctrl+Maj+D n'agissent donc plus hors de la fenêtre. Le réglage est actif par défaut, mais un choix déjà enregistré dans `local.toml` est respecté (qui l'avait coupé le garde coupé) |
 
 ### 1.11 Menus contextuels
 
@@ -314,7 +319,7 @@ modification renvoyée vers Discord.
 | Profils (utilisateur, par serveur) | **fait** | voir 1.6 |
 | Contenu et social (ex-Confidentialité et sécurité) | fait | MP de serveurs, demandes de message, spam, demandes d'ami, contenu explicite |
 | Données et confidentialité | partiel | interrupteurs faits ; « Demander mes données » renvoyé vers Discord |
-| Centre familial | absent | à renvoyer vers Discord |
+| Centre familial | renvoyé | ligne « Centre familial » de la page Mon compte (rubrique « Dans Discord seulement »), « Ouvrir dans Discord » (lot L47) |
 | Applications autorisées | fait | liste, révoquer |
 | Appareils | fait | liste des sessions, déconnecter une session |
 | Connexions | partiel | affichage et visibilité ; ajout d'une connexion renvoyé vers Discord (OAuth) |
@@ -328,7 +333,7 @@ modification renvoyée vers Discord.
 | Raccourcis clavier | fait | — |
 | Langue | fait | langue de Ferrocord (fr, en) et langue du compte |
 | Paramètres Windows (démarrage, réduire dans la zone) | fait | pages Ferrocord et Notifications |
-| Mode streamer | fait | — |
+| Mode streamer | fait | activation automatique à l'apparition d'OBS, XSplit ou Streamlabs (noms de fichier connus, à confirmer sur ces logiciels), coupé à leur départ s'il a été activé ainsi ; relevé des programmes toutes les 10 s, Windows seulement |
 | Avancés | fait | mode développeur, accélération matérielle (valeur), journal |
 | Confidentialité de l'activité, Jeux enregistrés, Overlay | partiel | page Activité (détection, jeux ajoutés, Rich Presence) ; overlay écarté |
 | Quoi de neuf, Marchandises, HypeSquad | absent | sans intérêt ; « Quoi de neuf » pourrait montrer les notes de version de Ferrocord |
@@ -344,13 +349,13 @@ modification renvoyée vers Discord.
 | Emojis, Autocollants, Tableau de sons | fait | — |
 | Membres | **fait** | recherche, rôles, expulser, bannir, exclure, tri par ancienneté, filtre « Sans rôle », filtres avancés (`members-search` : noms d'utilisateur, rôle, arrivée sur le serveur, création du compte) ; élagage fait (page à part) |
 | Invitations | fait | liste, révoquer, suspendre |
-| Accès (règles, vérification des membres) | partiel | formulaire de vérification modifiable (fenêtre « Règles et vérification », `PATCH /guilds/{id}/member-verification`) ; guide du serveur absent |
+| Accès (règles, vérification des membres) | partiel | formulaire de vérification modifiable (fenêtre « Règles et vérification », `PATCH /guilds/{id}/member-verification`) ; guide du serveur : page des paramètres du serveur |
 | Intégrations, webhooks, permissions des commandes | partiel | webhooks complets ; permissions des commandes en lecture seule |
 | Répertoire d'applications | fait (consultation) | onglet « Applications » de la page « Découvrir » (lot ND) ; l'ajout ouvre le navigateur |
 | Configuration de sécurité, AutoMod, Journal d'audit, Bannissements | fait | — |
 | Communauté : activation, intégration, écran de bienvenue, découverte | fait | — |
 | Statistiques du serveur | partiel | renvoi vers Discord |
-| Guide du serveur | absent | — |
+| Guide du serveur | fait | page « Guide du serveur » : message de bienvenue, tâches des nouveaux membres, salons ressources (lecture ; modification avec « Gérer le serveur ») |
 | Boosts | fait en affichage | l'achat est écarté |
 | Abonnements au serveur, boutique du serveur | écarté | paiement |
 | Modèle de serveur | **fait** | page Modèle (`ui/guild_settings/extras.rs`, lot V) |
@@ -374,7 +379,7 @@ modification renvoyée vers Discord.
 | Avantages Nitro acquis : emojis de partout, envoi de gros fichiers, bannière, avatar animé | partiel : emojis et images faits ; limite d'envoi des serveurs boostés notée comme reste |
 | Type d'abonnement, « Nitro depuis » | fait |
 | Boutique (parures), aperçu d'une parure sur son profil, inventaire | absent ; affichage seul possible, sans bouton d'achat |
-| Cadeaux reçus dans un message (carte de cadeau), liens `discord.gift` | absent ; l'acceptation d'un cadeau n'est pas un achat, mais à trancher avec l'utilisateur |
+| Cadeaux reçus dans un message (carte de cadeau), liens `discord.gift` | partiel : un clic sur le lien ouvre une fenêtre en lecture seule (nom, offrant, état, échéance) et « Accepter » ouvre le navigateur (lot L47) ; pas de carte dans le fil du message |
 | Lignes « Nitro » et « Boutique » dans la colonne des MP | absent, et à ne pas ajouter |
 
 ### 1.19 Intégrations, applications, commandes
@@ -400,7 +405,7 @@ modification renvoyée vers Discord.
 | Journal d'audit avec filtres | fait |
 | Protection contre les raids, pause des invitations et des MP | fait (`ui/guild_settings/safety.rs`) |
 | Vue « Membres » de modération (signaux, ancienneté, filtres) | partiel |
-| Signaler un message, un utilisateur, un serveur | renvoyé — pour un message (navigateur) ; utilisateur et serveur : rien |
+| Signaler un message, un utilisateur, un serveur | renvoyé vers le navigateur : message, personne (menu de la personne) et serveur (menu du serveur, hors du sien) (lot L47) |
 | Élagage des membres inactifs | **fait** — page Élagage (`net/admin/extras.rs`, lot V) |
 | Vérification des membres, règles | absent |
 
@@ -478,7 +483,7 @@ d'agent), M, L, XL.
 
 | # | Manque | Coût |
 |---|---|---|
-| 28 | Paramètres du serveur : vérification des membres, guide, modèle, widget, tag, élagage, permissions des commandes modifiables | L |
+| 28 | Paramètres du serveur : vérification des membres, guide, modèle, widget, tag, élagage, permissions des commandes modifiables (guide fait au lot L45) | L |
 | 29 | Actions des alertes AutoMod | S |
 | 30 | Atténuation, arrière-plan vidéo, AV1 et VP9, son d'un direct hors appel | L à XL |
 | 31 | Glisser un fichier sur un salon, un membre sur un salon vocal | S |

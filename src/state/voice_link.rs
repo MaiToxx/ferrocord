@@ -48,6 +48,8 @@ pub struct VoiceWant<'a> {
     pub force_ptt: bool,
     /// Aucun droit de parler (SPEAK absent, auditeur de conférence) : le micro n'est pas ouvert.
     pub listen_only: bool,
+    /// La permission « Voix prioritaire » est là dans mon salon : la voix prioritaire annonce le drapeau 4.
+    pub priority_ok: bool,
     /// Débit voulu de l'encodeur, en bits par seconde.
     pub bitrate: u32,
 }
@@ -70,7 +72,8 @@ impl Store {
         let deafened = v.self_deaf || mine.is_some_and(|s| s.deaf);
         let muted = v.self_mute || deafened || !me.is_some_and(|m| v.can_speak(m));
         let (force_ptt, listen_only) = me.map_or((false, false), |m| (!v.vad_allowed(), v.listen_only(m)));
-        VoiceWant { call, muted, deafened, audio, force_ptt, listen_only, bitrate: v.target_bitrate() }
+        let priority_ok = v.priority_allowed();
+        VoiceWant { call, muted, deafened, audio, force_ptt, listen_only, priority_ok, bitrate: v.target_bitrate() }
     }
 }
 
@@ -107,7 +110,7 @@ pub trait VoiceLink {
     /// Une fois par passe : les deux raccourcis de l'appui-pour-parler, pour
     /// le crochet clavier global et la lecture des boutons de souris (actifs
     /// seulement pendant un appel en appui-pour-parler).
-    fn set_ptt_keys(&mut self, _k: [Option<super::voice_msg::PttKey<'_>>; 3]) {}
+    fn set_ptt_keys(&mut self, _k: [Option<super::voice_msg::PttKey<'_>>; crate::voice::ptt_keys::VOICE_SLOTS]) {}
     /// Sons et enregistrements depuis le dernier appel.
     fn poll_clips(&mut self) -> Vec<super::voice_msg::ClipUp> {
         Vec::new()

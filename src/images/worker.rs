@@ -61,6 +61,8 @@ pub(super) struct Job {
     pub url: String,
     /// Côté accepté au plus pour l'image source (voir [`decode::accepted_side`]).
     pub max_side: u32,
+    /// Octets de pixels au plus pour une animation (voir [`super::anim::decode_frames_in`]).
+    pub budget: usize,
 }
 
 pub(super) enum ToWorker {
@@ -82,7 +84,7 @@ pub(super) enum ToWorker {
 }
 
 /// Réponse d'un téléchargement brut ([`ToWorker::Raw`]).
-pub(super) type RawDone = Box<dyn FnOnce(Result<Vec<u8>, FetchError>) + Send>;
+pub(super) type RawDone = Box<dyn FnOnce(Result<Arc<Vec<u8>>, FetchError>) + Send>;
 
 /// Octets de `url` : lus sur le disque (fil bloquant, sans permis de
 /// décodage : rien à décoder ici), sinon téléchargés puis gardés sur le
@@ -93,11 +95,12 @@ async fn fetch_raw(source: Arc<dyn Source>, disk: Option<Arc<Disk>>, url: String
     if let Some(d) = disk.clone() {
         let k = key.clone();
         if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || d.get(&k).filter(|b| super::anim::readable(b))).await {
-            return done(Ok(bytes));
+            return done(Ok(Arc::new(bytes)));
         }
     }
     match source.fetch(url).await {
         Ok(bytes) => {
+            let bytes = Arc::new(bytes);
             if let Some(d) = disk.filter(|_| super::anim::readable(&bytes)) {
                 put_in_background(d, key, bytes.clone());
             }
@@ -305,6 +308,7 @@ enum LoadError {
 struct Running {
     id: u64,
     max_side: u32,
+    budget: usize,
     abort: AbortHandle,
     waiters: SharedWaiters,
 }
@@ -522,7 +526,7 @@ pub(super) async fn run(
                         throttle.allowed = (throttle.allowed + 1).min(throttle.max);
                         // Arrivés après la fin de la tâche : rechargés (depuis le disque, en général).
                         for key in waiters {
-                            queue.push(Job { key, url: url_of(&url).to_string(), max_side: r.max_side });
+                            queue.push(Job { key, url: url_of(&url).to_string(), max_side: r.max_side, budget: r.budget });
                         }
                     }
                     Err(LoadError::Fetch(FetchError::RateLimited(wait))) => {
@@ -531,7 +535,7 @@ pub(super) async fn run(
                         throttle.allowed = 1;
                         shared.probe.paused.store(true, Ordering::Release);
                         for key in waiters {
-                            queue.push(Job { key, url: url_of(&url).to_string(), max_side: r.max_side });
+                            queue.push(Job { key, url: url_of(&url).to_string(), max_side: r.max_side, budget: r.budget });
                         }
                     }
                     Err(LoadError::Fetch(FetchError::Network(_))) => {
@@ -577,6 +581,7 @@ pub(super) async fn run(
                 anim: job.key.anim,
                 id: next_id,
                 max_side: job.max_side,
+                budget: job.budget,
                 waiters: waiters.clone(),
                 source: source.clone(),
                 disk: layout.as_ref().and_then(|l| l.disk_for(&job.key.image)),
@@ -585,7 +590,7 @@ pub(super) async fn run(
                 done: done_tx.clone(),
             };
             let handle = tokio::spawn(task.run());
-            running.insert(job_slot, Running { id: next_id, max_side: job.max_side, abort: handle.abort_handle(), waiters });
+            running.insert(job_slot, Running { id: next_id, max_side: job.max_side, budget: job.budget, abort: handle.abort_handle(), waiters });
         }
     }
     for r in running.values() {
@@ -605,7 +610,7 @@ async fn sleep_until(at: Option<Instant>) {
 /// avec un antivirus) ne bloque ni l'image qui s'affiche ni l'un des deux
 /// décodeurs. Écrite dans un fichier temporaire puis renommée : une lecture
 /// du même fichier voit l'ancien contenu ou le nouveau, jamais la moitié.
-fn put_in_background(disk: Arc<Disk>, key: String, bytes: Vec<u8>) {
+fn put_in_background(disk: Arc<Disk>, key: String, bytes: Arc<Vec<u8>>) {
     tokio::task::spawn_blocking(move || disk.put(&key, &bytes));
 }
 
@@ -669,6 +674,7 @@ struct Task {
     anim: bool,
     id: u64,
     max_side: u32,
+    budget: usize,
     waiters: SharedWaiters,
     source: Arc<dyn Source>,
     disk: Option<Arc<Disk>>,
@@ -738,7 +744,7 @@ impl Task {
     /// [`super::anim::MAX_ANIM_BYTES`] attendent hors plafond.
     async fn run_anim(self) {
         let bytes = match self.source_bytes().await {
-            Ok(b) => Arc::new(b),
+            Ok(b) => b,
             Err(e) => {
                 let _ = self.done.send(Done::Err(self.slot, self.id, e));
                 return;
@@ -755,10 +761,10 @@ impl Task {
                     }
                 }
             };
-            let (src, max) = (bytes.clone(), self.max_side);
+            let (src, max, budget) = (bytes.clone(), self.max_side, self.budget);
             let frames = self.shared.decode(move |probe| {
                 let _busy = Busy::enter(probe);
-                super::anim::decode_frames(&src, max, key.fit).ok().map(|f| {
+                super::anim::decode_frames_in(&src, max, key.fit, budget).ok().map(|f| {
                     let tint = f.first().and_then(|(i, _)| super::tint_of(&key, i));
                     (f, tint)
                 })
@@ -787,15 +793,15 @@ impl Task {
 
     /// Octets de l'image : disque, sinon réseau (gardés sur disque s'ils se
     /// lisent comme une image, ou comme le WebM d'une plaque animée).
-    async fn source_bytes(&self) -> Result<Vec<u8>, LoadError> {
+    async fn source_bytes(&self) -> Result<Arc<Vec<u8>>, LoadError> {
         if let Some(d) = self.disk.clone() {
             let u = crate::net::cdn::cache_key(&self.url);
             let cached = self.shared.decode(move |_| d.get(&u).filter(|b| super::anim::readable(b)));
             if let Some(b) = cached.await.flatten() {
-                return Ok(b);
+                return Ok(Arc::new(b));
             }
         }
-        let bytes = self.source.fetch(self.url.clone()).await.map_err(LoadError::Fetch)?;
+        let bytes = Arc::new(self.source.fetch(self.url.clone()).await.map_err(LoadError::Fetch)?);
         if !super::anim::readable(&bytes) {
             return Err(LoadError::Decode);
         }
@@ -834,7 +840,7 @@ impl Task {
         });
         let (img, bytes) = decoded.await.flatten().ok_or(LoadError::Decode)?;
         if let Some(d) = d {
-            put_in_background(d, u, bytes);
+            put_in_background(d, u, Arc::new(bytes));
         }
         Ok(img)
     }

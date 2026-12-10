@@ -126,6 +126,8 @@ pub(super) struct Shared {
     warn_silent: AtomicBool,
     /// Son partagé d'un direct : les touches du micro (appui-pour-couper) ne le touchent pas.
     share: AtomicBool,
+    /// La permission « Voix prioritaire » est là : la touche de voix prioritaire annonce le drapeau 4.
+    priority_ok: AtomicBool,
     /// Débit voulu de l'encodeur (b/s).
     bitrate: AtomicU32,
     release_ms: AtomicU32,
@@ -159,6 +161,7 @@ impl Shared {
             force_ptt: AtomicBool::new(false),
             warn_silent: AtomicBool::new(true),
             share: AtomicBool::new(false),
+            priority_ok: AtomicBool::new(false),
             bitrate: AtomicU32::new(DEFAULT_BITRATE),
             release_ms: AtomicU32::new(0),
             dsp: AtomicU16::new(0),
@@ -180,11 +183,12 @@ impl Shared {
         self.force_ptt.store(s.force_ptt, Relaxed);
         self.warn_silent.store(p.warn_silent_mic, Relaxed);
         self.share.store(s.share, Relaxed);
+        self.priority_ok.store(s.priority_ok, Relaxed);
         self.bitrate.store(if s.bitrate == 0 { DEFAULT_BITRATE } else { s.bitrate }, Relaxed);
         self.auto.store(p.auto_threshold, Relaxed);
         self.threshold.store(f32::from(p.threshold_db).to_bits(), Relaxed);
         // Le son d'un partage n'est pas une voix : aucun étage (pas même le passe-haut).
-        let dsp = if s.share { crate::audio::dsp::DspSettings { high_pass: false, noise_suppression: false, echo_cancellation: false, auto_gain: false, rnnoise: 0, dfn: 0, dfn_auto: false } } else { p.dsp().with(s.extras) };
+        let dsp = if s.share { crate::audio::dsp::DspSettings::none() } else { p.dsp().with(s.extras) };
         // DeepFilterNet retarde la voix de 50 ms : la fin des phrases n'est pas coupée au relâchement.
         self.release_ms.store(u32::from(p.ptt_release_ms) + dsp.voice_delay_ms(), Relaxed);
         self.dsp.store(dsp.bits(), Relaxed);
@@ -226,6 +230,10 @@ pub(super) enum PlayMsg {
     Synced { user_id: u64, seq: u16, ts: u32, opus: Vec<u8>, clock: Arc<super::sync::Clock> },
     Volume(u64, f32),
     Muted(u64, bool),
+    /// Cette personne parle (ou ne parle plus) en voix prioritaire : les autres voix sont baissées.
+    Priority(u64, bool),
+    /// Plus aucune voix prioritaire (connexion reprise : les drapeaux seront redits).
+    PriorityClear,
     /// Son court mixé à la sortie (phase 6) à partir de la trame `pos` ;
     /// `deafen` : coupé par la sourdine (sons du tableau).
     Clip { id: u64, pcm: Pcm, pos: usize, volume: f32, deafen: bool },
@@ -379,6 +387,12 @@ fn share_capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>) -> Captur
     })
 }
 
+/// La voix prioritaire est demandée : touche tenue, permission présente, et
+/// jamais pour le son d'un partage.
+fn priority_wanted(held: bool, allowed: bool, sharing: bool) -> bool {
+    held && allowed && !sharing
+}
+
 /// Rappel de capture.
 fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::UnboundedSender<AudioUp>, far: Arc<Ring>) -> CaptureFn {
     let mut eng = Capture::new();
@@ -390,6 +404,8 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
     // Échantillons qui restent à émettre après le relâchement de l'appui.
     let mut release_left = 0usize;
     let mut spoke = false;
+    // Voix prioritaire annoncée au serveur (drapeau 4) : un message par changement.
+    let mut priority = false;
     let mut buf = vec![0.0f32; CAP_CHUNK];
     let mut rec_seen = 0u32;
     let mut last_call: Option<std::time::Instant> = None;
@@ -413,7 +429,14 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
             }));
         }
         // Touche tenue dans la fenêtre, ou n'importe où (crochet clavier global).
-        let down = s.ptt.load(Relaxed) || super::ptt_hook::poll();
+        let (hook_down, hook_priority) = super::ptt_hook::poll();
+        let down = s.ptt.load(Relaxed) || hook_down;
+        // Voix prioritaire : la touche tenue, avec la permission (jamais pour le son d'un partage).
+        let want_priority = priority_wanted(hook_priority, s.priority_ok.load(Relaxed), s.share.load(Relaxed));
+        // File pleine : le changement est retenté au rappel suivant.
+        if want_priority != priority && net.try_send(VoiceCtl::Priority(want_priority)).is_ok() {
+            priority = want_priority;
+        }
         if down {
             release_left = s.release_ms.load(Relaxed) as usize * RATE_PER_MS;
         }
@@ -529,6 +552,8 @@ fn playback_fn(shared: Arc<Shared>, rx: PlayRx, up: tmpsc::UnboundedSender<Audio
                 }
                 PlayMsg::Volume(u, v) => eng.set_user_volume(u, v),
                 PlayMsg::Muted(u, b) => eng.set_user_muted(u, b),
+                PlayMsg::Priority(u, b) => eng.set_user_priority(u, b),
+                PlayMsg::PriorityClear => eng.clear_priority(),
                 PlayMsg::Clip { id, pcm, pos, volume, deafen } => {
                     if clips.len() == MAX_CLIPS {
                         clips.remove(0);
@@ -690,6 +715,15 @@ mod tests {
     use super::*;
     use crate::audio::engine::{Engine, FRAME};
     use crate::voice::Settings;
+
+    /// Voix prioritaire : touche tenue ET permission ET pas de partage.
+    #[test]
+    fn priority_is_wanted_only_when_held_allowed_and_not_sharing() {
+        assert!(priority_wanted(true, true, false));
+        assert!(!priority_wanted(false, true, false), "touche relâchée");
+        assert!(!priority_wanted(true, false, false), "sans la permission");
+        assert!(!priority_wanted(true, true, true), "jamais sur un partage");
+    }
 
     /// La référence d'écho n'est dite rompue que par un gros surplus jeté d'un coup.
     #[test]

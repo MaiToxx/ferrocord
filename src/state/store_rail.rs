@@ -127,6 +127,22 @@ mod tests {
         assert_eq!(crate::state::nav::unread_step(&s, false).and_then(|p| p.channel), Some(dm(1)));
     }
 
+    /// « Non lu avec mention suivant » ne s'arrête que sur un salon où l'on m'a mentionné, dans les deux sens.
+    #[test]
+    fn mention_step_stops_only_on_mentioned_channels() {
+        use crate::state::nav::{mention_step, step_in};
+        let mut s = store(3, &[], &[], None);
+        // Rien à mentionner : rien.
+        assert_eq!(mention_step(&s, true), None);
+        let only = |c: u64| std::collections::HashSet::from([c]);
+        receive(&mut s, dm(0), 6000, 1);
+        receive(&mut s, dm(2), 6100, 1);
+        assert_eq!(step_in(&s, true, &only(dm(2))).and_then(|p| p.channel), Some(dm(2)), "seul le salon de l'ensemble");
+        assert_eq!(step_in(&s, false, &only(dm(0))).and_then(|p| p.channel), Some(dm(0)));
+        // Dans les MP, un message est une mention : les deux parcours se rejoignent.
+        assert!(mention_step(&s, true).is_some() && mention_step(&s, false).is_some());
+    }
+
     #[test]
     fn rail_dms_skips_muted_dms_unless_mentioned() {
         let mut s = store(2, &[], &[], None);

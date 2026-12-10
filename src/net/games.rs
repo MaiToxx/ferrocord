@@ -28,7 +28,7 @@ use super::ratelimit::Route;
 use super::rest::{api, Ctx};
 use super::Out;
 use crate::procs;
-use crate::state::activity::{normalize, ActivityEvent, DetectableApp, GameIndex, GameIndexBuilder, OwnPresence, RunningGame, ScanConfig, MAX_EXES, MAX_NAME, REFRESH_MS};
+use crate::state::activity::{is_streaming_exe, normalize, ActivityEvent, DetectableApp, GameIndex, GameIndexBuilder, OwnPresence, RunningGame, ScanConfig, MAX_EXES, MAX_NAME, REFRESH_MS};
 use crate::state::model::ImageHash;
 use crate::state::Event;
 use serde::Deserialize;
@@ -384,6 +384,11 @@ pub(super) struct Scanner {
     /// est celui d'un jeu connu (le vrai relevé ; les essais donnent leurs
     /// propres noms). Sans chemin (processus protégé), le nom seul sert.
     paths: bool,
+    /// Un logiciel de diffusion tournait au dernier relevé, et au dernier état rendu.
+    streaming: bool,
+    /// Dernier état rendu ; `None` tant que rien n'a été rendu (le premier
+    /// relevé est rendu même faux : il lève l'inconnu de la session).
+    streaming_sent: Option<bool>,
 }
 
 impl Scanner {
@@ -391,6 +396,7 @@ impl Scanner {
     pub(super) fn begin(&mut self, now: i64) {
         self.round = self.round.wrapping_add(1);
         self.now = now;
+        self.streaming = false;
     }
 
     /// Un programme de l'instantané.
@@ -458,8 +464,35 @@ impl Scanner {
     /// Un relevé complet des programmes de cet ordinateur.
     pub(super) fn scan(&mut self, cfg: &ScanConfig, now: i64) -> Option<Vec<RunningGame>> {
         self.begin(now);
-        procs::for_each(|pid, name| self.see(cfg, pid, name));
+        // Le même instantané sert aux deux recherches ; sans détection des
+        // jeux, seul le logiciel de diffusion est cherché.
+        procs::for_each(|pid, name| self.observe(cfg, pid, name));
         self.end(procs::foreground_pid())
+    }
+
+    /// Un programme de l'instantané, pour les deux recherches : le logiciel de
+    /// diffusion (comparaison du nom sans allocation), puis le jeu.
+    pub(super) fn observe(&mut self, cfg: &ScanConfig, pid: u32, name: &[u16]) {
+        if cfg.streamer && !self.streaming && is_streaming_exe(name) {
+            self.streaming = true;
+        }
+        if cfg.enabled {
+            self.see(cfg, pid, name);
+        }
+    }
+
+    /// Le logiciel de diffusion vu au dernier relevé, s'il a changé depuis le
+    /// dernier rendu (jamais d'événement sans changement : aucun réveil).
+    pub(super) fn streamer_change(&mut self) -> Option<bool> {
+        (self.streaming_sent.replace(self.streaming) != Some(self.streaming)).then_some(self.streaming)
+    }
+
+    /// Sondage à l'arrêt : le logiciel n'est plus cherché ; ne rend que le
+    /// départ d'un logiciel qui avait été rendu présent. Sans relevé fait, rien
+    /// n'est rendu : l'état de la session reste inconnu (un « faux » rendu
+    /// avant le premier relevé couperait le mode activé par le logiciel).
+    pub(super) fn streamer_stopped(&mut self) -> Option<bool> {
+        if self.streaming_sent == Some(true) { self.streamer_change() } else { None }
     }
 
     /// Nouvelle configuration (liste rechargée, programme ajouté) : chaque
@@ -470,6 +503,7 @@ impl Scanner {
 
     /// Sondage arrêté : plus aucun jeu ; vrai s'il y en avait.
     pub(super) fn clear(&mut self) -> bool {
+        self.streaming = false;
         self.seen.clear();
         self.changed = false;
         let had = !self.games.is_empty();
@@ -495,6 +529,9 @@ pub(super) async fn scan_task(mut rx: tokio::sync::watch::Receiver<ScanConfig>, 
             if scanner.clear() {
                 out.send(Event::Activity(ActivityEvent::Running(Vec::new())));
             }
+            if let Some(on) = scanner.streamer_stopped() {
+                out.send(Event::Activity(ActivityEvent::Streamer(on)));
+            }
             if rx.changed().await.is_err() {
                 return;
             }
@@ -514,6 +551,9 @@ pub(super) async fn scan_task(mut rx: tokio::sync::watch::Receiver<ScanConfig>, 
             scanner = back;
             if let Some(running) = running {
                 out.send(Event::Activity(ActivityEvent::Running(running)));
+            }
+            if let Some(on) = scanner.streamer_change() {
+                out.send(Event::Activity(ActivityEvent::Streamer(on)));
             }
             tokio::select! {
                 _ = tokio::time::sleep(every) => {}
@@ -743,7 +783,7 @@ mod tests {
     }
 
     fn cfg_of(apps: Vec<DetectableApp>) -> ScanConfig {
-        ScanConfig { enabled: true, index: Some(Arc::new(GameIndex::new(apps, 0))), manual: Vec::new() }
+        ScanConfig { enabled: true, index: Some(Arc::new(GameIndex::new(apps, 0))), manual: Vec::new(), streamer: false }
     }
 
     /// Entrée d'essai de la même forme que celle de la vraie liste (valeurs
@@ -865,7 +905,7 @@ mod tests {
     #[test]
     fn manual_program_matches_by_file_name() {
         let manual = vec![ManualGame::from_path(r"D:\Perso\Outil.exe").unwrap_or_else(|| panic!("chemin"))];
-        let cfg = ScanConfig { enabled: true, index: None, manual };
+        let cfg = ScanConfig { enabled: true, index: None, manual, streamer: false };
         let got = round(&mut Scanner::default(), &cfg, &[(1, "explorer.exe"), (2, "OUTIL.EXE")], None, 7);
         assert_eq!(got, Some(vec![RunningGame { app_id: None, name: "Outil".into(), start_ms: 7 }]));
     }
@@ -976,6 +1016,58 @@ mod tests {
         assert_eq!(g.due(), None, "session neuve, sans jeu : rien");
         g.want(playing);
         assert!(g.due().is_some());
+    }
+
+    /// Mode streamer automatique : le même relevé voit le logiciel de diffusion (sans casse), même
+    /// quand la détection des jeux est coupée ; un événement seulement à l'apparition et au départ.
+    #[test]
+    fn scanner_reports_the_streaming_software_only_on_change() {
+        let cfg = ScanConfig { enabled: false, index: None, manual: Vec::new(), streamer: true };
+        let mut sc = Scanner::default();
+        let pass = |sc: &mut Scanner, names: &[&str]| {
+            sc.begin(0);
+            for (i, n) in names.iter().enumerate() {
+                sc.observe(&cfg, i as u32 + 1, &units(n));
+            }
+            let _ = sc.end(None);
+            sc.streamer_change()
+        };
+        assert_eq!(pass(&mut sc, &["explorer.exe", "jeu.exe"]), Some(false), "premier relevé rendu même faux : lève l'inconnu");
+        assert_eq!(pass(&mut sc, &["explorer.exe", "jeu.exe"]), None, "rien de neuf : pas d'événement");
+        assert_eq!(pass(&mut sc, &["explorer.exe", "OBS64.exe"]), Some(true), "OBS paraît (casse indifférente)");
+        assert_eq!(pass(&mut sc, &["explorer.exe", "obs64.exe"]), None, "toujours là : rien");
+        assert_eq!(pass(&mut sc, &["explorer.exe"]), Some(false), "parti");
+        assert_eq!(pass(&mut sc, &["Streamlabs Desktop.exe"]), Some(true));
+        assert_eq!(pass(&mut sc, &["XSplit.Core.exe"]), None, "un autre logiciel de diffusion le remplace sans événement");
+        // Sondage à l'arrêt : ne rend que le départ d'un logiciel déjà rendu présent.
+        assert_eq!(sc.streamer_stopped(), None);
+        // Réglage coupé : même programme présent, aucun logiciel vu.
+        let off = ScanConfig { streamer: false, ..cfg.clone() };
+        sc.begin(0);
+        sc.observe(&off, 1, &units("obs64.exe"));
+        let _ = sc.end(None);
+        assert_eq!(sc.streamer_change(), Some(false));
+        // Le nom exact seulement : ni préfixe ni suffixe.
+        assert!(!is_streaming_exe(&units("obs64.exe.bak")) && !is_streaming_exe(&units("myobs64.exe")) && !is_streaming_exe(&units("")));
+    }
+
+    /// La détection des jeux reste indépendante : avec les jeux activés, le même relevé donne les deux.
+    #[test]
+    fn game_and_streamer_searches_share_the_snapshot() {
+        let mut cfg = cfg_of(vec![app(1, "Jeu", &["jeu.exe"])]);
+        cfg.streamer = true;
+        let mut sc = Scanner::default();
+        sc.begin(0);
+        sc.observe(&cfg, 1, &units("jeu.exe"));
+        sc.observe(&cfg, 2, &units("obs32.exe"));
+        let games = sc.end(None).unwrap_or_default();
+        assert_eq!(games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Jeu"]);
+        assert_eq!(sc.streamer_change(), Some(true));
+        // Sans détection des jeux (réglage coupé), `observe` ne cherche plus de jeu.
+        cfg.enabled = false;
+        sc.begin(1);
+        sc.observe(&cfg, 1, &units("jeu.exe"));
+        assert_eq!(sc.end(None).map(|g| g.len()), Some(0), "le jeu disparaît du relevé");
     }
 
     #[test]

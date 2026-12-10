@@ -469,7 +469,7 @@ impl Images {
             url,
             Box::new(move |res| {
                 done(res.map(|bytes| {
-                    let file: Arc<[u8]> = bytes.into();
+                    let file: Arc<[u8]> = Arc::from(bytes.as_slice());
                     raw.lock().unwrap_or_else(|p| p.into_inner()).put(key, file.clone(), Instant::now());
                     file
                 }));
@@ -678,7 +678,7 @@ impl Images {
     pub fn get_moving_still_first(&self, image: ImageRef, points: f32, play: bool) -> Image {
         let key = self.key(image, points);
         let size = cdn::cdn_size(points, self.ctx.pixels_per_point());
-        self.moving_as(key, Key { anim: true, ..key }, play, true, false, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
+        self.moving_as(key, Key { anim: true, ..key }, play, true, false, anim::MAX_ANIM_BYTES, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
     }
 
     /// [`Images::get_within`], animée si `play`.
@@ -694,21 +694,24 @@ impl Images {
     }
 
     /// [`Images::get_media`], animée si `play` (GIF, WebP ou APNG joint).
-    /// Une image d'une seule image reste fixe, sans réveil.
+    /// Une image d'une seule image reste fixe, sans réveil. `budget` : octets
+    /// de pixels de l'animation au plus ([`anim::BUDGET_THREAD`] dans le fil,
+    /// [`anim::BUDGET_PICKER`] dans une case de sélecteur,
+    /// [`anim::MAX_ANIM_BYTES`] dans la visionneuse).
     ///
     /// L'animation est demandée à la taille arrondie au palier, comme l'image
     /// fixe : la même adresse, donc un seul téléchargement (le cache disque
     /// sert la seconde demande) ; le décodage l'ajuste à la taille exacte.
     /// Au repos, une animation chargée montre sa première image rembobinée :
     /// l'image fixe n'est pas redemandée.
-    pub fn get_media_moving(&self, image: ImageRef, url: &str, size: egui::Vec2, play: bool) -> Image {
+    pub fn get_media_moving(&self, image: ImageRef, url: &str, size: egui::Vec2, play: bool, budget: usize) -> Image {
         let key = self.media_key(image, size);
         let Fit::Contain(w, h) = key.fit else { return Image::Failed };
         let job = || {
             let (sw, sh) = cdn::stepped(w, h, decode::MAX_SIDE);
             Some((self.source.media_url(url, sw, sh), decode::accepted_side(sw.max(sh))))
         };
-        self.moving_as(key, Key { anim: true, ..key }, play, false, true, job, || self.get_media(image, url, size))
+        self.moving_as(key, Key { anim: true, ..key }, play, false, true, budget, job, || self.get_media(image, url, size))
     }
 
     /// [`Images::get_media_moving`] pour un GIF de Tenor (embed `gifv`) :
@@ -717,10 +720,10 @@ impl Images {
     /// sert pour ce GIF, demandé tel quel (jamais redimensionné) seulement
     /// si `play`. Un MP4 illisible, ou sans décodeur H.264, garde la
     /// vignette sans nouvelle demande.
-    pub fn get_clip_moving(&self, image: ImageRef, url: &str, clip: &str, size: egui::Vec2, play: bool) -> Image {
+    pub fn get_clip_moving(&self, image: ImageRef, url: &str, clip: &str, size: egui::Vec2, play: bool, budget: usize) -> Image {
         let key = self.media_key(image, size);
         let job = || Some((clip.to_string(), decode::MAX_SIDE));
-        self.moving_as(key, Key { anim: true, ..key }, play, true, true, job, || self.get_media(image, url, size))
+        self.moving_as(key, Key { anim: true, ..key }, play, true, true, budget, job, || self.get_media(image, url, size))
     }
 
     /// Image recadrée au centre pour remplir exactement `w` × `h` points,
@@ -736,7 +739,7 @@ impl Images {
     /// si elle n'a en fait qu'une image.
     pub fn get_fill_moving(&self, image: ImageRef, w: f32, h: f32, aspect: f32, play: bool) -> Image {
         let p = self.fill_plan(image, w, h, aspect);
-        self.moving_as(p.still, p.akey, play, true, false, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize))), || self.fill_still(&p))
+        self.moving_as(p.still, p.akey, play, true, false, anim::MAX_ANIM_BYTES, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize))), || self.fill_still(&p))
     }
 
     /// [`Images::get_fill_moving`] pour une image qui ne s'anime que sous le
@@ -754,7 +757,7 @@ impl Images {
             self.rest(&p.akey);
             return self.fill_still(&p);
         }
-        self.moving_as(p.still, p.akey, true, true, false, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize).max(FILL_MIN_ACCEPTED))), || self.fill_still(&p))
+        self.moving_as(p.still, p.akey, true, true, false, anim::MAX_ANIM_BYTES, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize).max(FILL_MIN_ACCEPTED))), || self.fill_still(&p))
     }
 
     /// Animation `akey` au repos : remise à sa première image, sans compter
@@ -794,7 +797,7 @@ impl Images {
     }
 
     fn moving(&self, still: Key, play: bool, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
-        self.moving_as(still, Key { anim: true, ..still }, play, false, false, job, still_get)
+        self.moving_as(still, Key { anim: true, ..still }, play, false, false, anim::BUDGET_THREAD, job, still_get)
     }
 
     /// `akey` : clé de l'animation (même image, éventuellement plus petite).
@@ -808,7 +811,7 @@ impl Images {
     /// l'image fixe, évite un second téléchargement et un second décodage à
     /// chaque passage de la fenêtre au second plan.
     #[allow(clippy::too_many_arguments)]
-    fn moving_as(&self, still: Key, akey: Key, play: bool, still_first: bool, rest_on_anim: bool, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
+    fn moving_as(&self, still: Key, akey: Key, play: bool, still_first: bool, rest_on_anim: bool, budget: usize, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
         // Animation en mémoire mais au repos (pointeur parti, animations
         // coupées) : l'image fixe passe devant dès qu'elle est là, et
         // l'animation n'est plus tenue pour affichée. Sans cela, toutes ses
@@ -871,7 +874,7 @@ impl Images {
             return still_get();
         }
         let Some(job) = job() else { return still_get() };
-        match self.request(akey, || job) {
+        match self.request_in(akey, budget, || job) {
             Image::Ready(id) => Image::Ready(id),
             Image::Pending if still_first || self.is_loaded(&still) => still_get(),
             Image::Pending => Image::Pending,
@@ -881,6 +884,11 @@ impl Images {
 
     /// `job` : adresse et côté accepté, calculés seulement s'il faut demander.
     fn request(&self, key: Key, job: impl FnOnce() -> (String, u32)) -> Image {
+        self.request_in(key, anim::MAX_ANIM_BYTES, job)
+    }
+
+    /// [`Images::request`] pour une animation d'au plus `budget` octets de pixels.
+    fn request_in(&self, key: Key, budget: usize, job: impl FnOnce() -> (String, u32)) -> Image {
         let Some(tx) = &self.tx else { return Image::Failed };
         let mut inner = self.inner.borrow_mut();
         let (frame, now) = (inner.frame, inner.now);
@@ -903,7 +911,7 @@ impl Images {
         inner.entries.insert(key, Entry::Pending);
         inner.visible.insert(key);
         let (url, max_side) = job();
-        let _ = tx.send(ToWorker::Want(Job { key, url, max_side }));
+        let _ = tx.send(ToWorker::Want(Job { key, url, max_side, budget }));
         Image::Pending
     }
 
@@ -1113,16 +1121,35 @@ impl Images {
     /// jusqu'à 90 % du plafond ; jamais celles affichées depuis l'image
     /// `shown_from` (l'image en cours ; au début d'une image, la précédente).
     ///
-    /// Si ce qui est à l'écran dépasse à lui seul le plafond (deux grandes
-    /// animations), la cible est hors d'atteinte : tout ce qui vient de
-    /// quitter l'écran partait alors à l'image suivante, puis était relu et
-    /// redécodé au défilement de retour. Une réserve de [`EVICT_RESERVE`]
-    /// octets des textures montrées le plus récemment est gardée dans ce cas.
+    /// Si ce qui est à l'écran dépasse la cible (90 % du plafond), elle est
+    /// hors d'atteinte (une longue animation et quelques avatars suffisent) :
+    /// tout ce qui vient de quitter l'écran partait alors à l'image suivante,
+    /// puis était relu et redécodé au défilement de retour. Une réserve de
+    /// [`EVICT_RESERVE`] octets des textures montrées le plus récemment est
+    /// gardée dans ce cas.
+    ///
+    /// Un premier parcours, sans rien allouer, compte ce qui est évictable :
+    /// s'il n'y a rien, ou rien au-delà de la réserve, on sort avant de
+    /// collecter et de trier (ce cas revient à chaque image tant que l'écran
+    /// dépasse la cible).
     fn evict(&self, inner: &mut Inner, shown_from: u64) {
         if inner.bytes <= self.memory.max_bytes {
             return;
         }
         let target = self.memory.max_bytes / 10 * 9;
+        let old_bytes: usize = inner
+            .entries
+            .values()
+            .map(|e| match e {
+                Entry::Ready { last_frame, bytes, .. } | Entry::Anim { last_frame, bytes, .. } if *last_frame < shown_from => *bytes,
+                _ => 0,
+            })
+            .sum();
+        let on_screen = inner.bytes - old_bytes.min(inner.bytes);
+        let reserve = on_screen > target;
+        if old_bytes == 0 || (reserve && old_bytes <= EVICT_RESERVE) {
+            return;
+        }
         let mut old: Vec<(u64, Instant, Key, usize)> = inner
             .entries
             .iter()
@@ -1131,11 +1158,10 @@ impl Images {
                 _ => None,
             })
             .collect();
-        let on_screen = inner.bytes - old.iter().map(|o| o.3).sum::<usize>().min(inner.bytes);
         old.sort_by_key(|(f, t, ..)| (*f, *t));
         // Les plus récentes sont au bout : la réserve se prend par là.
         let mut evictable = old.len();
-        if on_screen > self.memory.max_bytes {
+        if reserve {
             let mut kept = 0usize;
             while evictable > 0 && kept + old[evictable - 1].3 <= EVICT_RESERVE {
                 evictable -= 1;
@@ -1677,6 +1703,22 @@ mod tests {
         images.evict(&mut inner, 10);
         assert!(inner.entries.contains_key(&big) && inner.bytes <= max / 10 * 9, "{}", inner.bytes);
         assert!(!inner.entries.contains_key(&olds[0]), "la plus ancienne est partie");
+        // Un seul long GIF (12 Mio) et 3 Mio d'images fixes à l'écran : 15 Mio sur 16,
+        // sous le plafond mais au-dessus de la cible. La réserve joue aussi.
+        inner.entries.clear();
+        inner.bytes = 0;
+        let anim = add(&mut inner, 1, 12 << 20, 10, 0);
+        let fixed: Vec<Key> = (0..3).map(|i| add(&mut inner, 20 + i, 1 << 20, 10, 0)).collect();
+        let stills: Vec<Key> = (0..6).map(|i| add(&mut inner, 30 + i, 1 << 20, 9, i)).collect();
+        assert!(inner.bytes > max && 15 << 20 > max / 10 * 9 && 15 << 20 <= max);
+        images.evict(&mut inner, 10);
+        assert!(inner.entries.contains_key(&anim) && fixed.iter().all(|k| inner.entries.contains_key(k)), "ce qui est à l'écran reste");
+        let kept: Vec<bool> = stills.iter().map(|k| inner.entries.contains_key(k)).collect();
+        assert_eq!(kept, [false, false, true, true, true, true], "les images sorties de l'écran restent dans les 4 Mio");
+        // Rien d'évictable au-delà de la réserve : le parcours sort tôt et ne change rien.
+        let before = inner.bytes;
+        images.evict(&mut inner, 10);
+        assert_eq!(inner.bytes, before);
     }
 
     /// GIF joint : au repos (fenêtre inactive), l'animation chargée montre sa
@@ -1704,7 +1746,7 @@ mod tests {
         let size = egui::vec2(60.0, 60.0);
         let show = |play: bool| {
             images.begin_frame();
-            let got = images.get_media_moving(image, photo, size, play);
+            let got = images.get_media_moving(image, photo, size, play, anim::MAX_ANIM_BYTES);
             images.end_frame();
             got
         };
@@ -1754,7 +1796,7 @@ mod tests {
         let image = ImageRef::Media { owner: 6, slot: 0, rev: 0 };
         let show = |play: bool| {
             images.begin_frame();
-            let got = images.get_clip_moving(image, TENOR_STILL, TENOR_CLIP, size, play);
+            let got = images.get_clip_moving(image, TENOR_STILL, TENOR_CLIP, size, play, anim::BUDGET_THREAD);
             images.end_frame();
             got
         };

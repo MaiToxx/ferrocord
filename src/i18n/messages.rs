@@ -61,6 +61,21 @@ pub mod t {
         OFFICIAL_NEVER = "Discord ne te demandera jamais ton mot de passe ou ton token de compte.", "Discord will never ask you for your password or account token.";
         OFFICIAL_DM = "Message officiel de Discord", "Official Discord Message";
         CREATED_ON = "Créé le", "Created on";
+        // Signaler une personne ou un serveur, Centre familial (lot L47).
+        REPORT_SERVER = "Signaler le serveur dans Discord (navigateur)", "Report Server in Discord (browser)";
+        FAMILY_CENTER = "Centre familial", "Family Center";
+        FAMILY_CENTER_TIP = "Lier un parent ou un adolescent, rapports d'activité\u{a0}: dans Discord.", "Link a parent or a teen, activity reports: in Discord.";
+        // Carte d'un lien cadeau, en lecture seule (lot L47).
+        GIFT_TITLE = "Cadeau", "Gift";
+        GIFT_LOADING = "Lecture du cadeau…", "Reading the gift…";
+        GIFT_NOT_FOUND = "Ce code cadeau est introuvable ou n'est plus valable.", "This gift code wasn't found or is no longer valid.";
+        GIFT_FAILED = "Ce cadeau n'a pas pu être lu pour le moment.", "This gift couldn't be read right now.";
+        GIFT_UNKNOWN_NAME = "Cadeau de Discord", "Discord gift";
+        GIFT_AVAILABLE = "À récupérer", "Ready to claim";
+        GIFT_USED = "Déjà utilisé", "Already claimed";
+        GIFT_EXPIRED = "Expiré", "Expired";
+        GIFT_ACCEPT = "Accepter dans Discord (navigateur)", "Accept in Discord (browser)";
+        GIFT_NOTE = "Ferrocord ne fait que lire le cadeau\u{a0}: l'accepter se fait dans Discord, dans le navigateur.", "Ferrocord only reads the gift: accepting it is done in Discord, in the browser.";
     }
 }
 
@@ -78,6 +93,9 @@ pub mod f {
         download_started(name) = "Téléchargement de {name}…", "Downloading {name}…";
         download_saved(name) = "{name} enregistré.", "{name} saved.";
         download_failed(name, why) = "{name} non enregistré\u{a0}: {why}", "{name} was not saved: {why}";
+        gift_from(name) = "Offert par {name}", "From {name}";
+        gift_until(date) = "Valable jusqu'au {date}", "Valid until {date}";
+        gift_expired_on(date) = "Expiré le {date}", "Expired on {date}";
         trust_domain(domain) = "Faire confiance aux liens vers {domain} désormais", "Trust {domain} links from now on";
     }
 }

@@ -144,7 +144,7 @@ impl App {
     pub(super) fn voice_ptt_key(&mut self) {
         use crate::state::keys::Action;
         let key = |a: Action| self.nav.bindings.get(a).map(|c| PttKey { key: &c.key, ctrl: c.ctrl, alt: c.alt, shift: c.shift });
-        let keys = [key(Action::PushToTalk), key(Action::PushToTalk2), key(Action::PushToMute)];
+        let keys = [key(Action::PushToTalk), key(Action::PushToTalk2), key(Action::PushToMute), key(Action::PushToTalkPriority)];
         self.voice.link.set_ptt_keys(keys);
     }
 

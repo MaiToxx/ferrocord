@@ -100,6 +100,12 @@ pub(in crate::ui) struct MembersPage {
     built: Option<Instant>,
 }
 
+/// Les actions d'un membre vont dans le menu « ⋮ » : toujours dans les préréglages calqués (comme
+/// le client, même en disposition large), sinon en disposition mobile ou quand la place manque.
+fn actions_in_menu(calque: bool, mobile: bool, cramped: bool) -> bool {
+    calque || mobile || cramped
+}
+
 const REFRESH: Duration = Duration::from_secs(1);
 
 /// Actions de modération sur un membre (lot A4) : exclure ou lever
@@ -330,7 +336,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
     let mut widest = reserve;
     // Page étroite : les boutons ne laissent plus de place au nom, ils passent dans un menu.
     // Préréglages calqués : toujours le menu, comme le client (un bouton « ⋯ » par ligne).
-    let narrow = t.calque() || crate::ui::mobile::is_active(ui.ctx()) || ui.available_width() < reserve + avatar + t.layout.card_width / 2.0;
+    let narrow = actions_in_menu(t.calque(), crate::ui::mobile::is_active(ui.ctx()), ui.available_width() < reserve + avatar + t.layout.card_width / 2.0);
     let mut open = None;
     let name_w = (ui.available_width() * 0.14).clamp(96.0, 150.0);
     let small = egui::FontId::proportional(t.typography.small);
@@ -478,6 +484,15 @@ mod tests {
             done.textures_delta.clear();
         }
         x
+    }
+
+    /// Dans les calqués, la rangée de boutons n'existe plus, même en disposition large.
+    #[test]
+    fn calque_presets_always_use_the_actions_menu() {
+        assert!(super::actions_in_menu(true, false, false));
+        assert!(!super::actions_in_menu(false, false, false));
+        assert!(super::actions_in_menu(false, true, false));
+        assert!(super::actions_in_menu(false, false, true));
     }
 
     /// Un membre sans action garde la place de l'icône : sa date est au même bord que les autres.

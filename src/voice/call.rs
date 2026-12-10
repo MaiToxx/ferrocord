@@ -345,7 +345,9 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 }
                 Some(NetEvent::Ping(ms)) => out.event(VoiceEvent::Ping(ms)),
                 Some(NetEvent::AudioLoss(tenths)) => out.event(VoiceEvent::AudioLoss(tenths)),
+                Some(NetEvent::Priority { user_id, on }) => media.send(PlayMsg::Priority(user_id, on)),
                 Some(NetEvent::Reconnecting) => {
+                    media.send(PlayMsg::PriorityClear);
                     crate::sharelog::line(format_args!("appel : coupure, reprise en cours"));
                     out.event(VoiceEvent::Reconnecting);
                 }
@@ -359,6 +361,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                 Some(NetEvent::Speaking { user_id, speaking: false }) | Some(NetEvent::UserLeft(user_id)) => {
                     if matches!(e, Some(NetEvent::UserLeft(_))) {
                         receiving.stop(user_id);
+                        media.send(PlayMsg::Priority(user_id, false));
                     }
                     if let Some(i) = others.iter().position(|u| *u == user_id) {
                         others.remove(i);

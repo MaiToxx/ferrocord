@@ -49,14 +49,17 @@ pub(super) type Zones = Vec<(egui::Rect, Hot)>;
 
 /// Spoilers déjà révélés d'un message (état d'interface, gardé par egui).
 #[derive(Clone, Default)]
-struct Revealed(Vec<u32>);
+struct Revealed(Vec<u32>, bool);
 
 fn revealed_id(msg: u64) -> Id {
     Id::unique(("spoilers-révélés", msg))
 }
 
+/// Spoilers révélés du message ; `all` (réglage « Afficher le contenu masqué ») : tous le sont d'emblée.
 fn revealed(ctx: &egui::Context, msg: u64) -> Revealed {
-    ctx.data(|d| d.get_temp::<Revealed>(revealed_id(msg))).unwrap_or_default()
+    let mut r = ctx.data(|d| d.get_temp::<Revealed>(revealed_id(msg))).unwrap_or_default();
+    r.1 = super::settings::local::spoilers_open(ctx);
+    r
 }
 
 fn reveal(ctx: &egui::Context, msg: u64, n: u32) {
@@ -373,7 +376,7 @@ fn jumbo(doc: &Doc) -> bool {
 
 impl Render<'_> {
     fn hidden(&self, spoiler: Option<u32>) -> Option<u32> {
-        spoiler.filter(|n| !self.open.0.contains(n))
+        spoiler.filter(|n| !self.open.1 && !self.open.0.contains(n))
     }
 
     fn lead(&self, line: &mut Line, lead: &[Lead]) {
@@ -1327,6 +1330,31 @@ mod tests {
         let bands: Vec<usize> = shapes.iter().enumerate().filter(|(_, s)| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.height() < 3.0 && r.rect.width() > 4.0 && r.fill != Color32::TRANSPARENT)).map(|(i, _)| i).collect();
         assert_eq!(bands.len(), 2, "{bands:?}");
         assert!(bands.iter().all(|&i| i > text_at), "bandes {bands:?} après le texte {text_at}");
+    }
+
+    /// « Afficher le contenu masqué » ouvert : le spoiler se lit d'emblée, sans zone de clic.
+    #[test]
+    fn spoiler_is_shown_without_a_click_when_the_setting_opens_it() {
+        let t = Tokens::default();
+        let d = parse("avant ||secret|| après", &Fake);
+        let ctx = egui::Context::default();
+        let zones_of = |ctx: &egui::Context| {
+            let mut zones = Zones::new();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    zones.clear();
+                    doc_ui(ui, &t, Lang::Fr, 9, &d, &[], false, &mut zones);
+                });
+                out.textures_delta.clear();
+            }
+            zones.len()
+        };
+        assert_eq!(zones_of(&ctx), 1, "au clic : une zone à cliquer");
+        crate::ui::settings::local::set_spoilers_open(&ctx, true);
+        assert_eq!(zones_of(&ctx), 0, "ouvert d'emblée : plus rien à cliquer");
+        crate::ui::settings::local::set_spoilers_open(&ctx, false);
+        assert_eq!(zones_of(&ctx), 1);
     }
 
     /// Spoiler masqué : texte invisible sous un aplat arrondi de la couleur du jeton, cliquable ;

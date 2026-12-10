@@ -4,7 +4,8 @@
 //!
 //! Formes reconnues (celles du client web et de l'application officielle) :
 //! `/channels/{serveur|@me}/{salon}[/{message}]`, `/channels/{serveur}`,
-//! `/invite/{code}`, `discord.gg/{code}`, `/users/{id}`, `/app` et
+//! `/invite/{code}`, `discord.gg/{code}`, `/gifts/{code}`, `discord.gift/{code}`
+//! (carte en lecture seule), `/users/{id}`, `/app` et
 //! `/channels/@me` (accueil).
 
 /// Ce qu'un lien ouvre dans Ferrocord.
@@ -18,12 +19,16 @@ pub enum Target {
     Message { guild: Option<u64>, channel: u64, message: u64 },
     Invite(String),
     User(u64),
+    /// Lien cadeau (`discord.gift/{code}`, `/gifts/{code}`) : sa carte, en lecture seule.
+    Gift(String),
 }
 
 /// Domaines du client web de Discord.
 const WEB_HOSTS: [&str; 6] = ["discord.com", "www.discord.com", "ptb.discord.com", "canary.discord.com", "discordapp.com", "www.discordapp.com"];
 /// Domaines des invitations courtes.
 const INVITE_HOSTS: [&str; 2] = ["discord.gg", "www.discord.gg"];
+/// Domaines des liens cadeaux courts.
+const GIFT_HOSTS: [&str; 2] = ["discord.gift", "www.discord.gift"];
 /// Longueur maximale d'un lien accepté (un lien de message en fait moins de 100).
 pub const MAX_LINK: usize = 512;
 
@@ -59,13 +64,13 @@ pub fn parse(link: &str) -> Option<Target> {
     let path = clean_path(&link[offset..]);
     if WEB_HOSTS.contains(&host) {
         route(&path)
-    } else if INVITE_HOSTS.contains(&host) {
+    } else if INVITE_HOSTS.contains(&host) || GIFT_HOSTS.contains(&host) {
         let mut parts = path.split('/').filter(|s| !s.is_empty());
         let code = parts.next()?;
         if parts.next().is_some() {
             return None;
         }
-        invite(code)
+        if GIFT_HOSTS.contains(&host) { gift(code) } else { invite(code) }
     } else {
         None
     }
@@ -89,6 +94,12 @@ fn invite(code: &str) -> Option<Target> {
     ok.then(|| Target::Invite(code.to_string()))
 }
 
+/// Code cadeau : lettres et chiffres seulement (ni tiret, ni barre).
+fn gift(code: &str) -> Option<Target> {
+    let ok = (2..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
+    ok.then(|| Target::Gift(code.to_string()))
+}
+
 /// Chemin du client web → cible.
 fn route(path: &str) -> Option<Target> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -99,6 +110,7 @@ fn route(path: &str) -> Option<Target> {
         ["channels", g, c, m] => Some(Target::Message { guild: guild(g)?, channel: id(c)?, message: id(m)? }),
         ["invite", code] => invite(code),
         ["users", u] => id(u).map(Target::User),
+        ["gifts", code] => gift(code),
         _ => None,
     }
 }
@@ -124,6 +136,18 @@ mod tests {
         assert_eq!(parse("https://discord.com/users/42?x=1#y"), Some(Target::User(42)));
         assert_eq!(parse("https://discord.gg/RustFr"), Some(Target::Invite("RustFr".into())));
         assert_eq!(parse("https://DISCORD.com/invite/abc-DEF"), Some(Target::Invite("abc-DEF".into())));
+    }
+
+    /// Liens cadeaux (lot L47) : leur carte, jamais l'achat.
+    #[test]
+    fn gift_links_open_the_read_only_card() {
+        assert_eq!(parse("https://discord.gift/AbC123xyz"), Some(Target::Gift("AbC123xyz".into())));
+        assert_eq!(parse("https://www.discord.gift/AbC123xyz?x=1"), Some(Target::Gift("AbC123xyz".into())));
+        assert_eq!(parse("https://discord.com/gifts/AbC123xyz"), Some(Target::Gift("AbC123xyz".into())));
+        assert_eq!(parse("discord://-/gifts/AbC123xyz"), Some(Target::Gift("AbC123xyz".into())));
+        for bad in ["https://discord.gift/", "https://discord.gift/a", "https://discord.gift/ab-cd", "https://discord.gift/abc/def", "https://discord.com/gifts/ab%2Fc", "https://discord.gift.evil.tld/AbC123xyz"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

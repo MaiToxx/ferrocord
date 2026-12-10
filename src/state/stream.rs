@@ -155,10 +155,13 @@ impl StreamConn {
 pub enum StreamCmd {
     /// `GET /streams/{clé}/preview` : image d'aperçu d'un direct de serveur.
     Preview { key: String },
+    /// `POST /streams/{clé}/preview` : image JPEG de mon propre direct de serveur
+    /// (voir `voice::video`, une toutes les 5 minutes).
+    UploadPreview { key: String, jpeg: Vec<u8> },
 }
 
 /// Durée pendant laquelle l'aperçu d'un direct (ou son échec) est gardé : pas de nouvelle requête avant.
-pub const PREVIEW_KEEP_MS: i64 = 60_000;
+pub const PREVIEW_KEEP_MS: i64 = 300_000;
 /// Une demande sans réponse depuis ce temps ne retient plus les autres.
 const PREVIEW_LOST_MS: i64 = 30_000;
 /// Aperçus gardés au plus.

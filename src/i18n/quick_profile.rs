@@ -87,8 +87,6 @@ pub mod t {
         ED_STATUS_HINT = "Définir un statut", "Set a status";
         ED_STATUS_TIP = "Statut personnalisé (enregistré à part)", "Custom status (saved separately)";
         // Barre d'enregistrement.
-        ED_UNSAVED = "Attention, des modifications n'ont pas été enregistrées", "Careful, you have unsaved changes";
-        ED_RESET = "Réinitialiser", "Reset";
         ED_CAPTCHA = "Discord demande une vérification (captcha)\u{a0}: Ferrocord s'arrête là. Faites ce changement dans l'application officielle.", "Discord asks for a verification (captcha): Ferrocord stops here. Make this change in the official app.";
         // Colonne de droite : widgets de jeux.
         ED_TAB_BOARD = "Tableau", "Board";

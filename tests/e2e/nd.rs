@@ -552,6 +552,46 @@ async fn join_requests_are_listed_and_decided_one_click_each() {
     assert_eq!(s.http.requests().len(), before + 2);
 }
 
+/// Guide du serveur : une lecture à l'ouverture, un envoi par clic (corps complet), puis une relecture ; 404 : pas de guide.
+#[tokio::test]
+async fn server_guide_is_read_then_written_by_one_request_and_read_again() {
+    use ferrocord::state::home::HomeEvent;
+    let path = format!("/api/v10/guilds/{BETA}/new-member-welcome");
+    let mut s = connected(USER_TOKEN, "ready_user_classic").await;
+    assert!(s.client.store.can_edit_home(BETA), "propriétaire du serveur");
+    s.http.on("GET", &path, [Response::ok(fixture("nd/rest_new_member_welcome")), Response::ok(fixture("nd/rest_new_member_welcome"))]);
+    s.http.on("PATCH", &path, [Response::ok(fixture("nd/rest_new_member_welcome"))]);
+    s.client.store.home_open(BETA);
+    s.client.flush();
+    let r = s.http.next_request().await;
+    plain(&r);
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", path.as_str()));
+    s.client.until("guide", |e| matches!(e, Event::Home(HomeEvent::Loaded { result: Ok(Some(_)), .. }))).await;
+    let Remote::Ready(Some(mut guide)) = s.client.store.home.guide.clone() else { panic!("guide lu attendu") };
+    assert_eq!((guide.tasks.len(), guide.resources.len()), (2, 2));
+    guide.tasks.remove(0);
+    guide.message = "Salut !".into();
+    assert!(s.client.store.home_save(&guide));
+    assert!(!s.client.store.home_save(&guide), "un envoi à la fois");
+    s.client.flush();
+    let r = s.http.next_request().await;
+    plain(&r);
+    let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("PATCH", path.as_str()));
+    assert_eq!(body["welcome_message"], json!({ "author_ids": ["1000000000000000001"], "message": "Salut !" }));
+    assert_eq!((body["enabled"].clone(), body["new_member_actions"].as_array().map(Vec::len), body["resource_channels"].as_array().map(Vec::len)), (json!(true), Some(1), Some(2)));
+    assert_eq!(body["new_member_actions"][0]["channel_id"], "3000000000000000013");
+    s.client.until("enregistré", |e| matches!(e, Event::Home(HomeEvent::Saved { result: Ok(()), .. }))).await;
+    assert!(s.client.store.home_take_saved());
+    // Le guide est relu après l'enregistrement.
+    s.client.until("relu", |e| matches!(e, Event::Home(HomeEvent::Loaded { result: Ok(Some(_)), .. }))).await;
+    // Pas de guide : 404, lecture vide et non une erreur.
+    s.http.on("GET", &path, [Response::error(404, "Unknown")]);
+    s.client.store.home_open(BETA);
+    s.client.flush();
+    s.client.until("sans guide", |e| matches!(e, Event::Home(HomeEvent::Loaded { result: Ok(None), .. }))).await;
+}
+
 /// Répertoire d'applications : catégories et liste à l'ouverture, une recherche par geste, que des lectures.
 #[tokio::test]
 async fn app_directory_is_read_on_open_and_searched_by_a_gesture() {

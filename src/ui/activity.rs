@@ -400,6 +400,17 @@ impl App {
         if self.store.activity.manual != self.local.prefs.games {
             self.store.activity.set_manual(self.local.prefs.games.clone());
         }
+        // Mode streamer automatique : le sondage cherche aussi le logiciel de diffusion tant que
+        // le réglage est actif ; le mode suit son apparition et son départ.
+        let auto = self.local.prefs.streamer.auto;
+        if self.store.activity.watch_streamer != auto {
+            self.store.activity.watch_streamer = auto;
+        }
+        if let Some(on) = self.store.activity.streamer_step(auto, self.local.prefs.streamer.on) {
+            let mut p = self.local.prefs.clone();
+            p.streamer.on = on;
+            self.set_local_prefs(p);
+        }
         // Jeux vus récemment et leurs masques : les préférences font foi ; un
         // jeu qui démarre s'y range (une écriture par partie, pas par relevé).
         if self.store.activity.recent != self.local.prefs.recent_games {

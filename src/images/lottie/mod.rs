@@ -47,12 +47,12 @@ fn target(w: f64, h: f64, fit: Fit) -> (u32, u32) {
 
 /// Nombre d'images et taille qui tiennent dans le budget : d'abord moins
 /// d'images par seconde, puis une image plus petite.
-fn plan(seconds: f64, fps: f64, (w, h): (u32, u32), max: usize) -> (usize, (u32, u32)) {
+fn plan(seconds: f64, fps: f64, (w, h): (u32, u32), max: usize, budget: usize) -> (usize, (u32, u32)) {
     let max = max.clamp(1, anim::MAX_FRAMES);
     let wanted = ((seconds * fps.min(MAX_FPS)).round() as usize).clamp(1, max);
     let least = ((seconds * fps.min(MIN_FPS)).round() as usize).clamp(1, wanted);
     let bytes = |w: u32, h: u32| w as usize * h as usize * 4;
-    let fits = (anim::MAX_ANIM_BYTES / bytes(w, h).max(1)).max(1);
+    let fits = (budget / bytes(w, h).max(1)).max(1);
     if wanted <= fits {
         return (wanted, (w, h));
     }
@@ -60,27 +60,32 @@ fn plan(seconds: f64, fps: f64, (w, h): (u32, u32), max: usize) -> (usize, (u32,
         return (fits, (w, h));
     }
     // Encore trop : la surface est réduite pour que `least` images tiennent.
-    let scale = (anim::MAX_ANIM_BYTES as f64 / (least * bytes(w, h)) as f64).sqrt();
+    let scale = (budget as f64 / (least * bytes(w, h)) as f64).sqrt();
     let shrink = |v: u32| ((f64::from(v) * scale).floor() as u32).max(1);
     (least, (shrink(w), shrink(h)))
 }
 
 /// Images de l'animation Lottie `bytes`, dessinées à la taille de `fit`.
 pub fn frames(bytes: &[u8], fit: Fit, max: usize) -> Result<Frames, DecodeError> {
-    frames_within(bytes, fit, max, draw::MAX_WORK).map(|(frames, _)| frames)
+    frames_in(bytes, fit, max, anim::MAX_ANIM_BYTES)
 }
 
-/// [`frames`] pour `budget` unités de travail au plus (voir `draw::Work`),
+/// [`frames`] pour au plus `budget` octets de pixels.
+pub fn frames_in(bytes: &[u8], fit: Fit, max: usize, budget: usize) -> Result<Frames, DecodeError> {
+    frames_within(bytes, fit, max, draw::MAX_WORK, budget).map(|(frames, _)| frames)
+}
+
+/// [`frames`] pour `work` unités de travail au plus (voir `draw::Work`),
 /// et le travail compté.
-fn frames_within(bytes: &[u8], fit: Fit, max: usize, budget: u64) -> Result<(Frames, u64), DecodeError> {
+fn frames_within(bytes: &[u8], fit: Fit, max: usize, work: u64, bytes_budget: usize) -> Result<(Frames, u64), DecodeError> {
     if bytes.len() > MAX_JSON {
         return Err(DecodeError::TooLarge { width: 0, height: 0 });
     }
     let comp = model::parse(bytes).ok_or_else(|| DecodeError::Corrupt("animation Lottie illisible".into()))?;
     let seconds = (comp.op - comp.ip) / comp.fr;
-    let (count, (w, h)) = plan(seconds, comp.fr, target(comp.w, comp.h, fit), max);
+    let (count, (w, h)) = plan(seconds, comp.fr, target(comp.w, comp.h, fit), max, bytes_budget);
     let (w16, h16) = (u16::try_from(w).map_err(|_| DecodeError::TooLarge { width: w, height: h })?, u16::try_from(h).map_err(|_| DecodeError::TooLarge { width: w, height: h })?);
-    let mut renderer = draw::Renderer::new(&comp, w16, h16, budget);
+    let mut renderer = draw::Renderer::new(&comp, w16, h16, work);
     let delay = Duration::from_secs_f64((seconds / count as f64).clamp(0.008, 60.0));
     let step = (comp.op - comp.ip) / count as f64;
     let mut out: Frames = Vec::with_capacity(count);

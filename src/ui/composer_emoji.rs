@@ -347,6 +347,32 @@ impl App {
         }
     }
 
+    /// Bouton d'envoi (réglage local « Bouton d'envoi »), tout à droite de la saisie : un avion de
+    /// papier, couleur d'accent quand il y a quelque chose à envoyer. Renvoie `true` au clic.
+    pub(super) fn send_button(&mut self, ui: &mut egui::Ui, t: &Tokens, ready: bool) -> bool {
+        let tip = crate::i18n::table::s::t::SEND_MESSAGE.get(self.lang);
+        let side = emoji::row_height(ui, &egui::TextStyle::Body.resolve(ui.style()));
+        let hit = t.composer_button(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y).max(side));
+        let side = t.composer_glyph(side, false);
+        let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(hit), Sense::click());
+        crate::sonde!(ui, "saisie.envoi", rect, survol = resp.hovered() || resp.has_focus());
+        let k = crate::ui::motion::toward(ui.ctx(), resp.id, resp.hovered() || resp.has_focus(), t.composer_button_secs(crate::ui::motion::dur::HOVER));
+        if k > 0.0 {
+            let (fill, radius) = t.composer_button_fill();
+            ui.painter().rect_filled(rect, radius, fill.gamma_multiply(k));
+        }
+        let at = crate::ui::util::pixel_square(ui, rect.center() - egui::Vec2::splat(side / 2.0), side);
+        let ink = if ready { t.colors.accent } else { crate::ui::motion::mix(t.colors.muted, t.colors.text_strong, k) };
+        // Avion de papier : pointe à droite, encoche à l'arrière.
+        let p = |x: f32, y: f32| egui::pos2(at.left() + at.width() * x, at.top() + at.height() * y);
+        // Deux triangles (la forme est concave).
+        for (a, b) in [(p(0.08, 0.1), p(0.26, 0.5)), (p(0.08, 0.9), p(0.26, 0.5))] {
+            ui.painter().add(egui::Shape::convex_polygon(vec![a, p(0.96, 0.5), b], ink, egui::Stroke::NONE));
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        resp.on_hover_text(tip).clicked()
+    }
+
     /// Bouton « GIF » : le mot dans un cadre arrondi.
     pub(super) fn gif_button(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let tip = gt::OPEN_GIFS.get(self.lang);

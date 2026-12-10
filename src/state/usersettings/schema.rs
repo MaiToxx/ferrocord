@@ -138,6 +138,8 @@ pub enum Key {
     ImageDescriptions,
     CommandSuggestions,
     TtsCommand,
+    /// Affichage du contenu masqué (`ON_CLICK`, `IF_MODERATOR`, `ALWAYS`).
+    RenderSpoilers,
     MessageCompact,
     // Notifications du compte.
     InAppNotifications,
@@ -184,6 +186,8 @@ impl Key {
             Key::ImageDescriptions => (&[TEXT_AND_IMAGES, 7], BoolWrap(false)),
             Key::CommandSuggestions => (&[TEXT_AND_IMAGES, 8], BoolWrap(true)),
             Key::TtsCommand => (&[TEXT_AND_IMAGES, 16], BoolWrap(true)),
+            // Absent : au clic.
+            Key::RenderSpoilers => (&[TEXT_AND_IMAGES, 4], StrWrap),
             Key::MessageCompact => (&[TEXT_AND_IMAGES, 17], BoolWrap(false)),
             Key::InAppNotifications => (&[NOTIFICATIONS, 1], BoolWrap(true)),
             Key::GoLiveNotify => (&[NOTIFICATIONS, 2], BoolWrap(true)),
@@ -205,6 +209,41 @@ impl Key {
 
     pub fn top(self) -> u32 {
         self.def().0[0]
+    }
+}
+
+/// Valeurs de `render_spoilers`, dans l'ordre de l'interface.
+pub const SPOILERS_ON_CLICK: &str = "ON_CLICK";
+pub const SPOILERS_IF_MODERATOR: &str = "IF_MODERATOR";
+pub const SPOILERS_ALWAYS: &str = "ALWAYS";
+
+/// Quand le contenu masqué (spoilers) s'affiche sans clic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpoilerMode {
+    #[default]
+    OnClick,
+    /// Sur les serveurs où je peux supprimer les messages des autres.
+    IfModerator,
+    Always,
+}
+
+impl SpoilerMode {
+    /// Valeur du champ ; une valeur absente ou inconnue vaut « au clic ».
+    pub fn of(value: &str) -> SpoilerMode {
+        match value {
+            SPOILERS_IF_MODERATOR => SpoilerMode::IfModerator,
+            SPOILERS_ALWAYS => SpoilerMode::Always,
+            _ => SpoilerMode::OnClick,
+        }
+    }
+
+    /// Le contenu masqué s'affiche-t-il d'emblée, selon que je modère le serveur du salon ?
+    pub fn open(self, moderator: bool) -> bool {
+        match self {
+            SpoilerMode::OnClick => false,
+            SpoilerMode::IfModerator => moderator,
+            SpoilerMode::Always => true,
+        }
     }
 }
 
@@ -371,6 +410,29 @@ mod tests {
         assert_eq!(read(&m, Key::AfkTimeout).unwrap(), SValue::U32(90));
         assert_eq!(Key::AfkTimeout.def().0, &[5, 6]);
         assert_eq!(m.message(5).unwrap().and_then(|v| v.message(6).unwrap()).and_then(|w| w.varint(1)), Some(90));
+    }
+
+    /// Affichage du contenu masqué : `text_and_images` (6), champ 4, enveloppe de `StringValue` ;
+    /// absent, la chaîne est vide (au clic) ; le voisinage et les champs inconnus restent.
+    #[test]
+    fn render_spoilers_is_a_string_wrapper_in_text_and_images() {
+        let mut m = Msg::default();
+        m.set(777, Value::Varint(1));
+        assert_eq!(read(&m, Key::RenderSpoilers).unwrap(), SValue::Str(String::new()));
+        write(&mut m, Key::GifAutoPlay, &SValue::Bool(false)).unwrap();
+        write(&mut m, Key::RenderSpoilers, &SValue::Str(SPOILERS_ALWAYS.into())).unwrap();
+        assert_eq!(read(&m, Key::RenderSpoilers).unwrap(), SValue::Str("ALWAYS".into()));
+        assert_eq!(Key::RenderSpoilers.def().0, &[6, 4]);
+        let raw = m.message(top::TEXT_AND_IMAGES).unwrap().unwrap();
+        assert_eq!(raw.message(4).unwrap().and_then(|w| w.string(1)).as_deref(), Some("ALWAYS"));
+        assert_eq!(read(&m, Key::GifAutoPlay).unwrap(), SValue::Bool(false));
+        assert_eq!(m.varint(777), Some(1));
+        let modes = [("", SpoilerMode::OnClick), ("ON_CLICK", SpoilerMode::OnClick), ("IF_MODERATOR", SpoilerMode::IfModerator), ("ALWAYS", SpoilerMode::Always), ("inconnu", SpoilerMode::OnClick)];
+        assert!(modes.iter().all(|(s, m)| SpoilerMode::of(s) == *m));
+        assert!(!SpoilerMode::OnClick.open(true) && SpoilerMode::Always.open(false) && SpoilerMode::IfModerator.open(true) && !SpoilerMode::IfModerator.open(false));
+        // Aller-retour par les octets.
+        let again = Msg::decode(&m.encode()).unwrap();
+        assert_eq!(read(&again, Key::RenderSpoilers).unwrap(), SValue::Str("ALWAYS".into()));
     }
 
     #[test]

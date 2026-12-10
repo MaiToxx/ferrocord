@@ -35,6 +35,7 @@
 //!   `profil`, `statut`, `confidentialite`, `applications`, `appareils`,
 //!   `comptes-lies`, `facturation`, `apparence`, `texte`, `notifications`,
 //!   `langue`, `dossiers`, `ferrocord`, `raccourcis`, `voix` : périphériques inventés et test du micro, `plugins`, `plugins-reglages` : fenêtre de réglages d'un plugin), réponses du compte fictives ;
+//! - `--bouton-envoi` : réglage local « Bouton d'envoi » posé (bouton à droite de la saisie) ;
 //! - `--hover-none` : la souris est ignorée (aucun survol sur la capture) ;
 //! - `--cadence ecran|120|60` : limite d'images par seconde (réglage « Avancés », lot « cadence ») ;
 //! - `--pointer x,y` : pointeur immobile à cette position (en points), pour un survol ;
@@ -45,7 +46,11 @@
 //! - `--middle-hold` : avec `--pointer`, appui du bouton du milieu à cette position, maintenu
 //!   jusqu'à la capture (repère rond du défilement au clic du milieu, lot L96) ;
 //! - `--notice` : une notification (sur l'écran de connexion : une erreur) au départ ;
-//! - `--brouillon` : avec `--scene parametres-serveur`, `salons`, `salons-permissions` (une dérogation de plus ; l'avertissement de perte d'accès ne paraît pas en aperçu), `role`, ou `--settings profil`, un brouillon modifié (la barre « modifications non enregistrées » s'affiche ; lot L29) ;
+//! - `--brouillon` : un brouillon modifié sur la page ouverte (scènes `parametres-serveur`, `salons`,
+//!   `salons-permissions`, `role`, `role-permissions`, ou `--settings profil`) : la barre
+//!   « modifications non enregistrées » s'affiche (lot L29) ; avec `--refuse`, la fermeture est refusée
+//!   (filet et texte rouges, tremblement) ; avec `--perte-acces`, sur `salons-permissions`, l'avertissement
+//!   de perte d'accès ;
 //! - `--profile` : carte de profil d'Alice ouverte (vues `guild` et `dm`) ;
 //! - `--profile-full` : profil complet d'Alice ouvert (onglet « À propos ») ;
 //! - `--lang fr|en` : langue de l'interface (par défaut : celle du système) ;
@@ -72,10 +77,12 @@
 //!   changent aucun pixel de la vue choisie, puis quitte ; `--only` limite
 //!   l'audit à quelques jetons ;
 //! - `--ptt` : avec `--settings voix` ou `--settings raccourcis`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
+//! - `--globales` : avec `--settings voix`, le micro sur le bouton de souris 4 et le casque sur une touche sans code global : notes d'état sous la case « Raccourcis vocaux depuis toute application » (lot L35) ;
 //! - `--bureau-bloque` : avec `--settings notifications`, un bureau branché (`desk::Recorder`) auquel Windows a déjà répondu « notifications bloquées » : ligne rouge de la section Bureau ;
 //! - `--set section.clé=valeur` (répétable) : change un jeton du préréglage,
 //!   par exemple `--set mise_en_page.avatar_shape=carres` ;
 //! - `--no-images` : avatars et icônes jamais chargés (remplaçants seuls) ;
+//! - `--scene cadeau` ou `cadeau-utilise` : carte d'un lien cadeau, en lecture seule (lot L47) ;
 //! - `--scene <nom>` : situation de la liste de messages (vue `guild`) :
 //!   `nouveaux` (ligne « Nouveaux messages » à l'ouverture de #général),
 //!   `bouton` (vue remontée puis messages arrivés : bouton du bas),
@@ -107,6 +114,7 @@
 //!   en image dans le texte, en grand, en réaction et dans un statut, emoji
 //!   du serveur, autocollants, sélecteur d'emojis de la saisie ouvert ; les
 //!   images des emojis sont générées : l'aperçu ne contacte aucun réseau),
+//!   `gif-joint` (lot L11 : long GIF joint, 120 images de 480 × 270 ; avec `--pointer` sur l'image et `--left-click`, la visionneuse),
 //!   `gifs` (sélecteur de GIF : favoris, tendances, catégories), `gifs-recherche`
 //!   (résultats de « chat »), `gifs-favoris` (favoris du compte ; lot G),
 //!   `super-reaction` (sélecteur de réaction d'un compte Nitro, super réaction active),
@@ -122,7 +130,7 @@
 //!   `parametres-serveur-boosts` (fenêtre « Paramètres du serveur » d'Alpha, lot A8 + A9) ;
 //!   `role-voir` (onglet « Voir en tant que ce rôle » : catégorie, salon masqué, lecture seule, forum, salon inconnu),
 //!   `membres-sans-role` (page Membres filtrée sur « Sans rôle »), `membres-filtres` (recherche avancée ouverte,
-//!   résultat fictif), `verification-edition` (éditeur du formulaire de vérification), `verification-desactivation` (le même, vérification décochée : sort des demandes en attente), `parametres-serveur-tag`
+//!   résultat fictif), `verification-edition` (éditeur du formulaire de vérification), `verification-desactivation` (le même, vérification décochée : sort des demandes en attente), `parametres-serveur-tag`, `parametres-guide` (page « Guide du serveur » d'Alpha, jeu synthétique)
 //!   (Vue d'ensemble défilée jusqu'au tag du serveur ; lot L45) ;
 //!   `salons`, `salons-permissions`, `salons-creer`, `salons-serveur`
 //!   (« Modifier le salon », création, page Salons du serveur, vue `guild`) ;
@@ -135,6 +143,8 @@
 //!   (barre de contrôle pendant un partage d'écran) : phase 5, lot M4 ;
 //!   `appel-direct-sans-image` (direct d'Ève abandonné faute d'image : texte et
 //!   bouton « Réessayer » sous son avatar) : lot L123 ;
+//!   `appel-discussion` (discussion du salon à côté de l'appel) : lot L33 ;
+//!   `appel-incrustee` (direct d'Ève regardé, vue sur un salon de texte : la tuile flotte au coin bas-droit) : lot L36 ;
 //!   `partage` (sélecteur de partage, onglet Applications), `partage-ecrans`,
 //!   `partage-appareils`, `partage-camera` (aperçu avant d'allumer la caméra),
 //!   `partage-qualite` (menu de l'engrenage) : sources et images inventées ;
@@ -306,6 +316,10 @@ impl Source for Generated {
     /// Image jointe : un dégradé à la taille demandée, différent selon l'adresse.
     fn media_url(&self, url: &str, width: u32, height: u32) -> String {
         let id = url.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+        // GIF joint (scène `gif-joint`) : une animation longue, à la taille demandée.
+        if url.contains(".gif") {
+            return format!("apercu://gif-long/{id}/{width}x{height}");
+        }
         format!("apercu://media/{id}/{width}x{height}")
     }
 
@@ -925,6 +939,23 @@ Troisième ligne
     }
     let mut parts = url.strip_prefix("apercu://")?.split('/');
     let (kind, id, size) = (parts.next()?, parts.next()?.parse::<u64>().ok()?, parts.next()?);
+    if kind == "gif-long" {
+        let (w, h) = size.split_once('x')?;
+        let (w, h) = (w.parse::<u32>().ok()?.clamp(2, 1024), h.parse::<u32>().ok()?.clamp(2, 1024));
+        // 120 images à 40 ms : une barre claire parcourt l'image, avec des fines
+        // lignes pour juger de la netteté.
+        return gif(
+            (0..120u32).map(|i| {
+                let bar = (i * w / 120) as i64;
+                image::RgbaImage::from_fn(w, h, |x, y| {
+                    let fine = if (x + y) % 6 < 3 { 18u8 } else { 0 };
+                    let near = (i64::from(x) - bar).abs() < i64::from(w / 12);
+                    if near { image::Rgba([250, 220, 120, 255]) } else { image::Rgba([40 + fine, 70 + fine + (y * 80 / h) as u8, 170 - (y * 60 / h) as u8, 255]) }
+                })
+            }),
+            40,
+        );
+    }
     if kind == "emoji-anime" {
         return generate_anim(id, size.parse::<u32>().ok()?.clamp(1, 512));
     }
@@ -1880,6 +1911,10 @@ enum Scene {
     AppelPartage,
     /// `Appel`, direct d'Ève abandonné faute d'image (« Aucune image… », « Réessayer »).
     AppelDirectSansImage,
+    /// `Appel`, discussion du salon ouverte à côté de l'appel (volet redimensionnable à droite).
+    AppelDiscussion,
+    /// Direct d'Ève regardé, salon de texte affiché : tuile incrustée au coin bas-droit (lot L36).
+    AppelIncrustee,
     /// Ligne « Nouveaux messages » à l'ouverture de #général.
     Nouveaux,
     /// Vue remontée, puis des messages arrivent : bouton « nouveaux messages ».
@@ -1970,8 +2005,16 @@ enum Scene {
     /// Vidéos des liens (lot VID) : GIF en vidéo, lien direct sans vignette,
     /// site de vidéos (bouton de lecture vers le navigateur).
     VideosLiens,
+    /// Long GIF joint (lot L11) : 120 images de 480 × 270 à 40 ms, jouées en
+    /// entier à une taille réduite ; avec `--pointer` et `--left-click` sur
+    /// l'image, la visionneuse s'ouvre sur le GIF.
+    GifJoint,
     /// Fenêtre de confirmation d'un lien externe (lot VID).
     LienExterne,
+    /// Carte d'un lien cadeau, en lecture seule (lot L47) : cadeau à récupérer.
+    Cadeau,
+    /// Carte d'un lien cadeau déjà utilisé (lot L47).
+    CadeauUtilise,
     /// Parures des profils (lot P) : décorations, plaques, tags, styles de nom,
     /// rôles en dégradé, avatar et bannière animés d'Alice ; animations
     /// réduites (rien ne bouge sans le pointeur : capture stable).
@@ -2222,6 +2265,7 @@ enum Scene {
     VerificationDesactivation,
     /// Vue d'ensemble d'Alpha, défilée jusqu'au tag du serveur (lot L45).
     ParametresTag,
+    ParametresGuide,
     /// Dialogue des rôles et du pseudo d'un membre.
     MembreRoles,
     /// Paramètres du serveur Alpha sur une page de la modération (lots A4 + A5) :
@@ -2666,6 +2710,17 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             s.apply(e);
         }
     }
+    if scene == Some(Scene::GifJoint) {
+        use serde_json::json;
+        let mut v = fixture("message_create_voice");
+        v["d"]["flags"] = json!(0);
+        v["d"]["content"] = json!("Un long GIF : toute la boucle joue, un peu moins nette.");
+        let path = format!("attachments/{GENERAL}/5000000000000000601/long.gif?ex=00000000&is=00000000&hm=00");
+        v["d"]["attachments"] = json!([{ "id": "5000000000000000601", "filename": "long.gif", "size": 2_400_000, "url": format!("https://cdn.discordapp.com/{path}"), "proxy_url": format!("https://media.discordapp.net/{path}"), "content_type": "image/gif", "width": 480, "height": 270 }]);
+        for e in packet(&v) {
+            s.apply(e);
+        }
+    }
     if matches!(scene, Some(Scene::Videos | Scene::VideosLiens)) {
         use serde_json::json;
         let mut v = fixture("message_create_voice");
@@ -2762,6 +2817,33 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             v["d"]["attachments"] = json!(files);
             v["d"]["embeds"] = json!([]);
             for e in packet(&v) {
+                s.apply(e);
+            }
+        }
+        // Scène `mosaique` : un embed riche suivi de trois embeds image de même adresse (galerie en
+        // mosaïque), puis un embed à champs en ligne et vignette latérale (lot L21).
+        if scene == Some(Scene::Mosaique) {
+            let ext = "https://images-ext-1.discordapp.net/external/fictif/https";
+            let image = |n: u32, w: u32, h: u32| json!({ "type": "rich", "url": "https://galerie.exemple.invalid/p/42", "image": { "url": format!("https://galerie.exemple.invalid/{n}.png"), "proxy_url": format!("{ext}/galerie.exemple.invalid/{n}.png"), "width": w, "height": h } });
+            let mut gallery = fixture("message_create_voice");
+            gallery["d"]["flags"] = json!(0);
+            gallery["d"]["id"] = json!((last + 10).to_string());
+            gallery["d"]["content"] = json!("Embeds de même adresse");
+            gallery["d"]["attachments"] = json!([]);
+            gallery["d"]["embeds"] = json!([
+                { "type": "rich", "url": "https://galerie.exemple.invalid/p/42", "title": "Les photos de la sortie", "description": "Trois vues du diorama terminé.", "color": 0x1d9bf0, "author": { "name": "Atelier fictif" } },
+                image(1, 1200, 800), image(2, 800, 800), image(3, 900, 1200)
+            ]);
+            let mut fields = fixture("message_create_voice");
+            fields["d"]["flags"] = json!(0);
+            fields["d"]["id"] = json!((last + 11).to_string());
+            fields["d"]["content"] = json!("Embed à champs en ligne et vignette");
+            fields["d"]["attachments"] = json!([]);
+            fields["d"]["embeds"] = json!([{ "type": "rich", "title": "Dépôt mis à jour : version 2.4", "description": "Signaux lumineux et plaque tournante.", "color": 0x2ecc71,
+                "thumbnail": { "url": "https://galerie.exemple.invalid/vignette.png", "proxy_url": format!("{ext}/galerie.exemple.invalid/vignette.png"), "width": 400, "height": 400 },
+                "fields": [{ "name": "Voies", "value": "12", "inline": true }, { "name": "Aiguillages", "value": "27", "inline": true }, { "name": "Signaux", "value": "8", "inline": true }, { "name": "Wagons", "value": "140", "inline": true }, { "name": "Notes", "value": "Version stable, sans régression connue." }],
+                "footer": { "text": "Journal automatique du dépôt" } }]);
+            for e in packet(&gallery).into_iter().chain(packet(&fields)) {
                 s.apply(e);
             }
         }
@@ -2883,7 +2965,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             }
         }
     }
-    if matches!(scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage)) {
+    if matches!(scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage | Scene::AppelDiscussion | Scene::AppelIncrustee)) {
         voice_store(&mut s);
         call_video_store(&mut s, scene);
     }
@@ -2927,7 +3009,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     // proposé ; l'aperçu me rend propriétaire d'Alpha et du serveur communautaire.
     if matches!(
         scene,
-        Some(Scene::ParametresServeur(_) | Scene::SalonsServeur | Scene::Moderation(_) | Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons | Scene::ParametresIntegration | Scene::ParametresBienvenue | Scene::VerificationEdition | Scene::VerificationDesactivation | Scene::ParametresTag)
+        Some(Scene::ParametresServeur(_) | Scene::SalonsServeur | Scene::Moderation(_) | Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons | Scene::ParametresIntegration | Scene::ParametresBienvenue | Scene::VerificationEdition | Scene::VerificationDesactivation | Scene::ParametresTag | Scene::ParametresGuide)
     ) {
         for g in s.guilds.iter_mut().filter(|g| g.id == ALPHA || g.id == COMMUNITY_GUILD) {
             g.owner_id = Some(ME);
@@ -3380,6 +3462,18 @@ fn salons_store(s: &mut Store) {
         ]);
         s.apply(Event::ChannelUpsert { guild_id: ALPHA, channel: c });
     }
+    // `--perte-acces` : je ne suis plus propriétaire, mes droits viennent de @everyone (voir, gérer les salons et
+    // les permissions) : retirer « Voir le salon » à @everyone me retire l'accès, la barre le dit.
+    if std::env::args().any(|a| a == "--perte-acces") {
+        if let Some(g) = s.guilds.iter_mut().find(|g| g.id == ALPHA) {
+            g.owner_id = Some(1);
+            g.me = Some(ferrocord::state::model::Member::default());
+        }
+        s.apply(Event::RoleUpsert { guild_id: ALPHA, role: Role { id: ALPHA, name: "@everyone".into(), color: 0, position: 0, permissions: P::VIEW_CHANNEL | P::MANAGE_CHANNELS | P::MANAGE_ROLES, mentionable: false } });
+    }
+    // Détails du salon, que « Modifier le salon » charge : de quoi bâtir les brouillons.
+    use ferrocord::state::admin::channels::{ChanEvent, Details};
+    s.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: GENERAL, guild_id: Some(ALPHA), kind: 0, name: "général".into(), topic: "Bienvenue sur le serveur de démonstration.".into(), ..Details::default() })));
 }
 
 /// Scène `non-lus` (lot L27) : Alpha reçoit un salon vocal, qui est mentionné deux fois, et
@@ -3501,7 +3595,7 @@ fn call_video_store(s: &mut Store, scene: Option<Scene>) {
     use ferrocord::state::video::Tile;
     s.video_set_camera(true);
     match scene {
-        Some(Scene::AppelDirect) => {
+        Some(sc @ (Scene::AppelDirect | Scene::AppelIncrustee)) => {
             let key = stream_key(Some(VOICE_GUILD), VOICE_ROOM, EVE);
             // Je suis dans le salon, sinon le direct n'est pas regardé et la tuile n'a ni boutons ni barre de son.
             s.voice.me = Some(ferrocord::state::voice::MyVoice { guild_id: Some(VOICE_GUILD), channel_id: VOICE_ROOM });
@@ -3512,7 +3606,9 @@ fn call_video_store(s: &mut Store, scene: Option<Scene>) {
                 }
             }
             s.apply(Event::Stream(StreamEvent::Connected { key: key.clone() }));
-            s.video_focus(Some(Tile::Stream(key)));
+            if sc == Scene::AppelDirect {
+                s.video_focus(Some(Tile::Stream(key)));
+            }
         }
         Some(Scene::AppelDirectSansImage) => {
             // Direct regardé sans qu'aucune image n'arrive : abandonné par le vrai chemin, 31 s plus tard.
@@ -4144,6 +4240,14 @@ impl Backend for Offline {
                         VerifyCmd::Edit { guild_id, .. } => VerifyEvent::Edited { guild_id, result: Ok(()) },
                     }));
                 }
+                // Guide du serveur (lot L45) : jeu d'essai synthétique ; l'enregistrement réussit.
+                Cmd::Home(c) => {
+                    use ferrocord::state::home::{HomeCmd, HomeEvent};
+                    self.push(Event::Home(match c {
+                        HomeCmd::Load { guild_id } => HomeEvent::Loaded { guild_id, result: Ok(ferrocord::net::decode_new_member_welcome(&fixture("nd/rest_new_member_welcome").to_string()).flatten()) },
+                        HomeCmd::Save { guild_id, .. } => HomeEvent::Saved { guild_id, result: Ok(()) },
+                    }));
+                }
                 // Résumés de salon (lot ND) : jeu d'essai synthétique.
                 Cmd::Summaries(ferrocord::state::summaries::SummaryCmd::Load { channel_id }) => self.push(Event::Summaries(ferrocord::state::summaries::SummaryEvent::Loaded { channel_id, result: Ok(ferrocord::net::decode_summaries(&fixture("nd/rest_channel_summaries").to_string()).unwrap_or_default()) })),
                 // Découverte de serveurs (lot ND) : jeux d'essai synthétiques, quelle que soit la recherche.
@@ -4160,6 +4264,8 @@ impl Backend for Offline {
                     let giftable = mine.iter().take(1).cloned().collect();
                     self.push(Event::Inventory(ferrocord::state::inventory::InventoryEvent::Loaded(Ok(ferrocord::state::inventory::Owned { mine, giftable }))));
                 }
+                // Lecture d'un code cadeau (lot L47) : l'aperçu pose lui-même la réponse inventée, aucune requête.
+                Cmd::Gift(_) => {}
                 Cmd::Quests(c) => {
                     use ferrocord::state::quests::{QuestCmd, QuestEvent};
                     match c {
@@ -4477,6 +4583,10 @@ struct Args {
     notice: bool,
     /// Brouillon modifié dans la fenêtre de paramètres ouverte (barre des modifications non enregistrées).
     brouillon: bool,
+    /// Avec `--brouillon` : la fermeture est refusée (filet et texte rouges, tremblement).
+    refuse: bool,
+    /// Avec `--brouillon` sur les permissions d'un salon : l'avertissement de perte d'accès.
+    perte_acces: bool,
     /// Jetons changés (`section.clé=valeur`).
     set: Vec<String>,
     no_images: bool,
@@ -4511,8 +4621,11 @@ struct Args {
     avatar_image: bool,
     /// `--ptt` : page Voix en appui-pour-parler (lot L03).
     ptt: bool,
+    /// `--globales` : page Voix avec un bouton de souris et une touche inutilisable sur les raccourcis globaux (lot L35).
+    globales: bool,
     /// `--bureau-bloque` : un bureau branché qui a déjà rendu « notifications bloquées par Windows ».
     desk_blocked: bool,
+    send_button: bool,
     /// Disposition mobile imposée, sur cet écran (`--mobile`, phase 7).
     mobile: Option<String>,
     /// Fichier JSON du relevé de l'image stable (`--releve`).
@@ -4540,6 +4653,8 @@ fn args() -> Result<Args, String> {
         middle_hold: false,
         notice: false,
         brouillon: false,
+        refuse: false,
+        perte_acces: false,
         set: Vec::new(),
         no_images: false,
         gallery: None,
@@ -4558,7 +4673,9 @@ fn args() -> Result<Args, String> {
         settings_page: None,
         avatar_image: false,
         ptt: false,
+        globales: false,
         desk_blocked: false,
+        send_button: false,
         mobile: None,
         releve: None,
         zone: None,
@@ -4605,7 +4722,9 @@ fn args() -> Result<Args, String> {
             "--settings" => a.settings_page = Some(it.next().ok_or("--settings attend une page (compte, profil, statut, confidentialite, applications, appareils, comptes-lies, facturation, apparence, texte, notifications, langue, dossiers, ferrocord, accessibilite, streamer, avances, donnees, activite, a-propos, raccourcis, voix, plugins, plugins-reglages)")?),
             "--avatar-image" => a.avatar_image = true,
             "--ptt" => a.ptt = true,
+            "--globales" => a.globales = true,
             "--bureau-bloque" => a.desk_blocked = true,
+            "--bouton-envoi" => a.send_button = true,
             "--mobile" => a.mobile = Some(it.next().ok_or("--mobile attend salons, discussion, membres, messages, notifications, vous ou appui-long")?),
             "--hover-none" => a.hover_none = true,
             "--screenshot" => a.screenshot = Some(it.next().ok_or("--screenshot attend un fichier .png")?.into()),
@@ -4629,6 +4748,8 @@ fn args() -> Result<Args, String> {
             "--middle-hold" => a.middle_hold = true,
             "--notice" => a.notice = true,
             "--brouillon" => a.brouillon = true,
+            "--refuse" => a.refuse = true,
+            "--perte-acces" => a.perte_acces = true,
             "--compte-passes" => a.count_passes = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--profile" => a.profile = true,
@@ -4752,7 +4873,10 @@ fn args() -> Result<Args, String> {
                     Some("lecteur-plein") => Scene::LecteurPlein,
                     Some("videos") => Scene::Videos,
                     Some("videos-liens") => Scene::VideosLiens,
+                    Some("gif-joint") => Scene::GifJoint,
                     Some("lien-externe") => Scene::LienExterne,
+                    Some("cadeau") => Scene::Cadeau,
+                    Some("cadeau-utilise") => Scene::CadeauUtilise,
                     Some("fils") => Scene::Fils,
                     Some("fil") => Scene::Fil,
                     Some("fil-membres") => Scene::FilMembres,
@@ -4842,6 +4966,7 @@ fn args() -> Result<Args, String> {
                     Some("verification-edition") => Scene::VerificationEdition,
                     Some("verification-desactivation") => Scene::VerificationDesactivation,
                     Some("parametres-serveur-tag") => Scene::ParametresTag,
+                    Some("parametres-guide") => Scene::ParametresGuide,
                     Some("membre-roles") => Scene::MembreRoles,
                     Some("moderation-securite") => Scene::Moderation(ferrocord::ui::guild_settings::Page::Safety),
                     Some("moderation-automod") => Scene::Moderation(ferrocord::ui::guild_settings::Page::AutoMod),
@@ -4869,8 +4994,10 @@ fn args() -> Result<Args, String> {
                     Some("deepfilternet-plugin") => Scene::VoixE4(6),
                     Some("appel") => Scene::Appel,
                     Some("appel-direct") => Scene::AppelDirect,
+                    Some("appel-incrustee") => Scene::AppelIncrustee,
                     Some("appel-partage") => Scene::AppelPartage,
                     Some("appel-direct-sans-image") => Scene::AppelDirectSansImage,
+                    Some("appel-discussion") => Scene::AppelDiscussion,
                     Some("sonnerie") => Scene::Sonnerie,
                     Some("appel-mp") => Scene::AppelMp,
                     Some("appel-sortant") => Scene::AppelSortant,
@@ -5037,6 +5164,8 @@ struct Preview {
     right_click: Option<u8>,
     /// `--left-click` : même suite que `right_click`, avec le bouton principal.
     left_click: Option<u8>,
+    /// `--brouillon` : (fermeture refusée, perte d'accès), tant que le brouillon n'est pas posé sur la page ouverte.
+    unsaved: Option<(bool, bool)>,
     /// Instant de l'appui du clic gauche simulé, et dernière passe d'interface vue en le donnant.
     left_pressed: Option<Instant>,
     left_pass: Option<u64>,
@@ -5423,6 +5552,15 @@ impl eframe::App for Preview {
             if matches!(self.scene, Some(Scene::ConnexionMdp | Scene::ConnexionRefus | Scene::ConnexionA2f | Scene::FenetreVerification | Scene::VerificationSansVue)) {
                 self.injected = true;
             }
+        }
+        // `--brouillon` : une fois la page posée, un brouillon modifié (rappelé jusqu'à ce qu'il existe).
+        if let Some((refuse, lose)) = self.unsaved
+            && self.started.elapsed() > SETTLE / 2
+        {
+            if self.app.preview_unsaved(refuse, lose) {
+                self.unsaved = None;
+            }
+            ui.ctx().request_repaint();
         }
         eframe::App::ui(&mut self.app, ui, frame);
         if self.scene == Some(Scene::HorsLigne)
@@ -5816,9 +5954,6 @@ fn main() -> eframe::Result {
             {
                 return Err(format!("--settings : page inconnue « {p} »").into());
             }
-            if args.brouillon && args.settings_page.as_deref() == Some("profil") {
-                app.preview_profile_draft(" (modifiée)");
-            }
             if let Some(rate) = args.cadence {
                 let mut p = app.local_prefs();
                 p.frame_rate = rate;
@@ -5829,6 +5964,11 @@ fn main() -> eframe::Result {
                 p.update_manifest = "https://exemple.invalid/ferrocord/manifeste.json".into();
                 app.set_local_prefs(p);
                 app.attach_install(Box::new(PreviewInstall { sent: false, history: args.scene == Some(Scene::MajCumulee) }), None, &Default::default());
+            }
+            if args.send_button {
+                let mut p = app.local_prefs();
+                p.send_button = true;
+                app.set_local_prefs(p);
             }
             if args.desk_blocked {
                 // Lot L90 : Windows bloque les notifications de l'application (ligne rouge de la section Bureau).
@@ -5854,6 +5994,10 @@ fn main() -> eframe::Result {
                     p = app.local_prefs();
                 }
                 app.set_local_prefs(p);
+                if args.globales {
+                    app.set_shortcut(ferrocord::state::keys::Action::ToggleMute, ferrocord::state::keys::Chord::parse("Mouse4"));
+                    app.set_shortcut(ferrocord::state::keys::Action::ToggleDeafen, ferrocord::state::keys::Chord::parse("NumLock"));
+                }
                 app.attach_audio(Box::new(PreviewAudio { sent: false }));
             }
             if args.settings_page.as_deref() == Some("raccourcis") && args.ptt {
@@ -6053,9 +6197,6 @@ fn main() -> eframe::Result {
                 Some(Scene::Salons) => {
                     app.open(Some(ALPHA), GENERAL);
                     app.show_channel_settings(GENERAL, "vue");
-                    if args.brouillon {
-                        app.preview_channel_draft();
-                    }
                 }
                 Some(Scene::EnteteSujet) => {
                     app.show_head_popup("sujet");
@@ -6143,9 +6284,6 @@ fn main() -> eframe::Result {
                 Some(Scene::SalonsPermissions) => {
                     app.open(Some(ALPHA), GENERAL);
                     app.show_channel_settings(GENERAL, "permissions");
-                    if args.brouillon {
-                        app.preview_channel_draft();
-                    }
                 }
                 Some(Scene::SalonsCreer) => {
                     app.open(Some(ALPHA), GENERAL);
@@ -6162,9 +6300,6 @@ fn main() -> eframe::Result {
                 }
                 Some(Scene::Role) => {
                     app.show_role_editor(ATELIER, R_ANIM, "affichage");
-                    if args.brouillon {
-                        app.preview_role_draft();
-                    }
                 }
                 Some(Scene::RolePermissions) => {
                     app.show_role_editor(ATELIER, R_MODO, "permissions");
@@ -6186,6 +6321,9 @@ fn main() -> eframe::Result {
                 }
                 Some(Scene::VerificationDesactivation) => {
                     app.show_verification_edit_off(ALPHA);
+                }
+                Some(Scene::ParametresGuide) => {
+                    app.show_server_guide(ALPHA);
                 }
                 Some(Scene::ParametresTag) => {
                     app.show_guild_tag(ALPHA);
@@ -6223,6 +6361,14 @@ fn main() -> eframe::Result {
             if args.scene == Some(Scene::LienExterne) {
                 app.open_link("https://boutique.exemple.invalid/produits/clavier-mecanique?couleur=noir&reference=ABC-1234567890&suivi=campagne-de-novembre");
             }
+            if matches!(args.scene, Some(Scene::Cadeau | Scene::CadeauUtilise)) {
+                use ferrocord::state::gifts::Gift;
+                let used = args.scene == Some(Scene::CadeauUtilise);
+                app.preview_gift(
+                    "ApercuCadeau01",
+                    Some(Gift { name: "Abonnement fictif, un mois".into(), from: "alice_fictive".into(), uses: u64::from(used), max_uses: 1, expires_ms: Some(4_102_444_800_000), redeemed: false }),
+                );
+            }
             if matches!(args.scene, Some(Scene::Lecteur | Scene::LecteurPlein)) {
                 use ferrocord::video::play::{Handle, Info, Phase, Picture};
                 // Mire fixe à la place d'une image décodée : dégradé et bandes.
@@ -6238,9 +6384,15 @@ fn main() -> eframe::Result {
                 ferrocord::ui::player::preview(&cc.egui_ctx, PLAYER_VIDEO, handle, true, args.scene == Some(Scene::LecteurPlein));
             }
             // Vue d'appel (phase 5) : mires animées poussées comme le ferait le décodeur.
-            if matches!(args.scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage)) {
+            if matches!(args.scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage | Scene::AppelDiscussion | Scene::AppelIncrustee)) {
                 app.enable_share_picker();
-                app.show_call(Some(VOICE_GUILD), VOICE_ROOM);
+                if args.scene == Some(Scene::AppelDiscussion) {
+                    app.show_call_chat(Some(VOICE_GUILD), VOICE_ROOM);
+                } else if args.scene == Some(Scene::AppelIncrustee) {
+                    // Pas de vue d'appel : l'écran d'accueil reste affiché, la tuile flotte par-dessus.
+                } else {
+                    app.show_call(Some(VOICE_GUILD), VOICE_ROOM);
+                }
                 spawn_test_patterns(app.video_sink(), args.screenshot.is_some());
             }
             // Appels, conférences, sons (lot V6).
@@ -6536,6 +6688,7 @@ fn main() -> eframe::Result {
                 pointer_sent: false,
                 right_click: args.right_click.then_some(0),
                 left_click: args.left_click.then_some(0),
+                unsaved: args.brouillon.then_some((args.refuse, args.perte_acces)),
                 left_pressed: None,
                 left_pass: None,
                 middle_pass: None,

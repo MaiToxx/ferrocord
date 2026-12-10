@@ -1,6 +1,6 @@
 [package]
 name = "ferrocord"
-version = "0.1.90"
+version = "0.1.91"
 edition = "2024"
 # 1.88 suffit aux let-chains, mais eframe/egui 0.37 exigent 1.95.
 rust-version = "1.95"
@@ -243,7 +243,7 @@ ferrocord = { path = ".", features = ["essais-dave"] }
 # Captures PNG de l'aperçu hors ligne (examples/preview.rs) ; absent de l'exécutable.
 png = "0.18.1"
 # Tests seulement : lecture/écriture ligne à ligne du faux serveur HTTP (aucune nouvelle crate).
-tokio = { version = "1.54.1", features = ["io-util"] }
+tokio = { version = "1.54.1", features = ["io-util", "test-util"] }
 
 # RNNoise et sa transformée de Fourier sont optimisées même en débogage : sans
 # cela le plugin coûte 19 % d'un cœur (mesuré) au lieu d'environ 1 %, et le
