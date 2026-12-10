@@ -481,7 +481,8 @@ fn ringing_pulses_a_ring_in_traced_presets_and_dots_elsewhere() {
         let out = settle(&mut app);
         let ring = flat(&out).iter().any(|s| match s {
             // L'anneau est un simple trait (fond transparent) : une pastille pleine bordée de 3 n'en est pas un.
-            egui::Shape::Circle(c) => c.stroke.width == 3.0 && c.fill == egui::Color32::TRANSPARENT,
+            // Le rond d'une icône du panneau vocal (« Réagir ») n'est pas l'anneau d'un avatar.
+            egui::Shape::Circle(c) => c.stroke.width == 3.0 && c.fill == egui::Color32::TRANSPARENT && c.radius > 14.0,
             egui::Shape::Rect(r) => r.stroke.width == 3.0 && r.fill == egui::Color32::TRANSPARENT,
             _ => false,
         });

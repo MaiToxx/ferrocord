@@ -639,6 +639,9 @@ pub struct Store {
     unread_from: HashMap<u64, u64>,
     /// Écart (ms) entre l'horloge de Discord (en-tête `Date`) et la nôtre.
     pub(super) clock_offset: i64,
+    /// Heure (ms) de la dernière réécriture du statut à durée échue : pas de nouvelle tentative avant la relecture
+    /// des réglages ou avant [`EXPIRY_RETRY_MS`], quel que soit le sort de l'écriture (lot L44).
+    pub(super) expiry_tried: Option<i64>,
     /// Dernière heure de Discord reçue, telle quelle (même absurde), avec
     /// l'instant monotone de sa réception : la seule horloge que la machine
     /// ne peut pas fausser (étape 2 de la migration du jeton, B1).
@@ -1519,6 +1522,9 @@ impl Store {
             Event::Account(e) => {
                 // Une ligne de journal par READY et par NOTIFICATION_SETTINGS_UPDATE, jamais par image.
                 let log = logs_unread_summary(&e);
+                if matches!(e, super::usersettings::AccountEvent::Proto { .. }) {
+                    self.expiry_tried = None;
+                }
                 let notice = self.account.apply(e);
                 if log {
                     let summary = unread_summary(&self.account.notifs, self.account.notification_flags, self.guilds.iter().map(|g| (g.id, g.default_level)), self.now());

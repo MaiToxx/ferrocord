@@ -25,6 +25,8 @@ mod cursor;
 #[cfg(windows)]
 mod dshow;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod process_sound;
 #[cfg(windows)]
 mod screen;
@@ -75,6 +77,23 @@ impl Default for Quality {
     fn default() -> Self {
         Quality::HD_30
     }
+}
+
+/// Réglage « Partage vidéo par la carte graphique » (réglages avancés) :
+/// vrai par défaut. Lu à l'ouverture de chaque partage ; ceux déjà ouverts
+/// gardent leur mode.
+static GPU_CONVERSION: AtomicBool = AtomicBool::new(true);
+
+/// Donne le réglage de secours qui coupe la réduction et la conversion des
+/// images partagées par la carte graphique (le processeur s'en charge alors,
+/// comme avant). Un simple stockage atomique : sans coût à chaque passage de l'interface.
+pub fn set_gpu_conversion(on: bool) {
+    GPU_CONVERSION.store(on, Ordering::Relaxed);
+}
+
+/// Vrai tant que le réglage n'a pas coupé le partage par la carte graphique.
+pub fn gpu_conversion() -> bool {
+    GPU_CONVERSION.load(Ordering::Relaxed)
 }
 
 /// Réglages d'une capture d'écran ou de fenêtre.

@@ -38,6 +38,12 @@ pub(in crate::ui) fn volume_block(ui: &mut egui::Ui, t: &crate::theme::Tokens, l
     act
 }
 
+/// « Couper ses sons du tableau » : case de la personne, dans ses menus.
+pub(in crate::ui) fn sounds_block(ui: &mut egui::Ui, t: &crate::theme::Tokens, lang: crate::i18n::Lang, user: u64, muted: bool) -> Option<VoiceAct> {
+    let mut on = muted;
+    crate::ui::menu::check(ui, t, vt::SOUNDS_MUTE.get(lang), &mut on).then_some(VoiceAct::SoundsMute(user, on))
+}
+
 impl App {
     /// Volume d'une personne depuis son menu (lot FF2, F27) : le même curseur
     /// que dans la liste vocale, tant qu'elle est en vocal quelque part.
@@ -49,8 +55,9 @@ impl App {
         let t = self.theme.clone();
         let prefs = self.voice_user_prefs(user);
         crate::ui::menu::separator(ui, &t);
-        let act = volume_block(ui, &t, lang, user, prefs);
-        self.voice_acts(act.into_iter().collect());
+        let mut acts: Vec<VoiceAct> = volume_block(ui, &t, lang, user, prefs).into_iter().collect();
+        acts.extend(sounds_block(ui, &t, lang, user, self.local.prefs.voice.sounds_muted.contains(&user)));
+        self.voice_acts(acts);
     }
 
     /// `name` : le nom affiché sur sa ligne, en tête du menu (la liste se
@@ -81,6 +88,7 @@ impl App {
         crate::ui::menu::title(ui, t, name);
         if !me {
             acts.extend(volume_block(ui, t, lang, user, self.voice_user_prefs(user)));
+            acts.extend(sounds_block(ui, t, lang, user, self.local.prefs.voice.sounds_muted.contains(&user)));
         }
         if !moderation {
             return;

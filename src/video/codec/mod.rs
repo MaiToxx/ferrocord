@@ -49,6 +49,23 @@ pub use mf::reader::FileReader;
 #[cfg(all(test, windows))]
 pub(crate) use mf::reader::tests::write_test_mp4;
 
+/// Réglage « Décodage vidéo par la carte graphique » (réglages avancés) :
+/// vrai par défaut. Lu à chaque ouverture d'un décodeur ou d'un lecteur de
+/// fichier ; les décodeurs déjà ouverts ne changent pas de mode.
+static HARDWARE_DECODING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Donne le réglage de secours qui coupe le décodage par la carte graphique
+/// (le processeur décode alors, comme avant). Un simple stockage atomique :
+/// sans coût à appeler à chaque passage de l'interface.
+pub fn set_hardware_decoding(on: bool) {
+    HARDWARE_DECODING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Vrai tant que le réglage n'a pas coupé le décodage par la carte graphique.
+pub fn hardware_decoding() -> bool {
+    HARDWARE_DECODING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Erreur d'un codec. Après [`CodecError::Corrupt`], le décodeur reste
 /// utilisable mais il faut une image clé pour repartir proprement : c'est
 /// le moment d'en demander une à l'émetteur.

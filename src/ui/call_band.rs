@@ -358,6 +358,8 @@ enum Act {
     Share,
     StopShare,
     Sounds,
+    /// Réaction n° `i` de la liste des réactions.
+    React(u8),
     Leave,
     Join,
     Accept,
@@ -386,6 +388,8 @@ struct Ctl {
     expand: bool,
     /// « Masquer les participants sans vidéo » dans « … », avec son état ; `None` : pas de case.
     hide_idle: Option<bool>,
+    /// Je suis dans cet appel : « Réagir » est proposé dans « … ».
+    react: bool,
 }
 
 impl App {
@@ -436,7 +440,7 @@ impl App {
                 }
             }
             let hide_idle = video.then(|| self.video_ui.hides_idle(cid));
-            let ctl = Ctl { row, fit, tools, others_ringing, can_ring, since_ms, expand: true, hide_idle };
+            let ctl = Ctl { row, fit, tools, others_ringing, can_ring, since_ms, expand: true, hide_idle, react: joined };
             act = if joined {
                 self.band_controls(ui, &t, ctl)
             } else {
@@ -491,7 +495,7 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(width, fit.h), Sense::hover());
         let dm = self.store.voice.channel(cid).is_none();
         let (others_ringing, can_ring, since_ms) = if dm { self.ring_state(cid) } else { (false, false, None) };
-        let ctl = Ctl { row: rect, fit, tools, others_ringing, can_ring: dm && can_ring, since_ms, expand: false, hide_idle: Some(self.video_ui.hides_idle(cid)) };
+        let ctl = Ctl { row: rect, fit, tools, others_ringing, can_ring: dm && can_ring, since_ms, expand: false, hide_idle: Some(self.video_ui.hides_idle(cid)), react: self.store.in_voice(cid) };
         if let Some(act) = self.band_controls(ui, t, ctl) {
             self.band_act(cid, act);
         }
@@ -512,6 +516,7 @@ impl App {
                     self.open_soundboard(cid);
                 }
             }
+            Act::React(i) => self.voice_react(cid, usize::from(i)),
             Act::Leave => self.store.voice_leave(),
             Act::Join => self.store.voice_join_call(cid),
             Act::Accept => self.store.accept_call(cid),
@@ -749,6 +754,14 @@ impl App {
             }
             if !fit.sounds && c.tools.2 && menu::item(ui, t, tx::SOUNDBOARD.get(lang), Some(Icon::Audio), false).clicked() {
                 act = Some(Act::Sounds);
+            }
+            if c.react {
+                menu::submenu(ui, t, tx::REACT.get(lang), |ui| {
+                    if let Some(i) = super::voice::reactions::picker(ui, t, lang, !self.store.calls.is_busy_any(crate::state::calls::CallAction::SendReaction)) {
+                        act = Some(Act::React(i as u8));
+                        ui.close();
+                    }
+                });
             }
             menu::separator(ui, t);
             if !fit.chevrons {

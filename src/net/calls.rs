@@ -14,7 +14,10 @@
 //!   `request_to_speak_timestamp`) et `…/voice-states/{user}` (`channel_id`,
 //!   `suppress`), `GET /soundboard-default-sounds`,
 //!   `POST /channels/{id}/send-soundboard-sound` (`sound_id`,
-//!   `source_guild_id`, 204), VOICE_CHANNEL_EFFECT_SEND.
+//!   `source_guild_id`, 204), VOICE_CHANNEL_EFFECT_SEND ;
+//! - réaction en vocal (docs.discord.food, « Send Voice Channel Effect »,
+//!   PLAN.md 1.2.5) : `POST /channels/{id}/voice-channel-effects`
+//!   (`emoji_name`, `animation_type` 1 = animation de base, `animation_id`).
 //!
 //! Tout part sur un geste, par le limiteur commun ; aucun en-tête ni champ
 //! propre au client officiel.
@@ -335,6 +338,14 @@ fn call_request(cmd: &CallCmd) -> Request {
             }
             req("POST /channels/{}/send-soundboard-sound", *c, Method::POST, format!("/channels/{c}/send-soundboard-sound"), Some(b))
         }
+        // Animation de base (type 1, forme 0) : les animations premium ne sont pas envoyées.
+        CallCmd::SendReaction { channel_id: c, emoji } => req(
+            "POST /channels/{}/voice-channel-effects",
+            *c,
+            Method::POST,
+            format!("/channels/{c}/voice-channel-effects"),
+            Some(json!({ "emoji_name": emoji, "animation_type": 1, "animation_id": 0 })),
+        ),
     }
 }
 
@@ -560,6 +571,8 @@ mod tests {
         assert_eq!((r.path.as_str(), r.body), ("/channels/4/call/stop-ringing", Some(json!({ "recipients": ["1"] }))));
         let r = call_request(&CallCmd::SendSound { channel_id: 4, sound_id: 9, source_guild_id: Some(5) });
         assert_eq!((r.path.as_str(), r.body), ("/channels/4/send-soundboard-sound", Some(json!({ "sound_id": "9", "source_guild_id": "5" }))));
+        let r = call_request(&CallCmd::SendReaction { channel_id: 4, emoji: "👍".into() });
+        assert_eq!((r.method, r.path.as_str(), r.body), (Method::POST, "/channels/4/voice-channel-effects", Some(json!({ "emoji_name": "👍", "animation_type": 1, "animation_id": 0 }))));
         let r = stage_request(&StageCmd::Start { guild_id: 5, channel_id: 6, topic: "Sujet".into(), notify: true });
         assert_eq!((r.path.as_str(), r.body), ("/stage-instances", Some(json!({ "channel_id": "6", "topic": "Sujet", "privacy_level": 2, "send_start_notification": true }))));
         let r = stage_request(&StageCmd::Hand { guild_id: 5, channel_id: 6, at_ms: Some(1_763_049_600_000) });

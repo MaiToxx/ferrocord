@@ -58,6 +58,8 @@ pub(super) struct TileView {
     /// Caméra d'une autre personne : son identifiant et « je ne reçois plus sa vidéo » (la tuile
     /// montre alors son avatar), pour le menu de la tuile.
     pub video_toggle: Option<(u64, bool)>,
+    /// Réaction émoji reçue il y a moins de 3 s (émoji, âge en ms) : flotte au-dessus de la tuile.
+    pub reaction: Option<(crate::state::calls::EffectEmoji, i64)>,
 }
 
 impl TileView {
@@ -901,6 +903,10 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             act = Some(if focused { TileAct::Unfocus } else { TileAct::Focus(v.tile.clone()) });
         }
     }
+    if let Some((emoji, age)) = &v.reaction {
+        let side = (rect.height() * 0.2).clamp(24.0, 56.0);
+        crate::ui::voice::reactions::float(ui, pos2(rect.center().x, rect.top() + rect.height() * 0.35), side, emoji, *age);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &v.name));
     act
 }
@@ -955,6 +961,7 @@ mod tests {
             sound: None,
             voice: None,
             video_toggle: None,
+            reaction: None,
         }
     }
 
@@ -1119,6 +1126,7 @@ mod paint_tests {
             sound: None,
             voice: None,
             video_toggle: None,
+            reaction: None,
         }
     }
 

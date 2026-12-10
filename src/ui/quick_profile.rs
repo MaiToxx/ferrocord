@@ -51,6 +51,32 @@ struct Sub {
     away: Option<f64>,
 }
 
+/// Sous-menu des durées d'un statut (Inactif, Ne pas déranger, Invisible).
+#[derive(Clone, Copy)]
+struct Dur {
+    code: &'static str,
+    /// La ligne du statut d'où il part.
+    row: egui::Rect,
+}
+
+/// Largeur du sous-menu des statuts dans les préréglages calqués, cadre compris (valeur relevée sur le client).
+const STATUS_MENU_WIDTH: f32 = 300.0;
+/// Largeur du sous-menu des durées, cadre compris, et part dont il chevauche le sous-menu des statuts
+/// (valeurs relevées sur le client).
+const DURATION_MENU_WIDTH: f32 = 188.0;
+const DURATION_OVERLAP: f32 = 5.0;
+/// Hauteur d'une ligne de durée dans les préréglages calqués (valeur relevée sur le client).
+const DURATION_ROW: f32 = 34.0;
+/// Durées d'un statut (ms) : 15 minutes, 1 heure, 8 heures, 24 heures, 3 jours, pour toujours (0).
+const DURATIONS: [(u64, Text); 6] = [
+    (900_000, qt::STATUS_FOR_15M),
+    (3_600_000, qt::STATUS_FOR_1H),
+    (28_800_000, qt::STATUS_FOR_8H),
+    (86_400_000, qt::STATUS_FOR_24H),
+    (259_200_000, qt::STATUS_FOR_3D),
+    (0, qt::STATUS_FOREVER),
+];
+
 /// Délai avant qu'une autre ligne survolée ferme le sous-menu (secondes).
 const SUB_LEAVE: f64 = 0.25;
 /// Part de la couleur du texte dans le fond d'un bloc de lignes : il se
@@ -73,6 +99,8 @@ pub(super) struct QuickUi {
     /// Sous-menu fermé par Échap : sa ligne, encore sous le pointeur, ne le
     /// rouvre pas tant que le pointeur ne l'a pas quittée.
     sub_dismissed: Option<SubKind>,
+    /// Sous-menu des durées ouvert à côté d'une ligne du sous-menu des statuts.
+    dur: Option<Dur>,
     /// Fenêtre du statut personnalisé ouverte.
     status_modal: bool,
     /// Ouverte à cette image : son champ prend le clavier.
@@ -87,7 +115,8 @@ pub(super) struct QuickUi {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pick {
     Edit,
-    Status(&'static str),
+    /// Statut choisi, pour une durée en ms (0 : pour toujours).
+    Status(&'static str, u64),
     SaveCustom(Option<CustomStatus>),
     /// Ouvre la fenêtre du statut personnalisé.
     CustomStatus,
@@ -289,7 +318,7 @@ impl App {
             crate::ui::menu::separator(ui, &t);
             for (code, label) in STATUSES {
                 if row(ui, &t, Some(status_color(&t, code)), label.get(lang), current.as_deref() == Some(code), ready).clicked() {
-                    pick = Some(Pick::Status(code));
+                    pick = Some(Pick::Status(code, 0));
                 }
             }
             if crate::ui::menu::item(ui, &t, qt::SET_CUSTOM_STATUS.get(lang), Some(crate::theme::icons::Icon::Smile), false).clicked() {
@@ -346,13 +375,16 @@ impl App {
     /// Applique un geste ; vrai s'il demande le sélecteur de compte.
     fn quick_pick(&mut self, ctx: &egui::Context, pick: Pick) -> bool {
         self.quick.sub = None;
+        self.quick.dur = None;
         match pick {
             Pick::Edit => {
                 self.quick.card = false;
                 self.open_profile_editor(self.store.guild.is_some());
             }
-            Pick::Status(code) => {
-                if let Err(r) = self.store.account.write(Key::Status, SValue::Str(code.to_string())) {
+            Pick::Status(code, duration_ms) => {
+                let now = self.store.now();
+                let until = if duration_ms == 0 { 0 } else { u64::try_from(now).unwrap_or(0).saturating_add(duration_ms) };
+                if let Err(r) = self.store.account.set_status(code, until, now) {
                     self.refused(r);
                 }
             }
@@ -475,10 +507,10 @@ impl App {
         // dans la discussion, hors de la fenêtre) : le sous-menu se ferme
         // après un court délai, comme dans Discord. Avant 0.1.17, seule une
         // autre ligne de la carte le fermait.
-        if let (Some(sub), Some(r)) = (self.quick.sub.as_mut(), sub_rect) {
+        if let (Some(sub), Some(rects)) = (self.quick.sub.as_mut(), sub_rect.as_deref()) {
             let (time, pos) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
             // Le passage entre la ligne et le sous-menu compte comme dedans.
-            let over = pos.is_some_and(|p| sub.anchor.contains(p) || r.expand(gap).contains(p));
+            let over = pos.is_some_and(|p| sub.anchor.contains(p) || rects.iter().any(|r| r.expand(gap).contains(p)));
             if over {
                 sub.entered = true;
                 sub.away = None;
@@ -493,7 +525,7 @@ impl App {
                 }
             }
         }
-        let inside = |p: egui::Pos2| area.response.rect.contains(p) || sub_rect.is_some_and(|r| r.contains(p));
+        let inside = |p: egui::Pos2| area.response.rect.contains(p) || sub_rect.as_deref().is_some_and(|rects| rects.iter().any(|r| r.contains(p)));
         let outside = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !inside(p)));
         if outside && !self.quick.fresh && !popup {
             self.quick.card = false;
@@ -689,13 +721,22 @@ impl App {
     }
 
     /// Sous-menu ouvert, à droite de la carte (à gauche si la place manque),
-    /// toujours dans la fenêtre. Rend la place qu'il occupe.
-    fn account_submenu(&mut self, ctx: &egui::Context, pick: &mut Option<Pick>) -> Option<egui::Rect> {
-        let (kind, anchor) = self.quick.sub.as_ref().map(|s| (s.kind, s.anchor))?;
+    /// toujours dans la fenêtre. Rend les places qu'il occupe, celle du sous-menu
+    /// des durées comprise s'il est ouvert (deux rectangles : le vide entre eux n'est pas dedans).
+    fn account_submenu(&mut self, ctx: &egui::Context, pick: &mut Option<Pick>) -> Option<Vec<egui::Rect>> {
+        let Some((kind, anchor)) = self.quick.sub.as_ref().map(|s| (s.kind, s.anchor)) else {
+            self.quick.dur = None;
+            return None;
+        };
+        if kind != SubKind::Status {
+            self.quick.dur = None;
+        }
         let t = self.theme.clone();
         let frame = t.menu_frame();
-        let width = (t.layout.profile_width * 0.85).round().max(menu::MIN_WIDTH);
-        let (pivot, at) = submenu_place(&t, anchor, width + frame.total_margin().sum().x, frame.total_margin().top, ctx.content_rect().right());
+        let margin = frame.total_margin().sum().x;
+        // Calqués : 300 de large, cadre compris (valeur relevée sur le client) pour les statuts ; ailleurs, 85 % de la carte.
+        let width = if t.calque() && kind == SubKind::Status { STATUS_MENU_WIDTH - margin } else { (t.layout.profile_width * 0.85).round() }.max(menu::MIN_WIDTH);
+        let (pivot, at) = submenu_place(&t, anchor, width + margin, frame.total_margin().top, ctx.content_rect().right());
         let shown = egui::Area::new(sub_id(kind)).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(width);
@@ -706,26 +747,74 @@ impl App {
                 }
             });
         });
-        Some(shown.response.rect)
+        let rect = shown.response.rect;
+        let durations = self.quick.dur.map(|d| self.duration_menu(ctx, &t, d, rect, pick));
+        Some(std::iter::once(rect).chain(durations).collect())
     }
 
-    /// Les quatre statuts, celui en cours coché ; un clic le change.
-    fn status_lines(&self, ui: &mut egui::Ui, t: &Tokens, pick: &mut Option<Pick>) {
+    /// Les six durées proposées pour un statut, dans un sous-menu qui s'ouvre à droite du sous-menu des
+    /// statuts en le chevauchant de 5, sa première ligne à la hauteur de celle du statut (valeurs relevées
+    /// sur le client) ; à gauche si la place manque. Rend la place qu'il occupe.
+    fn duration_menu(&self, ctx: &egui::Context, t: &Tokens, dur: Dur, parent: egui::Rect, pick: &mut Option<Pick>) -> egui::Rect {
         let lang = self.lang;
-        let current = self.own_status_code();
+        let frame = t.menu_frame();
+        let margin = frame.total_margin();
+        let width = DURATION_MENU_WIDTH - margin.sum().x;
+        let top = dur.row.top() - margin.top;
+        let (pivot, at) = if parent.right() - DURATION_OVERLAP + DURATION_MENU_WIDTH <= ctx.content_rect().right() {
+            (Align2::LEFT_TOP, egui::pos2(parent.right() - DURATION_OVERLAP, top))
+        } else {
+            (Align2::RIGHT_TOP, egui::pos2(parent.left() + DURATION_OVERLAP, top))
+        };
+        let height = if t.calque() { DURATION_ROW } else { menu::row_height(t) };
+        let shown = egui::Area::new(Id::unique("ferrocord.mon-compte.durees")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (ms, label) in DURATIONS {
+                    if menu::plain_row(ui, t, label.get(lang), height).clicked() {
+                        *pick = Some(Pick::Status(dur.code, ms));
+                    }
+                }
+            });
+        });
+        shown.response.rect
+    }
+
+    /// Les quatre statuts : un clic choisit le statut sans durée ; Inactif, Ne pas déranger et Invisible
+    /// ouvrent au survol leurs durées.
+    fn status_lines(&mut self, ui: &mut egui::Ui, t: &Tokens, pick: &mut Option<Pick>) {
+        let lang = self.lang;
+        let current = self.own_status_code().map(str::to_string);
         let ready = self.store.account.proto_ready() && !self.store.account.proto_busy();
+        let open = self.quick.dur.map(|d| d.code);
+        let mut hovered = None;
         ui.add_enabled_ui(ready, |ui| {
             for (i, (code, label)) in STATUSES.into_iter().enumerate() {
                 if i == 1 {
                     menu::separator(ui, t);
                 }
-                let selected = current == Some(code);
-                let line = Line { hint: status_hint(code).map(|h| h.get(lang)), mark: if selected { Mark::Icon(Icon::Check) } else { Mark::None }, ..Line::new(Lead::Dot(status_color(t, code)), label.get(lang)) };
-                if menu::line(ui, t, line).clicked() && !selected {
-                    *pick = Some(Pick::Status(code));
+                let timed = i >= 1;
+                let selected = current.as_deref() == Some(code);
+                let mark = if timed { if t.calque() { Mark::Duration } else { Mark::Submenu } } else if selected { Mark::Icon(Icon::Check) } else { Mark::None };
+                let line = Line { hint: status_hint(code).map(|h| h.get(lang)), mark, open: open == Some(code), ..Line::new(Lead::Dot(status_color(t, code)), label.get(lang)) };
+                let r = menu::line(ui, t, line);
+                // Le focus ouvre aussi les durées : elles restent atteignables sans pointeur.
+                if r.hovered() || r.clicked() || r.has_focus() {
+                    hovered = Some((code, r.rect, timed));
+                }
+                // Une ligne à durée déjà choisie, avec une échéance en cours, redevient « pour toujours » d'un clic.
+                if r.clicked() && (!selected || (timed && self.store.account.status_expires_at_ms() != 0)) {
+                    *pick = Some(Pick::Status(code, 0));
                 }
             }
         });
+        // Une ligne à durées survolée ouvre les siennes ; « En ligne » ferme celles d'une autre ligne.
+        match hovered {
+            Some((code, row, true)) if ready => self.quick.dur = Some(Dur { code, row }),
+            Some((_, _, false)) => self.quick.dur = None,
+            _ => {}
+        }
         if !self.store.account.proto_ready() {
             ui.add(egui::Label::new(RichText::new(st::NOT_LOADED.get(lang)).small().color(t.colors.muted)).wrap());
         }

@@ -22,11 +22,19 @@ pub struct VideoPrefs {
     /// Sortie dont le son part avec un écran partagé (identifiant comme
     /// `[voix] sortie`) ; `None` : tout l'ordinateur sauf Ferrocord.
     pub share_output: Option<String>,
+    /// Décodage des vidéos reçues (appels, directs, vidéos jointes) par la
+    /// carte graphique ; coupé, le processeur décode (réglage de secours des
+    /// réglages avancés, actif par défaut).
+    pub hardware_decoding: bool,
+    /// Réduction et conversion des images d'un écran partagé par la carte
+    /// graphique ; coupé, le processeur s'en charge (réglage de secours des
+    /// réglages avancés, actif par défaut).
+    pub gpu_conversion: bool,
 }
 
 impl Default for VideoPrefs {
     fn default() -> Self {
-        VideoPrefs { camera: None, camera_preview: true, share_quality: Quality::default(), share_sound: false, share_output: None }
+        VideoPrefs { camera: None, camera_preview: true, share_quality: Quality::default(), share_sound: false, share_output: None, hardware_decoding: true, gpu_conversion: true }
     }
 }
 
@@ -36,6 +44,8 @@ const K_PREVIEW: &str = "apercu_avant_camera";
 const K_QUALITY: &str = "qualite_partage";
 const K_SOUND: &str = "son_partage";
 const K_SOUND_OUTPUT: &str = "sortie_son_partage";
+const K_HARDWARE_DECODING: &str = "decodage_materiel";
+const K_GPU_CONVERSION: &str = "partage_carte_graphique";
 
 /// Nom d'une qualité dans le fichier, dans l'ordre de [`Quality::PRESETS`].
 const QUALITY_NAMES: [&str; 5] = ["720p30", "1080p30", "1080p60", "source", "source60"];
@@ -55,6 +65,8 @@ impl VideoPrefs {
         if let Some(o) = &self.share_output {
             s += &format!("{K_SOUND_OUTPUT} = {}\n", quoted(o));
         }
+        s += &format!("{K_HARDWARE_DECODING} = {}\n", self.hardware_decoding);
+        s += &format!("{K_GPU_CONVERSION} = {}\n", self.gpu_conversion);
         s
     }
 
@@ -69,6 +81,8 @@ impl VideoPrefs {
                 K_QUALITY => p.share_quality = v.as_str().and_then(|s| QUALITY_NAMES.iter().position(|n| *n == s)).map_or(p.share_quality, |i| Quality::PRESETS[i]),
                 K_SOUND => p.share_sound = v.as_bool().unwrap_or(p.share_sound),
                 K_SOUND_OUTPUT => p.share_output = v.as_str().filter(|s| !s.is_empty()).map(str::to_string),
+                K_HARDWARE_DECODING => p.hardware_decoding = v.as_bool().unwrap_or(p.hardware_decoding),
+                K_GPU_CONVERSION => p.gpu_conversion = v.as_bool().unwrap_or(p.gpu_conversion),
                 _ => {}
             }
         }
@@ -135,6 +149,8 @@ mod tests {
                 share_quality: q,
                 share_sound: true,
                 share_output: Some(r#"wasapi:{0.0.0.00000000}.{e6e62f90-"\}"#.into()),
+                hardware_decoding: q == Quality::FHD_60,
+                gpu_conversion: q != Quality::FHD_60,
             };
             assert_eq!(parse(&p.to_toml()), p);
         }
@@ -147,8 +163,26 @@ mod tests {
     }
 
     #[test]
+    fn hardware_decoding_is_on_by_default_and_survives_a_round_trip() {
+        assert!(VideoPrefs::default().hardware_decoding);
+        assert!(parse("").hardware_decoding, "clé absente : actif");
+        let off = VideoPrefs { hardware_decoding: false, ..VideoPrefs::default() };
+        assert!(off.to_toml().contains("decodage_materiel = false"));
+        assert!(!parse(&off.to_toml()).hardware_decoding);
+    }
+
+    #[test]
+    fn gpu_conversion_is_on_by_default_and_survives_a_round_trip() {
+        assert!(VideoPrefs::default().gpu_conversion);
+        assert!(parse("").gpu_conversion, "clé absente : actif");
+        let off = VideoPrefs { gpu_conversion: false, ..VideoPrefs::default() };
+        assert!(off.to_toml().contains("partage_carte_graphique = false"));
+        assert!(!parse(&off.to_toml()).gpu_conversion);
+    }
+
+    #[test]
     fn damaged_values_fall_back() {
-        let got = parse("[video]\ncamera = \"\"\napercu_avant_camera = 3\nqualite_partage = \"8k\"\nson_partage = \"oui\"\nsortie_son_partage = 4\ninconnu = 1\n");
+        let got = parse("[video]\ncamera = \"\"\napercu_avant_camera = 3\nqualite_partage = \"8k\"\nson_partage = \"oui\"\nsortie_son_partage = 4\ndecodage_materiel = \"non\"\npartage_carte_graphique = 0\ninconnu = 1\n");
         assert_eq!(got, VideoPrefs::default());
         assert_eq!(parse("").share_quality, Quality::HD_30);
     }

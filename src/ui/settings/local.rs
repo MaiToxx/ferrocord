@@ -174,6 +174,10 @@ impl App {
                     if !self.local.touched {
                         self.local.prefs = prefs;
                     }
+                    // Dès la lecture du fichier, avant le premier passage de l'interface : le réglage
+                    // de secours précède toute ouverture de décodeur.
+                    crate::video::codec::set_hardware_decoding(self.local.prefs.video.hardware_decoding);
+                    crate::video::capture::set_gpu_conversion(self.local.prefs.video.gpu_conversion);
                     // Plugins à redémarrage : leur état est celui lu au lancement.
                     self.local.plugins.boot = Some(self.local.prefs.plugins.bits());
                 }
@@ -356,6 +360,12 @@ impl App {
         section(ui, t, s2::SEC_DISPLAY.get(lang));
         value_row(ui, s2::HW_ACCEL.get(lang), s2::HW_ACCEL_TIP.get(lang), s2::HW_ACCEL_VALUE.get(lang));
         let mut p = self.local.prefs.clone();
+        if let Some(v) = toggle(ui, s2::VIDEO_DECODE.get(lang), s2::VIDEO_DECODE_TIP.get(lang), Some(p.video.hardware_decoding), true) {
+            p.video.hardware_decoding = v;
+        }
+        if let Some(v) = toggle(ui, s2::VIDEO_SHARE_GPU.get(lang), s2::VIDEO_SHARE_GPU_TIP.get(lang), Some(p.video.gpu_conversion), true) {
+            p.video.gpu_conversion = v;
+        }
         if let Some(v) = choice(ui, lang, "images-par-seconde", (s2::FRAME_RATE.get(lang), s2::FRAME_RATE_TIP.get(lang)), &FRAME_RATES, Some(p.frame_rate), true) {
             p.frame_rate = v;
         }

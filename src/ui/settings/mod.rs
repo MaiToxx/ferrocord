@@ -183,6 +183,8 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Streamer, s2::MUTE_TOASTS),
     (Page::Advanced, s2::DEV_MODE),
     (Page::Advanced, s2::HW_ACCEL),
+    (Page::Advanced, s2::VIDEO_DECODE),
+    (Page::Advanced, s2::VIDEO_SHARE_GPU),
     (Page::Advanced, s2::DESKTOP_IDENTITY),
     (Page::Advanced, s2::IDENTITY_VERSIONS),
     (Page::Advanced, s2::NET_HEALTH),
@@ -205,6 +207,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Keybinds, crate::i18n::table::nav::t::ACT_INBOX),
     (Page::Voice, crate::i18n::table::audio::t::INPUT_DEVICE),
     (Page::Voice, crate::i18n::table::audio::t::OUTPUT_DEVICE),
+    (Page::Voice, crate::i18n::table::audio::t::SOUNDBOARD_VOLUME),
     (Page::Voice, crate::i18n::table::audio::t::SEC_TEST),
     (Page::Voice, crate::i18n::table::audio::t::MODE_PTT),
     (Page::Voice, crate::i18n::table::audio::t::PTT_KEY2),
@@ -213,6 +216,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Voice, crate::i18n::table::audio::t::ECHO),
     (Page::Voice, crate::i18n::table::audio::t::AGC),
     (Page::Voice, crate::i18n::table::audio::t::WARN_SILENT_MIC),
+    (Page::Voice, crate::i18n::table::audio::t::DUCK),
     (Page::Voice, crate::i18n::table::audio::t::CAMERA),
     (Page::Voice, crate::i18n::table::audio::t::VIDEO_TEST),
     (Page::Voice, crate::i18n::table::audio::t::CAMERA_PREVIEW),
@@ -296,6 +300,11 @@ impl SettingsWindow {
         let section = title.map(|t| shell::anchor_of(t.get(lang)));
         self.anchor = section.or(same.then(shell::anchor_top));
         (self.spy, self.pin) = (section, section);
+    }
+
+    /// Texte tapé dans la recherche des réglages (aperçu, tests).
+    pub(in crate::ui) fn set_search(&mut self, q: &str) {
+        self.search = q.to_string();
     }
 
     /// Ouverte sur la liste des pages (disposition mobile, phase 7).

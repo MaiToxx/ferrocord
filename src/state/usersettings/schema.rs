@@ -348,6 +348,28 @@ pub fn write_custom_status(root: &mut Msg, status: Option<&CustomStatus>, now_ms
     })
 }
 
+/// Échéance du statut choisi (`status.status_expires_at_ms`, ms Unix) ; 0 : pour toujours.
+pub fn read_status_expiry(root: &Msg) -> u64 {
+    root.at_path(&[top::STATUS]).ok().flatten().and_then(|s| s.fixed64(4)).unwrap_or(0)
+}
+
+/// Écrit le statut `code` avec son échéance (`expires_at_ms`, 0 : pour toujours, le champ est retiré) ;
+/// `created_ms`, quand il est connu, est l'instant du choix (`status.status_created_at_ms`, `UInt64Value`).
+/// Le reste de `status` (statut personnalisé, champs inconnus) est gardé.
+pub fn write_status(root: &mut Msg, code: &str, expires_at_ms: u64, created_ms: Option<i64>) -> Result<(), DecodeError> {
+    root.edit_path(&[top::STATUS], |s| {
+        s.set(1, Value::Len(wrapper(Value::Len(code.as_bytes().to_vec())).encode()));
+        if expires_at_ms == 0 {
+            s.remove(4);
+        } else {
+            s.set(4, Value::I64(expires_at_ms));
+        }
+        if let Some(now) = created_ms {
+            s.set(5, Value::Len(wrapper(Value::Varint(u64::try_from(now).unwrap_or(0))).encode()));
+        }
+    })
+}
+
 /// Dossier de serveurs (`guild_folders.folders`) ; un serveur hors dossier
 /// est un dossier anonyme d'un seul serveur.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,6 +516,29 @@ mod tests {
         write_custom_status(&mut root, None, 0).unwrap();
         assert_eq!(read_custom_status(&root).unwrap(), None);
         assert!(new.expired(1_800_000_000_000) && !new.expired(1_600_000_000_000));
+    }
+
+    #[test]
+    fn status_with_expiry_keeps_the_rest() {
+        let mut cs = Msg::default();
+        cs.set(1, Value::Len(b"texte".to_vec()));
+        let mut status = Msg::default();
+        status.set(2, Value::Len(cs.encode()));
+        status.set(9, Value::Varint(7));
+        let mut root = Msg::default();
+        root.set(top::STATUS, Value::Len(status.encode()));
+        assert_eq!(read_status_expiry(&root), 0);
+        write_status(&mut root, "dnd", 1_700_000_900_000, Some(1_700_000_000_000)).unwrap();
+        assert_eq!(read(&root, Key::Status).unwrap(), SValue::Str("dnd".into()));
+        assert_eq!(read_status_expiry(&root), 1_700_000_900_000);
+        let raw = root.at_path(&[top::STATUS]).unwrap().unwrap();
+        assert_eq!(raw.varint(9), Some(7), "champ inconnu gardé");
+        assert_eq!(read_custom_status(&root).unwrap().map(|c| c.text), Some("texte".into()));
+        assert_eq!(raw.message(5).unwrap().and_then(|w| w.varint(1)), Some(1_700_000_000_000));
+        // Pour toujours : l'échéance disparaît.
+        write_status(&mut root, "idle", 0, Some(1_700_000_100_000)).unwrap();
+        assert_eq!(read_status_expiry(&root), 0);
+        assert!(!root.at_path(&[top::STATUS]).unwrap().unwrap().has(4));
     }
 
     #[test]

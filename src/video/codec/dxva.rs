@@ -30,9 +30,18 @@ unsafe impl Send for Shared {}
 // SAFETY: voir `Send` ci-dessus.
 unsafe impl Sync for Shared {}
 
-/// Vrai si `FERROCORD_DXVA=0` : décodage sur le processeur (diagnostic).
+/// Vrai si `FERROCORD_DXVA=0` (diagnostic) ou si le réglage « Décodage vidéo
+/// par la carte graphique » des réglages avancés est coupé : décodage sur le
+/// processeur. Ne touche pas aux décodeurs déjà ouverts : ils gardent leur
+/// mode jusqu'à leur réouverture (prochain appel, prochain participant).
 fn disabled() -> bool {
-    std::env::var_os("FERROCORD_DXVA").is_some_and(|v| v == "0")
+    disabled_by(super::hardware_decoding(), std::env::var_os("FERROCORD_DXVA").is_some_and(|v| v == "0"))
+}
+
+/// Le processeur décode si le réglage est coupé ou si la variable le force
+/// (fonction pure : les essais ne touchent pas au drapeau global).
+fn disabled_by(setting_on: bool, forced_off: bool) -> bool {
+    !setting_on || forced_off
 }
 
 /// Gestionnaire de périphériques DXGI pour les décodeurs et le lecteur de
@@ -142,6 +151,13 @@ impl Readback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setting_cuts_the_graphics_card_and_gives_it_back() {
+        assert!(disabled_by(false, false), "réglage coupé : le processeur décode");
+        assert!(disabled_by(true, true), "variable FERROCORD_DXVA=0");
+        assert!(!disabled_by(true, false), "réglage actif, rien ne force le processeur");
+    }
 
     #[test]
     fn the_manager_is_stable_and_never_panics() {

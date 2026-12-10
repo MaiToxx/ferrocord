@@ -64,6 +64,8 @@ pub mod app_identity;
 pub mod orthographe;
 // Résolution des minuteries pendant un média (audit 2, lot L90).
 pub mod media_timer;
+// Volume des autres applications baissé pendant la parole (audit 2, lot L38).
+pub mod attenuation;
 // Priorité MMCSS « Pro Audio » des fils des flux audio (audit 2, lot L10).
 pub mod mmcss;
 // Mémoire de travail rendue en arrière-plan (audit 2, lot L92).

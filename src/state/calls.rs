@@ -28,6 +28,12 @@ pub const MAX_EFFECTS: usize = 16;
 pub const MAX_PLAYS: usize = 16;
 /// Durée d'affichage d'un son joué par quelqu'un (ms).
 pub const EFFECT_SHOWN_MS: i64 = 5_000;
+/// Durée de l'émoji flottant d'une réaction en vocal (ms).
+pub const REACTION_SHOWN_MS: i64 = 3_000;
+/// Réactions proposées en vocal (émoji Unicode, animation de base).
+pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "🎉", "👏"];
+/// Serveurs dont on demande les sons d'un coup (« sons des autres serveurs »), au plus.
+pub const MAX_OTHER_GUILDS: usize = 25;
 /// Conversations privées interrogées à l'ouverture d'une session, au plus.
 pub const ASK_AT_READY: usize = 15;
 /// … et seulement celles dont le dernier message a moins d'un jour : un
@@ -95,6 +101,8 @@ pub struct EffectSeen {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundPlay {
     pub channel_id: u64,
+    /// Qui l'a joué (pour couper les sons d'une personne).
+    pub user_id: u64,
     pub sound_id: u64,
     /// 0 à 1.
     pub volume: f32,
@@ -117,6 +125,7 @@ pub enum CallAction {
     DefaultSounds,
     GuildSounds,
     SendSound,
+    SendReaction,
 }
 
 /// Interface -> réseau.
@@ -132,6 +141,8 @@ pub enum CallCmd {
     GuildSounds { guild_id: u64 },
     /// `POST /channels/{id}/send-soundboard-sound`.
     SendSound { channel_id: u64, sound_id: u64, source_guild_id: Option<u64> },
+    /// `POST /channels/{id}/voice-channel-effects` : réaction émoji Unicode, animation de base.
+    SendReaction { channel_id: u64, emoji: String },
 }
 
 impl CallCmd {
@@ -142,6 +153,7 @@ impl CallCmd {
             CallCmd::DefaultSounds => (CallAction::DefaultSounds, 0),
             CallCmd::GuildSounds { guild_id } => (CallAction::GuildSounds, *guild_id),
             CallCmd::SendSound { channel_id, .. } => (CallAction::SendSound, *channel_id),
+            CallCmd::SendReaction { channel_id, .. } => (CallAction::SendReaction, *channel_id),
         }
     }
 }
@@ -219,6 +231,11 @@ impl Calls {
         self.busy.contains(&(action, key))
     }
 
+    /// Une action de ce genre est en cours, quelle que soit sa clé.
+    pub fn is_busy_any(&self, action: CallAction) -> bool {
+        self.busy.iter().any(|(a, _)| *a == action)
+    }
+
     /// « Appeler » demandé, sonnerie pas encore partie.
     pub fn calling(&self, channel: u64) -> bool {
         self.pending_ring.contains(&channel)
@@ -232,6 +249,15 @@ impl Calls {
     /// Fin d'affichage du plus récent son montré (pour un réveil à ce moment-là).
     pub fn effects_until(&self, now_ms: i64) -> Option<i64> {
         self.effects.iter().map(|e| e.at_ms + EFFECT_SHOWN_MS).filter(|t| *t > now_ms).max()
+    }
+
+    /// Émoji flottant de cette personne dans ce salon : sa dernière réaction de moins de
+    /// [`REACTION_SHOWN_MS`], avec son âge (ms). Aucune allocation : appelée par ligne et par image.
+    pub fn floating_of(&self, channel: u64, user: u64, now_ms: i64) -> Option<(&EffectEmoji, i64)> {
+        self.effects.iter().rev().filter(|e| e.effect.channel_id == channel && e.effect.user_id == user).find_map(|e| {
+            let age = now_ms - e.at_ms;
+            e.effect.emoji.as_ref().filter(|_| (0..REACTION_SHOWN_MS).contains(&age)).map(|emoji| (emoji, age))
+        })
     }
 
     pub fn take_notice(&mut self) -> Option<CallNotice> {
@@ -381,6 +407,40 @@ impl Store {
         }
     }
 
+    /// Demande les sons des serveurs que je n'ai pas encore chargés (un geste de
+    /// l'utilisateur, [`MAX_OTHER_GUILDS`] au plus). Rend le nombre de demandes parties.
+    pub fn load_other_sounds(&mut self) -> usize {
+        let todo: Vec<u64> = self.guilds.iter().map(|g| g.id).filter(|g| self.expressions.sounds(*g).is_none() && !self.calls.guild_sounds_asked.contains(g)).take(MAX_OTHER_GUILDS).collect();
+        let mut sent = 0;
+        for g in todo {
+            if self.calls.guild_sounds_asked.insert(g) {
+                self.call_cmd(CallCmd::GuildSounds { guild_id: g });
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Des serveurs attendent encore leurs sons.
+    pub fn other_sounds_pending(&self) -> bool {
+        self.guilds.iter().any(|g| self.expressions.sounds(g.id).is_none() && !self.calls.guild_sounds_asked.contains(&g.id))
+    }
+
+    /// Puis-je jouer un son d'un autre serveur dans ce salon ? Il faut le droit
+    /// « sons externes » dans le serveur du salon. Les permissions d'un salon vocal sont tenues par
+    /// `state::voice` (et non par la table des salons écrits) ; inconnues, Discord tranche.
+    pub fn can_play_external_sounds(&self, channel: u64) -> bool {
+        self.can_play_sounds(channel) && self.voice.perms(channel).is_none_or(|p| p.contains(crate::state::perms::Permissions::USE_EXTERNAL_SOUNDS))
+    }
+
+    /// Envoie une réaction émoji au salon où je suis (animation de base).
+    pub fn send_reaction(&mut self, channel_id: u64, emoji: &str) -> bool {
+        if !self.in_voice(channel_id) || emoji.is_empty() {
+            return false;
+        }
+        self.call_cmd(CallCmd::SendReaction { channel_id, emoji: emoji.to_string() })
+    }
+
     /// Puis-je jouer un son dans ce salon ? Connecté, sans micro coupé, sans
     /// sourdine, pas auditeur d'une conférence (règles de Send Soundboard Sound).
     pub fn can_play_sounds(&self, channel: u64) -> bool {
@@ -443,7 +503,7 @@ impl Store {
                     if c.plays.len() >= MAX_PLAYS {
                         c.plays.pop_front();
                     }
-                    c.plays.push_back(SoundPlay { channel_id: effect.channel_id, sound_id, volume: effect.sound_volume.unwrap_or(1.0).clamp(0.0, 1.0) });
+                    c.plays.push_back(SoundPlay { channel_id: effect.channel_id, user_id: effect.user_id, sound_id, volume: effect.sound_volume.unwrap_or(1.0).clamp(0.0, 1.0) });
                 }
                 if c.effects.len() >= MAX_EFFECTS {
                     c.effects.pop_front();
@@ -719,6 +779,87 @@ mod tests {
         assert_eq!(plays.len(), MAX_PLAYS);
         assert_eq!(plays[0].volume, 1.0);
         assert!(s.take_sound_plays().is_empty());
+    }
+
+    /// Un son reçu garde son auteur : l'interface coupe les sons d'une personne.
+    #[test]
+    fn a_played_sound_remembers_who_sent_it() {
+        let mut s = store();
+        s.apply(Event::Calls(CallEvent::Effect(EffectSend { guild_id: Some(G), channel_id: ROOM, user_id: ALICE, sound_id: Some(4), sound_volume: Some(0.5), emoji: None })));
+        let plays = s.take_sound_plays();
+        assert_eq!(plays, vec![SoundPlay { channel_id: ROOM, user_id: ALICE, sound_id: 4, volume: 0.5 }]);
+    }
+
+    /// Les sons des autres serveurs : une demande par serveur non chargé, une seule fois ;
+    /// la liste en attente disparaît quand tout est demandé ; le droit « sons externes » se lit sur le salon.
+    #[test]
+    fn other_servers_sounds_are_asked_once_per_server() {
+        use crate::state::model::Guild;
+        let mut s = store();
+        s.guilds = vec![Guild::new(G, "a".into(), vec![]), Guild::new(G + 1, "b".into(), vec![]), Guild::new(G + 2, "c".into(), vec![])];
+        assert!(s.other_sounds_pending());
+        s.load_soundboard(Some(G));
+        let _ = s.take_commands();
+        assert_eq!(s.load_other_sounds(), 2, "pas le serveur déjà demandé");
+        let asked: Vec<u64> = s.take_commands().into_iter().filter_map(|c| match c {
+            Cmd::Calls(CallCmd::GuildSounds { guild_id }) => Some(guild_id),
+            _ => None,
+        }).collect();
+        assert_eq!(asked, vec![G + 1, G + 2]);
+        assert!(!s.other_sounds_pending());
+        assert_eq!(s.load_other_sounds(), 0);
+        // Un échec rend la demande possible.
+        s.apply(Event::Calls(CallEvent::Failed { action: CallAction::GuildSounds, key: G + 1, problem: None }));
+        assert!(s.other_sounds_pending());
+        // Sans micro ouvert, aucun son, d'ici ou d'ailleurs.
+        assert!(!s.can_play_external_sounds(ROOM));
+        put(&mut s, vs(Some(G), ROOM, ME));
+        assert!(s.can_play_external_sounds(ROOM), "droits inconnus : Discord tranche");
+    }
+
+    /// Les droits d'un salon vocal viennent de `state::voice` : sans « sons externes », les sons d'un
+    /// autre serveur sont refusés ; avec, ils passent.
+    #[test]
+    fn external_sounds_follow_the_voice_rooms_permissions() {
+        use crate::state::model::{Guild, Member, Role};
+        use crate::state::perms::Permissions;
+        use crate::state::voice::VoiceChannel;
+        for (extra, allowed) in [(0, false), (Permissions::USE_EXTERNAL_SOUNDS.0, true)] {
+            let mut s = Store::new();
+            let mut g = Guild::new(G, "g".into(), vec![]);
+            g.roles = vec![Role { id: G, name: "@everyone".into(), color: 0, position: 0, permissions: Permissions(Permissions::VIEW_CHANNEL.0 | Permissions::CONNECT.0 | Permissions::SPEAK.0 | extra), mentionable: false }];
+            g.owner_id = Some(99);
+            g.me = Some(Member { roles: vec![], nick: None, timeout_until: None });
+            s.apply(Event::Ready { me: User { id: ME, name: "moi".into(), avatar: Avatar::of_user(ME, None, None) }, guilds: vec![g], dms: vec![] });
+            let room = VoiceChannel { id: ROOM, guild_id: G, name: "v".into(), stage: false, position: 0, parent: None, overwrites: Some(vec![]), user_limit: 0, bitrate: 0 };
+            s.apply(Event::Voice(VoiceEvent::Guild { guild_id: G, channels: vec![room], states: vec![] }));
+            put(&mut s, vs(Some(G), ROOM, ME));
+            assert!(s.can_play_sounds(ROOM));
+            assert_eq!(s.can_play_external_sounds(ROOM), allowed);
+        }
+    }
+
+    /// Réaction : envoyée seulement depuis le salon où l'on est, une à la fois ;
+    /// reçue, elle flotte 3 s sur la personne, pas plus, et pas un son.
+    #[test]
+    fn a_reaction_is_sent_from_my_room_and_floats_for_three_seconds() {
+        let mut s = store();
+        assert!(!s.send_reaction(ROOM, "👍"), "pas dans le salon");
+        put(&mut s, vs(Some(G), ROOM, ME));
+        assert!(s.send_reaction(ROOM, "👍"));
+        assert!(!s.send_reaction(ROOM, "❤️"), "une à la fois");
+        assert_eq!(s.take_commands(), vec![Cmd::Calls(CallCmd::SendReaction { channel_id: ROOM, emoji: "👍".into() })]);
+        s.apply(Event::Calls(CallEvent::Done { action: CallAction::SendReaction, key: ROOM }));
+        assert!(s.send_reaction(ROOM, "❤️"));
+        let at = s.now();
+        s.apply(Event::Calls(CallEvent::Effect(EffectSend { guild_id: Some(G), channel_id: ROOM, user_id: ALICE, sound_id: None, sound_volume: None, emoji: Some(EffectEmoji::Unicode("🎉".into())) })));
+        s.apply(Event::Calls(CallEvent::Effect(EffectSend { guild_id: Some(G), channel_id: ROOM, user_id: BOB, sound_id: Some(2), sound_volume: None, emoji: None })));
+        let seen = s.calls.floating_of(ROOM, ALICE, at + 100).map(|(e, age)| (e.clone(), age < 1_000));
+        assert_eq!(seen, Some((EffectEmoji::Unicode("🎉".into()), true)));
+        assert!(s.calls.floating_of(ROOM, ALICE, at + REACTION_SHOWN_MS + 50).is_none(), "plus rien après 3 s");
+        assert!(s.calls.floating_of(ROOM, BOB, at + 100).is_none(), "un son ne flotte pas");
+        assert!(s.calls.floating_of(ROOM + 1, ALICE, at + 100).is_none(), "un autre salon");
+        assert!(s.take_sound_plays().len() == 1 && s.calls.floating_of(ROOM, ALICE, at + 100).is_some());
     }
 
     #[test]

@@ -208,6 +208,8 @@ impl App {
         self.desk.tray = None;
         self.desk.attached = true;
         self.desk.memory = crate::platform::memoire::start();
+        // Volumes laissés baissés par un arrêt brutal pendant une atténuation : rendus (rien sans journal).
+        crate::platform::attenuation::recover();
         self.desk_link_mixer();
     }
 

@@ -959,6 +959,8 @@ Tout part sur un geste, par le limiteur commun, sans en-tête du client officiel
 | `GET /soundboard-default-sounds` | — | première ouverture du tableau de sons de la session | oui |
 | `GET /guilds/{id}/soundboard-sounds` | — | première ouverture du tableau de sons sur ce serveur | oui |
 | `POST /channels/{id}/send-soundboard-sound` | `sound_id`, `source_guild_id` (son d'un autre serveur) | clic sur un son, connecté au salon et micro ouvert | oui |
+| `GET /guilds/{id}/soundboard-sounds` (autres serveurs) | — | « Charger les sons de mes autres serveurs » dans le tableau de sons (25 serveurs au plus par geste) | oui |
+| `POST /channels/{id}/voice-channel-effects` | `emoji_name` (émoji Unicode), `animation_type: 1` (animation de base), `animation_id: 0` | choix d'une réaction dans la barre d'appel ou le panneau vocal, connecté au salon | non (docs.discord.food, « Send Voice Channel Effect », règle 1.2.5, forme relevée le 10 décembre 2026) |
 
 Reçu de la passerelle : CALL_CREATE / UPDATE / DELETE, VOICE_STATE_UPDATE,
 `voice_states`, `stage_instances` et `status` des salons dans READY,

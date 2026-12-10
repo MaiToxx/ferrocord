@@ -44,6 +44,7 @@ pub mod t {
         LOCKED_TIP = "Vous ne pouvez pas rejoindre ce salon", "You can't join this channel";
         FULL_TIP = "Salon plein", "Channel full";
         USER_VOLUME = "Volume de l'utilisateur", "User volume";
+        SOUNDS_MUTE = "Couper ses sons du tableau (pour moi)", "Mute their soundboard sounds (for me)";
         LOCAL_MUTE = "Rendre muet (pour moi)", "Mute (for me)";
         SERVER_MUTE = "Rendre muet sur le serveur", "Server mute";
         SERVER_UNMUTE = "Rétablir la voix sur le serveur", "Server unmute";

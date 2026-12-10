@@ -33,6 +33,8 @@ pub(super) struct CallsUi {
     last_ring: Option<Instant>,
     /// Tableau de sons ouvert pour ce salon (`soundboard.rs`).
     pub(super) soundboard: Option<u64>,
+    /// Recherche dans le tableau de sons.
+    pub(super) sound_query: String,
     /// Statut du salon vocal en cours de saisie : (salon, texte).
     pub(super) status_edit: Option<(u64, String)>,
     /// Sujet de conférence en cours de saisie : (salon, texte, prévenir @everyone).
@@ -98,6 +100,7 @@ fn call_action(a: CallAction) -> Text {
         CallAction::StopRinging => tx::A_STOP_RINGING,
         CallAction::DefaultSounds | CallAction::GuildSounds => tx::A_SOUNDS,
         CallAction::SendSound => tx::A_PLAY,
+        CallAction::SendReaction => tx::A_REACT,
     }
 }
 

@@ -170,13 +170,13 @@ fn card_shows_my_profile_and_its_actions() {
     click(&mut app, "Statut");
     frame(&mut app, Vec::new());
     let texts = frame(&mut app, Vec::new());
-    for want in ["En ligne", "Inactif", "Ne pas déranger", "Invisible", "Vous ne recevrez aucune notification sur le bureau."] {
+    for want in ["En ligne", "Inactif", "Ne pas déranger", "Invisible", "Vous ne recevrez pas de notifications sur le bureau"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
     // Anglais : mêmes actions, traduites.
     app.lang = Lang::En;
     let texts = frame(&mut app, Vec::new());
-    for want in ["Edit Profile", "Set a status", "Do Not Disturb", "You will not receive any desktop notifications.", "Switch Accounts", "Copy user ID"] {
+    for want in ["Edit Profile", "Set a status", "Do Not Disturb", "You will not receive desktop notifications", "Switch Accounts", "Copy user ID"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
 }
@@ -536,4 +536,152 @@ fn shown_shares_the_profile_instead_of_copying_it() {
     assert!(std::sync::Arc::ptr_eq(pa, pb), "deux images : un seul profil en mémoire");
     let Some(ProfileState::Ready(state)) = &a.state else { panic!("état prêt") };
     assert!(std::sync::Arc::ptr_eq(pa, state), "l'état et le champ partagent le profil");
+}
+
+/// Échéance du statut dans la dernière écriture partie.
+fn sent_expiry(cmds: &[AccountCmd]) -> u64 {
+    let [AccountCmd::PatchProto { body, .. }] = cmds else { panic!("{cmds:?}") };
+    crate::state::usersettings::schema::read_status_expiry(&Msg::decode(body).unwrap_or_else(|e| panic!("{e:?}")))
+}
+
+/// Survol du texte `want` (le pointeur y reste), sans clic.
+fn hover(app: &mut App, want: &str) {
+    frame(app, Vec::new());
+    let texts = frame(app, Vec::new());
+    let pos = texts.iter().find(|(t, _)| t == want).map(|(_, p)| *p).unwrap_or_else(|| panic!("« {want} » absent"));
+    frame(app, vec![egui::Event::PointerMoved(pos)]);
+    frame(app, Vec::new());
+}
+
+/// Lot L44 : Inactif, Ne pas déranger et Invisible ouvrent leurs durées au survol ; « En ligne » n'en a pas ;
+/// choisir une durée écrit le statut avec son échéance (maintenant + durée), « Pour toujours » sans échéance.
+#[test]
+fn status_duration_is_written_with_the_status() {
+    let mut app = app();
+    app.open_account_card();
+    frame(&mut app, Vec::new());
+    click(&mut app, "Statut");
+    let texts = frame(&mut app, Vec::new());
+    assert!(!has(&texts, "Pendant 15\u{a0}minutes"), "durées fermées tant qu'aucune ligne n'est survolée");
+    hover(&mut app, "En ligne");
+    assert!(app.quick.dur.is_none(), "« En ligne » n'a pas de durée");
+    hover(&mut app, "Ne pas déranger");
+    let texts = frame(&mut app, Vec::new());
+    for want in ["Pendant 15\u{a0}minutes", "Pendant 1\u{a0}heure", "Pendant 8\u{a0}heures", "Pendant 24\u{a0}heures", "Pendant 3\u{a0}jours", "Pour toujours"] {
+        assert!(has(&texts, want), "« {want} » absent de {texts:?}");
+    }
+    assert!(sent(&mut app).is_empty(), "survoler n'écrit rien");
+    let before = app.store.now();
+    click(&mut app, "Pendant 1\u{a0}heure");
+    let cmds = sent(&mut app);
+    let at = i64::try_from(sent_expiry(&cmds)).unwrap_or(0);
+    assert!((before + 3_600_000..=app.store.now() + 3_600_000).contains(&at), "échéance {at} pour {before}");
+    assert_eq!(app.own_status_code(), Some("dnd"));
+    assert!(app.quick.sub.is_none() && app.quick.dur.is_none(), "les sous-menus se referment sur le choix");
+    // Écrit sans durée (réglages, palette, barre des tâches) : l'échéance d'un statut à durée disparaît.
+    let mut app = self::app();
+    let mut root = Msg::default();
+    crate::state::usersettings::schema::write_status(&mut root, "dnd", u64::try_from(app.store.now() + 60_000).unwrap_or(1), Some(1)).unwrap_or_else(|e| panic!("{e:?}"));
+    app.store.apply(Event::Account(AccountEvent::Proto { bytes: Some(root.encode()), partial: false }));
+    assert_ne!(app.store.account.status_expires_at_ms(), 0);
+    app.store.account.write(Key::Status, SValue::Str("invisible".into())).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(app.store.account.status_expires_at_ms(), 0);
+    // Un clic sur la ligne d'un statut déjà choisi pour une durée le rend « pour toujours ».
+    let mut app = self::app();
+    let mut root = Msg::default();
+    crate::state::usersettings::schema::write_status(&mut root, "dnd", u64::try_from(app.store.now() + 600_000).unwrap_or(1), Some(1)).unwrap_or_else(|e| panic!("{e:?}"));
+    app.store.apply(Event::Account(AccountEvent::Proto { bytes: Some(root.encode()), partial: false }));
+    app.store.take_commands();
+    app.open_account_card();
+    frame(&mut app, Vec::new());
+    app.open_status_submenu();
+    for _ in 0..5 {
+        frame(&mut app, Vec::new());
+    }
+    let texts = frame(&mut app, Vec::new());
+    let line = texts.iter().filter(|(t, _)| t == "Ne pas déranger").map(|(_, p)| *p).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("{texts:?}"));
+    click_at(&mut app, line);
+    let cmds = sent(&mut app);
+    assert_eq!(sent_expiry(&cmds), 0);
+    assert_eq!(app.store.account.status_expires_at_ms(), 0);
+    assert_eq!(app.own_status_code(), Some("dnd"));
+}
+
+/// L'échéance passée, le statut redevient « en ligne » (réglages lus à l'ouverture comprise) ; avant, le
+/// réveil est demandé pour elle seule.
+#[test]
+fn expired_status_goes_back_online() {
+    use crate::state::usersettings::schema::{top, write_status};
+    let now = |app: &App| app.store.now();
+    let mut app = app();
+    let at = u64::try_from(now(&app) + 60_000).unwrap_or(0);
+    let mut root = Msg::default();
+    write_status(&mut root, "dnd", at, Some(1)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(root.has(top::STATUS));
+    app.store.apply(Event::Account(AccountEvent::Proto { bytes: Some(root.encode()), partial: false }));
+    app.store.take_commands();
+    assert_eq!(app.own_status_code(), Some("dnd"));
+    let wait = app.store.status_expiry_tick().unwrap_or_else(|| panic!("échéance à attendre"));
+    assert!((50_000..=60_000).contains(&wait), "{wait}");
+    assert!(sent(&mut app).is_empty(), "avant l'échéance, rien n'est écrit");
+    // Ferrocord rouvert après l'échéance.
+    let mut root = Msg::default();
+    write_status(&mut root, "dnd", u64::try_from(now(&app) - 1_000).unwrap_or(1), Some(1)).unwrap_or_else(|e| panic!("{e:?}"));
+    app.store.apply(Event::Account(AccountEvent::Proto { bytes: Some(root.encode()), partial: false }));
+    app.store.take_commands();
+    assert_eq!(app.store.status_expiry_tick(), None);
+    assert_eq!(app.own_status_code(), Some("online"));
+    assert_eq!(app.store.account.status_expires_at_ms(), 0);
+    let cmds = sent(&mut app);
+    assert_eq!(sent_expiry(&cmds), 0);
+    assert_eq!(app.store.status_expiry_tick(), None, "plus rien à écrire");
+    assert!(sent(&mut app).is_empty());
+}
+
+/// Lot L44 : l'écriture du retour « en ligne » échoue, l'ancien statut revient : rien n'est renvoyé en boucle
+/// (une seule requête), jusqu'à la relecture des réglages.
+#[test]
+fn a_failed_expiry_write_is_not_resent_in_a_loop() {
+    use crate::state::usersettings::schema::write_status;
+    let mut app = app();
+    let at = u64::try_from(app.store.now() - 1_000).unwrap_or(1);
+    let mut root = Msg::default();
+    write_status(&mut root, "dnd", at, Some(1)).unwrap_or_else(|e| panic!("{e:?}"));
+    let proto = |root: &Msg| Event::Account(AccountEvent::Proto { bytes: Some(root.encode()), partial: false });
+    app.store.apply(proto(&root));
+    app.store.take_commands();
+    assert_eq!(app.store.status_expiry_tick(), None);
+    let cmds = sent(&mut app);
+    let [AccountCmd::PatchProto { id, .. }] = cmds.as_slice() else { panic!("{cmds:?}") };
+    app.store.apply(Event::Account(AccountEvent::ProtoWritten { id: *id, result: Err(crate::state::Problem::Http(400)) }));
+    for _ in 0..5 {
+        let wait = app.store.status_expiry_tick().unwrap_or_else(|| panic!("réveil borné attendu"));
+        assert!((1..=60_000).contains(&wait), "{wait}");
+    }
+    assert!(sent(&mut app).is_empty(), "pas de nouvelle écriture après l'échec");
+    // Réglages relus : une nouvelle tentative est permise.
+    app.store.apply(proto(&root));
+    app.store.take_commands();
+    assert_eq!(app.store.status_expiry_tick(), None);
+    assert_eq!(sent(&mut app).len(), 1);
+}
+
+/// Lot L44 : dans les préréglages calqués, le sous-menu des statuts fait 300 de large, cadre compris (valeur
+/// relevée sur le client) ; le sous-menu des durées en fait 188 et chevauche le premier de 5.
+#[test]
+fn status_menus_have_the_width_of_the_client() {
+    let mut app = app();
+    app.theme = crate::theme::Preset::Sombre.tokens();
+    app.open_status_submenu();
+    for _ in 0..4 {
+        frame(&mut app, Vec::new());
+    }
+    let status = app.ctx.memory(|m| m.area_rect(sub_id(SubKind::Status))).unwrap_or_else(|| panic!("sous-menu absent"));
+    let card = app.ctx.memory(|m| m.area_rect(Id::unique("ferrocord.mon-compte"))).unwrap_or(egui::Rect::NOTHING);
+    assert!((status.width() - 300.0).abs() <= 1.0, "{status:?} carte {card:?} {}", app.theme.layout.profile_width);
+    hover(&mut app, "Inactif");
+    frame(&mut app, Vec::new());
+    let durations = app.ctx.memory(|m| m.area_rect(Id::unique("ferrocord.mon-compte.durees"))).unwrap_or_else(|| panic!("durées absentes"));
+    assert!((durations.width() - 188.0).abs() <= 1.0, "{durations:?}");
+    assert!((status.right() - durations.left() - 5.0).abs() <= 1.0, "{status:?} {durations:?}");
 }

@@ -8,6 +8,9 @@ use super::super::notice::Status;
 use super::super::usersettings::schema::{Key, SValue};
 use super::{now_ms, Store};
 
+/// Délai (ms) avant de réécrire un statut à durée échue dont l'écriture précédente n'a rien changé.
+const EXPIRY_RETRY_MS: i64 = 60_000;
+
 impl Store {
     /// Ma présence d'après les réglages synchronisés ; `None` tant qu'ils
     /// sont inconnus.
@@ -26,6 +29,33 @@ impl Store {
             .filter(|c| !c.is_empty() && !c.expired(now))
             .map(|c| OwnCustom { text: c.text.clone(), emoji_name: c.emoji_name.clone(), emoji_id: c.emoji_id });
         self.activity.wish(status, show, custom)
+    }
+
+    /// Statut à durée (lot L44) : l'échéance passée, le statut redevient « en ligne » (même si Ferrocord était
+    /// fermé à l'échéance : le premier passage après la lecture des réglages l'écrit). Rend le délai (ms) avant
+    /// l'échéance tant qu'elle n'est pas passée ; `None` : rien à attendre.
+    pub fn status_expiry_tick(&mut self) -> Option<u64> {
+        let at = self.account.status_expires_at_ms();
+        if at == 0 {
+            return None;
+        }
+        let now = self.now();
+        if self.account.status_expired(now) {
+            // Une tentative déjà faite n'est pas renvoyée avant la relecture des réglages ou le délai : un
+            // échec de l'écriture remet l'ancien statut, et sans cette borne chaque retour la relancerait.
+            if let Some(t) = self.expiry_tried {
+                let wait = t.saturating_add(EXPIRY_RETRY_MS).saturating_sub(now);
+                if wait > 0 {
+                    return Some(u64::try_from(wait).unwrap_or(0));
+                }
+            }
+            // Réglages occupés (écriture en cours) ou inconnus : la prochaine image réessaie.
+            if self.account.set_status("online", 0, now).is_ok() {
+                self.expiry_tried = Some(now);
+            }
+            return None;
+        }
+        Some(u64::try_from(i64::try_from(at).unwrap_or(i64::MAX).saturating_sub(now)).unwrap_or(0))
     }
 
     pub(super) fn activity_commands(&mut self) -> Vec<ActivityCmd> {

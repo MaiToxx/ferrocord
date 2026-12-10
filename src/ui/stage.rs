@@ -103,12 +103,16 @@ impl App {
                 .recent_effects(cid, now)
                 .filter_map(|e| {
                     let name = self.voice_person(e.effect.user_id).0;
-                    let sound = e.effect.sound_id.map(|id| self.sound_label(g, id)).or_else(|| match &e.effect.emoji {
-                        Some(EffectEmoji::Unicode(s)) => Some(s.clone()),
-                        Some(EffectEmoji::Custom { name, .. }) => Some(format!(":{name}:")),
-                        None => None,
-                    })?;
-                    Some(f::played(lang, name, sound))
+                    if let Some(id) = e.effect.sound_id {
+                        return Some(f::played(lang, name, self.sound_label(g, id)));
+                    }
+                    // Une réaction n'« a pas joué » : elle « a réagi ».
+                    let emoji = match &e.effect.emoji {
+                        Some(EffectEmoji::Unicode(s)) => s.clone(),
+                        Some(EffectEmoji::Custom { name, .. }) => format!(":{name}:"),
+                        None => return None,
+                    };
+                    Some(f::reacted(lang, name, emoji))
                 })
                 .collect();
             let font = FontId::proportional(t.typography.small);
