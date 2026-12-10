@@ -345,6 +345,18 @@ async fn disk_cache_survives_restart() {
     }
     // Un avatar est personnel : dans le dossier du compte ouvert.
     let acct = dir.join(ME.to_string());
+    // L'écriture sur le disque se fait hors du fil de l'image : sur un PC chargé
+    // elle peut finir après la fermeture de l'instance. Attendre un fichier stable.
+    let size = || std::fs::read_dir(&acct).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>();
+    let mut last = u64::MAX;
+    for _ in 0..40 {
+        let now = size();
+        if now > 0 && now == last {
+            break;
+        }
+        last = now;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let files: Vec<String> = std::fs::read_dir(&acct).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(!files[0].contains("avatars") && !files[0].contains(ALICE_AVATAR), "nom dérivé d'une empreinte : {}", files[0]);
