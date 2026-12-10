@@ -10,6 +10,10 @@
 //!   le capter partout l'enverrait plusieurs fois. Sortie choisie absente :
 //!   tout l'ordinateur sauf Ferrocord, comme sans réglage.
 //!
+//! Timbre ouvert : il fournit ce son lui-même (`timbre_relay`), car la
+//! boucle de Windows ne reçoit qu'un silence des applications qu'il isole.
+//! Une sortie choisie reste captée par Windows.
+//!
 //! Windows trop ancien pour la boucle par processus (avant 10 build 20348) :
 //! pour un écran seulement, repli sur la boucle de la sortie par défaut
 //! (`cpal`, sans `unsafe`, Ferrocord compris) ; pour une fenêtre, pas de son.
@@ -46,6 +50,7 @@ pub struct SoundHandle {
 
 #[cfg(windows)]
 enum Inner {
+    Timbre(super::timbre_relay::Running),
     Process(super::process_sound::Running),
     System(imp::Running),
 }
@@ -54,6 +59,7 @@ impl AudioStreams for SoundHandle {
     fn take_error(&self) -> Option<AudioError> {
         #[cfg(windows)]
         return match &self.inner {
+            Inner::Timbre(r) => r.take_error(),
             Inner::Process(r) => r.take_error(),
             Inner::System(r) => r.take_error(),
         };
@@ -107,6 +113,11 @@ pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, Audio
                 }
             })
         };
+        // Timbre ouvert : c'est lui qui donne le son, celui des applications
+        // qu'il isole compris.
+        if let Ok(r) = super::timbre_relay::Running::start(target.clone(), relay(shared.clone())) {
+            return Ok(SoundHandle { inner: Inner::Timbre(r) });
+        }
         let chose_output = matches!(target, Target::Output(_));
         let mut started = Running::start(target, relay(shared.clone()));
         if started.is_err() && chose_output {

@@ -28,6 +28,8 @@ mod dshow;
 mod process_sound;
 #[cfg(windows)]
 mod screen;
+#[cfg(windows)]
+mod timbre_relay;
 pub mod service;
 pub mod sound;
 
