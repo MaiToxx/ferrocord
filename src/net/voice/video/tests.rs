@@ -79,7 +79,7 @@ fn grosses_images_pertes_et_retransmissions() {
     let images: Vec<Vec<u8>> = (0..6).map(|i| h264_image(i, if i == 0 { 120_000 } else { 9_000 }, i == 0)).collect();
     let mut pkts = Vec::new();
     for (i, img) in images.iter().enumerate() {
-        let (p, sr) = a.send_frame(Codec::H264, 3000 * i as u32, img, t);
+        let (p, sr) = a.send_frame(Codec::H264, 1000 * i as u32, img, t);
         assert_eq!(sr.is_some(), i == 0, "un seul rapport d'émetteur en 5 s");
         pkts.extend(p);
     }
@@ -126,16 +126,101 @@ fn grosses_images_pertes_et_retransmissions() {
 #[test]
 fn demandes_d_image_cle_dans_les_deux_sens() {
     let (mut a, mut b) = pair();
-    let req = b.request_keyframe(A).unwrap_or_default();
+    let req = b.request_keyframe(A, Instant::now()).unwrap_or_default();
     let parsed = rtcp::parse(&req);
-    assert_eq!(parsed.len(), 2, "PLI et FIR");
+    assert_eq!(parsed.len(), 1, "un PLI seul : le FIR est réservé au chien de garde");
     assert!(a.on_rtcp(&req).keyframe);
     // Un PLI pour une autre SSRC ne concerne pas A.
     assert!(!a.on_rtcp(&rtcp::pli(5, 999)).keyframe);
     assert!(a.on_rtcp(&rtcp::fir(5, 100, 1)).keyframe);
     a.set_state(false, 0, 0, 0);
     assert!(!a.on_rtcp(&rtcp::pli(5, 100)).keyframe, "vidéo coupée : pas d'image clé à forcer");
-    assert!(b.request_keyframe(9999).is_none());
+    assert!(b.request_keyframe(9999, Instant::now()).is_none());
+}
+
+fn is_pli(p: &[u8]) -> bool {
+    rtcp::parse(p).iter().any(|f| matches!(f, rtcp::Feedback::Pli { .. }))
+}
+
+/// PLI portés par un tic (récepteur et chien de garde).
+fn plis(tk: &Tick) -> usize {
+    tk.received.iter().flat_map(|r| &r.rtcp).chain(&tk.rtcp).filter(|p| is_pli(p)).count()
+}
+
+/// B reçoit de A une image clé complète (son récepteur existe et a rendu l'image).
+fn primed_pair(t: Instant) -> (Link, Link) {
+    let (mut a, mut b) = pair();
+    let (pkts, _) = a.send_frame(Codec::H264, 0, &h264_image(1, 2_000, true), t);
+    let first = u16::from_be_bytes([pkts[0].header[2], pkts[0].header[3]]);
+    b.on_rtp(RtpMeta { ssrc: 100, payload_type: 103, seq: first.wrapping_sub(1), ts: 0, marker: true }, &[0x41, 1], t);
+    let frames: usize = pkts.iter().filter_map(|p| deliver(&mut b, p, t)).map(|r| r.frames.len()).sum();
+    assert_eq!(frames, 1, "image clé rendue");
+    (a, b)
+}
+
+#[test]
+fn deux_demandes_d_image_cle_proches_ne_font_qu_un_pli() {
+    let t = Instant::now();
+    let (_, mut b) = primed_pair(t);
+    // Le PLI du départ du flux est parti à `t` : on se place une seconde plus tard.
+    let t = t + Duration::from_secs(1);
+    let first = b.request_keyframe(A, t);
+    assert!(first.is_some_and(|p| rtcp::parse(&p).len() == 1));
+    assert!(b.request_keyframe(A, t + Duration::from_millis(10)).is_none(), "un PLI vient de partir");
+    // Le récepteur ne redemande pas non plus aussitôt : une seule file de demandes.
+    assert_eq!(plis(&b.tick(t + Duration::from_millis(40))), 0);
+    // Plus tard, la demande reste voulue : le PLI repart une fois.
+    assert_eq!(plis(&b.tick(t + Duration::from_millis(600))), 1);
+    assert!(b.request_keyframe(A, t + Duration::from_millis(650)).is_none());
+}
+
+#[test]
+fn le_chien_de_garde_ne_jette_pas_les_images_p_d_un_ecran_immobile() {
+    let t = Instant::now();
+    let (mut a, mut b) = primed_pair(t);
+    b.set_wants(&[(A, 100)]);
+    b.tick(t);
+    // Flux muet pendant 1,5 s : le chien de garde demande une image clé (PLI et FIR)...
+    let dog = |tk: &Tick| tk.rtcp.iter().find(|p| rtcp::parse(p).len() == 2).cloned();
+    let tk = b.tick(t + Duration::from_millis(1500));
+    let first_dog = dog(&tk).expect("PLI et FIR du chien de garde");
+    // ... sans jeter la suite : les images P qui reviennent sortent.
+    let later = t + Duration::from_millis(1600);
+    let (pkts, _) = a.send_frame(Codec::H264, 3000, &h264_image(2, 700, false), later);
+    let out: usize = pkts.iter().filter_map(|p| deliver(&mut b, p, later)).map(|r| r.frames.len()).sum();
+    assert_eq!(out, 1, "image P rendue après le chien de garde");
+    // Même demande, même numéro FIR, tant que l'image clé n'est pas venue.
+    let again = b.tick(t + Duration::from_millis(2700));
+    assert_eq!(dog(&again), Some(first_dog.clone()), "numéro FIR inchangé");
+    // Une image clé close la demande : la suivante a un autre numéro.
+    let key_at = t + Duration::from_millis(2800);
+    let (pkts, _) = a.send_frame(Codec::H264, 6000, &h264_image(3, 700, true), key_at);
+    for p in &pkts {
+        deliver(&mut b, p, key_at);
+    }
+    let next = dog(&b.tick(t + Duration::from_millis(4000))).expect("nouvelle demande");
+    assert_ne!(next, first_dog, "nouvelle demande, nouveau numéro FIR");
+}
+
+#[test]
+fn pas_de_pli_en_boucle_avant_les_cles_de_bout_en_bout() {
+    let t = Instant::now();
+    let (_, mut b) = primed_pair(t);
+    b.set_wants(&[(A, 100)]);
+    b.tick(t);
+    let pli_count = plis;
+    // Image perdue faute de clés : l'image clé reste voulue, mais rien ne part.
+    b.lost_frame_waiting_keys(A);
+    for ms in [600, 1200, 1800, 2400] {
+        let tk = b.tick(t + Duration::from_millis(ms));
+        assert_eq!(pli_count(&tk), 0, "{ms} ms");
+    }
+    // Les clés sont installées : une demande part, une seule.
+    b.keys_ready(|u| u == A);
+    let tk = b.tick(t + Duration::from_millis(2500));
+    assert_eq!(pli_count(&tk), 1);
+    let tk = b.tick(t + Duration::from_millis(2600));
+    assert_eq!(pli_count(&tk), 0, "au rythme borné");
 }
 
 #[test]
@@ -420,7 +505,7 @@ fn minuterie_relance_les_nack_sans_nouveau_paquet() {
     assert_eq!(nacks, 1);
     let early = b.tick(t + Duration::from_millis(40));
     assert!(early.received.is_empty(), "pas avant 100 ms");
-    let again = b.tick(t + Duration::from_millis(120));
+    let again = b.tick(t + Duration::from_millis(100));
     assert_eq!(again.received.len(), 1);
     assert_eq!(again.received[0].user_id, A);
     assert!(rtcp::parse(&again.received[0].rtcp[0]).iter().any(|f| matches!(f, rtcp::Feedback::Nack { media: 100, .. })));

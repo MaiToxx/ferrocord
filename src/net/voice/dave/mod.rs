@@ -569,6 +569,10 @@ impl FrameCrypto for DaveSession {
         self.decrypt_media(user_id, frame)
     }
 
+    fn media_keys_ready(&self, user_id: u64) -> bool {
+        self.decryptor.has_keys_for(user_id, Instant::now())
+    }
+
     /// Code de paire (45 chiffres) avec `user_id` ; pour notre propre
     /// identifiant, code de l'appel (30 chiffres). Le premier calcul d'un
     /// code de paire coûte un scrypt (16 Mio, quelques dizaines de ms) :

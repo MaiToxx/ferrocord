@@ -941,7 +941,7 @@ async fn session(mut ws: Ws, cx: &mut Ctx<'_>, ctl: &mut mpsc::Receiver<VoiceCtl
                 }
                 Some(VoiceCtl::VideoState { active, width, height, fps }) => cx.set_video(&mut ws, active.then_some((width, height, fps))).await,
                 Some(VoiceCtl::RequestKeyframe(user)) => {
-                    if let Some(p) = cx.st.video.request_keyframe(user) {
+                    if let Some(p) = cx.st.video.request_keyframe(user, std::time::Instant::now()) {
                         cx.send_rtcp(&p);
                     }
                     Ok(())
@@ -1716,6 +1716,9 @@ impl Ctx<'_> {
         if self.st.cipher.is_none() {
             return Ok(());
         }
+        // Les clés de bout en bout sont arrivées : l'image clé attendue est redemandée.
+        let e2ee = &self.e2ee;
+        self.st.video.keys_ready(|user| e2ee.media_keys_ready(user));
         let t = self.st.video.tick(std::time::Instant::now());
         for c in &t.rtcp {
             self.send_rtcp(c);
@@ -1761,7 +1764,15 @@ impl Ctx<'_> {
         for f in r.frames {
             // Image illisible ou perdue faute de place : le décodeur attendra une image clé.
             let Some(data) = self.e2ee.decrypt_video(r.user_id, codec, &f.data) else {
-                self.st.video.lost_frame(r.user_id);
+                if self.e2ee.media_keys_ready(r.user_id) {
+                    // Les clés sont là et l'image ne passe pas : une vraie panne, comptée.
+                    self.st.video.note_decrypt_failure(r.user_id);
+                    self.st.video.lost_frame(r.user_id);
+                } else {
+                    // Transition de groupe ou personne hors du groupe : pas de PLI en boucle
+                    // avant l'installation des clés.
+                    self.st.video.lost_frame_waiting_keys(r.user_id);
+                }
                 continue;
             };
             let frame = EncodedFrame { codec, keyframe: f.keyframe, ts90k: f.ts, data };

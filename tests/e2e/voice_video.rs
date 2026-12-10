@@ -166,13 +166,13 @@ async fn video_dans_les_deux_sens() {
         e => panic!("image attendue, reçu {e:?}"),
     }
 
-    // Le décodeur demande une image clé : PLI puis FIR vers le serveur.
+    // Le décodeur demande une image clé : un PLI part vers le serveur (le FIR
+    // est réservé au chien de garde).
     ctl(&tx, VoiceCtl::RequestKeyframe(OTHER)).await;
     loop {
         if let Media::Rtcp(plain) = server.recv_media(&h.cipher).await {
             let f = rtcp::parse(&plain);
             if f.contains(&rtcp::Feedback::Pli { media: OTHER_VIDEO }) {
-                assert!(f.contains(&rtcp::Feedback::Fir { ssrcs: vec![OTHER_VIDEO] }));
                 break;
             }
         }
