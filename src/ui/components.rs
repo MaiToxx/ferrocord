@@ -49,6 +49,9 @@ pub(super) enum AppHit {
     Press(String),
     Link(String),
     Dismiss,
+    /// Menu de sélection : identifiant de sa fenêtre, et si elle était ouverte avant que le dessin du menu
+    /// ne la referme (egui ferme une fenêtre ouverte à tout clic hors d'elle, bouton compris).
+    Menu { popup: egui::Id, was_open: bool },
 }
 
 /// Clic sur une zone [`AppHit`] (dans `msg_actions::after`).
@@ -69,6 +72,16 @@ pub(super) fn interact(ui: &egui::Ui, m: &Message, acts: &mut Acts, r: egui::Res
         AppHit::Dismiss => {
             if r.clicked() {
                 acts.st.push(Action::App(AppAction::Dismiss(m.id)));
+            }
+        }
+        AppHit::Menu { popup, was_open } => {
+            if r.clicked() {
+                if was_open {
+                    egui::Popup::close_id(ui.ctx(), popup);
+                } else {
+                    egui::Popup::open_id(ui.ctx(), popup);
+                }
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -372,8 +385,13 @@ fn select(ui: &mut egui::Ui, cx: &Cx, m: &Message, s: &Select, acts: &mut Acts) 
     let width = ui.available_width().min(t.layout.embed_width);
     let multi = s.max_values > 1;
     let mut sent = None;
-    ui.add_enabled_ui(live && !s.disabled && !busy, |ui| {
-        egui::ComboBox::from_id_salt(("app-select", m.id, &s.custom_id)).width(width).selected_text(RichText::new(shown).color(t.colors.muted)).show_ui(ui, |ui| {
+    let salt = ("app-select", m.id, &s.custom_id);
+    let enabled = live && !s.disabled && !busy;
+    let menu = ui.add_enabled_ui(enabled, |ui| {
+        // Ouvert avant ce dessin ? (le dessin le referme sur un clic au-dessus du bouton.)
+        let popup = ui.make_persistent_id(egui::IdSalt::new(salt)).with("popup");
+        let was_open = egui::Popup::is_id_open(ui.ctx(), popup);
+        let r = egui::ComboBox::from_id_salt(salt).width(width).selected_text(RichText::new(shown).color(t.colors.muted)).show_ui(ui, |ui| {
             let draft = acts.st.app.draft(m.id, &s.custom_id);
             if s.kind != SelectKind::String {
                 ui.add(egui::TextEdit::singleline(&mut draft.query).hint_text(tx::SEARCH.get(lang)).desired_width(f32::INFINITY));
@@ -405,7 +423,13 @@ fn select(ui: &mut egui::Ui, cx: &Cx, m: &Message, s: &Select, acts: &mut Acts) 
                 }
             }
         });
+        (r.response.rect, AppHit::Menu { popup, was_open })
     });
+    // Le clic du bouton passe par `acts.hits` (la zone de la ligne du message, déclarée après, le prendrait).
+    if enabled {
+        let (rect, hit) = menu.inner;
+        acts.hits.push((rect, super::msg_actions::Hit::App(hit)));
+    }
     if let Some(values) = sent {
         acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: s.kind.code(), custom_id: s.custom_id.clone(), values: Some(values) }));
     }

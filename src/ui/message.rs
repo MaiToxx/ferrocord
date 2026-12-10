@@ -758,4 +758,71 @@ mod tests {
         eprintln!("gestes : {out:?}");
         assert!(out.iter().any(|a| matches!(a, Action::App(AppAction::Press { custom_id, component_type: 2, .. }) if custom_id == "enter-giveaway")), "aucun Press : {out:?}");
     }
+
+    /// Menu de sélection d'un bot : un clic l'ouvre, un clic sur une option envoie `AppAction::Press` avec la valeur.
+    #[test]
+    fn app_select_click_opens_and_sends_press() {
+        use crate::state::interactions::{AppMeta, Component, Select, SelectKind, SelectOption};
+        use super::super::components::AppAction;
+        use super::super::msg_actions::{Action, ActionsUi};
+        let images = Images::disabled(egui::Context::default());
+        let mut m = bob("");
+        m.channel_id = 20;
+        m.author = "RoleBot".into();
+        let opt = |label: &str, value: &str| SelectOption { label: label.into(), value: value.into(), description: None, emoji: None, default: false };
+        m.meta.app = Some(Box::new(AppMeta {
+            flags: 0,
+            components: vec![Component::Row(vec![Component::Select(Select {
+                kind: SelectKind::String,
+                custom_id: "pick-colour".into(),
+                placeholder: Some("Choisir une couleur".into()),
+                min_values: 1,
+                max_values: 1,
+                options: vec![opt("Rouge", "red"), opt("Bleu", "blue")],
+                disabled: false,
+                required: false,
+                channel_types: Vec::new(),
+            })])],
+            interaction: None,
+            application_id: None,
+        }));
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let store = crate::state::Store::new();
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        t.apply(&ctx);
+        let mut st = ActionsUi::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
+        let frame = |events: Vec<egui::Event>, st: &mut ActionsUi| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut acts = Acts::new(st, &store, m.channel_id, ui.ctx().clone());
+                message_ui_acts(ui, &t, Lang::Fr, &images, &m, &doc, false, 0, &mut acts);
+            });
+            out.textures_delta.clear();
+            std::mem::take(&mut out.shapes)
+        };
+        let click = |p: egui::Pos2, st: &mut ActionsUi| {
+            frame(vec![egui::Event::PointerMoved(p)], st);
+            frame(vec![egui::Event::PointerMoved(p)], st);
+            frame(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], st);
+            frame(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], st);
+            frame(Vec::new(), st);
+            frame(Vec::new(), st)
+        };
+        frame(Vec::new(), &mut st);
+        let shapes = frame(Vec::new(), &mut st);
+        let rows = text_rows(&shapes);
+        let label = rows.iter().find(|(_, s)| s.contains("Choisir une couleur")).map(|(r, _)| *r).unwrap_or_else(|| panic!("menu {rows:?}"));
+        let _ = st.take_out();
+        // Premier clic : la liste s'ouvre.
+        let shapes = click(label.center(), &mut st);
+        let rows = text_rows(&shapes);
+        let option = rows.iter().find(|(_, s)| s.contains("Bleu")).map(|(r, _)| *r).unwrap_or_else(|| panic!("menu fermé : {rows:?}"));
+        assert!(st.take_out().iter().all(|a| !matches!(a, Action::App(AppAction::Press { .. }))), "rien n'est envoyé à l'ouverture");
+        // Second clic, sur une option : l'action part.
+        click(option.center(), &mut st);
+        let out = st.take_out();
+        assert!(out.iter().any(|a| matches!(a, Action::App(AppAction::Press { custom_id, component_type: 3, values: Some(v), .. }) if custom_id == "pick-colour" && v == &["blue".to_string()])), "aucun Press : {out:?}");
+    }
 }
