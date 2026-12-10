@@ -139,7 +139,8 @@ mod tests {
     fn jeu_rtp_desordre_et_perte_reparee() {
         let fx = fixture();
         let now = Instant::now();
-        let mut r = primed(fx.packets[0].seq, now);
+        // Lien lent appris (budget d'abandon élargi) : la suite attend le paquet perdu.
+        let mut r = primed(fx.packets[0].seq, now).with_learned_delay(Duration::from_millis(300));
         let mut pkts = fx.packets.clone();
         pkts.swap(1, 2);
         pkts.swap(7, 9);

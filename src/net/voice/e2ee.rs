@@ -53,6 +53,13 @@ pub trait FrameCrypto: Send {
     fn encrypt_video(&mut self, codec: crate::video::Codec, frame: &[u8]) -> Option<Vec<u8>>;
     /// Image vidéo réassemblée ; `None` : image ignorée.
     fn decrypt_video(&mut self, user_id: u64, codec: crate::video::Codec, frame: &[u8]) -> Option<Vec<u8>>;
+    /// Les clés de `user_id` pour les médias sont installées. Faux pendant une
+    /// transition de groupe, ou si cette personne n'y est pas : un échec de
+    /// `decrypt_video` n'est alors pas une panne, et redemander une image clé
+    /// n'y changerait rien.
+    fn media_keys_ready(&self, _user_id: u64) -> bool {
+        true
+    }
 }
 
 /// Aucun chiffrement de bout en bout : les trames passent telles quelles.

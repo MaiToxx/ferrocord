@@ -250,6 +250,8 @@ pub(super) enum Hit {
     Origin(crate::state::chat_link::ChatLink),
     /// Nom de l'auteur dans la phrase d'un message système : sa carte de profil.
     Author,
+    /// Bouton d'un message d'application, « Ignorer le message » (lot T11).
+    App(super::components::AppHit),
 }
 
 impl<'a> Acts<'a> {
@@ -533,6 +535,7 @@ pub(super) fn after(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts
                     super::profile::hotspot(ui, lang, rect, (m.id, "systeme"), m.author_id, m.channel_id, m.guild_id, &m.author, m.author_avatar);
                 }
             }
+            Hit::App(hit) => super::components::interact(ui, m, acts, r, hit),
             Hit::Pill { emoji, burst } => reactions::pill_interact(ui, t, lang, m, acts, r, emoji, burst),
             Hit::AddReaction => {
                 super::a11y::button(&r, tx::ADD_REACTION.get(lang));

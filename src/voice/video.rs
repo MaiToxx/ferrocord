@@ -1623,7 +1623,7 @@ impl Receiving {
             let (tx, rx) = mpsc::sync_channel(DECODE_QUEUE);
             let gap = Arc::new(AtomicBool::new(false));
             let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone(), presence: self.presence.clone(), first_sent: std::cell::Cell::new(false) };
+            let job = DecodeJob { user, tile, rx, gap: gap.clone(), waiting: waiting.clone(), backend: self.backend.clone(), sink: self.sink.clone(), net: self.net.clone(), report: self.report.clone(), presence: self.presence.clone(), first_sent: std::cell::Cell::new(false), last_pic: std::cell::Cell::new(Instant::now()), longest: std::cell::Cell::new(Duration::ZERO), seq: DECODER_SEQ.fetch_add(1, Relaxed) + 1 };
             let counted = super::teardown::Thread::start();
             let spawned = std::thread::Builder::new().name("ferrocord-video-decodage".into()).spawn(move || {
                 let _counted = counted;
@@ -1668,6 +1668,60 @@ struct DecodeJob {
     presence: Option<Arc<Presence>>,
     /// La première image d'un direct a été signalée au magasin.
     first_sent: std::cell::Cell<bool>,
+    /// Dernière image affichée (ou départ du fil, ou dernier instant où la
+    /// tuile était cachée) et plus long silence depuis le dernier bilan.
+    last_pic: std::cell::Cell<Instant>,
+    longest: std::cell::Cell<Duration>,
+    /// Numéro du fil, pour reconnaître ses lignes dans le journal (aucun identifiant de personne).
+    seq: u32,
+}
+
+/// Fils de décodage lancés (numéro des lignes du journal).
+static DECODER_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sans image affichée depuis ce temps, une ligne « gel » entre dans le journal.
+const FREEZE_AFTER: Duration = Duration::from_secs(1);
+/// Des images entrent depuis ce temps sans qu'aucune sorte : le décodeur est muet.
+const SILENT_AFTER: Duration = Duration::from_secs(1);
+/// ... et au moins ce nombre d'images sont entrées (un écran immobile n'en envoie guère).
+const SILENT_MIN_INPUTS: u32 = 3;
+/// Bilan du décodage dans le journal.
+const DECODE_LOG_EVERY: Duration = Duration::from_secs(10);
+/// Réveil du fil de décodage sans image : gel et bilan se jugent même flux coupé.
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// Décompte du décodage (par période du bilan, et depuis le départ du fil).
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    inputs: u32,
+    outputs: u32,
+    empty: u32,
+    corrupt: u32,
+    errors: u32,
+    recreated: u32,
+    /// Images dont la tuile a jeté l'attente (image perdue, tuile cachée).
+    discarded: u32,
+}
+
+#[derive(Default)]
+struct Stats {
+    period: Counts,
+    total: Counts,
+}
+
+impl Stats {
+    fn bump(&mut self, f: fn(&mut Counts) -> &mut u32) {
+        *f(&mut self.period) += 1;
+        *f(&mut self.total) += 1;
+    }
+}
+
+fn kind(d: &Option<(Codec, Box<dyn Decoder>)>) -> &'static str {
+    match d {
+        Some((_, d)) if d.hardware() => "matériel",
+        Some(_) => "logiciel",
+        None => "aucun",
+    }
 }
 
 /// Un décodeur de la carte graphique a échoué sur une image clé : il est
@@ -1685,12 +1739,73 @@ fn fall_back_to_software(backend: &dyn VideoBackend, d: &mut Box<dyn Decoder>, f
     true
 }
 
+/// Aucune image affichée depuis `FREEZE_AFTER` sur une tuile visible : une ligne
+/// du journal, une seule par gel (rien d'autre n'est fait ici).
+fn watch_decode(j: &DecodeJob, dec: &Option<(Codec, Box<dyn Decoder>)>, stats: &Stats, frozen: &mut bool, need_key: bool) {
+    let idle = j.last_pic.get().elapsed();
+    if idle < FREEZE_AFTER {
+        *frozen = false;
+        return;
+    }
+    if *frozen {
+        return;
+    }
+    if !j.sink.is_visible(&j.tile) {
+        // Tuile cachée : aucune image n'est attendue, le silence recommence à la réapparition.
+        j.last_pic.set(Instant::now());
+        return;
+    }
+    *frozen = true;
+    let t = stats.total;
+    crate::sharelog::line(format_args!(
+        "vidéo : gel, aucune image affichée depuis {} ms (décodeur {}, {}) : au total {} entrées, {} sorties, {} vides, {} Corrupt, {} autres erreurs, {} jetées, {} recréé, image clé attendue : {}",
+        idle.as_millis(),
+        j.seq,
+        kind(dec),
+        t.inputs,
+        t.outputs,
+        t.empty,
+        t.corrupt,
+        t.errors,
+        t.discarded,
+        t.recreated,
+        if need_key { "oui" } else { "non" },
+    ));
+}
+
+/// Bilan de dix secondes du décodage d'un flux regardé.
+fn log_decode(j: &DecodeJob, dec: &Option<(Codec, Box<dyn Decoder>)>, stats: &mut Stats, need_key: bool) {
+    let c = std::mem::take(&mut stats.period);
+    // Le silence en cours compte : un gel qui dure n'a pas encore d'image pour le clore.
+    let longest = j.longest.replace(Duration::ZERO).max(j.last_pic.get().elapsed());
+    crate::sharelog::line(format_args!(
+        "décodage ({}, {}) : bilan de 10 s : {} entrées, {} sorties, {} sorties vides, {} Corrupt, {} autres erreurs, {} jetées, {} décodeur recréé, décodeur {} ; plus long temps sans image affichée {} ms, image clé attendue : {}",
+        j.seq,
+        if matches!(j.tile, Tile::Stream(_)) { "direct" } else { "caméra" },
+        c.inputs,
+        c.outputs,
+        c.empty,
+        c.corrupt,
+        c.errors,
+        c.discarded,
+        c.recreated,
+        kind(dec),
+        longest.as_millis(),
+        if need_key { "oui" } else { "non" },
+    ));
+}
+
 /// Pause entre deux lignes du journal sur la synchronisation d'un direct.
 const SYNC_LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// Pousse une image décodée vers la tuile ; la première d'un direct est aussi
 /// signalée au magasin, qui cesse d'attendre (une seule fois par direct).
 fn push_picture(j: &DecodeJob, img: &Frame) {
+    let now = Instant::now();
+    let gap = now.saturating_duration_since(j.last_pic.replace(now));
+    if gap > j.longest.get() {
+        j.longest.set(gap);
+    }
     j.sink.push(j.tile.clone(), img);
     if let Tile::Stream(key) = &j.tile
         && !j.first_sent.replace(true)
@@ -1740,6 +1855,13 @@ fn decode_thread(j: DecodeJob) {
     let mut queue: Queue<Frame> = Queue::default();
     let mut envelope: Option<Envelope> = None;
     let mut last_log = Instant::now();
+    // Décompte du journal, dernier bilan, gel déjà signalé, images entrées sans sortie, erreurs de flux de suite.
+    let mut stats = Stats::default();
+    let mut last_bilan = Instant::now();
+    let mut frozen = false;
+    let mut silent_since: Option<Instant> = None;
+    let mut silent_inputs = 0u32;
+    let mut corrupt_run = 0u8;
     let ask = |asked: &mut Option<Instant>| {
         if asked.is_none_or(|t| t.elapsed() >= KEYFRAME_EVERY) {
             *asked = Some(Instant::now());
@@ -1748,16 +1870,16 @@ fn decode_thread(j: DecodeJob) {
     };
     loop {
         show_due(&j, &mut dec, &mut queue, &mut last_shown);
-        let f = match queue.next_due() {
-            Some(due) => match j.rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(f) => f,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match j.rx.recv() {
-                Ok(f) => f,
-                Err(_) => break,
-            },
+        watch_decode(&j, &dec, &stats, &mut frozen, need_key);
+        if last_bilan.elapsed() >= DECODE_LOG_EVERY {
+            last_bilan = Instant::now();
+            log_decode(&j, &dec, &mut stats, need_key);
+        }
+        let wait = queue.next_due().map_or(IDLE_TICK, |due| due.saturating_duration_since(Instant::now()).min(IDLE_TICK));
+        let f = match j.rx.recv_timeout(wait) {
+            Ok(f) => f,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let arrived = Instant::now();
         if let Some(p) = &j.presence
@@ -1799,8 +1921,12 @@ fn decode_thread(j: DecodeJob) {
             }
         }
         // Tuile hors champ : rien n'est décodé ; il faudra une image clé au retour.
-        if !j.sink.is_visible(&j.tile) || j.gap.swap(false, Relaxed) {
+        // Une image clé attendue résout l'image perdue : elle n'est pas jetée avec elle.
+        let visible = j.sink.is_visible(&j.tile);
+        let gapped = visible && j.gap.swap(false, Relaxed);
+        if !visible || (gapped && !f.keyframe) {
             need_key = true;
+            stats.bump(|c| &mut c.discarded);
             // Une image perdue : celles qui attendent ne valent plus rien.
             queue.clear().for_each(drop);
             continue;
@@ -1822,18 +1948,32 @@ fn decode_thread(j: DecodeJob) {
         // Des images attendent derrière : celle-ci n'est pas montrée, seulement décodée,
         // sauf si rien n'a été montré depuis `SHOW_AT_LEAST_EVERY`.
         if behind > 0 && last_shown.is_some_and(|t| t.elapsed() < SHOW_AT_LEAST_EVERY) {
+            stats.bump(|c| &mut c.inputs);
             let mut skipped = d.decode_skip(&f);
             if skipped.is_err() && fall_back_to_software(&*j.backend, d, &f, &mut software_only) {
                 skipped = d.decode_skip(&f);
             }
             match skipped {
-                Ok(()) => need_key = false,
+                Ok(()) => {
+                    need_key = false;
+                    corrupt_run = 0;
+                }
                 Err(CodecError::Corrupt(_)) => {
+                    stats.bump(|c| &mut c.corrupt);
                     need_key = true;
                     queue.clear().for_each(drop);
+                    corrupt_run += 1;
+                    if corrupt_run >= 2 {
+                        corrupt_run = 0;
+                        stats.bump(|c| &mut c.recreated);
+                        crate::sharelog::line(format_args!("décodage ({}) : deux erreurs de flux de suite, décodeur recréé", j.seq));
+                        dec = None;
+                    }
                     ask(&mut asked);
                 }
                 Err(_) => {
+                    stats.bump(|c| &mut c.errors);
+                    stats.bump(|c| &mut c.recreated);
                     dec = None;
                     need_key = true;
                     queue.clear().for_each(drop);
@@ -1842,13 +1982,17 @@ fn decode_thread(j: DecodeJob) {
             }
             continue;
         }
+        stats.bump(|c| &mut c.inputs);
         let mut decoded = d.decode(&f);
         if decoded.is_err() && fall_back_to_software(&*j.backend, d, &f, &mut software_only) {
             decoded = d.decode(&f);
         }
+        let mut mute = false;
         match decoded {
             Ok(Some(img)) => {
                 need_key = false;
+                stats.bump(|c| &mut c.outputs);
+                (silent_since, silent_inputs, corrupt_run) = (None, 0, 0);
                 // Échéance : l'heure où sort le son de même instant, sinon l'enveloppe de gigue ;
                 // la caméra d'un appel (aucune synchronisation) est montrée tout de suite.
                 let now = Instant::now();
@@ -1895,19 +2039,52 @@ fn decode_thread(j: DecodeJob) {
                     }
                 }
             }
-            Ok(None) => need_key = false,
+            Ok(None) => {
+                need_key = false;
+                stats.bump(|c| &mut c.empty);
+                silent_inputs += 1;
+                // Des images entrent depuis une seconde sans qu'une seule sorte : le
+                // décodeur est muet, il ne le dira jamais (Ok(None) à chaque image).
+                let first = *silent_since.get_or_insert(arrived);
+                mute = silent_inputs >= SILENT_MIN_INPUTS && first.elapsed() >= SILENT_AFTER;
+            }
             Err(CodecError::Corrupt(_)) => {
+                stats.bump(|c| &mut c.corrupt);
                 need_key = true;
                 queue.clear().for_each(drop);
+                corrupt_run += 1;
+                if corrupt_run >= 2 {
+                    // Deux erreurs de flux de suite : l'état interne est douteux, un neuf repart.
+                    corrupt_run = 0;
+                    stats.bump(|c| &mut c.recreated);
+                    crate::sharelog::line(format_args!("décodage ({}) : deux erreurs de flux de suite, décodeur recréé", j.seq));
+                    dec = None;
+                }
                 ask(&mut asked);
             }
             Err(_) => {
                 // Décodeur en panne : un neuf repartira de la prochaine image clé.
+                stats.bump(|c| &mut c.errors);
+                stats.bump(|c| &mut c.recreated);
                 dec = None;
                 need_key = true;
                 queue.clear().for_each(drop);
                 ask(&mut asked);
             }
+        }
+        if mute {
+            // Décodeur de la carte graphique muet : le logiciel prend la suite.
+            if dec.as_ref().is_some_and(|(_, d)| d.hardware()) {
+                software_only = true;
+            }
+            stats.bump(|c| &mut c.recreated);
+            crate::sharelog::line(format_args!("décodage ({}) : décodeur muet depuis 1 s, recréé (logiciel : {})", j.seq, if software_only { "oui" } else { "non" }));
+            dec = None;
+            need_key = true;
+            (silent_since, silent_inputs) = (None, 0);
+            queue.clear().for_each(drop);
+            asked = None;
+            ask(&mut asked);
         }
     }
 }
@@ -3938,5 +4115,186 @@ mod tests {
     #[test]
     fn a_camera_tile_reports_no_first_picture() {
         assert!(first_pictures(Tile::Camera(7)).is_empty());
+    }
+
+    // ---- Décodeur muet, erreurs de flux répétées, image clé et image perdue ----
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        /// Ok(None) à chaque image : le décodeur ne dit jamais rien.
+        Silent,
+        Corrupt,
+        Good,
+    }
+
+    struct Scripted {
+        mode: Mode,
+        hardware: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Decoder for Scripted {
+        fn decode(&mut self, _: &EncodedFrame) -> Result<Option<Frame>, CodecError> {
+            self.calls.fetch_add(1, Relaxed);
+            match self.mode {
+                Mode::Silent => Ok(None),
+                Mode::Corrupt => Err(CodecError::Corrupt("essai".into())),
+                Mode::Good => Ok(Some(Frame { width: 8, height: 4, pts_us: 0, data: FrameData::I420 { y: vec![0; 32], u: vec![0; 8], v: vec![0; 8] } })),
+            }
+        }
+        fn hardware(&self) -> bool {
+            self.hardware
+        }
+    }
+
+    /// `decoder` suit `mode` (matériel ou non) ; `software_decoder` est sain.
+    struct ScriptedBackend {
+        mode: Mode,
+        hardware: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        made: Arc<std::sync::atomic::AtomicUsize>,
+        software_made: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoBackend for ScriptedBackend {
+        fn cameras(&self) -> Vec<Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &Source, _: Quality, _: Feed) -> Result<Box<dyn Capturing>, CaptureError> {
+            Err(CaptureError::NotFound)
+        }
+        fn encoder(&self, _: Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Encoder>> {
+            None
+        }
+        fn decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            self.made.fetch_add(1, Relaxed);
+            Some(Box::new(Scripted { mode: self.mode, hardware: self.hardware, calls: self.calls.clone() }))
+        }
+        fn software_decoder(&self, _: Codec) -> Option<Box<dyn Decoder>> {
+            self.software_made.fetch_add(1, Relaxed);
+            Some(Box::new(Scripted { mode: Mode::Good, hardware: false, calls: self.calls.clone() }))
+        }
+        fn share_sound(&self, _: &Source) -> Option<Arc<dyn AudioBackend>> {
+            None
+        }
+    }
+
+    struct Scene {
+        r: Receiving,
+        rx: tmpsc::Receiver<VoiceCtl>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        made: Arc<std::sync::atomic::AtomicUsize>,
+        software_made: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Scene {
+        fn new(mode: Mode, hardware: bool) -> Scene {
+            let counter = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (calls, made, software_made) = (counter(), counter(), counter());
+            let backend = Arc::new(ScriptedBackend { mode, hardware, calls: calls.clone(), made: made.clone(), software_made: software_made.clone() });
+            let sink = VideoSink::default();
+            sink.show(&[(Tile::Camera(7), (1920, 1080))]);
+            let (net, rx) = tmpsc::channel(256);
+            Scene { r: Receiving::new(backend, sink, net, Arc::new(|_| {})), rx, calls, made, software_made }
+        }
+
+        fn send(&mut self, key: bool, ts: u32) {
+            self.r.frame(7, Tile::Camera(7), EncodedFrame { codec: Codec::H264, keyframe: key, ts90k: ts, data: vec![1; 10] });
+        }
+
+        fn wait_asked(&mut self) {
+            let t0 = Instant::now();
+            while !self.asked() {
+                assert!(t0.elapsed() < Duration::from_secs(10), "image clé redemandée");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn asked(&mut self) -> bool {
+            let mut any = false;
+            while let Ok(m) = self.rx.try_recv() {
+                any |= matches!(m, VoiceCtl::RequestKeyframe(7));
+            }
+            any
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_never_outputs_is_recreated_and_a_key_frame_is_asked() {
+        let mut sc = Scene::new(Mode::Silent, false);
+        sc.send(true, 0);
+        until("première image décodée", 10, &|| sc.calls.load(Relaxed) == 1);
+        assert!(!sc.asked());
+        // Des images entrent pendant plus d'une seconde, aucune ne sort.
+        for k in 1..=13u32 {
+            std::thread::sleep(Duration::from_millis(100));
+            sc.send(false, k * 3000);
+        }
+        sc.wait_asked();
+        // L'image clé suivante trouve un décodeur neuf.
+        sc.send(true, 99_000);
+        until("décodeur recréé", 10, &|| sc.made.load(Relaxed) >= 2);
+        assert_eq!(sc.software_made.load(Relaxed), 0, "pas de repli : le décodeur n'était pas matériel");
+    }
+
+    #[test]
+    fn a_silent_hardware_decoder_is_replaced_by_software() {
+        let mut sc = Scene::new(Mode::Silent, true);
+        sc.send(true, 0);
+        until("première image décodée", 10, &|| sc.calls.load(Relaxed) == 1);
+        for k in 1..=13u32 {
+            std::thread::sleep(Duration::from_millis(100));
+            sc.send(false, k * 3000);
+        }
+        sc.wait_asked();
+        sc.send(true, 99_000);
+        until("décodeur logiciel", 10, &|| sc.software_made.load(Relaxed) >= 1);
+        assert_eq!(sc.made.load(Relaxed), 1, "le matériel n'est pas refait");
+    }
+
+    #[test]
+    fn a_working_decoder_is_never_recreated() {
+        let mut sc = Scene::new(Mode::Good, false);
+        for k in 0..13u32 {
+            sc.send(k == 0, k * 3000);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        until("images décodées", 10, &|| sc.calls.load(Relaxed) == 13);
+        assert_eq!(sc.made.load(Relaxed), 1);
+        assert!(!sc.asked());
+    }
+
+    #[test]
+    fn two_corrupt_errors_in_a_row_recreate_the_decoder() {
+        let mut sc = Scene::new(Mode::Corrupt, false);
+        sc.send(true, 0);
+        until("première erreur", 10, &|| sc.calls.load(Relaxed) == 1);
+        assert_eq!(sc.made.load(Relaxed), 1);
+        sc.send(true, 3000);
+        until("deuxième erreur", 10, &|| sc.calls.load(Relaxed) == 2);
+        // Le troisième essai tombe sur un décodeur neuf.
+        sc.send(true, 6000);
+        until("décodeur recréé", 10, &|| sc.made.load(Relaxed) == 2);
+        assert!(sc.asked());
+    }
+
+    #[test]
+    fn a_lost_frame_does_not_throw_away_the_key_frame_that_resolves_it() {
+        let mut sc = Scene::new(Mode::Good, false);
+        sc.send(true, 0);
+        until("première image", 10, &|| sc.calls.load(Relaxed) == 1);
+        // Une image perdue faute de place : une image P suivante est jetée...
+        sc.r.users[&7].gap.store(true, Relaxed);
+        sc.send(false, 3000);
+        until("image P jetée", 10, &|| !sc.r.users[&7].gap.load(Relaxed));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(sc.calls.load(Relaxed), 1, "l'image P jetée n'est pas décodée");
+        // ... mais une image clé l'est, et elle résout le trou.
+        sc.r.users[&7].gap.store(true, Relaxed);
+        sc.send(true, 6000);
+        until("image clé décodée", 10, &|| sc.calls.load(Relaxed) == 2);
+        assert!(!sc.r.users[&7].gap.load(Relaxed), "le trou est résolu");
+        sc.send(false, 9000);
+        until("la suite passe", 10, &|| sc.calls.load(Relaxed) == 3);
     }
 }

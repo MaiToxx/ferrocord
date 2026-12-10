@@ -42,6 +42,51 @@ pub(super) enum AppAction {
     WantCommands,
 }
 
+/// Zone cliquable d'un composant, posée par-dessus la ligne du message
+/// (`Acts::hits`) : sans elle, le clic de la ligne, enregistré après, la couvre.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AppHit {
+    Press(String),
+    Link(String),
+    Dismiss,
+    /// Menu de sélection : identifiant de sa fenêtre, et si elle était ouverte avant que le dessin du menu
+    /// ne la referme (egui ferme une fenêtre ouverte à tout clic hors d'elle, bouton compris).
+    Menu { popup: egui::Id, was_open: bool },
+}
+
+/// Clic sur une zone [`AppHit`] (dans `msg_actions::after`).
+pub(super) fn interact(ui: &egui::Ui, m: &Message, acts: &mut Acts, r: egui::Response, hit: AppHit) {
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    match hit {
+        AppHit::Press(custom_id) => {
+            if r.clicked() {
+                acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: 2, custom_id, values: None }));
+            }
+        }
+        // L'adresse réelle, visible avant de cliquer.
+        AppHit::Link(url) => {
+            if r.on_hover_text(&url).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        AppHit::Dismiss => {
+            if r.clicked() {
+                acts.st.push(Action::App(AppAction::Dismiss(m.id)));
+            }
+        }
+        AppHit::Menu { popup, was_open } => {
+            if r.clicked() {
+                if was_open {
+                    egui::Popup::close_id(ui.ctx(), popup);
+                } else {
+                    egui::Popup::open_id(ui.ctx(), popup);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
 /// Choix en cours dans un menu (cases cochées, recherche).
 #[derive(Default)]
 struct Draft {
@@ -94,9 +139,9 @@ pub(super) fn body<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option
     if app.ephemeral() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tx::ONLY_YOU.get(lang)).small().color(t.colors.muted));
-            let r = ui.add(egui::Label::new(RichText::new(tx::DISMISS.get(lang)).small().color(t.colors.link)).sense(Sense::click()).selectable(false));
-            if images.is_some() && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                acts.st.push(Action::App(AppAction::Dismiss(m.id)));
+            let r = ui.add(egui::Label::new(RichText::new(tx::DISMISS.get(lang)).small().color(t.colors.link)).sense(Sense::hover()).selectable(false));
+            if images.is_some() {
+                acts.hits.push((r.rect, super::msg_actions::Hit::App(AppHit::Dismiss)));
             }
         });
     }
@@ -255,7 +300,8 @@ fn button(ui: &mut egui::Ui, cx: &Cx, m: &Message, b: &Button, acts: &mut Acts) 
         }
         _ => RichText::new(label).color(color).into(),
     };
-    let r = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(t.r_row()));
+    // Survol seulement : le clic passe par `acts.hits`, au-dessus de la ligne du message.
+    let r = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(t.r_row()).sense(Sense::hover()));
     if let Some(img) = img {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let side = super::emoji::row_height(ui, &font).min(font.size * 1.3);
@@ -265,26 +311,18 @@ fn button(ui: &mut egui::Ui, cx: &Cx, m: &Message, b: &Button, acts: &mut Acts) 
     if cx.images.is_none() {
         return;
     }
-    match b.style {
-        ButtonStyle::Link => {
-            if let Some(url) = &b.url {
-                // L'adresse réelle, visible avant de cliquer.
-                if r.on_hover_text(url).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            }
-        }
+    let rect = r.rect;
+    let hit = match b.style {
+        ButtonStyle::Link => b.url.clone().map(AppHit::Link),
         // Jamais d'achat depuis Ferrocord.
         ButtonStyle::Premium => {
             r.on_disabled_hover_text(tx::PREMIUM.get(cx.lang));
+            None
         }
-        _ => {
-            if r.clicked()
-                && let Some(id) = &b.custom_id
-            {
-                acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: 2, custom_id: id.clone(), values: None }));
-            }
-        }
+        _ => b.custom_id.clone().map(AppHit::Press),
+    };
+    if let Some(hit) = hit.filter(|_| enabled) {
+        acts.hits.push((rect, super::msg_actions::Hit::App(hit)));
     }
 }
 
@@ -347,8 +385,13 @@ fn select(ui: &mut egui::Ui, cx: &Cx, m: &Message, s: &Select, acts: &mut Acts) 
     let width = ui.available_width().min(t.layout.embed_width);
     let multi = s.max_values > 1;
     let mut sent = None;
-    ui.add_enabled_ui(live && !s.disabled && !busy, |ui| {
-        egui::ComboBox::from_id_salt(("app-select", m.id, &s.custom_id)).width(width).selected_text(RichText::new(shown).color(t.colors.muted)).show_ui(ui, |ui| {
+    let salt = ("app-select", m.id, &s.custom_id);
+    let enabled = live && !s.disabled && !busy;
+    let menu = ui.add_enabled_ui(enabled, |ui| {
+        // Ouvert avant ce dessin ? (le dessin le referme sur un clic au-dessus du bouton.)
+        let popup = ui.make_persistent_id(egui::IdSalt::new(salt)).with("popup");
+        let was_open = egui::Popup::is_id_open(ui.ctx(), popup);
+        let r = egui::ComboBox::from_id_salt(salt).width(width).selected_text(RichText::new(shown).color(t.colors.muted)).show_ui(ui, |ui| {
             let draft = acts.st.app.draft(m.id, &s.custom_id);
             if s.kind != SelectKind::String {
                 ui.add(egui::TextEdit::singleline(&mut draft.query).hint_text(tx::SEARCH.get(lang)).desired_width(f32::INFINITY));
@@ -380,7 +423,13 @@ fn select(ui: &mut egui::Ui, cx: &Cx, m: &Message, s: &Select, acts: &mut Acts) 
                 }
             }
         });
+        (r.response.rect, AppHit::Menu { popup, was_open })
     });
+    // Le clic du bouton passe par `acts.hits` (la zone de la ligne du message, déclarée après, le prendrait).
+    if enabled {
+        let (rect, hit) = menu.inner;
+        acts.hits.push((rect, super::msg_actions::Hit::App(hit)));
+    }
     if let Some(values) = sent {
         acts.st.push(Action::App(AppAction::Press { message_id: m.id, component_type: s.kind.code(), custom_id: s.custom_id.clone(), values: Some(values) }));
     }
