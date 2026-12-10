@@ -5,8 +5,11 @@
 //!
 //! L'image est demandée à la taille de la fenêtre (bornée pour
 //! qu'une seule texture ne remplisse jamais le cache) ; zoomée, c'est la
-//! source entière qui est demandée (même borne). Rien n'est animé : aucun redessin
-//! tant que rien ne bouge.
+//! source entière qui est demandée (même borne). Un GIF (ou WebP, APNG) animé
+//! joue, comme dans le fil (toujours, ou au survol selon le réglage ; fenêtre
+//! inactive, seulement sous le pointeur) : l'animation
+//! est demandée à la taille de la fenêtre, réduite si sa boucle ne tient pas dans
+//! le budget d'une animation. Aucun redessin tant que rien ne bouge.
 
 use crate::images::{Image, Images};
 use crate::i18n::{t as tx, Lang};
@@ -26,6 +29,8 @@ pub(super) struct ViewSrc<'a> {
     pub height: u32,
     pub alt: Option<&'a str>,
     pub name: &'a str,
+    /// Le média est animé (GIF, WebP animé, APNG) : la visionneuse le joue.
+    pub animated: bool,
 }
 
 /// Image ouverte : gardée dans la mémoire d'egui jusqu'à la fermeture.
@@ -38,6 +43,7 @@ struct Viewing {
     height: u32,
     alt: Option<String>,
     name: String,
+    animated: bool,
     zoom: f32,
     pan: Vec2,
 }
@@ -61,6 +67,7 @@ pub(super) fn open(ctx: &egui::Context, src: &ViewSrc<'_>) {
         height: src.height,
         alt: src.alt.map(str::to_string),
         name: src.name.to_string(),
+        animated: src.animated,
         zoom: ZOOM_MIN,
         pan: Vec2::ZERO,
     };
@@ -157,11 +164,24 @@ pub(super) fn show(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images) {
             v.pan = Vec2::ZERO;
         }
         let rect = Rect::from_center_size(bg.center() + v.pan, base * v.zoom);
-        // Zoomée : la source entière (bornée), dès qu'elle est prête ; d'ici là, et à zoom 1, la copie à la taille de la fenêtre.
-        let close_up = (v.zoom > ZOOM_MIN).then(|| detail(v.width, v.height, wanted, ppp, images.max_texture_bytes())).flatten();
-        let shown = match close_up.map(|size| images.get_media(v.image, &v.fetch, size)) {
-            Some(Image::Ready(tex)) => Image::Ready(tex),
-            _ => images.get_media(v.image, &v.fetch, wanted),
+        // Animé : l'animation à la taille de la fenêtre (le zoom l'étire), jouée comme dans le
+        // fil (toujours, ou au survol de la fenêtre de l'image selon le réglage, et jamais dans
+        // une fenêtre inactive sans le pointeur dessus) ; tant qu'elle n'est pas décodée,
+        // l'image fixe à la même taille tient la place (le disque la sert à la seconde demande).
+        // Fixe, zoomée : la source entière (bornée), dès qu'elle est prête ; d'ici là, et à zoom 1,
+        // la copie à la taille de la fenêtre.
+        let shown = if v.animated {
+            let play = super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(super::motion::hovered(ui, bg));
+            match images.get_media_moving(v.image, &v.fetch, wanted, play) {
+                Image::Pending => images.get_media(v.image, &v.fetch, wanted),
+                other => other,
+            }
+        } else {
+            let close_up = (v.zoom > ZOOM_MIN).then(|| detail(v.width, v.height, wanted, ppp, images.max_texture_bytes())).flatten();
+            match close_up.map(|size| images.get_media(v.image, &v.fetch, size)) {
+                Some(Image::Ready(tex)) => Image::Ready(tex),
+                _ => images.get_media(v.image, &v.fetch, wanted),
+            }
         };
         match shown {
             Image::Ready(tex) => {
@@ -270,6 +290,87 @@ mod tests {
         assert_eq!(long.x, crate::images::decode::MAX_SIDE as f32);
     }
 
+    /// Un GIF ouvert dans la visionneuse joue : son animation est chargée pour
+    /// la clé de la visionneuse et un réveil est programmé à l'échéance de
+    /// l'image suivante (avant : image fixe seule, jamais de réveil).
+    /// Visionneuse ouverte sur un GIF de trois images : rend le réveil demandé par la
+    /// dernière image, une fois le média arrivé. `idle` : fenêtre inactive.
+    #[allow(clippy::field_reassign_with_default)]
+    fn gif_wake(idle: bool) -> (Option<std::time::Duration>, usize) {
+        use crate::images::{Config, FetchFuture, Source};
+        use std::sync::Arc;
+        struct Gif;
+        impl Source for Gif {
+            fn url(&self, _: &ImageRef, _: u32) -> String {
+                String::new()
+            }
+            fn fetch(&self, _: String) -> FetchFuture {
+                Box::pin(async { Ok(crate::images::anim::tests::gif(3, 64)) })
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap_or_else(|e| panic!("{e}"));
+        let ctx = egui::Context::default();
+        let images = Images::start(ctx.clone(), rt.handle(), Arc::new(Gif), None, Config::default(), Arc::new(|| {}));
+        let mut m = super::super::motion::Motion::default();
+        m.gifs = super::super::motion::Play::Always;
+        super::super::motion::set(&ctx, m.in_window(!idle));
+        let t = Tokens::default();
+        let src = ViewSrc { image: ImageRef::Media { owner: 1, slot: 0, rev: 0 }, fetch: "https://media.discordapp.net/attachments/1/2/a.gif?ex=0a&is=0b&hm=0c", original: "o", width: 64, height: 64, alt: None, name: "a.gif", animated: true };
+        open(&ctx, &src);
+        let frame = || {
+            images.begin_frame();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                show(ui, &t, Lang::Fr, &images);
+                images.end_frame();
+            });
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let short = |w: Option<std::time::Duration>| w.is_some_and(|d| d <= std::time::Duration::from_millis(100));
+        // Actif : on attend le réveil de l'animation (l'image fixe peut tenir la place avant) ;
+        // inactif : on attend que le média soit arrivé, puis quelques images de plus.
+        let mut wake;
+        loop {
+            wake = frame();
+            if idle {
+                if images.stats().textures > 0 {
+                    break;
+                }
+            } else if short(wake) && images.stats().textures > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "rien n'est arrivé : {:?}", images.stats());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Les dernières arrivées (textures, décodages) demandent chacune une image : on laisse
+        // l'interface se calmer avant de lire le réveil.
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            wake = frame();
+            if wake != Some(std::time::Duration::ZERO) && !idle {
+                break;
+            }
+        }
+        (wake, images.stats().textures)
+    }
+
+    #[test]
+    fn animated_gif_plays_in_the_viewer() {
+        let (wake, textures) = gif_wake(false);
+        assert!(wake.is_some_and(|d| d <= std::time::Duration::from_millis(100)), "la visionneuse n'anime pas le GIF : {wake:?}");
+        assert!(textures <= 2, "l'animation, et au plus l'image fixe qui a tenu la place : {textures}");
+    }
+
+    /// Fenêtre inactive, pointeur hors de la visionneuse : le GIF ne joue pas, donc aucun réveil
+    /// à sa cadence (un jeu au premier plan ne doit pas être dérangé).
+    #[test]
+    fn animated_gif_rests_in_an_inactive_window() {
+        let (wake, _) = gif_wake(true);
+        assert!(!wake.is_some_and(|d| d <= std::time::Duration::from_millis(100)), "réveil à la cadence du GIF : {wake:?}");
+    }
+
     /// Ouverte puis fermée par Échap ; un clic sur le fond la ferme aussi.
     #[test]
     fn opens_and_closes() {
@@ -285,7 +386,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| show(ui, &t, Lang::Fr, &images));
             out.textures_delta.clear();
         };
-        let src = ViewSrc { image: ImageRef::Media { owner: 1, slot: 0, rev: 0 }, fetch: "u", original: "o", width: 10, height: 10, alt: Some("alt"), name: "n" };
+        let src = ViewSrc { image: ImageRef::Media { owner: 1, slot: 0, rev: 0 }, fetch: "u", original: "o", width: 10, height: 10, alt: Some("alt"), name: "n", animated: false };
         open(&ctx, &src);
         run(Vec::new());
         assert!(is_open(&ctx));

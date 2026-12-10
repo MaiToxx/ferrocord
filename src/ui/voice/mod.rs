@@ -108,6 +108,8 @@ struct Heard {
     camera: bool,
     /// Mon propre direct (sa clé) et ses spectateurs, s'il y en a un.
     viewers: Option<(String, Vec<u64>)>,
+    /// Auditeur d'une conférence (la parole m'est refusée par le salon) : l'invitation à parler le fait cesser.
+    listener: bool,
 }
 
 /// Geste fait dans la liste ou un menu, appliqué après le dessin.
@@ -412,7 +414,8 @@ impl App {
         let streams: Vec<u64> = v.me.map(|m| v.members(m.channel_id).filter(|s| s.self_stream).map(|s| s.user_id).collect()).unwrap_or_default();
         let camera = self.store.video.camera;
         let viewers = self.store.video.share.as_ref().map(|sh| (sh.key.clone(), self.store.stream.viewers(&sh.key).iter().copied().filter(|u| Some(*u) != my_id).collect::<Vec<u64>>()));
-        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams, camera, viewers };
+        let listener = my_id.is_some_and(|id| v.me.is_some() && v.state(id).is_some_and(|s| s.suppress));
+        let now = Heard { me: v.me, people, mute: v.self_mute, deaf: v.self_deaf, streams, camera, viewers, listener };
         let Some(before) = self.voice.heard.replace(now.clone()) else { return };
         if before == now {
             return;
@@ -452,6 +455,10 @@ impl App {
             {
                 sound = Some(Kind::ViewerJoin);
             }
+        }
+        // Invité à parler (ou main levée acceptée) : je n'étais qu'auditeur, je ne le suis plus, dans le même salon.
+        if before.me == now.me && now.me.is_some() && before.listener && !now.listener {
+            sound = Some(Kind::StageInvite);
         }
         if before.deaf != now.deaf {
             sound = Some(if now.deaf { Kind::VoiceDeafen } else { Kind::VoiceUndeafen });
@@ -560,6 +567,38 @@ mod ptt_tests {
         let cmds = app.store.take_commands();
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserVolume(X, crate::state::voice::volume_gain(40)))), "{cmds:?}");
         assert!(cmds.contains(&Cmd::Voice(VoiceCmd::SetUserMuted(X, true))), "{cmds:?}");
+    }
+
+    /// Conférence : l'invitation à parler (ou la main levée acceptée) joue son son, une fois ;
+    /// ni à l'arrivée dans le salon ni quand on redevient auditeur.
+    #[test]
+    fn the_stage_invitation_plays_its_sound() {
+        use crate::desk::{Call, Recorder};
+        use crate::state::voice::{MyVoice, VoiceEvent, VoiceState};
+        use crate::state::Event;
+        const ME: u64 = 1;
+        const STAGE: u64 = 60;
+        let mut app = crate::ui::keys::tests::app();
+        let desk = Recorder::default();
+        app.attach_desktop(Box::new(desk.clone()));
+        let sounds = |d: &Recorder| d.calls().into_iter().filter_map(|c| if let Call::Sound(k, _) = c { Some(k) } else { None }).collect::<Vec<_>>();
+        let me = app.store.me.as_ref().map(|m| m.id).unwrap_or(ME);
+        let put = |app: &mut crate::ui::App, suppress: bool| {
+            let state = VoiceState { user_id: me, guild_id: Some(9), channel_id: STAGE, suppress, ..Default::default() };
+            app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(9), user_id: me, state: Some(state), session_id: None }));
+        };
+        app.store.voice.me = Some(MyVoice { guild_id: Some(9), channel_id: STAGE });
+        put(&mut app, true);
+        app.voice_sounds();
+        app.voice_sounds();
+        assert!(sounds(&desk).is_empty(), "arrivée en auditeur : rien");
+        put(&mut app, false);
+        app.voice_sounds();
+        assert_eq!(sounds(&desk), [Kind::StageInvite]);
+        app.voice_sounds();
+        put(&mut app, true);
+        app.voice_sounds();
+        assert_eq!(sounds(&desk), [Kind::StageInvite], "redevenir auditeur : pas de son");
     }
 
     /// Lot L115 : en jeu, la fenêtre n'a pas le focus (`voice.ptt` reste faux) ;

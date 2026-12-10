@@ -76,6 +76,13 @@ pub(super) fn filled_button(ui: &mut egui::Ui, t: &Tokens, text: &str, fill: Col
     ui.add(egui::Button::new(RichText::new(text).color(t.colors.on_accent)).fill(fill))
 }
 
+/// Bouton vert (« Accepter », « Rejoindre ») : l'aplat de `Kind::Success`, dont le texte blanc
+/// se lit partout (4,5:1 au moins). Calqués : le bouton commun, avec son survol et son appui ;
+/// ailleurs, le bouton d'egui sur ce même aplat.
+pub(super) fn success_button(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
+    if t.calque() { super::widgets::button(ui, t, super::widgets::Kind::Success, text) } else { filled_button(ui, t, text, t.success_fill()) }
+}
+
 /// Durée d'un appel, « 3:07 » ou « 1:02:09 ».
 pub(super) fn clock(ms: i64) -> String {
     let s = ms.max(0) / 1000;
@@ -227,7 +234,7 @@ impl App {
                             ui.label(RichText::new(f::calling_you(lang, &name)).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong));
                         });
                         ui.add_space(t.spacing.card_pad);
-                        if filled_button(ui, &t, tx::ACCEPT.get(lang), t.colors.online).clicked() {
+                        if success_button(ui, &t, tx::ACCEPT.get(lang)).clicked() {
                             act = Some((c, true));
                         }
                         if filled_button(ui, &t, tx::DECLINE.get(lang), t.danger_fill()).clicked() {
@@ -291,6 +298,36 @@ fn incoming_slot(area: Rect, i: usize, step: f32) -> egui::Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Aucun aplat vert brut sous un texte : `Kind::Success` (`success_fill`) partout, dont le
+    /// blanc se lit à 4,5:1 au moins dans tous les préréglages.
+    #[test]
+    fn green_buttons_carry_their_text_everywhere() {
+        use crate::theme::{contrast_ratio, Preset, MIN_TEXT};
+        for p in Preset::ALL {
+            let t = p.tokens();
+            assert!(contrast_ratio(t.colors.on_accent, t.success_fill()) >= MIN_TEXT, "{}", p.key());
+        }
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("dossier des sources").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("source lisible");
+                    let raw = ["colors", ".online"].concat();
+                    for (n, line) in text.lines().enumerate() {
+                        if line.contains(&raw) && (line.contains("filled_button(") || line.contains(".fill(")) && !line.contains("let raw") {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ui"), &mut found);
+        assert!(found.is_empty(), "aplat vert brut sous un texte (utiliser `success_fill`) : {found:#?}");
+    }
 
     #[test]
     fn call_clock() {

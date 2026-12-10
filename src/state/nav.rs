@@ -159,6 +159,12 @@ pub fn all_channels(s: &Store) -> Vec<Place> {
     out
 }
 
+/// MP muet non mentionné : il garde son non-lu dans le magasin, mais ne compte pas pour la navigation
+/// (comme un salon muet, absent des non-lus).
+pub fn muted_dm(s: &Store, c: u64) -> bool {
+    s.dm_muted(c) && !s.mentioned().contains(&c)
+}
+
 /// Non-lu suivant (ou précédent) après le salon affiché, tous serveurs confondus.
 pub fn unread_step(s: &Store, forward: bool) -> Option<Place> {
     let here = s.channel;
@@ -173,7 +179,7 @@ pub fn unread_step(s: &Store, forward: bool) -> Option<Place> {
             (None, true) => k - 1,
             (None, false) => n - k,
         };
-        all.get(i).filter(|p| p.channel.is_some_and(|c| unread.contains(&c) && Some(c) != here)).copied()
+        all.get(i).filter(|p| p.channel.is_some_and(|c| unread.contains(&c) && Some(c) != here && !muted_dm(s, c))).copied()
     })
 }
 

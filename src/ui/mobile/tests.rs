@@ -64,6 +64,8 @@ impl Phone {
         store.select_guild(GUILD);
         store.select_channel(CHAN);
         store.apply(Event::History { channel_id: CHAN, before: None, messages: (0..30).map(msg).collect() });
+        // Liste de membres connue : une liste en chargement bat (lignes fantômes), ce n'est pas le repos.
+        super::super::tests::load_members(&mut store, GUILD);
         store.take_commands();
         let images = crate::images::Images::disabled(ctx.clone());
         let mut app = App::with_context(ctx, super::super::tests::offline_boot(Box::new(Offline), store, images));

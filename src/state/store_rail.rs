@@ -11,18 +11,23 @@ impl Store {
     /// MP à montrer en haut du rail : (salon, nombre de messages non lus), du
     /// plus récent au plus ancien, `RAIL_DMS_MAX` au plus. Un MP à deux ou un
     /// groupe y est tant que son compte est supérieur à 0 ; une demande de
-    /// message n'y est jamais. Un MP muet n'a de compte que sur une @mention
+    /// message n'y est jamais. Le MP de mon appel (`voice.me` sans serveur) ouvre la liste, même
+    /// sans non-lu (compte de 0), sans doublon. Un MP muet n'a de compte que sur une @mention
     /// directe (règle appliquée à la réception). Le MP ouvert n'est pas exclu :
     /// en mode discret il garde son compte.
     pub fn rail_dms(&self) -> Vec<(u64, u32)> {
-        self.dms.iter().filter(|d| !self.relations.is_request(d.id)).filter_map(|d| {
+        // Le MP de mon appel passe en tête, même sans non-lu (compte de 0), et quitte sa place.
+        let call = self.voice.me.filter(|m| m.guild_id.is_none()).map(|m| m.channel_id).filter(|c| self.dms.iter().any(|d| d.id == *c));
+        let counted = self.dms.iter().filter(|d| Some(d.id) != call && !self.relations.is_request(d.id)).filter_map(|d| {
             let n = self.mention_count(d.id);
             (n > 0).then_some((d.id, n))
-        }).take(RAIL_DMS_MAX).collect()
+        });
+        call.map(|c| (c, self.mention_count(c))).into_iter().chain(counted).take(RAIL_DMS_MAX).collect()
     }
 
     /// Change à chaque modification de ce dont `rail_dms` se sert : non-lus,
-    /// comptes, liste des MP (ordre, ajout, retrait, noms). Les demandes de
+    /// comptes, liste des MP (ordre, ajout, retrait, noms) ; le salon de mon appel
+    /// n'en fait pas partie (`RailDms` le lit à part). Les demandes de
     /// message ont leur version dans `relations.rev()`.
     pub fn unread_rev(&self) -> Rev {
         self.unread_rev
@@ -109,16 +114,51 @@ mod tests {
         assert_eq!(s.rail_dms().len(), 2);
     }
 
+    /// Un MP muet garde son non-lu dans le magasin, mais « non-lu suivant » ne s'y arrête pas.
+    #[test]
+    fn unread_step_skips_a_muted_dm() {
+        let mut s = store(2, &[], &[], None);
+        mute(&mut s, dm(0));
+        receive(&mut s, dm(0), 6000, 1);
+        assert!(s.unread().contains(&dm(0)));
+        assert_eq!(crate::state::nav::unread_step(&s, true), None);
+        receive(&mut s, dm(1), 6100, 1);
+        assert_eq!(crate::state::nav::unread_step(&s, true).and_then(|p| p.channel), Some(dm(1)));
+        assert_eq!(crate::state::nav::unread_step(&s, false).and_then(|p| p.channel), Some(dm(1)));
+    }
+
     #[test]
     fn rail_dms_skips_muted_dms_unless_mentioned() {
         let mut s = store(2, &[], &[], None);
         mute(&mut s, dm(0));
         receive(&mut s, dm(0), 6000, 2);
-        assert!(s.rail_dms().is_empty(), "MP muet : ni non-lu ni compte");
+        assert!(s.rail_dms().is_empty(), "MP muet : pas de compte, donc rien dans le rail");
+        assert!(s.unread().contains(&dm(0)), "MP muet : le non-lu est gardé, la liste l'atténue");
+        assert_eq!(s.mention_count(dm(0)), 0);
+        assert!(s.dm_muted(dm(0)) && !s.dm_muted(dm(1)));
         let mut m = msg(6100, dm(0), ALICE);
         m.mentions = vec![(ME, "moi".into())];
         s.apply(Event::MessageCreate(m));
         assert_eq!(s.rail_dms(), vec![(dm(0), 1)], "@mention directe : listé");
+    }
+
+    /// Le MP de mon appel est en tête du rail, avec un compte de 0 au besoin, et une seule fois.
+    #[test]
+    fn rail_dms_put_my_call_first() {
+        use super::super::super::voice::MyVoice;
+        let mut s = store(4, &[], &[], None);
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: dm(3) });
+        assert_eq!(s.rail_dms(), vec![(dm(3), 0)], "aucun non-lu : le MP de l'appel seul");
+        receive(&mut s, dm(1), 6000, 2);
+        assert_eq!(s.rail_dms(), vec![(dm(3), 0), (dm(1), 2)]);
+        // Non lu lui aussi : en tête, une seule fois, avec son compte.
+        receive(&mut s, dm(3), 6100, 1);
+        assert_eq!(s.rail_dms(), vec![(dm(3), 1), (dm(1), 2)]);
+        // Appel de serveur : ce MP reste à sa place ; salon inconnu : rien d'ajouté.
+        s.voice.me = Some(MyVoice { guild_id: Some(G), channel_id: dm(0) });
+        assert_eq!(s.rail_dms(), vec![(dm(3), 1), (dm(1), 2)]);
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: 424242 });
+        assert_eq!(s.rail_dms(), vec![(dm(3), 1), (dm(1), 2)]);
     }
 
     #[test]

@@ -702,6 +702,10 @@ mod tests {
             let m = crate::state::model::Message { channel_id: c, guild_id: Some(9), ..test_message(c) };
             a.store.apply(Event::History { channel_id: c, before: None, messages: vec![m] });
         }
+        // Listes de membres connues : une liste en chargement bat (lignes fantômes), ce n'est pas le repos.
+        for g in [8, 9] {
+            super::super::tests::load_members(&mut a.store, g);
+        }
         a.split_open(AT11);
         a.detach_open(Place { guild: Some(8), channel: Some(20) });
         let ctx = a.ctx.clone();

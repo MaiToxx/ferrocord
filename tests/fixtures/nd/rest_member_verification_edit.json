@@ -1,0 +1,9 @@
+{
+  "version": "2026-12-09T15:30:00.000000+00:00",
+  "enabled": false,
+  "description": "Serveur synthétique : jardinage imaginaire.",
+  "form_fields": [
+    { "field_type": "TERMS", "label": "Lis et accepte les règles", "description": null, "automations": null, "required": true, "values": ["Rester courtois."] },
+    { "field_type": "MULTIPLE_CHOICE", "label": "Quel est ton niveau ?", "description": null, "automations": null, "required": false, "choices": ["Débutant", "Confirmé"], "values": ["Débutant", "Confirmé"] }
+  ]
+}

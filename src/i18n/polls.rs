@@ -59,6 +59,11 @@ pub mod t {
         INVITE_INVALID = "Invitation invalide ou expirée", "Invalid or expired invite";
         INVITE_CAPTCHA = "Discord demande une vérification\u{a0}: rejoignez ce serveur depuis l'application officielle.", "Discord requires a verification: join this server from the official app.";
         JOIN = "Rejoindre", "Join";
+        GAME_JOIN = "Invitation à rejoindre une partie", "Invitation to join a game";
+        GAME_SPECTATE = "Invitation à regarder une partie", "Invitation to spectate a game";
+        GAME_LISTEN = "Invitation à écouter", "Invitation to listen along";
+        GAME_JOIN_REQUEST = "Demande pour rejoindre une partie", "Request to join a game";
+        GAME_ELSEWHERE = "À rejoindre depuis l'application officielle", "Join from the official app";
         JOINED = "Rejoint", "Joined";
         OPEN = "Ouvrir", "Open";
     }

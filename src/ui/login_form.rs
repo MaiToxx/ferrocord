@@ -113,7 +113,13 @@ fn pressed_enter(ui: &egui::Ui, field: &egui::Response) -> bool {
     field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
-fn primary_button(ui: &mut egui::Ui, t: &Tokens, text: &str, enabled: bool) -> egui::Response {
+/// Bouton plein de la connexion, sur toute la largeur et de la hauteur `button_height` (44 dans les
+/// préréglages calqués) : dans ceux-ci, le bouton du gabarit (survol et appui du client) ; ailleurs,
+/// le bouton d'egui à fond d'accent.
+pub(super) fn primary_button(ui: &mut egui::Ui, t: &Tokens, text: &str, enabled: bool) -> egui::Response {
+    if t.calque() {
+        return ui.add_enabled_ui(enabled, |ui| crate::ui::widgets::button_tall(ui, t, crate::ui::widgets::Kind::Primary, text, t.layout.button_height)).inner;
+    }
     let text = RichText::new(text).family(crate::ui::fonts::demi()).strong().color(t.colors.on_accent);
     ui.add_enabled(enabled, egui::Button::new(text).fill(t.colors.accent).min_size(egui::vec2(ui.available_width(), t.layout.button_height)))
 }

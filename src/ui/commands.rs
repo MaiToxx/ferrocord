@@ -521,7 +521,7 @@ impl App {
                                 fld.pick = None;
                             }
                         } else {
-                            let r = ui.add(egui::TextEdit::singleline(&mut fld.text).id(Id::unique(salt)).hint_text(tx::SEARCH.get(lang)).desired_width(f32::INFINITY));
+                            let r = ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut fld.text).id(Id::unique(salt)).hint_text(tx::SEARCH.get(lang)).desired_width(f32::INFINITY)));
                             if first && i == 0 {
                                 r.request_focus();
                             }
@@ -542,7 +542,7 @@ impl App {
                         if let Some(max) = o.max_length {
                             edit = edit.char_limit(max as usize);
                         }
-                        let r = ui.add(edit);
+                        let r = ui.add(crate::ui::widgets::field_edit(&t, edit));
                         if first && i == 0 {
                             r.request_focus();
                         }
@@ -575,8 +575,7 @@ impl App {
             }
             ui.add_space(t.spacing.media_gap);
             ui.horizontal(|ui| {
-                let b = egui::Button::new(RichText::new(tx::SEND.get(lang)).color(t.colors.on_accent)).fill(t.colors.accent);
-                send |= ui.add_enabled(valid, b).clicked();
+                send |= ui.add_enabled(valid, crate::ui::form::page_accent(&t, tx::SEND.get(lang))).clicked();
                 close |= ui.button(tx::CANCEL.get(lang)).clicked();
                 if !valid {
                     ui.label(RichText::new(tx::FILL_REQUIRED.get(lang)).small().color(t.colors.faint));

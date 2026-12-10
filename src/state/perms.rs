@@ -217,6 +217,22 @@ pub fn with_base(guild: &Guild, me: u64, base: Permissions, channel: &Channel, n
     Some(implicit(perms))
 }
 
+/// « Voir le serveur en tant que rôle » : permissions d'un membre fictif qui n'aurait que
+/// @everyone et ce rôle (dont les permissions sont données, pour montrer un brouillon avant
+/// l'enregistrement), dans `channel`. Calcul local : aucune requête, rien n'est écrit.
+/// `None` si @everyone ou les dérogations du salon sont inconnus (on ne devine pas).
+pub fn simulate_role(guild: &Guild, role_id: u64, role_perms: Permissions, channel: &Channel) -> Option<Permissions> {
+    let everyone = guild.roles.iter().find(|r| r.id == guild.id)?.permissions;
+    let base = everyone | role_perms;
+    if base.contains(Permissions::ADMINISTRATOR) {
+        return Some(Permissions::ALL);
+    }
+    let overwrites = channel.overwrites.as_deref()?;
+    let member = Member { roles: vec![role_id], nick: None, timeout_until: None };
+    // Identifiant 0 : aucune dérogation « membre » ne le vise, le membre fictif n'en a pas.
+    Some(implicit(apply_overwrites(base, guild.id, 0, &member, overwrites)))
+}
+
 /// Règles implicites : sans VIEW_CHANNEL rien n'est permis, sans
 /// SEND_MESSAGES ce qui en dépend ne l'est pas non plus.
 pub fn implicit(perms: Permissions) -> Permissions {
@@ -398,6 +414,27 @@ mod tests {
         }
         assert_eq!(P::NAMED.len(), 52);
         assert_eq!(seen & (1 << 47), 0);
+    }
+
+    #[test]
+    fn simulated_role_sees_what_everyone_and_the_role_allow() {
+        let g = guild(P::VIEW_CHANNEL, &[(R_MEMBRE, P::SEND_MESSAGES), (R_MOD, P::ADMINISTRATOR)], &[R_MOD]);
+        let ouvert = chan(vec![]);
+        let masque_pour_tous = chan(vec![ow(OverwriteKind::Role, G, P::NONE, P::VIEW_CHANNEL)]);
+        let rouvert_au_role = chan(vec![ow(OverwriteKind::Role, G, P::NONE, P::VIEW_CHANNEL), ow(OverwriteKind::Role, R_MEMBRE, P::VIEW_CHANNEL, P::NONE)]);
+        // Mes propres rôles (administrateur) ne comptent pas : seul le rôle simulé et @everyone.
+        let perms = P::SEND_MESSAGES;
+        assert_eq!(simulate_role(&g, R_MEMBRE, perms, &ouvert), Some(P::VIEW_CHANNEL | P::SEND_MESSAGES));
+        assert_eq!(simulate_role(&g, R_MEMBRE, perms, &masque_pour_tous), Some(P::NONE));
+        assert_eq!(simulate_role(&g, R_MEMBRE, perms, &rouvert_au_role), Some(P::VIEW_CHANNEL | P::SEND_MESSAGES));
+        // Un brouillon sans écriture : le salon se voit, sans pouvoir y écrire.
+        assert_eq!(simulate_role(&g, R_MEMBRE, P::NONE, &ouvert), Some(P::VIEW_CHANNEL));
+        // Administrateur : tout, dérogations comprises.
+        assert_eq!(simulate_role(&g, R_MOD, P::ADMINISTRATOR, &masque_pour_tous), Some(P::ALL));
+        // Dérogations illisibles : inconnu.
+        let mut inconnu = chan(vec![]);
+        inconnu.overwrites = None;
+        assert_eq!(simulate_role(&g, R_MEMBRE, perms, &inconnu), None);
     }
 
     #[test]

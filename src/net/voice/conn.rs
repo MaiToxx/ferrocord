@@ -1662,6 +1662,10 @@ impl Ctx<'_> {
         };
         let mine = video::rtcp::Mine { audio: self.st.ssrc, video: self.st.video.video_ssrc(), rtx: self.st.video.rtx_ssrc() };
         self.st.rtcp.opened(&plain, mine, video::rtcp::ntp_now());
+        // Perte sur mon son (événement perdable : le suivant en dira autant).
+        if let Some(loss) = self.st.rtcp.take_audio_loss() {
+            let _ = self.ev.try_send(VoiceEvent::AudioLoss(loss));
+        }
         if self.st.video.screen() {
             self.sender_reports(&plain);
         }

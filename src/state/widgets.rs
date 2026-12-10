@@ -272,7 +272,7 @@ mod tests {
     fn store() -> Store {
         let mut s = Store::new();
         s.apply(Event::Ready { me: User::new(1, "moi".into()), guilds: Vec::new(), dms: Vec::new() });
-        s.people.lock().profiles_mut().set(1, None, ProfileState::Ready(Box::default()));
+        s.people.lock().profiles_mut().set(1, None, ProfileState::Ready(Default::default()));
         s.take_commands();
         s
     }

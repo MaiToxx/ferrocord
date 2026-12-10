@@ -79,7 +79,7 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 |---|---|---|---|---|
 | Découverte de serveurs (recherche, catégories) | resources/discovery | `GET /discoverable-guilds`, `GET /discoverable-guilds/search`, `GET /discovery/categories` | faible | fait (lot ND) : page en consultation ; rejoindre passe par la fenêtre d'invitation ou le navigateur |
 | Rejoindre un serveur trouvé | resources/invite, guild | `POST /invites/{code}`, `PUT /guilds/{id}/members/@me` | moyen (captcha fréquent) | par invitation : déjà fait ; captcha : arrêt |
-| Vérification des membres (règles à accepter) | resources/guild, Member Verification | `GET /guilds/{id}/member-verification`, `PUT /guilds/{id}/requests/@me` | moyen | fait (lot ND) : fenêtre « Règles et vérification », lecture puis envoi au clic |
+| Vérification des membres (règles à accepter) | resources/guild, Member Verification | `GET /guilds/{id}/member-verification`, `PUT /guilds/{id}/requests/@me` | moyen | fait (lots ND et L45) : fenêtre « Règles et vérification », lecture puis envoi au clic ; modification du formulaire (`PATCH /guilds/{id}/member-verification`, MANAGE_GUILD) |
 | Demandes d'adhésion (côté modération) | resources/guild, Join Requests | `GET /guilds/{id}/requests`, `PATCH …/requests/id/{id}` | moyen | fait (lot ND) : même fenêtre, une décision par clic, pas d'action groupée |
 | Onboarding, guide du serveur, écran de bienvenue | documentés par Discord en partie | `GET /guilds/{id}/onboarding`, … | faible | déjà fait (lots A7, intégration) ; guide du serveur (« home ») : non fait (hors de la liste du lot ND) |
 | Parcourir les salons, salons suivis | resources/user-settings | `PATCH /users/@me/guilds/{id}/settings` | moyen | déjà fait |
@@ -109,7 +109,7 @@ d'empreinte TLS. Une fonction qui ne peut pas respecter ces règles est
 | Accusés de lecture, marquer comme non lu, mentions récentes, « Pour vous » | lots S3, navigation | `POST …/ack`, `GET /users/@me/mentions`, notification-center | moyen | déjà fait |
 | Recherche de messages | lot T12 | `GET …/messages/search` | faible | déjà fait |
 | Résumés de salon (IA) | resources/message, Get Conversation Summaries | `GET /channels/{id}/summaries` | faible | fait (lot ND) : panneau ouvert par le menu du salon, lecture seule |
-| Rappels de message (« Me le rappeler ») | resources/user, Saved Messages | `GET /users/@me/saved-messages`, `PUT`/`DELETE /users/@me/saved-messages/{salon}/{message}` | moyen | fait (lot ND) : menu du message et onglet « Enregistrés » ; pas de notification locale à l'échéance |
+| Rappels de message (« Me le rappeler ») | resources/user, Saved Messages | `GET /users/@me/saved-messages`, `PUT`/`DELETE /users/@me/saved-messages/{salon}/{message}` | moyen | fait (lot ND) : menu du message et onglet « Enregistrés » ; notification locale à l'échéance, la liste étant lue une fois par session après READY |
 | Traduction, titres et résumés par IA | resources/ai | `POST /ai/translate`, … | moyen | écarté : expérimental, réservé à des groupes d'essai |
 | Demandes de message, spam | lot U | — | moyen | déjà fait |
 | Signalement | resources/report | menus à étapes | fort | écarté : formulaire dans le navigateur |
@@ -163,7 +163,8 @@ Les filtres de contenu étaient déjà en place (réglages synchronisés).
 publique ne décrit `content-inventory`).
 
 Reste, hors de la liste traitée : le guide du serveur (« home », ligne de
-la section 4) et le tag de serveur côté administration. Plus aucune ligne
+la section 4). Le tag de serveur côté administration (texte) est fait au lot L45 ;
+son badge et ses couleurs restent à faire. Plus aucune ligne
 n'est marquée « à relire ».
 
 ## Réponses compressées de l'API (lot L124)

@@ -21,7 +21,7 @@ use super::usersettings::notif::{Level, Notifs};
 use super::usersettings::schema::{Key, SValue};
 use super::model::ImageRef;
 use crate::i18n::{table::notify::t as nt, Lang};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Au plus une notification par salon pendant ce temps (les messages
@@ -82,11 +82,13 @@ pub enum Kind {
     /// Appuyer-pour-parler : la touche est enfoncée, relâchée (lot L115).
     PttStart,
     PttStop,
+    /// Un modérateur m'invite à parler dans une conférence, ou accepte ma main levée.
+    StageInvite,
 }
 
 impl Kind {
     /// Tous les sons, dans l'ordre de la page « Sons ».
-    pub const ALL: [Kind; 23] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Message,
         Kind::CurrentChannel,
         Kind::Mention,
@@ -101,6 +103,7 @@ impl Kind {
         Kind::CameraOn,
         Kind::PttStart,
         Kind::PttStop,
+        Kind::StageInvite,
         Kind::CallOut,
         Kind::Ring,
         Kind::StreamStart,
@@ -138,6 +141,7 @@ impl Kind {
             Kind::ViewerJoin => 20,
             Kind::PttStart => 21,
             Kind::PttStop => 22,
+            Kind::StageInvite => 23,
         }
     }
 }
@@ -351,7 +355,7 @@ impl Alert {
             Kind::Message => self.body = xt::TOAST_HIDDEN.get(lang).to_string(),
             // Sonnerie et sons du vocal : leur texte ne cite aucun message.
             Kind::VoiceJoin | Kind::VoiceLeave | Kind::VoiceMute | Kind::VoiceUnmute | Kind::Ring => {}
-            Kind::VoiceDeafen | Kind::VoiceUndeafen | Kind::CallOut | Kind::StreamStart | Kind::StreamStop | Kind::FriendRequest | Kind::EventStart | Kind::Reaction | Kind::Reminder | Kind::VoiceConnect | Kind::VoiceDisconnect | Kind::CurrentChannel | Kind::CameraOn | Kind::ViewerJoin | Kind::PttStart | Kind::PttStop => {}
+            Kind::VoiceDeafen | Kind::VoiceUndeafen | Kind::CallOut | Kind::StreamStart | Kind::StreamStop | Kind::FriendRequest | Kind::EventStart | Kind::Reaction | Kind::Reminder | Kind::VoiceConnect | Kind::VoiceDisconnect | Kind::CurrentChannel | Kind::CameraOn | Kind::ViewerJoin | Kind::PttStart | Kind::PttStop | Kind::StageInvite => {}
         }
         self
     }
@@ -490,32 +494,6 @@ impl Throttle {
     }
 }
 
-/// Mentions non lues par salon (pastille). Le magasin dit quels salons sont
-/// mentionnés ; on compte ici les messages, comme Discord. Un salon que le
-/// magasin ne tient plus pour mentionné est oublié : la table reste bornée
-/// par les salons du compte.
-#[derive(Debug, Default)]
-pub struct Mentions {
-    per: HashMap<u64, u32>,
-}
-
-impl Mentions {
-    pub fn add(&mut self, channel: u64) {
-        let n = self.per.entry(channel).or_insert(0);
-        *n = n.saturating_add(1);
-    }
-
-    /// Total des mentions non lues : au moins une par salon mentionné.
-    pub fn total(&mut self, mentioned: &HashSet<u64>) -> u32 {
-        self.per.retain(|c, _| mentioned.contains(c));
-        mentioned.iter().map(|c| self.per.get(c).copied().unwrap_or(1).max(1)).fold(0u32, u32::saturating_add)
-    }
-
-    pub fn clear(&mut self) {
-        self.per.clear();
-    }
-}
-
 /// Titre de la fenêtre : « (3) Ferrocord » s'il y a des mentions non lues.
 pub fn window_title(mentions: u32) -> String {
     match mentions {
@@ -529,6 +507,16 @@ pub fn badge_text(n: u32) -> String {
     if n > 99 { "99+".into() } else { n.to_string() }
 }
 
+/// Nombre écrit dans une pastille de mentions : le nombre tel quel jusqu'à 999, puis « 1k+ »
+/// à « 9k+ » (`calque` : thèmes qui suivent le client) ; « 99+ » au-delà de 99 ailleurs.
+pub fn mention_text(calque: bool, n: u32) -> String {
+    match (calque, n) {
+        (false, _) => badge_text(n),
+        (true, 0..=999) => n.to_string(),
+        (true, _) => format!("{}k+", (n / 1000).min(9)),
+    }
+}
+
 /// Réglages de bureau de cet ordinateur (`notify.toml`), jamais envoyés à Discord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeskPrefs {
@@ -537,8 +525,10 @@ pub struct DeskPrefs {
     pub sounds: bool,
     /// 0 à 100.
     pub volume: u8,
-    /// Compteur dans le titre et sur l'icône, clignotement à chaque mention.
+    /// Compteur dans le titre, sur l'icône de la zone de notification et sur le bouton de la barre des tâches.
     pub badge: bool,
+    /// Clignotement du bouton de la barre des tâches à chaque mention (indépendant de la pastille).
+    pub flash: bool,
     /// Icône de la zone de notification.
     pub tray: bool,
     /// La croix masque la fenêtre dans la zone de notification.
@@ -554,7 +544,7 @@ pub struct DeskPrefs {
 
 impl Default for DeskPrefs {
     fn default() -> Self {
-        DeskPrefs { toasts: true, sounds: true, volume: 60, badge: true, tray: true, close_to_tray: true, preview: true, muted_sounds: 0, discord_sounds: true }
+        DeskPrefs { toasts: true, sounds: true, volume: 60, badge: true, flash: true, tray: true, close_to_tray: true, preview: true, muted_sounds: 0, discord_sounds: true }
     }
 }
 
@@ -562,6 +552,7 @@ const K_TOASTS: &str = "notifications";
 const K_SOUNDS: &str = "sons";
 const K_VOLUME: &str = "volume";
 const K_BADGE: &str = "pastille";
+const K_FLASH: &str = "clignotement";
 const K_TRAY: &str = "zone_de_notification";
 // Clé renommée quand le défaut est passé à « activé » (comme Discord) :
 // l'ancienne valeur enregistrée, désactivée par défaut, est ignorée.
@@ -579,8 +570,8 @@ impl DeskPrefs {
     /// Texte de `notify.toml`.
     pub fn to_toml(&self) -> String {
         format!(
-            "# Notifications de bureau de Ferrocord (réglages de cet ordinateur).\n{K_TOASTS} = {}\n{K_SOUNDS} = {}\n{K_VOLUME} = {}\n{K_BADGE} = {}\n{K_TRAY} = {}\n{K_CLOSE} = {}\n{K_PREVIEW} = {}\n{K_MUTED} = {}\n{K_DISCORD} = {}\n",
-            self.toasts, self.sounds, self.volume, self.badge, self.tray, self.close_to_tray, self.preview, self.muted_sounds, self.discord_sounds
+            "# Notifications de bureau de Ferrocord (réglages de cet ordinateur).\n{K_TOASTS} = {}\n{K_SOUNDS} = {}\n{K_VOLUME} = {}\n{K_BADGE} = {}\n{K_FLASH} = {}\n{K_TRAY} = {}\n{K_CLOSE} = {}\n{K_PREVIEW} = {}\n{K_MUTED} = {}\n{K_DISCORD} = {}\n",
+            self.toasts, self.sounds, self.volume, self.badge, self.flash, self.tray, self.close_to_tray, self.preview, self.muted_sounds, self.discord_sounds
         )
     }
 
@@ -601,6 +592,7 @@ impl DeskPrefs {
                 K_TOASTS => flag(&mut p.toasts),
                 K_SOUNDS => flag(&mut p.sounds),
                 K_BADGE => flag(&mut p.badge),
+                K_FLASH => flag(&mut p.flash),
                 K_TRAY => flag(&mut p.tray),
                 K_CLOSE => flag(&mut p.close_to_tray),
                 K_PREVIEW => flag(&mut p.preview),
@@ -768,26 +760,26 @@ mod tests {
     }
 
     #[test]
-    fn mention_counts_follow_the_store() {
-        let mut m = Mentions::default();
-        let mut mentioned: HashSet<u64> = [1, 2].into();
-        m.add(1);
-        m.add(1);
-        m.add(1);
-        assert_eq!(m.total(&mentioned), 4, "3 dans le salon 1, au moins 1 dans le salon 2");
-        mentioned.remove(&1);
-        assert_eq!(m.total(&mentioned), 1, "salon lu : oublié");
-        m.add(1);
-        mentioned.insert(1);
-        assert_eq!(m.total(&mentioned), 2);
+    fn window_title_counts_mentions() {
         assert_eq!(window_title(0), "Ferrocord");
         assert_eq!(window_title(3), "(3) Ferrocord");
         assert_eq!(window_title(150), "(99+) Ferrocord");
     }
 
+    /// Pastilles de mentions : le nombre jusqu'à 999 puis « Nk+ » dans les thèmes calqués, « 99+ » ailleurs.
+    #[test]
+    fn mention_text_follows_the_client_in_traced_themes() {
+        for (n, text) in [(1, "1"), (99, "99"), (128, "128"), (999, "999"), (1000, "1k+"), (1999, "1k+"), (25_000, "9k+"), (u32::MAX, "9k+")] {
+            assert_eq!(mention_text(true, n), text, "{n}");
+        }
+        for (n, text) in [(7, "7"), (99, "99"), (100, "99+"), (1000, "99+")] {
+            assert_eq!(mention_text(false, n), text, "{n}");
+        }
+    }
+
     #[test]
     fn prefs_round_trip_and_tolerate_bad_values() {
-        let p = DeskPrefs { toasts: false, sounds: true, volume: 35, badge: false, tray: false, close_to_tray: true, preview: false, muted_sounds: 1 << 9, discord_sounds: false };
+        let p = DeskPrefs { toasts: false, sounds: true, volume: 35, badge: false, flash: false, tray: false, close_to_tray: true, preview: false, muted_sounds: 1 << 9, discord_sounds: false };
         assert_eq!(DeskPrefs::parse(&p.to_toml()), Ok(p));
         assert_eq!(DeskPrefs::parse(""), Ok(DeskPrefs::default()));
         let odd = DeskPrefs::parse("sons = \"oui\"\nvolume = 400\ninconnu = 1\nnotifications = false").unwrap();

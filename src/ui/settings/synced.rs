@@ -2,6 +2,7 @@
 //! Confidentialité, Texte et images, Notifications, Langue, Dossiers, et la
 //! section « Apparence de Discord » de la page Apparence.
 
+use crate::ui::{form, widgets};
 use super::{choice, note, section, toggle, value_row, App};
 use crate::i18n::table::s::{f as sf, t as st};
 use crate::i18n::{self, time, Choice, Text};
@@ -161,7 +162,7 @@ impl App {
             ProtoState::Unreadable => (st::PROTO_UNREADABLE, true),
         };
         ui.add(egui::Label::new(RichText::new(text.get(lang)).color(t.colors.muted)).wrap());
-        if reload && ui.button(st::LOAD_FROM_DISCORD.get(lang)).clicked() {
+        if reload && ui.add(form::page(t, st::LOAD_FROM_DISCORD.get(lang))).clicked() {
             self.store.account.load_proto();
         }
         false
@@ -224,10 +225,10 @@ impl App {
         let d = &mut self.params.status;
         d.sync(&saved);
         super::super::appearance::row(ui, st::CUSTOM_STATUS_TEXT.get(lang), st::CUSTOM_STATUS_TIP.get(lang), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut d.text).char_limit(128).desired_width(f32::INFINITY));
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.text).char_limit(128).desired_width(f32::INFINITY)));
         });
         super::super::appearance::row(ui, st::CUSTOM_STATUS_EMOJI.get(lang), st::CUSTOM_STATUS_EMOJI_TIP.get(lang), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut d.emoji).char_limit(8).desired_width(f32::INFINITY));
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.emoji).char_limit(8).desired_width(f32::INFINITY)));
         });
         let exp: Vec<(usize, Text)> = EXPIRY.iter().enumerate().map(|(i, (_, l))| (i, *l)).collect();
         if let Some(i) = choice(ui, lang, "expiration", (st::CUSTOM_STATUS_EXPIRY.get(lang), st::CUSTOM_STATUS_EXPIRY_TIP.get(lang)), &exp, Some(d.expiry), true) {
@@ -236,10 +237,10 @@ impl App {
         let draft = d.build(saved.as_ref(), now);
         let mut action = None;
         ui.horizontal(|ui| {
-            if ui.add_enabled(enabled && !draft.is_empty(), egui::Button::new(st::SAVE.get(lang))).clicked() {
+            if ui.add_enabled(enabled && !draft.is_empty(), form::page_primary(t, st::SAVE.get(lang))).clicked() {
                 action = Some(Some(draft.clone()));
             }
-            if ui.add_enabled(enabled && saved.is_some(), egui::Button::new(st::CLEAR_STATUS.get(lang))).clicked() {
+            if ui.add_enabled(enabled && saved.is_some(), form::page(t, st::CLEAR_STATUS.get(lang))).clicked() {
                 action = Some(None);
             }
         });
@@ -421,7 +422,7 @@ impl App {
         let preset = preset_for(theme);
         let mode = if compact { MessageMode::Compact } else { MessageMode::Grouped };
         let same = self.look.edited.base == preset && self.look.edited.layout.messages == mode;
-        let apply = ui.add_enabled(!same, egui::Button::new(st::APPLY_TO_FERROCORD.get(lang))).on_hover_text(sf::apply_theme_tip(lang, preset.label(lang)));
+        let apply = ui.add_enabled(!same, form::page_primary(t, st::APPLY_TO_FERROCORD.get(lang))).on_hover_text(sf::apply_theme_tip(lang, preset.label(lang)));
         if apply.clicked() {
             let mut tokens = preset.tokens();
             tokens.layout.messages = mode;

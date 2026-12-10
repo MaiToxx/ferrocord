@@ -316,7 +316,7 @@ impl App {
             .map(|tab| {
                 let (icon, title, context) = self.place_title(tab.place);
                 let (unread, mentions) = match tab.place.channel {
-                    Some(c) => (s.unread().contains(&c), s.mention_count(c)),
+                    Some(c) => (s.unread().contains(&c) && !crate::state::nav::muted_dm(s, c), s.mention_count(c)),
                     None => (false, 0),
                 };
                 Shown { place: tab.place, icon, title, context, unread, mentions, pinned: tab.pinned }
@@ -493,7 +493,7 @@ fn paint_tab(ui: &egui::Ui, t: &Tokens, rect: Rect, s: &Shown, active: bool, hot
     // Pastille : compte de mentions, sinon point de non-lu.
     let mut right = cross.map_or(rect.right() - pad, |c| c.left() - pad / 2.0);
     if s.mentions > 0 {
-        let text = if s.mentions > 99 { "99+".to_string() } else { s.mentions.to_string() };
+        let text = crate::state::notify::mention_text(t.calque(), s.mentions);
         let galley = p.layout_no_wrap(text, super::fonts::demi_font(t.typography.small), t.colors.on_accent);
         let h = (t.typography.small * 4.0 / 3.0).round();
         let w = (galley.size().x + h * 0.5).round().max(h);

@@ -408,3 +408,84 @@ fn the_band_source_never_paints_with_call_bg() {
     let code = src.split("mod tests {").next().unwrap();
     assert!(!code.contains("call_bg()"), "call_band.rs doit utiliser call_band_bg");
 }
+
+/// Formes peintes d'une image, à plat.
+fn flat(out: &egui::FullOutput) -> Vec<egui::Shape> {
+    fn walk(s: &egui::Shape, into: &mut Vec<egui::Shape>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, into)),
+            other => into.push(other.clone()),
+        }
+    }
+    let mut all = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut all));
+    all
+}
+
+/// Filet sous le bandeau : Onyx seul en porte un parmi les calqués ; Rouille garde le contour d'avant.
+#[test]
+fn only_onyx_draws_a_rule_under_the_band() {
+    use crate::theme::Preset;
+    for preset in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille] {
+        let mut app = app_in_dm();
+        app.set_theme(preset.tokens());
+        let rules = |out: &egui::FullOutput, color: Color32| {
+            flat(out)
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.color == color && (points[0].y - points[1].y).abs() < 0.01 && (points[1].x - points[0].x) > 300.0))
+                .count()
+        };
+        let want = app.theme.band_rule();
+        let color = want.map_or(app.theme.colors.border, |s| s.color);
+        // Sans appel : les filets de la conversation ; avec l'appel, le filet du bandeau en plus (ou rien).
+        let before = rules(&settle(&mut app), color);
+        app.store.voice_join_call(MP);
+        app.store.apply(call(Vec::new(), vec![state(1), state(ALICE)]));
+        let after = rules(&settle(&mut app), color);
+        assert_eq!(after - before.min(after), usize::from(want.is_some()), "{} : filet du bandeau", preset.key());
+        assert_eq!(want.is_some(), matches!(preset, Preset::Onyx | Preset::Rouille), "{}", preset.key());
+    }
+}
+
+/// Pastille « micro coupé » : rouge du client à glyphe blanc dans les calqués, disque `bg3` ailleurs.
+#[test]
+fn the_muted_badge_is_red_in_traced_presets() {
+    use crate::theme::{contrast_ratio, Preset, MIN_MUTED};
+    for preset in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille] {
+        let mut app = app_in_dm();
+        app.set_theme(preset.tokens());
+        app.store.voice_join_call(MP);
+        app.store.apply(call(Vec::new(), vec![state(1), VoiceState { self_mute: true, ..state(ALICE) }]));
+        let out = settle(&mut app);
+        let red = flat(&out).iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.fill == BADGE_RED));
+        assert_eq!(red, app.theme.calque(), "{}", preset.key());
+        let (disc, glyph) = state_badge(&app.theme);
+        if app.theme.calque() {
+            assert_eq!((disc, glyph), (BADGE_RED, app.theme.on_media()), "{}", preset.key());
+            assert!(contrast_ratio(glyph, disc) >= MIN_MUTED, "{} glyphe sur pastille", preset.key());
+        } else {
+            assert_eq!((disc, glyph), (app.theme.colors.bg3, app.theme.colors.danger), "{}", preset.key());
+        }
+    }
+}
+
+/// Sonnerie : anneau de 3 qui pulse dans les calqués (l'interface se redessine au rythme des points) ; points ailleurs.
+#[test]
+fn ringing_pulses_a_ring_in_traced_presets_and_dots_elsewhere() {
+    use crate::theme::Preset;
+    for preset in [Preset::Sombre, Preset::Onyx, Preset::Rouille] {
+        let mut app = app_in_dm();
+        app.set_theme(preset.tokens());
+        app.store.apply(call(vec![ALICE], vec![state(1)]));
+        app.store.voice_join_call(MP);
+        let out = settle(&mut app);
+        let ring = flat(&out).iter().any(|s| match s {
+            // L'anneau est un simple trait (fond transparent) : une pastille pleine bordée de 3 n'en est pas un.
+            egui::Shape::Circle(c) => c.stroke.width == 3.0 && c.fill == egui::Color32::TRANSPARENT,
+            egui::Shape::Rect(r) => r.stroke.width == 3.0 && r.fill == egui::Color32::TRANSPARENT,
+            _ => false,
+        });
+        assert_eq!(ring, app.theme.calque(), "{}", preset.key());
+        assert!(idle(&out) < std::time::Duration::from_secs(1), "{} : la sonnerie bat", preset.key());
+    }
+}

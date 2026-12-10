@@ -286,7 +286,7 @@ impl App {
                 ModKind::Kick | ModKind::Untimeout => {}
             }
             super::widgets::field_label(ui, &t, tx::REASON.get(lang));
-            ui.add(egui::TextEdit::multiline(&mut d.reason).hint_text(tx::REASON_HINT.get(lang)).desired_rows(2).char_limit(crate::state::admin::moderation::REASON_MAX).desired_width(f32::INFINITY));
+            ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.reason).hint_text(tx::REASON_HINT.get(lang)).desired_rows(2).char_limit(crate::state::admin::moderation::REASON_MAX).desired_width(f32::INFINITY)));
         }, |ui| {
             let label = kind.label().get(lang);
             yes = ui.add(if kind.danger() { danger_button(&t, label) } else { primary_button(&t, label) }).clicked();

@@ -609,6 +609,10 @@ pub(super) struct TagChip {
     badge: Option<ImageRef>,
     side: f32,
     pad: f32,
+    /// Écart entre le badge et le texte.
+    gap: f32,
+    /// Étiquette de la carte de profil (calqués) : cernée d'un filet.
+    outlined: bool,
     pub(super) size: egui::Vec2,
 }
 
@@ -621,7 +625,21 @@ impl TagChip {
         let badge = tag.badge.map(|hash| ImageRef::TagBadge { guild_id: tag.guild_id, hash });
         let badge_w = if badge.is_some() { side + pad / 2.0 } else { 0.0 };
         let size = egui::vec2(pad + badge_w + galley.size().x + pad, side + 2.0);
-        TagChip { galley, badge, side, pad, size }
+        TagChip { galley, badge, side, pad, gap: pad / 2.0, outlined: false, size }
+    }
+
+    /// Étiquette de la carte de profil. Calqués : pastille de 24 de haut, marges de 8, badge de 14 à 2 du
+    /// texte, texte de 12 en 400, filet de 1 (valeurs relevées sur le client) ; ailleurs, [`TagChip::new`].
+    pub(super) fn new_card(ui: &egui::Ui, t: &Tokens, tag: &GuildTag, color: Color32) -> TagChip {
+        if !t.calque() {
+            return TagChip::new(ui, t, tag, color);
+        }
+        let galley = ui.painter().layout_no_wrap(tag.text().to_string(), FontId::proportional(12.0), color);
+        let (side, pad, gap) = (14.0, 8.0, 2.0);
+        let badge = tag.badge.map(|hash| ImageRef::TagBadge { guild_id: tag.guild_id, hash });
+        let badge_w = if badge.is_some() { side + gap } else { 0.0 };
+        let size = egui::vec2(pad + badge_w + galley.size().x + pad, 24.0);
+        TagChip { galley, badge, side, pad, gap, outlined: true, size }
     }
 
     /// Peint l'étiquette dans `rect` (de taille `self.size`) sur le fond `fill`.
@@ -629,13 +647,16 @@ impl TagChip {
         let p = ui.painter();
         crate::sonde!(ui, "clan", rect);
         p.rect_filled(rect, t.r_row(), fill);
+        if self.outlined {
+            p.rect_stroke(rect, t.r_row(), egui::Stroke::new(1.0, t.edge_muted()), egui::StrokeKind::Inside);
+        }
         let mut x = rect.left() + self.pad;
         if let Some(badge) = self.badge {
             let slot = super::util::pixel_square(ui, egui::pos2(x, rect.center().y - self.side / 2.0), self.side);
             if let Image::Ready(tex) = images.get(badge, self.side) {
                 p.add(images::textured(slot, CornerRadius::ZERO, tex));
             }
-            x += self.side + self.pad / 2.0;
+            x += self.side + self.gap;
         }
         let y = rect.center().y - self.galley.size().y / 2.0;
         p.galley(egui::pos2(x, y), self.galley, Color32::PLACEHOLDER);
@@ -647,9 +668,26 @@ impl TagChip {
 /// dont le clic va au message cité.
 pub(super) fn tag_ui(ui: &mut egui::Ui, images: &Images, t: &Tokens, tag: &GuildTag, clickable: bool) {
     let chip = TagChip::new(ui, t, tag, t.colors.text);
+    tag_chip_ui(ui, images, t, tag, clickable, chip, false);
+}
+
+/// Tag de serveur de la carte de profil : calqués, la pastille du client (fond gris à 12 %, filet,
+/// hauteur de 24) ; ailleurs, comme [`tag_ui`].
+pub(super) fn tag_card_ui(ui: &mut egui::Ui, images: &Images, t: &Tokens, tag: &GuildTag) {
+    let chip = TagChip::new_card(ui, t, tag, t.colors.text);
+    tag_chip_ui(ui, images, t, tag, true, chip, t.calque());
+}
+
+/// Pose `chip` dans le flux ; `grey` : fond gris du client (survol plus marqué) et non `bg3`.
+fn tag_chip_ui(ui: &mut egui::Ui, images: &Images, t: &Tokens, tag: &GuildTag, clickable: bool, chip: TagChip, grey: bool) {
     let (rect, resp) = ui.allocate_exact_size(chip.size, if clickable { Sense::click() } else { Sense::hover() });
     let resp = if clickable { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    let fill = if clickable && resp.hovered() { t.colors.bg3.lerp_to_gamma(t.colors.text, 0.12) } else { t.colors.bg3 };
+    let fill = match (grey, clickable && resp.hovered()) {
+        (true, true) => t.tint_strong(),
+        (true, false) => t.tint_subtle(),
+        (false, true) => t.colors.bg3.lerp_to_gamma(t.colors.text, 0.12),
+        (false, false) => t.colors.bg3,
+    };
     chip.paint(ui, images, t, rect, fill);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tag.text()));
     if clickable && resp.clicked() {

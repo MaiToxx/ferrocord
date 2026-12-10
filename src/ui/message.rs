@@ -112,12 +112,12 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                     super::journal::trace_ui(ui, t, lang, m);
                     super::translate::under_ui(ui, t, lang, m, hot);
                     msg_actions::edit_box(ui, t, lang, m, acts, live);
-                    msg_actions::forward_ui(ui, t, lang, images, m, doc, links, hot);
+                    msg_actions::forward_ui(ui, t, lang, images, m, doc, links, hot, acts);
                     extras_ui(ui, t, lang, images, m, doc, links, hot);
                     super::components::body(ui, t, lang, images, m, doc, links, hot, acts);
                     super::polls::extras(ui, t, lang, images, m, acts);
                     reactions::pills(ui, t, m, acts);
-                    super::threads::thread_link(ui, t, lang, m, acts);
+                    super::threads::thread_link(ui, t, lang, m, acts, grouped || compact);
                 };
                 if t.compact_hang().is_some() {
                     // Retrait suspendu comme dans le client : l'heure (boîte fixe, alignée à droite) et le
@@ -220,12 +220,12 @@ fn message_inner<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
                 super::journal::trace_ui(ui, t, lang, m);
                 // Traduction demandée d'un clic droit (lot E3).
                 super::translate::under_ui(ui, t, lang, m, hot);
-                msg_actions::forward_ui(ui, t, lang, images, m, doc, links, hot);
+                msg_actions::forward_ui(ui, t, lang, images, m, doc, links, hot, acts);
                 extras_ui(ui, t, lang, images, m, doc, links, hot);
                 super::components::body(ui, t, lang, images, m, doc, links, hot, acts);
                 super::polls::extras(ui, t, lang, images, m, acts);
                 reactions::pills(ui, t, m, acts);
-                super::threads::thread_link(ui, t, lang, m, acts);
+                super::threads::thread_link(ui, t, lang, m, acts, grouped || compact);
             };
             if !avatars {
                 body(ui, &mut links, &mut hot);
@@ -525,5 +525,178 @@ mod tests {
         let text = shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Text(_)));
         assert!(veil.is_some() && text.is_some(), "{veil:?} {text:?}");
         assert!(veil < text, "voile {veil:?} après le texte {text:?}");
+    }
+
+    /// Sections de texte peintes : (texte, format).
+    fn text_sections(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::TextFormat)> {
+        shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x) } else { None })
+            .flat_map(|x| x.galley.job.sections.iter().map(|s| (x.galley.job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(), s.format.clone())))
+            .collect()
+    }
+
+    /// Message système : le nom de l'auteur est une section à part (couleur et graisse de l'auteur,
+    /// le reste de la phrase en `muted`), et l'heure est celle de l'en-tête d'un message ordinaire.
+    #[test]
+    fn system_line_names_the_author_and_uses_the_message_time() {
+        let images = Images::disabled(egui::Context::default());
+        let mut m = bob("Bienvenue Bob, content de te voir.");
+        m.system = Some(crate::state::SystemKind::Joined);
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let ts = 3600 * 5;
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let t = preset.tokens();
+            let h24 = t.layout.clock == crate::theme::Clock::H24;
+            let shapes = themed_pass(&t, 600.0, None, |ui| message_ui(ui, &t, Lang::Fr, &images, &m, &doc, false, ts));
+            let sections = text_sections(&shapes);
+            let name = sections.iter().find(|(s, _)| s == "Bob").map(|(_, f)| f.clone()).unwrap_or_else(|| panic!("section du nom {sections:?}"));
+            assert_eq!(name.color, t.colors.text_strong, "{}", preset.key());
+            assert_eq!(name.font_id.family, crate::ui::fonts::weighted(t.author_weight()), "{}", preset.key());
+            let before = sections.iter().find(|(s, _)| s.starts_with("Bienvenue")).map(|(_, f)| f.color);
+            assert_eq!(before, Some(t.colors.muted), "{}", preset.key());
+            let stamp = crate::i18n::time::message(Lang::Fr, ts, h24);
+            assert!(sections.iter().any(|(s, _)| *s == stamp), "{} : {stamp} dans {sections:?}", preset.key());
+        }
+    }
+
+    /// Zone cliquable du nom dans un message système (`Hit::Author`) : elle recouvre le nom peint, ni
+    /// plus à gauche (début de la phrase), ni plus à droite (suite de la phrase), dans les calqués.
+    #[test]
+    fn system_line_author_hit_covers_the_name() {
+        let images = Images::disabled(egui::Context::default());
+        let mut m = bob("Bienvenue Bob, content de te voir.");
+        m.system = Some(crate::state::SystemKind::Joined);
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let store = crate::state::Store::new();
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Onyx, crate::theme::Preset::Clair] {
+            let t = preset.tokens();
+            let ctx = egui::Context::default();
+            t.apply(&ctx);
+            let mut hits = Vec::new();
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 800.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut st = msg_actions::ActionsUi::default();
+                    let mut acts = Acts::new(&mut st, &store, m.channel_id, ui.ctx().clone());
+                    message_ui_acts(ui, &t, Lang::Fr, &images, &m, &doc, false, 0, &mut acts);
+                });
+                out.textures_delta.clear();
+                shapes = std::mem::take(&mut out.shapes);
+            }
+            // Les zones, à la mesure (le dessin les consomme) : même place que le dessin, au même départ.
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 800.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let mut st = msg_actions::ActionsUi::default();
+                    let mut acts = Acts::new(&mut st, &store, m.channel_id, ui.ctx().clone());
+                    measure_message(ui, &t, Lang::Fr, &m, &doc, false, 0, &mut acts);
+                    hits = acts.hits.iter().filter(|(_, h)| matches!(h, msg_actions::Hit::Author)).map(|(r, _)| *r).collect();
+                });
+            }
+            assert_eq!(hits.len(), 1, "{} : une zone pour le nom", preset.key());
+            let zone = hits[0];
+            // Où le nom est peint : ses glyphes, dans la section « Bob ».
+            let painted = shapes.iter().find_map(|s| {
+                let egui::Shape::Text(x) = &s.shape else { return None };
+                let sec = x.galley.job.sections.iter().find(|s| x.galley.job.text[s.byte_range.start.0..s.byte_range.end.0] == *"Bob")?;
+                let first = x.galley.job.text[..sec.byte_range.start.0].chars().count();
+                let glyphs: Vec<_> = x.galley.rows.iter().flat_map(|r| r.glyphs.iter()).skip(first).take(3).collect();
+                let (a, b) = (glyphs.first()?, glyphs.last()?);
+                Some((x.pos.x + a.pos.x, x.pos.x + b.pos.x + b.advance_width))
+            });
+            let (left, right) = painted.unwrap_or_else(|| panic!("{} : nom peint", preset.key()));
+            assert!(zone.left() <= left + 1.0 && zone.right() >= right - 1.0, "{} : {zone:?} ne couvre pas {left}..{right}", preset.key());
+            assert!(zone.width() <= (right - left) + 12.0, "{} : zone trop large {zone:?} pour {left}..{right}", preset.key());
+        }
+    }
+
+    /// Fil né d'un message, dans un préréglage calqué : carte sur la surface des embeds, de rayon 4, à
+    /// 480 au plus ; ailleurs, l'ancienne carte (fond bg1, rayon des embeds).
+    #[test]
+    fn thread_summary_is_the_client_card() {
+        let images = Images::disabled(egui::Context::default());
+        let mut m = bob("un sujet");
+        m.meta.thread = Some(Box::new(crate::state::threads::ThreadStub { id: 77, name: "discussion".into(), messages: 3, archived: false }));
+        let doc = crate::state::markdown::parse(&m.content, &NoNames);
+        let card = |t: &Tokens, fill: egui::Color32| {
+            let shapes = themed_pass(t, 900.0, None, |ui| message_ui(ui, t, Lang::Fr, &images, &m, &doc, false, 0));
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some((r.rect, r.corner_radius)),
+                _ => None,
+            })
+        };
+        let t = Tokens::default();
+        let (rect, radius) = card(&t, t.embed_fill()).unwrap_or_else(|| panic!("carte du fil"));
+        assert_eq!(radius, egui::CornerRadius::same(4));
+        assert!(rect.width() <= 480.5, "{rect:?}");
+        let old = crate::theme::Preset::Rouille.tokens();
+        let (_, radius) = card(&old, old.colors.bg1).unwrap_or_else(|| panic!("ancienne carte"));
+        assert_eq!(radius, old.r_embed());
+    }
+
+    /// Mesure == dessin pour un message transféré (salon et serveur connus, donc avec pied) et pour
+    /// un message portant un fil (carte et sa ligne d'heure), dans un préréglage calqué (Sombre).
+    #[test]
+    fn measure_matches_drawing_for_forward_footer_and_thread_card() {
+        use crate::state::model::{Channel, ChannelKind, Guild};
+        let mut store = crate::state::Store::new();
+        let channel = Channel { id: 20, name: "général".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: None, slowmode: 0 };
+        store.guilds.push(Guild::new(9, "Atelier".into(), vec![channel]));
+        store.refresh_permissions();
+        let mut th = crate::state::threads::tests::thread(77, 20);
+        th.last_message_id = Some(8 << 22);
+        th.message_count = 3;
+        store.threads.upsert(th, None, None);
+        let images = Images::disabled(egui::Context::default());
+        let t = crate::theme::Preset::Sombre.tokens();
+        assert!(t.calque());
+        let height = |m: &Message, measure: bool| {
+            let doc = crate::state::markdown::parse(&m.content, &NoNames);
+            let ctx = egui::Context::default();
+            t.apply(&ctx);
+            let mut h = 0.0;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 2000.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut st = msg_actions::ActionsUi::default();
+                    let mut acts = Acts::new(&mut st, &store, m.channel_id, ui.ctx().clone());
+                    h = ui
+                        .scope(|ui| {
+                            if measure {
+                                measure_message(ui, &t, Lang::Fr, m, &doc, false, 0, &mut acts)
+                            } else {
+                                message_ui_acts(ui, &t, Lang::Fr, &images, m, &doc, false, 0, &mut acts)
+                            }
+                        })
+                        .response
+                        .rect
+                        .height();
+                });
+                out.textures_delta.clear();
+            }
+            h
+        };
+        let mut forwarded = bob("");
+        forwarded.channel_id = 20;
+        forwarded.meta.forward = Some(Box::new(crate::state::social::Forward { content: "Texte transféré".into(), channel_id: Some(20), guild_id: Some(9), message_id: Some(6 << 22), ..Default::default() }));
+        let mut threaded = bob("un sujet");
+        threaded.channel_id = 20;
+        threaded.meta.thread = Some(Box::new(crate::state::threads::ThreadStub { id: 77, name: "discussion".into(), messages: 3, archived: false }));
+        let mut bare_forward = forwarded.clone();
+        if let Some(f) = bare_forward.meta.forward.as_mut() {
+            f.channel_id = None;
+            f.guild_id = None;
+            f.message_id = None;
+        }
+        let mut bare_thread = threaded.clone();
+        bare_thread.meta.thread = None;
+        for (name, m) in [("transfert avec pied", &forwarded), ("fil avec heure", &threaded)] {
+            assert_eq!(height(m, false), height(m, true), "{name} : mesure == dessin");
+        }
+        // Le pied et la carte prennent bien une place : sans eux, le message est plus court.
+        assert!(height(&forwarded, true) > height(&bare_forward, true), "pied du transfert");
+        assert!(height(&threaded, true) > height(&bare_thread, true), "carte du fil");
     }
 }

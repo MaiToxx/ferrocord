@@ -80,6 +80,7 @@ pub mod t {
         PROFILE_ISOLATION = "Isolement de la voix", "Voice Isolation";
         PROFILE_STUDIO = "Studio", "Studio";
         PROFILE_CUSTOM = "Personnalisé", "Custom";
+        NOISE_NEEDS_RNN = "Suppression du bruit\u{a0}: plugin RNNoise (Paramètres > Plugins)", "Noise suppression: RNNoise plugin (Settings > Plugins)";
         NOISE_RNN = "Suppression du bruit (RNNoise)", "Noise suppression (RNNoise)";
         VOICE_SETTINGS = "Paramètres vocaux", "Voice Settings";
     }

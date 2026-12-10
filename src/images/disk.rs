@@ -26,7 +26,7 @@ use crate::state::model::ImageRef;
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -36,7 +36,12 @@ use std::{
 };
 
 /// Début de chaque fichier du cache.
-const MAGIC: &[u8; 4] = b"FCI1";
+/// Format 2 : l'en-tête garde la longueur et l'empreinte du contenu (un
+/// fichier tronqué se lit comme absent). Les fichiers de l'ancien format
+/// (`FCI1`) sont oubliés : retéléchargés une fois.
+const MAGIC: &[u8; 4] = b"FCI2";
+/// Date d'utilisation d'un fichier posée seulement au-delà de ce délai.
+const TOUCH_AFTER: Duration = Duration::from_secs(24 * 3600);
 const EXT: &str = "img";
 const TMP_EXT: &str = "tmp";
 /// Nouveaux essais d'un renommage refusé parce qu'un autre programme
@@ -330,28 +335,43 @@ impl Disk {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let name = file_name(key);
         let path = self.path(&name);
-        let data = fs::read(&path).ok()?;
+        // Ouvert en lecture seule : un descripteur ouvert en écriture peut être
+        // traité par un antivirus comme une modification possible. Il n'est
+        // rouvert en écriture que pour poser la date, une fois par jour.
+        let mut f = fs::File::open(&path).ok()?;
+        let modified = f.metadata().and_then(|m| m.modified()).ok();
+        let mut data = Vec::new();
+        let read = f.read_to_end(&mut data);
         let now = SystemTime::now();
-        let fresh = fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).map_or(true, |age| age <= self.cfg.max_age));
-        let body = fresh.then(|| payload(&data, key)).flatten();
+        let age = modified.map(|t| now.duration_since(t).unwrap_or_default());
+        let fresh = age.is_some_and(|age| age <= self.cfg.max_age);
+        let body = (read.is_ok() && fresh).then(|| body_range(&data, key)).flatten();
         let Some(body) = body else {
+            drop(f);
             self.remove(&name);
             return None;
         };
-        // La date du fichier sert de date de dernière utilisation.
-        if let Ok(f) = fs::File::options().write(true).open(&path) {
-            let _ = f.set_modified(now);
+        // La date du fichier sert de date de dernière utilisation, à la journée
+        // près : la poser à chaque lecture coûtait une écriture de métadonnées
+        // par image relue. L'index, lui, garde l'instant exact.
+        drop(f);
+        if age.is_some_and(|a| a > TOUCH_AFTER)
+            && let Ok(w) = fs::File::options().write(true).open(&path)
+        {
+            let _ = w.set_modified(now);
         }
         if let Some(e) = self.index().files.get_mut(&name) {
             e.used = now;
         }
-        Some(body.to_vec())
+        data.drain(..body.start);
+        Some(data)
     }
 
     /// Enregistre `data` pour la clé `key` (écriture dans un fichier temporaire
     /// puis renommage : un fichier n'est jamais lu à moitié écrit).
     pub fn put(&self, key: &str, data: &[u8]) {
-        let size = (MAGIC.len() + 4 + key.len() + data.len()) as u64;
+        let head = MAGIC.len() + 4 + key.len() + 16;
+        let size = (head + data.len()) as u64;
         if size > self.cfg.max_bytes || u32::try_from(key.len()).is_err() {
             return;
         }
@@ -359,11 +379,17 @@ impl Disk {
         let tmp = self.path(&format!("{name}.{}.{}.{TMP_EXT}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
         let written = (|| -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(MAGIC)?;
-            f.write_all(&(key.len() as u32).to_le_bytes())?;
-            f.write_all(key.as_bytes())?;
+            // Pas de `sync_all` : il vidait le tampon du disque à chaque image. Un
+            // fichier que la coupure de courant laisserait tronqué se lit comme
+            // absent grâce à la longueur et à l'empreinte de l'en-tête.
+            let mut header = Vec::with_capacity(head);
+            header.extend_from_slice(MAGIC);
+            header.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            header.extend_from_slice(key.as_bytes());
+            header.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            header.extend_from_slice(&fingerprint(data).to_le_bytes());
+            f.write_all(&header)?;
             f.write_all(data)?;
-            f.sync_all()?;
             drop(f);
             rename_retrying(&tmp, &self.path(&name), |n| std::thread::sleep(Duration::from_millis(10 * u64::from(n))))
         })();
@@ -420,12 +446,37 @@ impl Disk {
     }
 }
 
-/// Contenu d'un fichier du cache s'il est bien celui de `key`.
-fn payload<'a>(data: &'a [u8], key: &str) -> Option<&'a [u8]> {
+/// Empreinte de 64 bits du contenu (mélange par mots de huit octets, pour
+/// rester rapide sur des fichiers de plusieurs Mo) : une troncature ou un
+/// octet abîmé change l'empreinte.
+fn fingerprint(data: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ data.len() as u64;
+    let (words, rest) = data.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+    }
+    for &b in rest {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^ (h >> 32)
+}
+
+/// Place du contenu dans un fichier du cache s'il est bien celui de `key` et
+/// entier (longueur et empreinte de l'en-tête vérifiées) ; sinon `None`.
+fn body_range(data: &[u8], key: &str) -> Option<std::ops::Range<usize>> {
     let rest = data.strip_prefix(MAGIC)?;
     let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-    let stored = rest.get(4..4 + len)?;
-    (stored == key.as_bytes()).then(|| rest.get(4 + len..)).flatten()
+    let stored = rest.get(4..4usize.checked_add(len)?)?;
+    if stored != key.as_bytes() {
+        return None;
+    }
+    let tail = rest.get(4 + len..)?;
+    let body_len = usize::try_from(u64::from_le_bytes(tail.get(..8)?.try_into().ok()?)).ok()?;
+    let print = u64::from_le_bytes(tail.get(8..16)?.try_into().ok()?);
+    let body = tail.get(16..)?;
+    let start = data.len() - body.len();
+    (body.len() == body_len && fingerprint(body) == print).then_some(start..data.len())
 }
 
 #[cfg(test)]
@@ -492,6 +543,66 @@ mod tests {
         bad.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&path, bad).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(disk.get("u1"), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Un fichier tronqué après l'en-tête (coupure pendant l'écriture, sans
+    /// `sync_all`), un octet abîmé et un fichier de l'ancien format se lisent
+    /// comme absents, et sont supprimés.
+    #[test]
+    fn truncated_damaged_or_legacy_files_are_misses() {
+        let d = dir("truncated");
+        let disk = Disk::open(DiskConfig::new(d.clone())).unwrap_or_else(|e| panic!("{e}"));
+        let blob: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let path = d.join(file_name("u1"));
+        disk.put("u1", &blob);
+        assert_eq!(disk.get("u1").as_deref(), Some(&blob[..]));
+        let whole = fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        // Tronqué : quelques octets de moins, puis juste l'en-tête.
+        fs::write(&path, &whole[..whole.len() - 3]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(disk.get("u1"), None, "tronqué");
+        assert!(!path.exists(), "supprimé");
+        let head = MAGIC.len() + 4 + "u1".len() + 16;
+        fs::write(&path, &whole[..head]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(disk.get("u1"), None, "en-tête seul");
+        // Même longueur, un octet changé : l'empreinte ne correspond plus.
+        let mut bad = whole.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        fs::write(&path, &bad).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(disk.get("u1"), None, "octet abîmé");
+        // Ancien format : oublié.
+        let mut old = b"FCI1".to_vec();
+        old.extend_from_slice(&2u32.to_le_bytes());
+        old.extend_from_slice(b"u1");
+        old.extend_from_slice(&blob);
+        fs::write(&path, &old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(disk.get("u1"), None, "FCI1");
+        // Fichier vide (créé puis coupé) : absent aussi.
+        disk.put("vide", b"");
+        assert_eq!(disk.get("vide").as_deref(), Some(&b""[..]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// La relecture ne réécrit la date du fichier que s'il a plus d'un jour :
+    /// pas d'écriture de métadonnées par image relue.
+    #[test]
+    fn reading_touches_the_date_only_once_a_day() {
+        let d = dir("touch");
+        let disk = Disk::open(DiskConfig::new(d.clone())).unwrap_or_else(|e| panic!("{e}"));
+        let path = d.join(file_name("u1"));
+        disk.put("u1", b"abc");
+        let set = |ago: Duration| {
+            let f = fs::File::options().write(true).open(&path).unwrap_or_else(|e| panic!("{e}"));
+            f.set_modified(SystemTime::now() - ago).unwrap_or_else(|e| panic!("{e}"));
+        };
+        let age = || SystemTime::now().duration_since(fs::metadata(&path).and_then(|m| m.modified()).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_default();
+        set(Duration::from_secs(3600));
+        assert!(disk.get("u1").is_some());
+        assert!(age() > Duration::from_secs(3000), "date d'il y a une heure : inchangée");
+        set(Duration::from_secs(3 * 24 * 3600));
+        assert!(disk.get("u1").is_some());
+        assert!(age() < Duration::from_secs(60), "date d'il y a trois jours : remise à maintenant");
         let _ = fs::remove_dir_all(&d);
     }
 

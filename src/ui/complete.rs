@@ -8,6 +8,7 @@
 //! est insérée en syntaxe brute, pour ne jamais deviner.
 
 use crate::state::Store;
+use crate::theme::icons::Icon;
 use std::collections::HashMap;
 
 /// Propositions affichées au plus.
@@ -93,6 +94,21 @@ pub(super) enum Kind {
     Emoji,
 }
 
+/// Image qui précède une proposition dans la liste : l'emoji, l'avatar du membre ou l'icône du salon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// Rien (rôles, @everyone, @here).
+    None,
+    /// Avatar du membre (son identifiant).
+    Member(u64),
+    /// Emoji Unicode de la table.
+    Unicode(crate::state::emoji::Unicode),
+    /// Emoji personnalisé du serveur.
+    Custom { id: u64, animated: bool },
+    /// Icône du type de salon (dessin propre).
+    Channel(Icon),
+}
+
 /// Une proposition : ce qui est montré, ce qui est inséré, et la syntaxe
 /// envoyée à la place du texte inséré (`None` : envoyé tel quel).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +117,19 @@ pub(super) struct Suggestion {
     pub label: String,
     pub insert: String,
     pub syntax: Option<String>,
+    /// Image montrée devant le texte.
+    pub mark: Mark,
+}
+
+/// Icône d'un salon de la liste selon son type.
+fn channel_icon(kind: crate::state::model::ChannelKind) -> Icon {
+    use crate::state::model::ChannelKind;
+    match kind {
+        ChannelKind::Announcement => Icon::Megaphone,
+        ChannelKind::Forum => Icon::Forum,
+        ChannelKind::Media => Icon::Media,
+        ChannelKind::Text | ChannelKind::Category => Icon::Hash,
+    }
 }
 
 /// Rang d'un nom pour `needle` (déjà en minuscules) : début du nom, début
@@ -135,19 +164,19 @@ pub(super) fn suggest(store: &Store, channel: u64, q: &Query) -> Vec<Suggestion>
         Trigger::At => {
             for (id, name) in store.known_people(channel) {
                 if let Some(r) = rank(&name, &needle) {
-                    out.push((r, Suggestion { kind: Kind::Member, insert: format!("@{name}"), syntax: Some(format!("<@{id}>")), label: name }));
+                    out.push((r, Suggestion { kind: Kind::Member, insert: format!("@{name}"), syntax: Some(format!("<@{id}>")), label: name, mark: Mark::Member(id) }));
                 }
             }
             for role in store.mentionable_roles(channel) {
                 if let Some(r) = rank(&role.name, &needle) {
                     let name = role.name.clone();
-                    out.push((r, Suggestion { kind: Kind::Role, insert: format!("@{name}"), syntax: Some(format!("<@&{}>", role.id)), label: name }));
+                    out.push((r, Suggestion { kind: Kind::Role, insert: format!("@{name}"), syntax: Some(format!("<@&{}>", role.id)), label: name, mark: Mark::None }));
                 }
             }
             if store.can_mention_everyone(channel) {
                 for (kind, word) in [(Kind::Everyone, "everyone"), (Kind::Here, "here")] {
                     if let Some(r) = rank(word, &needle) {
-                        out.push((r, Suggestion { kind, label: format!("@{word}"), insert: format!("@{word}"), syntax: None }));
+                        out.push((r, Suggestion { kind, label: format!("@{word}"), insert: format!("@{word}"), syntax: None, mark: Mark::None }));
                     }
                 }
             }
@@ -156,7 +185,19 @@ pub(super) fn suggest(store: &Store, channel: u64, q: &Query) -> Vec<Suggestion>
             for c in store.visible_channels(channel) {
                 if let Some(r) = rank(&c.name, &needle) {
                     let name = c.name.clone();
-                    out.push((r, Suggestion { kind: Kind::Channel, insert: format!("#{name}"), syntax: Some(format!("<#{}>", c.id)), label: name }));
+                    out.push((r, Suggestion { kind: Kind::Channel, insert: format!("#{name}"), syntax: Some(format!("<#{}>", c.id)), label: name, mark: Mark::Channel(channel_icon(c.kind)) }));
+                }
+            }
+            // Salons vocaux et conférences du serveur que je peux voir.
+            if let Some(guild) = store.guild_of(channel) {
+                for c in store.voice.channels(guild) {
+                    if store.voice.hidden(c.id) {
+                        continue;
+                    }
+                    if let Some(r) = rank(&c.name, &needle) {
+                        let icon = if c.stage { Icon::Stage } else { Icon::Speaker };
+                        out.push((r, Suggestion { kind: Kind::Channel, insert: format!("#{}", c.name), syntax: Some(format!("<#{}>", c.id)), label: c.name.clone(), mark: Mark::Channel(icon) }));
+                    }
                 }
             }
         }
@@ -165,14 +206,15 @@ pub(super) fn suggest(store: &Store, channel: u64, q: &Query) -> Vec<Suggestion>
                 if let Some(r) = rank(&e.name, &needle) {
                     let a = if e.animated { "a" } else { "" };
                     let syntax = format!("<{a}:{}:{}>", e.name, e.id);
-                    out.push((r, Suggestion { kind: Kind::CustomEmoji, label: format!(":{}:", e.name), insert: format!(":{}:", e.name), syntax: Some(syntax) }));
+                    out.push((r, Suggestion { kind: Kind::CustomEmoji, label: format!(":{}:", e.name), insert: format!(":{}:", e.name), syntax: Some(syntax), mark: Mark::Custom { id: e.id, animated: e.animated } }));
                 }
             }
             // Inséré sous son nom court, remplacé par le caractère à l'envoi.
             // Table complète (`state::emoji`) : le premier nom qui convient de chaque emoji.
-            for e in crate::state::emoji::all().iter().filter(|e| !e.hidden()) {
+            for (index, e) in crate::state::emoji::all().iter().enumerate().filter(|(_, e)| !e.hidden()) {
                 if let Some((r, name)) = e.names.iter().filter_map(|n| rank(n, &needle).map(|r| (r, n))).min_by_key(|(r, _)| *r) {
-                    out.push((r, Suggestion { kind: Kind::Emoji, label: format!(":{name}:"), insert: format!(":{name}:"), syntax: None }));
+                    let mark = u16::try_from(index).map_or(Mark::None, |index| Mark::Unicode(crate::state::emoji::Unicode { index, tone: 0 }));
+                    out.push((r, Suggestion { kind: Kind::Emoji, label: format!(":{name}:"), insert: format!(":{name}:"), syntax: None, mark }));
                 }
             }
         }
@@ -405,6 +447,25 @@ mod tests {
         s
     }
 
+    /// Chaque proposition porte l'image à montrer devant elle : avatar du membre, emoji (personnalisé ou
+    /// Unicode), icône du type de salon, rien pour un rôle ; un salon vocal propose l'icône vocale.
+    #[test]
+    fn suggestions_carry_their_picture() {
+        use crate::state::voice::{VoiceChannel, VoiceEvent};
+        let mut s = store();
+        s.apply(Event::Voice(VoiceEvent::ChannelUpsert(VoiceChannel { id: 300, guild_id: 9, name: "vocal".into(), stage: false, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0, bitrate: 0 })));
+        let at = suggest(&s, 100, &q("@").unwrap_or_else(|| panic!()));
+        assert_eq!((at[0].mark, at[1].mark), (Mark::Member(1), Mark::None));
+        let hash = suggest(&s, 100, &q("#").unwrap_or_else(|| panic!()));
+        let mark_of = |name: &str| hash.iter().find(|x| x.label == name).map(|x| x.mark);
+        assert_eq!(mark_of("général"), Some(Mark::Channel(Icon::Hash)));
+        assert_eq!(mark_of("vocal"), Some(Mark::Channel(Icon::Speaker)));
+        assert_eq!(hash.iter().find(|x| x.label == "vocal").and_then(|x| x.syntax.as_deref()), Some("<#300>"));
+        let em = suggest(&s, 100, &q(":smi").unwrap_or_else(|| panic!()));
+        assert_eq!(em[0].mark, Mark::Custom { id: 42, animated: true });
+        assert!(em.iter().any(|e| e.label == ":smile:" && matches!(e.mark, Mark::Unicode(_))));
+    }
+
     fn labels(v: &[Suggestion]) -> Vec<&str> {
         v.iter().map(|s| s.label.as_str()).collect()
     }
@@ -431,7 +492,7 @@ mod tests {
     }
 
     fn member(id: u64, name: &str) -> Suggestion {
-        Suggestion { kind: Kind::Member, label: name.into(), insert: format!("@{name}"), syntax: Some(format!("<@{id}>")) }
+        Suggestion { kind: Kind::Member, label: name.into(), insert: format!("@{name}"), syntax: Some(format!("<@{id}>")), mark: Mark::Member(id) }
     }
 
     /// Insère `s` comme la liste de propositions le ferait.
@@ -462,7 +523,7 @@ mod tests {
         assert_eq!(d.encoded(), "<@7> ```\n@Alice\n``` <@7>");
         // Emoji Unicode : inséré tel quel, aucun lien.
         let mut d = Draft { text: "ok ".into(), ..Draft::default() };
-        let e = Suggestion { kind: Kind::Emoji, label: ":smile:".into(), insert: ":smile:".into(), syntax: None };
+        let e = Suggestion { kind: Kind::Emoji, label: ":smile:".into(), insert: ":smile:".into(), syntax: None, mark: Mark::None };
         pick(&mut d, &[e], 0);
         assert_eq!(d.text, "ok :smile: ");
         assert!(d.links.is_empty());

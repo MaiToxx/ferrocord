@@ -23,6 +23,7 @@ pub(super) mod voice;
 
 pub(super) use menu::NotifTarget;
 
+use crate::ui::form;
 use super::{appearance, App};
 use crate::i18n::table::s::t as st;
 use crate::i18n::table::s2::t as s2;
@@ -151,6 +152,8 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Notifications, st::SERVER_NOTIFICATIONS),
     (Page::Notifications, crate::i18n::table::notify::t::TOASTS),
     (Page::Notifications, crate::i18n::table::notify::t::SOUNDS),
+    (Page::Notifications, crate::i18n::table::notify::t::BADGE),
+    (Page::Notifications, crate::i18n::table::notify::t::FLASH),
     (Page::Notifications, crate::i18n::table::notify::t::TRAY),
     (Page::Notifications, crate::i18n::table::notify::t::CLOSE_TO_TRAY),
     (Page::Language, crate::i18n::t::LANGUAGE),
@@ -204,6 +207,7 @@ const INDEX: &[(Page, Text)] = &[
     (Page::Voice, crate::i18n::table::audio::t::NOISE),
     (Page::Voice, crate::i18n::table::audio::t::ECHO),
     (Page::Voice, crate::i18n::table::audio::t::AGC),
+    (Page::Voice, crate::i18n::table::audio::t::WARN_SILENT_MIC),
     (Page::Voice, crate::i18n::table::audio::t::CAMERA),
     (Page::Voice, crate::i18n::table::audio::t::VIDEO_TEST),
     (Page::Voice, crate::i18n::table::audio::t::CAMERA_PREVIEW),
@@ -409,7 +413,7 @@ impl App {
                             if self.params.nav_shown {
                                 self.settings_nav(ui, &t);
                             } else {
-                                if !mobile && ui.button(st::ALL_SETTINGS.get(self.lang)).clicked() {
+                                if !mobile && ui.add(form::page(&t, st::ALL_SETTINGS.get(self.lang))).clicked() {
                                     self.params.nav_shown = true;
                                 }
                                 self.settings_page_frame(ui, &t, false);
@@ -673,10 +677,17 @@ pub(super) fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, lang: Lang, id: &st
     out
 }
 
+/// Bouton posé dans une rangée de paramètres : le bouton moyen du client dans les préréglages
+/// calqués, le bouton ordinaire de la page ailleurs. `enabled` faux : bouton grisé, sans clic.
+pub(in crate::ui) fn row_btn(ui: &mut egui::Ui, t: &Tokens, enabled: bool, text: &str) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| if t.calque() { account::row_button(ui, t, text) } else { ui.add(form::page(t, text)) }).inner
+}
+
 /// Ligne « ceci se fait dans Discord » : ouvre l'application web officielle.
-pub(super) fn in_discord(ui: &mut egui::Ui, lang: Lang, label: &str, detail: &str) {
+pub(super) fn in_discord(ui: &mut egui::Ui, t: &Tokens, lang: Lang, label: &str, detail: &str) {
     shell::settings_row(ui, label, detail, true, |ui| {
-        if ui.button(st::OPEN_IN_DISCORD.get(lang)).on_hover_text(detail).clicked() {
+        let label = st::OPEN_IN_DISCORD.get(lang);
+        if row_btn(ui, t, true, label).on_hover_text(detail).clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(DISCORD_WEB));
         }
     });
@@ -716,6 +727,33 @@ mod tests {
             }
         }
         font.unwrap_or_else(|| panic!("valeur non dessinée"))
+    }
+
+    /// Hauteur du bouton posé par `row_btn` dans le préréglage `p`.
+    fn row_btn_height(p: crate::theme::Preset) -> f32 {
+        let t = p.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        t.apply(&ctx);
+        let mut h = 0.0;
+        for _ in 0..2 {
+            let mut done = ctx.run_ui(Default::default(), |ui| h = row_btn(ui, &t, true, "Actualiser").rect.height());
+            done.textures_delta.clear();
+        }
+        h
+    }
+
+    /// Les boutons d'une rangée de paramètres ont la hauteur du bouton moyen du client (39,33)
+    /// dans les calqués, et gardent le bouton de la page ailleurs.
+    #[test]
+    fn row_buttons_follow_the_client_in_calque_presets() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert!((row_btn_height(p) - 39.33).abs() < 0.05, "{p:?}");
+        }
+        for p in [Preset::Rouille, Preset::Minuit] {
+            assert!(row_btn_height(p) < 39.0, "{p:?}");
+        }
     }
 
     /// La valeur d'une rangée en lecture seule est en graisse moyenne dans les calqués, normale ailleurs.

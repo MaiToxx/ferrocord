@@ -75,6 +75,58 @@ impl VoiceEncoder {
     }
 }
 
+/// Débit du son d'un partage (musique stéréo), en bits par seconde.
+/// Valeur choisie pour la musique ; le débit du client officiel reste à
+/// relever à l'écoute d'un direct.
+pub const SHARE_BITRATE: u32 = 128_000;
+
+/// Encodeur du son d'un partage : stéréo, mode musique, sans le filtrage
+/// de la voix que libopus ajoute en mode VoIP.
+pub struct MusicEncoder {
+    enc: Encoder,
+    buf: [u8; MAX_PACKET],
+    bitrate: u32,
+}
+
+impl MusicEncoder {
+    pub fn new() -> Option<Self> {
+        let mut enc = Encoder::new(SAMPLE_RATE, Channels::Stereo, Application::Audio).ok()?;
+        let _ = enc.set_bitrate(Bitrate::Bits(SHARE_BITRATE as i32));
+        let _ = enc.set_vbr(true);
+        let _ = enc.set_vbr_constraint(true);
+        let _ = enc.set_signal(Signal::Music);
+        // FEC permise mais aucune perte annoncée : dès qu'une perte est annoncée
+        // (10 % mesuré), libopus passe en mode hybride (SILK + CELT) pour la porter,
+        // et la musique y perd en fidélité. Le masquage du décodeur couvre les trous.
+        let _ = enc.set_inband_fec(true);
+        let _ = enc.set_packet_loss_perc(0);
+        Some(Self { enc, buf: [0; MAX_PACKET], bitrate: SHARE_BITRATE })
+    }
+
+    /// Change le débit entre deux trames ; rien n'est fait s'il ne change pas.
+    pub fn set_bitrate(&mut self, bps: u32) {
+        let bps = bps.clamp(MIN_BITRATE, MAX_BITRATE);
+        if bps != self.bitrate && self.enc.set_bitrate(Bitrate::Bits(bps as i32)).is_ok() {
+            self.bitrate = bps;
+        }
+    }
+
+    /// Débit réglé dans libopus (pour les essais).
+    #[cfg(test)]
+    pub fn bitrate_in_codec(&mut self) -> Option<i32> {
+        match self.enc.get_bitrate().ok()? {
+            Bitrate::Bits(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Encode une trame stéréo entrelacée de 960 échantillons par voie.
+    pub fn encode(&mut self, stereo: &[f32]) -> Option<Vec<u8>> {
+        let n = self.enc.encode_float(stereo, &mut self.buf).ok()?;
+        Some(self.buf[..n].to_vec())
+    }
+}
+
 /// Échantillons par voie d'un paquet, sans le décoder (0 s'il est invalide).
 pub fn packet_samples(packet: &[u8]) -> usize {
     opus::packet::get_nb_samples(packet, SAMPLE_RATE).unwrap_or(0).min(MAX_DECODED)

@@ -1,6 +1,7 @@
 //! Pages Données et confidentialité, Confidentialité de l'activité et
 //! À propos.
 
+use crate::ui::form;
 use super::{in_discord, note, section, toggle, value_row, App};
 use crate::i18n::table::s::t as st;
 use crate::i18n::table::s2::t as s2;
@@ -32,7 +33,7 @@ impl App {
         let h24 = self.h24();
         let x = &mut self.store.account.extra;
         let ready = super::account::remote_line(ui, t, lang, &x.consents, h24);
-        if matches!(x.consents, Remote::Failed(_)) && ui.button(st::LOAD_FROM_DISCORD.get(lang)).clicked() {
+        if matches!(x.consents, Remote::Failed(_)) && ui.add(form::page(t, st::LOAD_FROM_DISCORD.get(lang))).clicked() {
             x.load_consents();
         }
         if ready && let Some(c) = x.consents.ready() {
@@ -53,7 +54,7 @@ impl App {
                 self.refused(r);
             }
         }
-        in_discord(ui, lang, s2::REQUEST_DATA.get(lang), s2::REQUEST_DATA_TIP.get(lang));
+        in_discord(ui, t, lang, s2::REQUEST_DATA.get(lang), s2::REQUEST_DATA_TIP.get(lang));
         // Historique gardé sur cet ordinateur (lot H).
         self.offline_settings(ui, t);
     }

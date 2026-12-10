@@ -192,8 +192,8 @@ impl App {
             let mut close = false;
             if let Some(d) = fu.draft.as_mut() {
                 ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut d.title).char_limit(MAX_NAME).hint_text(tx::POST_TITLE_HINT.get(lang)).desired_width(f32::INFINITY));
-                ui.add(egui::TextEdit::multiline(&mut d.content).hint_text(tx::POST_MESSAGE_HINT.get(lang)).desired_rows(3).desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut d.title).char_limit(MAX_NAME).hint_text(tx::POST_TITLE_HINT.get(lang)).desired_width(f32::INFINITY)));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.content).hint_text(tx::POST_MESSAGE_HINT.get(lang)).desired_rows(3).desired_width(f32::INFINITY)));
                 ui.horizontal_wrapped(|ui| {
                     for tag in info.tags.iter().filter(|tag| manage || !tag.moderated) {
                         let on = d.tags.contains(&tag.id);
@@ -204,7 +204,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     let ok = !d.title.trim().is_empty() && !d.content.trim().is_empty() && !posting;
-                    if ui.add_enabled(ok, egui::Button::new(RichText::new(tx::PUBLISH.get(lang)).color(t.colors.on_accent)).fill(t.colors.accent)).clicked() {
+                    if ui.add_enabled(ok, crate::ui::form::page_accent(&t, tx::PUBLISH.get(lang))).clicked() {
                         publish = Some((d.title.clone(), d.content.clone(), d.tags.iter().copied().collect::<Vec<u64>>()));
                     }
                     close = ui.button(tx::CANCEL.get(lang)).clicked();

@@ -11,6 +11,8 @@ use super::call::{close_media, failure, joined, SharedDave, Task};
 use super::media::{error_text, Media, PlayMsg, Shared};
 use super::video::{voice_config, Receiving, Report, SendCfg, Sending};
 use super::{Options, Player, Settings, Up, STREAM_AUDIO};
+use crate::audio::engine::SHARE_BITRATE;
+use crate::audio::io::AudioError;
 use crate::i18n::table::video::f as vf;
 use crate::net::voice::dave::DaveSession;
 use crate::net::voice::e2ee::{FrameCrypto, Passthrough};
@@ -100,30 +102,98 @@ pub(super) struct StreamStart {
     pub out: StreamOut,
 }
 
-/// Le son partagé part toujours : pas de porte, pas de traitement de la voix.
+/// Le son partagé part toujours : pas de porte, aucun étage de la voix (ni
+/// bruit, écho, gain, ni passe-haut : `Shared::set` les coupe pour `share`),
+/// encodeur musique stéréo au débit du partage.
 fn share_settings() -> Settings {
     let prefs = AudioPrefs { mode: InputMode::PushToTalk, noise_suppression: false, echo_cancellation: false, auto_gain: false, input_device: None, output_device: None, ..AudioPrefs::default() };
-    Settings { muted: false, deafened: true, prefs, share: true, ..Default::default() }
+    Settings { muted: false, deafened: true, prefs, share: true, bitrate: SHARE_BITRATE, ..Default::default() }
 }
 
 /// Ouvre le son de la source partagée sur un fil à part (l'ouverture peut
 /// prendre une seconde) ; la boucle du direct n'attend jamais dessus.
-fn start_sound(s: &StreamStart, source_id: &str, net: &tmpsc::Sender<VoiceCtl>) -> Option<Task<Media>> {
+fn start_sound(s: &StreamStart, source_id: &str, net: &tmpsc::Sender<VoiceCtl>) -> Option<Task<(Media, Option<AudioError>)>> {
     let source = super::video::source_of(source_id)?;
     let backend = s.opts.video.share_sound(&source)?;
-    let (net, report) = (net.clone(), s.report.clone());
+    let net = net.clone();
     let job = move || {
         let settings = share_settings();
         let shared = Arc::new(Shared::new(&settings, true));
         // Personne n'écoute « je parle » pour un partage.
         let (up, _) = tmpsc::unbounded_channel();
-        let (m, err) = Media::open(backend.as_ref(), &settings.prefs, shared, net, up, &HashMap::new());
-        if let Some(e) = err {
-            report(VideoUp::Problem(vf::share_sound_failed(crate::i18n::language(), error_text(&e))));
-        }
-        m
+        // L'erreur d'ouverture est dite par la boucle du direct (une seule fois, avec réouverture).
+        Media::open(backend.as_ref(), &settings.prefs, shared, net, up, &HashMap::new())
     };
     Some(tokio::task::spawn_blocking(job))
+}
+
+/// Attente avant de rouvrir le son d'un partage tombé en panne : 2, 4, 8, 16
+/// puis 30 s au plus. `failures` : pannes de suite avant celle-ci (0 pour la première).
+fn sound_retry_delay(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((2u64 << failures.min(4)).min(30))
+}
+
+/// Son stable depuis ce délai : le compte des pannes repart de zéro.
+const SOUND_CALM: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Suivi du son de mon partage : panne dite une seule fois, réouverture avec
+/// un recul qui grandit, compte remis à zéro quand le son tient.
+#[derive(Default)]
+struct SoundWatch {
+    failures: u32,
+    reported: bool,
+    /// Prochaine réouverture voulue.
+    due: Option<tokio::time::Instant>,
+    /// Depuis quand le son tourne sans erreur.
+    calm_since: Option<tokio::time::Instant>,
+}
+
+impl SoundWatch {
+    /// Une panne : programme la réouverture ; vrai s'il faut la dire (la première seulement).
+    fn failed(&mut self, now: tokio::time::Instant) -> bool {
+        let first = !self.reported;
+        self.reported = true;
+        self.calm_since = None;
+        self.due = Some(now + sound_retry_delay(self.failures));
+        self.failures = self.failures.saturating_add(1);
+        first
+    }
+
+    /// Un son vient d'être ouvert sans erreur.
+    fn opened(&mut self, now: tokio::time::Instant) {
+        self.calm_since = Some(now);
+    }
+
+    /// Relevé périodique sans erreur : le compte repart si le son tient depuis assez longtemps.
+    fn healthy(&mut self, now: tokio::time::Instant) {
+        if self.calm_since.is_some_and(|t| now.saturating_duration_since(t) >= SOUND_CALM) {
+            self.failures = 0;
+            self.reported = false;
+        }
+    }
+
+    /// Nouvelle source ou son coupé puis remis : tout repart de zéro.
+    fn reset(&mut self) {
+        *self = SoundWatch::default();
+    }
+}
+
+/// Décision au retour de l'ouverture du son.
+enum Opening {
+    /// Son ouvert et sain : à garder.
+    Keep(Media),
+    /// Ouverture ratée : `dead` est à fermer, `sound` reste vide pour que la
+    /// réouverture programmée parte ; `say` : texte à dire (la première fois seulement).
+    Failed { dead: Media, say: Option<String> },
+}
+
+fn judge_opening(m: Media, err: Option<AudioError>, watch: &mut SoundWatch, now: tokio::time::Instant) -> Opening {
+    if err.is_none() && m.is_open() {
+        watch.opened(now);
+        return Opening::Keep(m);
+    }
+    let say = watch.failed(now).then(|| err.as_ref().map_or_else(String::new, error_text));
+    Opening::Failed { dead: m, say }
 }
 
 /// Lance la capture et l'encodage de mon partage.
@@ -162,8 +232,12 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
     let mut sending: Option<Sending> = None;
     let mut sound: Option<Media> = None;
     // Son en cours d'ouverture, et la source pour laquelle il a été demandé.
-    let mut sound_opening: Option<Task<Media>> = None;
+    let mut sound_opening: Option<Task<(Media, Option<AudioError>)>> = None;
     let mut sound_src: Option<String> = None;
+    // Panne du son partagé : relevée à chaque `device_check`, rouverte avec recul.
+    let mut watch = SoundWatch::default();
+    let mut sound_check = tokio::time::interval(s.opts.device_check);
+    sound_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Qualité demandée pas encore partie.
     let mut wants: Option<Vec<(u64, u8)>> = None;
     // Direct regardé : son et image synchronisés par les rapports d'émetteur (`FERROCORD_SYNC=0` : image montrée à son arrivée).
@@ -180,11 +254,29 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                 // Le partage a pu changer pendant l'ouverture : son gardé
                 // seulement s'il est encore voulu pour cette source.
                 let want = share.as_ref().filter(|(_, _, audio)| *audio).map(|(src, _, _)| src.clone());
-                if m.is_some() && want.is_some() && want == sound_src {
+                let (m, err) = m.unzip();
+                let err = err.flatten();
+                let wanted = want.is_some() && want == sound_src;
+                match m {
+                  Some(m) if wanted => {
+                    let now = tokio::time::Instant::now();
+                    // Ouverture ratée (aucun périphérique) : dite une fois, son non gardé,
+                    // réouverture programmée par `watch` (la branche `watch.due` veut `sound` vide).
+                    let m = match judge_opening(m, err, &mut watch, now) {
+                        Opening::Keep(m) => Some(m),
+                        Opening::Failed { dead, say } => {
+                            if let Some(why) = say {
+                                (s.report)(VideoUp::Problem(vf::share_sound_failed(crate::i18n::language(), why)));
+                            }
+                            close_media(dead);
+                            None
+                        }
+                    };
                     if let Some(old) = std::mem::replace(&mut sound, m) {
                         close_media(old);
                     }
-                } else {
+                  }
+                  m => {
                     if let Some(m) = m {
                         close_media(m);
                     }
@@ -192,6 +284,32 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         sound_opening = start_sound(&s, &src, &net);
                         sound_src = Some(src);
                     }
+                  }
+                }
+            }
+            // Le son du partage a signalé une panne (service audio redémarré, boucle
+            // arrêtée) : une fois dite, il est fermé et rouvert avec un recul.
+            _ = sound_check.tick(), if sound.is_some() => {
+                let now = tokio::time::Instant::now();
+                match sound.as_ref().and_then(Media::take_error) {
+                    Some(e) => {
+                        crate::sharelog::line(format_args!("direct : son du partage en panne, réouverture programmée"));
+                        if watch.failed(now) {
+                            (s.report)(VideoUp::Problem(vf::share_sound_failed(crate::i18n::language(), error_text(&e))));
+                        }
+                        if let Some(m) = sound.take() {
+                            close_media(m);
+                        }
+                    }
+                    None => watch.healthy(now),
+                }
+            }
+            _ = at(watch.due), if watch.due.is_some() && sound.is_none() && sound_opening.is_none() => {
+                watch.due = None;
+                if let Some(src) = share.as_ref().filter(|(_, _, audio)| *audio).map(|(src, _, _)| src.clone()) {
+                    crate::sharelog::line(format_args!("direct : réouverture du son du partage"));
+                    sound_opening = start_sound(&s, &src, &net);
+                    sound_src = Some(src);
                 }
             }
             // Jamais d'attente sur la file de la connexion sans continuer à la lire.
@@ -287,7 +405,7 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                     }
                 }
                 // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
-                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
+                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::AudioLoss(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
                 // Le direct garde son état « connecté » pendant une reprise ; le journal seul le dit.
                 Some(NetEvent::Reconnecting) => {
                     crate::sharelog::line(format_args!("direct : coupure, reprise en cours"));
@@ -343,6 +461,7 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                         }
                     }
                     if old.0 != source_id || old.2 != audio {
+                        watch.reset();
                         if let Some(m) = sound.take() {
                             close_media(m);
                         }
@@ -367,4 +486,119 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
         close_media(m);
     }
     s.out.ended();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::io::{CaptureFn, PlaybackFn};
+    use crate::voice::AudioBackend;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn the_share_settings_are_a_music_stream_without_the_microphone_rules() {
+        let s = share_settings();
+        assert!(s.share && !s.muted);
+        assert_eq!(s.bitrate, SHARE_BITRATE);
+        assert_eq!(s.prefs.mode, InputMode::PushToTalk);
+    }
+
+    #[test]
+    fn the_sound_is_reopened_after_2_4_8_16_then_30_seconds() {
+        let secs: Vec<u64> = (0..7).map(|n| sound_retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(sound_retry_delay(u32::MAX).as_secs(), 30);
+    }
+
+    /// Une panne est dite une seule fois, mais chacune programme sa réouverture
+    /// avec un recul qui grandit ; un son qui tient remet le compte à zéro.
+    #[test]
+    fn a_failure_is_told_once_and_reopened_with_a_growing_delay() {
+        let t0 = Instant::now();
+        let mut w = SoundWatch::default();
+        assert!(w.failed(t0), "la première panne est dite");
+        assert_eq!(w.due, Some(t0 + Duration::from_secs(2)));
+        assert!(!w.failed(t0 + Duration::from_secs(2)), "pas de second message");
+        assert_eq!(w.due, Some(t0 + Duration::from_secs(2) + Duration::from_secs(4)));
+        // Rouvert, puis stable plus d'une minute : le recul repart de 2 s.
+        let t1 = t0 + Duration::from_secs(10);
+        w.opened(t1);
+        w.healthy(t1 + Duration::from_secs(30));
+        assert_eq!(w.failures, 2, "pas encore assez calme");
+        w.healthy(t1 + SOUND_CALM);
+        assert_eq!(w.failures, 0);
+        assert!(w.failed(t1 + SOUND_CALM), "une nouvelle panne après un long calme est dite");
+        // Une nouvelle source recommence aussi à dire la panne.
+        w.reset();
+        assert!(w.failed(t1));
+    }
+
+    /// Un flux qui tombe en panne après l'ouverture : l'erreur est relevée par
+    /// le même chemin que dans la boucle (`Media::take_error`), une fois, et
+    /// déclenche le message puis la réouverture.
+    #[test]
+    fn a_stream_that_fails_after_opening_gives_a_message_then_a_reopening() {
+        /// Sain à l'ouverture, en panne au relevé suivant, puis plus rien à dire.
+        struct Dies(std::sync::atomic::AtomicU8);
+        impl crate::voice::AudioStreams for Dies {
+            fn take_error(&self) -> Option<AudioError> {
+                (self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1).then(|| AudioError::Backend("service audio arrêté".into()))
+            }
+        }
+        struct Fake;
+        impl AudioBackend for Fake {
+            fn open(&self, _: Option<&str>, _: Option<&str>, _: CaptureFn, _: PlaybackFn) -> Result<Box<dyn crate::voice::AudioStreams>, AudioError> {
+                Ok(Box::new(Dies(Default::default())))
+            }
+        }
+        let settings = share_settings();
+        let shared = Arc::new(Shared::new(&settings, true));
+        let (net, _net_rx) = tmpsc::channel(8);
+        let (up, _) = tmpsc::unbounded_channel();
+        let (m, err) = Media::open(&Fake, &settings.prefs, shared, net, up, &HashMap::new());
+        assert!(m.is_open());
+        assert_eq!(err, None, "sain à l'ouverture");
+        let mut w = SoundWatch::default();
+        let t = Instant::now();
+        let e = m.take_error().expect("la panne est relevée");
+        assert!(w.failed(t), "le message part");
+        assert_eq!(w.due, Some(t + Duration::from_secs(2)), "et la réouverture est programmée");
+        assert!(!error_text(&e).is_empty());
+        assert_eq!(m.take_error(), None, "relevée une seule fois");
+    }
+
+    /// Ouverture ratée : le son n'est pas gardé, la réouverture est due à 2 s,
+    /// puis une seconde ouverture ratée la repousse à 4 s sans second message.
+    #[test]
+    fn a_failed_opening_is_not_kept_and_is_reopened_later() {
+        struct NoDevice;
+        impl AudioBackend for NoDevice {
+            fn open(&self, _: Option<&str>, _: Option<&str>, _: CaptureFn, _: PlaybackFn) -> Result<Box<dyn crate::voice::AudioStreams>, AudioError> {
+                Err(AudioError::Backend("aucun périphérique".into()))
+            }
+        }
+        let open = || {
+            let settings = share_settings();
+            let shared = Arc::new(Shared::new(&settings, true));
+            let (net, _net_rx) = tmpsc::channel(8);
+            let (up, _) = tmpsc::unbounded_channel();
+            Media::open(&NoDevice, &settings.prefs, shared, net, up, &HashMap::new())
+        };
+        let mut w = SoundWatch::default();
+        let t = Instant::now();
+        let (m, err) = open();
+        match judge_opening(m, err, &mut w, t) {
+            Opening::Failed { say, .. } => assert!(say.is_some(), "dit une fois"),
+            Opening::Keep(_) => panic!("un son mort ne doit pas être gardé"),
+        }
+        assert_eq!(w.due, Some(t + Duration::from_secs(2)));
+        let t2 = t + Duration::from_secs(2);
+        let (m, err) = open();
+        match judge_opening(m, err, &mut w, t2) {
+            Opening::Failed { say, .. } => assert!(say.is_none(), "pas de second message"),
+            Opening::Keep(_) => panic!("un son mort ne doit pas être gardé"),
+        }
+        assert_eq!(w.due, Some(t2 + Duration::from_secs(4)));
+    }
 }

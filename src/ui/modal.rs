@@ -157,7 +157,7 @@ impl App {
                             if let Some(max) = x.max_length {
                                 edit = edit.char_limit(max as usize);
                             }
-                            let r = ui.add(edit);
+                            let r = ui.add(if x.paragraph { super::widgets::field_area(&t, edit) } else { super::widgets::field_edit(&t, edit) });
                             if i == 0 && !r.has_focus() && fl.text.is_empty() && ui.memory(|m| m.focused().is_none()) {
                                 r.request_focus();
                             }

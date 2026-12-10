@@ -30,6 +30,7 @@ pub(super) mod onboarding;
 mod other;
 mod overview;
 mod role_perms;
+mod role_view;
 pub(super) mod roles;
 pub(super) mod safety;
 mod sounds;
@@ -638,6 +639,15 @@ impl App {
                 }
             }
             return;
+        }
+        // Hors calqués, la barre de la vue d'ensemble est fixée en bas, comme celle du salon : visible
+        // même sous le pli d'une longue page (calqués : elle flotte, dessinée dans la page).
+        if win.page == Page::Overview && self.online() {
+            self.overview_follow();
+        }
+        if win.page == Page::Overview && !t.calque() && self.online() && self.overview_bar_shown() {
+            let g = win.guild_id;
+            egui::Panel::bottom("barre-serveur-vue").frame(egui::Frame::new()).resizable(false).show(ui, |ui| self.save_bar(ui, t, g));
         }
         egui::ScrollArea::vertical().id_salt(("parametres_serveur_page", win.page as u8)).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(shell::page_width(t)));

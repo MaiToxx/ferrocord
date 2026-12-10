@@ -3,6 +3,7 @@
 //! infobulles), saturation du thème, journal local, et les pages
 //! Accessibilité, Mode streamer et Avancés.
 
+use crate::ui::{form, widgets};
 use super::{choice, note, section, toggle, value_row, App, Page};
 use crate::i18n::table::s2::{f as sf2, t as s2};
 use crate::machine::{Machine, MachineEvent, Quiet};
@@ -152,8 +153,10 @@ impl App {
         self.plugins_sync();
         // Programmes ajoutés et boutons d'activité (lot C3).
         self.activity_tick();
-        let p = self.local.prefs.clone();
-        let key = (p.motion.reduced(self.local.windows_reduced), p.instant_tooltips);
+        // Valeurs `Copy` lues par référence : aucune copie des préférences à chaque image.
+        let p = &self.local.prefs;
+        let (motion, tooltips, scroll_speed, shown, limit) = (p.motion, p.instant_tooltips, p.scroll_speed, p.display(), p.frame_rate.limit());
+        let key = (motion.reduced(self.local.windows_reduced), tooltips);
         if self.local.applied != Some(key) {
             self.local.applied = Some(key);
             let base = egui::Style::default();
@@ -164,12 +167,11 @@ impl App {
             });
             self.ctx.request_repaint();
         }
-        let wheel = (self.local.wheel_lines, p.scroll_speed);
+        let wheel = (self.local.wheel_lines, scroll_speed);
         if self.local.scroll_applied != Some(wheel) {
             self.local.scroll_applied = Some(wheel);
             crate::ui::scroll::apply(&self.ctx, wheel.0, wheel.1);
         }
-        let shown = p.display();
         if self.local.shown != Some(shown) {
             self.local.shown = Some(shown);
             self.ctx.data_mut(|d| d.insert_temp(display_id(), shown));
@@ -177,7 +179,9 @@ impl App {
         }
         // Cadence d'affichage (lot « cadence ») : rien à faire tant que ni l'écran ni le réglage ne changent.
         let single = self.ctx.input(|i| i.raw.viewports.len() <= 1);
-        self.local.pace.tick(p.frame_rate.limit(), single);
+        let limit = crate::rendu::cadence::limit_for(limit, self.presence());
+        crate::rendu::cadence::limit_pointer(limit);
+        self.local.pace.tick(limit, single);
     }
 
     /// Ligne du journal local (s'il est activé).
@@ -256,7 +260,7 @@ impl App {
         section(ui, t, s2::SEC_TEXT.get(lang));
         let mut open = false;
         super::super::appearance::row(ui, s2::SIZE_ZOOM.get(lang), s2::SIZE_ZOOM_TIP.get(lang), |ui| {
-            open = ui.button(s2::OPEN_APPEARANCE.get(lang)).clicked();
+            open = super::row_btn(ui, t, true, s2::OPEN_APPEARANCE.get(lang)).clicked();
         });
         if open {
             self.params.show(Page::Appearance);
@@ -357,7 +361,7 @@ impl App {
         let shown = folder.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| crate::i18n::table::s::t::UNKNOWN.get(lang).to_string());
         let mut open = false;
         super::super::appearance::row(ui, s2::FOLDER.get(lang), s2::FOLDER_TIP.get(lang), |ui| {
-            open = ui.add_enabled(folder.is_some(), egui::Button::new(s2::OPEN_FOLDER.get(lang))).on_hover_text(&shown).clicked();
+            open = super::row_btn(ui, t, folder.is_some(), s2::OPEN_FOLDER.get(lang)).on_hover_text(&shown).clicked();
         });
         note(ui, t, &shown);
         if open && let Some(f) = folder {
@@ -377,10 +381,10 @@ impl App {
         let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         let mut add = false;
         ui.horizontal(|ui| {
-            let edit = ui.add(egui::TextEdit::singleline(&mut typed).hint_text(ft::TRUSTED_DOMAIN_HINT.get(lang)).char_limit(253).desired_width(260.0));
+            let edit = ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut typed).hint_text(ft::TRUSTED_DOMAIN_HINT.get(lang)).char_limit(253).desired_width(260.0)));
             crate::ui::a11y::name(ui.ctx(), edit.id, ft::TRUSTED_DOMAIN_HINT.get(lang));
             add = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            add |= ui.add_enabled(!typed.trim().is_empty(), egui::Button::new(ft::TRUSTED_DOMAIN_ADD.get(lang))).clicked();
+            add |= ui.add_enabled(!typed.trim().is_empty(), form::page(t, ft::TRUSTED_DOMAIN_ADD.get(lang))).clicked();
         });
         if add && self.install.trusted.add_typed(&typed) {
             typed.clear();
@@ -394,7 +398,7 @@ impl App {
         for d in &list {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(d).color(t.colors.text));
-                if ui.small_button(ft::TRUSTED_DOMAIN_REMOVE.get(lang)).on_hover_text(d).clicked() {
+                if crate::ui::widgets::compact(ui, ft::TRUSTED_DOMAIN_REMOVE.get(lang)).on_hover_text(d).clicked() {
                     gone = Some(d.clone());
                 }
             });

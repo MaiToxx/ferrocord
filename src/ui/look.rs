@@ -9,6 +9,7 @@
 //! Les fichiers (image, polices, bibliothèque) sont lus par `crate::look`,
 //! dans un fil à part.
 
+use crate::ui::form;
 use super::appearance::{color_button, row};
 use super::settings::{note, section, toggle};
 use super::widgets::{self, Kind as Button};
@@ -519,8 +520,8 @@ impl App {
                     g.colors.truncate(2);
                 }
             }
-            slider(ui, pt::GRADIENT_ANGLE.get(lang), pt::GRADIENT_ANGLE_TIP.get(lang), &mut g.angle, 0..=prefs::ANGLE_MAX, 5.0, |v| pf::degrees(lang, v));
-            slider(ui, pt::STRENGTH.get(lang), pt::STRENGTH_TIP.get(lang), &mut g.strength, 5..=prefs::STRENGTH_MAX, 1.0, |v| percent(lang, v));
+            slider(ui, t, pt::GRADIENT_ANGLE.get(lang), pt::GRADIENT_ANGLE_TIP.get(lang), &mut g.angle, 0..=prefs::ANGLE_MAX, 5.0, |v| pf::degrees(lang, v));
+            slider(ui, t, pt::STRENGTH.get(lang), pt::STRENGTH_TIP.get(lang), &mut g.strength, 5..=prefs::STRENGTH_MAX, 1.0, |v| percent(lang, v));
         }
 
         // Image de fond.
@@ -538,8 +539,8 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            pick = ui.add_enabled(Look::CAN_PICK && !self.fx.service.as_ref().is_some_and(Look::picking), egui::Button::new(pt::IMAGE_CHOOSE.get(lang))).clicked();
-            if !b.path.is_empty() && ui.button(pt::IMAGE_REMOVE.get(lang)).clicked() {
+            pick = ui.add_enabled(Look::CAN_PICK && !self.fx.service.as_ref().is_some_and(Look::picking), form::page(t, pt::IMAGE_CHOOSE.get(lang))).clicked();
+            if !b.path.is_empty() && ui.add(form::page(t, pt::IMAGE_REMOVE.get(lang))).clicked() {
                 b.path.clear();
             }
         });
@@ -550,9 +551,9 @@ impl App {
             if let Some(s) = super::settings::choice(ui, lang, "fond-zone", (pt::SCOPE.get(lang), pt::SCOPE_TIP.get(lang)), &SCOPES, Some(b.scope), true) {
                 b.scope = s;
             }
-            slider(ui, pt::OPACITY.get(lang), pt::OPACITY_TIP.get(lang), &mut b.opacity, 5..=prefs::STRENGTH_MAX, 1.0, |v| percent(lang, v));
-            slider(ui, pt::BLUR.get(lang), pt::BLUR_TIP.get(lang), &mut b.blur, 0..=prefs::BLUR_MAX, 1.0, |v| v.to_string());
-            slider(ui, pt::DIM.get(lang), pt::DIM_TIP.get(lang), &mut b.dim, 0..=100, 1.0, |v| percent(lang, v));
+            slider(ui, t, pt::OPACITY.get(lang), pt::OPACITY_TIP.get(lang), &mut b.opacity, 5..=prefs::STRENGTH_MAX, 1.0, |v| percent(lang, v));
+            slider(ui, t, pt::BLUR.get(lang), pt::BLUR_TIP.get(lang), &mut b.blur, 0..=prefs::BLUR_MAX, 1.0, |v| v.to_string());
+            slider(ui, t, pt::DIM.get(lang), pt::DIM_TIP.get(lang), &mut b.dim, 0..=100, 1.0, |v| percent(lang, v));
         }
 
         // Jour et nuit.
@@ -567,8 +568,8 @@ impl App {
             theme_combo(ui, lang, "theme-nuit", pt::NIGHT_THEME, themes, &mut l.night);
         }
         if l.auto == Auto::Clock {
-            slider(ui, pt::DAY_HOUR.get(lang), pt::HOUR_TIP.get(lang), &mut l.day_hour, 0..=23, 1.0, |v| pf::hour(lang, v));
-            slider(ui, pt::NIGHT_HOUR.get(lang), pt::HOUR_TIP.get(lang), &mut l.night_hour, 0..=23, 1.0, |v| pf::hour(lang, v));
+            slider(ui, t, pt::DAY_HOUR.get(lang), pt::HOUR_TIP.get(lang), &mut l.day_hour, 0..=23, 1.0, |v| pf::hour(lang, v));
+            slider(ui, t, pt::NIGHT_HOUR.get(lang), pt::HOUR_TIP.get(lang), &mut l.night_hour, 0..=23, 1.0, |v| pf::hour(lang, v));
         }
         if l.auto == Auto::System && ui.ctx().system_theme().is_none() {
             note(ui, t, pt::SYSTEM_UNKNOWN.get(lang));
@@ -597,7 +598,7 @@ impl App {
         }
         let mut open = false;
         row(ui, pt::ANIMATIONS.get(lang), pt::ANIMATIONS_TIP.get(lang), |ui| {
-            open = ui.button(pt::ANIMATIONS_OPEN.get(lang)).clicked();
+            open = super::settings::row_btn(ui, t, true, pt::ANIMATIONS_OPEN.get(lang)).clicked();
         });
         if open {
             self.params.show(super::settings::Page::Accessibility);
@@ -671,16 +672,17 @@ impl App {
             Kind::Profile => pt::SAVE_PROFILE_TIP,
         };
         let mut save = false;
-        ui.horizontal(|ui| {
+        // Rangée qui passe à la ligne : champ et bouton du préréglage calqué dépassent un écran étroit.
+        ui.horizontal_wrapped(|ui| {
             let field = match kind {
                 Kind::Theme => &mut self.fx.theme_name,
                 Kind::Profile => &mut self.fx.profile_name,
             };
             let width = (ui.available_width() * 0.45).max(120.0);
-            let r = ui.add_enabled(has_folder, egui::TextEdit::singleline(field).hint_text(pt::NAME_HINT.get(lang)).char_limit(look::NAME_MAX).desired_width(width));
+            let r = ui.add_enabled(has_folder, widgets::field_edit(t, egui::TextEdit::singleline(field).hint_text(pt::NAME_HINT.get(lang)).char_limit(look::NAME_MAX).desired_width(width)));
             super::a11y::name(ui.ctx(), r.id, pt::NAME_HINT.get(lang));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            save = ui.add_enabled(has_folder, egui::Button::new(pt::SAVE_AS.get(lang))).on_hover_text(tip.get(lang)).clicked() || enter;
+            save = ui.add_enabled(has_folder, form::page(t, pt::SAVE_AS.get(lang))).on_hover_text(tip.get(lang)).clicked() || enter;
         });
         if !has_folder {
             ui.label(RichText::new(pt::NO_LIBRARY.get(lang)).small().color(t.colors.faint));
@@ -782,9 +784,10 @@ fn hex_field(ui: &mut egui::Ui, salt: &str, c: &mut Color32, tip: &str) {
     ui.data_mut(|d| if typing { d.insert_temp(id, text); } else { d.remove::<String>(id); });
 }
 
-fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, tip: &str, v: &mut N, range: std::ops::RangeInclusive<N>, step: f64, show: impl Fn(u16) -> String) {
+#[allow(clippy::too_many_arguments)]
+fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, t: &Tokens, label: &str, tip: &str, v: &mut N, range: std::ops::RangeInclusive<N>, step: f64, show: impl Fn(u16) -> String) {
     row(ui, label, tip, |ui| {
-        let r = ui.add(egui::Slider::new(v, range).step_by(step).custom_formatter(|v, _| show(v as u16)));
+        let r = crate::ui::widgets::slider(ui, t, v, range, step, |v| show(v as u16));
         super::a11y::name(ui.ctx(), r.id, label);
     });
 }

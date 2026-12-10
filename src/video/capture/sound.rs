@@ -1,5 +1,6 @@
-//! Son d'un partage, en mono à 48 kHz comme le micro, pour passer par le
-//! même moteur (`voice::AudioBackend`) :
+//! Son d'un partage, en stéréo entrelacé à 48 kHz (la musique et les films
+//! gardent leur image sonore, et aucun étage de la voix ne les touche), pour
+//! passer par le même moteur (`voice::AudioBackend`) :
 //! - fenêtre : le son de son application seule (boucle WASAPI par
 //!   processus, `process_sound`) ;
 //! - écran : tout le son de l'ordinateur sauf celui de Ferrocord (les voix
@@ -81,8 +82,8 @@ fn endpoint_id(cpal_id: &str) -> Option<&str> {
     cpal_id.strip_prefix("wasapi:").filter(|s| !s.is_empty())
 }
 
-/// Ouvre la capture du son de `source` ; `on_capture` reçoit du mono à
-/// 48 kHz sur le fil audio.
+/// Ouvre la capture du son de `source` ; `on_capture` reçoit du stéréo
+/// entrelacé à 48 kHz sur le fil audio.
 pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, AudioError> {
     #[cfg(windows)]
     {
@@ -125,11 +126,29 @@ pub fn open(source: &Source, on_capture: CaptureFn) -> Result<SoundHandle, Audio
     }
 }
 
-/// Convertit les trames entrelacées du périphérique en mono à 48 kHz.
+/// Une trame du périphérique ramenée à deux voies : mono doublé, stéréo
+/// telle quelle ; à partir de six voies (5.1, 7.1), la voie centrale (dialogues)
+/// est ajoutée aux deux côtés à -3 dB, le tout ramené pour ne pas écrêter. Les
+/// autres voies (basses, arrière, côtés) ne sont pas reprises.
+fn stereo_of(frame: &[f32]) -> [f32; 2] {
+    match frame {
+        [] => [0.0, 0.0],
+        [m] => [*m, *m],
+        [l, r] => [*l, *r],
+        [l, r, c, ..] if frame.len() >= 6 => {
+            const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let g = 1.0 / (1.0 + K);
+            [(l + K * c) * g, (r + K * c) * g]
+        }
+        [l, r, ..] => [*l, *r],
+    }
+}
+
+/// Convertit les trames entrelacées du périphérique en stéréo entrelacé à 48 kHz.
 pub struct Downmixer {
     channels: usize,
     rs: crate::audio::io::resample::Resampler,
-    mono: Vec<f32>,
+    pair: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -139,21 +158,21 @@ const RATE: u32 = 48_000;
 
 impl Downmixer {
     pub fn new(channels: usize, rate: u32) -> Self {
-        let rs = crate::audio::io::resample::Resampler::new(rate, RATE, 1);
-        let out = vec![0.0; rs.max_output(CHUNK)];
-        Downmixer { channels: channels.max(1), rs, mono: vec![0.0; CHUNK], out }
+        let rs = crate::audio::io::resample::Resampler::new(rate, RATE, 2);
+        let out = vec![0.0; 2 * rs.max_output(CHUNK)];
+        Downmixer { channels: channels.max(1), rs, pair: vec![0.0; 2 * CHUNK], out }
     }
 
     pub fn feed(&mut self, data: &[f32], cb: &mut CaptureFn) {
         for block in data.chunks(CHUNK * self.channels) {
             let mut n = 0;
-            for (m, f) in self.mono.iter_mut().zip(block.chunks_exact(self.channels)) {
-                *m = crate::audio::io::downmix(f);
+            for (p, f) in self.pair.as_chunks_mut::<2>().0.iter_mut().zip(block.chunks_exact(self.channels)) {
+                *p = stereo_of(f);
                 n += 1;
             }
-            let (_, written) = self.rs.process(&self.mono[..n], &mut self.out);
+            let (_, written) = self.rs.process(&self.pair[..2 * n], &mut self.out);
             if written > 0 {
-                cb(&self.out[..written]);
+                cb(&self.out[..2 * written]);
             }
         }
     }
@@ -167,6 +186,9 @@ mod imp {
     use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
     use std::sync::{mpsc, Arc, Mutex, MutexGuard};
     use std::thread::JoinHandle;
+
+    /// Sans périphérique, la boucle de repli réessaie à ce rythme.
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
     fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|p| p.into_inner())
@@ -211,10 +233,12 @@ mod imp {
         {
             let s = shared.clone();
             let tx = ctl.clone();
+            let mut prio = crate::platform::mmcss::UneFois::default();
             device
                 .build_input_stream::<T, _, _>(
                     config,
                     move |data: &[T], _| {
+                        prio.elever();
                         // Jamais d'attente sur le fil temps réel.
                         if let Ok(mut g) = s.cb.try_lock() {
                             let (cb, mix, scratch) = &mut *g;
@@ -227,6 +251,9 @@ mod imp {
                         }
                     },
                     move |e: cpal::Error| {
+                        if e.kind() == ErrorKind::Xrun {
+                            crate::voice::sante::Compteurs::incr(&crate::voice::sante::SANTE.xruns_capture);
+                        }
                         if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated | ErrorKind::DeviceChanged | ErrorKind::BackendError) {
                             let _ = tx.send(Ctl::Lost);
                         }
@@ -262,14 +289,36 @@ mod imp {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    while let Ok(msg) = rx.recv() {
+                    // Panne déjà rangée pour `take_error` : une seule par série d'échecs.
+                    let mut failed = false;
+                    loop {
+                        // Sans flux (rouverture ratée), on réessaie tous les `RETRY` au lieu d'attendre une perte qui ne viendra plus.
+                        let msg = if stream.is_some() {
+                            match rx.recv() {
+                                Ok(m) => Some(m),
+                                Err(_) => break,
+                            }
+                        } else {
+                            match rx.recv_timeout(RETRY) {
+                                Ok(m) => Some(m),
+                                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        };
                         match msg {
-                            Ctl::Stop => return,
-                            Ctl::Lost => {
+                            Some(Ctl::Stop) => return,
+                            Some(Ctl::Lost) | None => {
                                 stream = None;
                                 match build(&s, &tx) {
-                                    Ok(st) => stream = Some(st),
-                                    Err(e) => *locked(&s.error) = Some(e),
+                                    Ok(st) => {
+                                        stream = Some(st);
+                                        failed = false;
+                                    }
+                                    Err(e) if !failed => {
+                                        failed = true;
+                                        *locked(&s.error) = Some(e);
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                         }
@@ -318,17 +367,29 @@ mod tests {
     }
 
     #[test]
-    fn stereo_44k1_becomes_mono_48k() {
+    fn stereo_44k1_becomes_stereo_48k() {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
         let mut cb: CaptureFn = Box::new(move |m: &[f32]| sink.lock().unwrap().extend_from_slice(m));
         let mut mix = Downmixer::new(2, 44_100);
-        // Une seconde de stéréo : gauche 0,5, droite 0,1 → mono 0,3.
+        // Une seconde de stéréo : gauche 0,5, droite 0,1 : chaque voie reste à sa place.
         let data: Vec<f32> = (0..44_100).flat_map(|_| [0.5f32, 0.1]).collect();
         mix.feed(&data, &mut cb);
         let out = got.lock().unwrap();
+        let frames = out.len() / 2;
         // Le rééchantillonneur peut sortir un échantillon d'avance (arrondi de phase).
-        assert!((47_900..=48_100).contains(&out.len()), "{} échantillons", out.len());
-        assert!(out[100..].iter().all(|s| (s - 0.3).abs() < 1e-3));
+        assert!((47_900..=48_100).contains(&frames), "{frames} trames");
+        assert!(out[200..].as_chunks::<2>().0.iter().all(|p| (p[0] - 0.5).abs() < 1e-3 && (p[1] - 0.1).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_mono_device_is_doubled_and_surround_keeps_the_dialogue() {
+        assert_eq!(stereo_of(&[0.4]), [0.4, 0.4]);
+        assert_eq!(stereo_of(&[0.2, -0.3]), [0.2, -0.3]);
+        // 5.1 : seule la voie centrale parle, elle sort des deux côtés.
+        let [l, r] = stereo_of(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!(l > 0.4 && (l - r).abs() < 1e-6, "{l} {r}");
+        // Quatre voies : les deux premières seulement.
+        assert_eq!(stereo_of(&[0.1, 0.2, 0.9, 0.9]), [0.1, 0.2]);
     }
 }

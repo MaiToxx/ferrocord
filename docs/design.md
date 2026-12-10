@@ -293,6 +293,21 @@ désaturé ou réglé, l'anneau s'en dérive (éclairci à 3:1 sur le fond des t
 et la pastille aussi (foncée jusqu'à ce que l'icône blanche y tienne 3:1). Une valeur qui n'atteint pas
 `MIN_TEXT` ou `MIN_MUTED` est ramenée à la couleur la plus proche qui l'atteint.
 
+Colonnes et rail, dans les préréglages calqués (`ui/scroll_look.rs`, `ui/jump_bar.rs`) : les barres de
+défilement du client (fine dans les salons, les conversations et les membres, large dans la discussion)
+sont deux styles `Arc<egui::Style>` construits au changement de thème, posés sur le `ui` le temps d'une
+zone (des clones d'`Arc`, jamais de `Style` à l'image) ; le contenu reprend le style normal. La piste est raccourcie en bas (36 dans la
+discussion, 16 dans la colonne et la liste des MP, valeurs relevées sur le client). Une
+barre « mentions non lues » ou « messages non lus » se pose en haut ou en bas du rail et de la colonne des
+salons quand ce qu'elle annonce est hors de la vue : les lignes qui se dessinent déjà disent seulement où
+elles sont (la plus proche de chaque bord, mention d'abord), un clic y amène la zone, centrée. Une catégorie
+muette est atténuée (nom lu « muet »), une ligne muette survolée reste à 50 % du texte fort, relevée jusqu'à
+3:1 au besoin. Le MP de l'appel où je suis passe en tête du rail, même sans non-lu, avec sa pastille d'appel
+(verte quand j'y suis) ; le serveur où je suis en vocal porte la même pastille verte, même sans ami. Les
+membres en chargement et la liste vide des conversations montrent des lignes fantômes (disque, barre
+de 12 de haut à 40 % de la largeur) ; celles des membres battent en mouvement complet seulement. Rouille,
+Minuit, Contraste élevé, Compact et Aéré gardent leur rendu.
+
 ## 6. États
 
 | État | Ligne (salon, membre, catégorie) | Bouton | Champ |
@@ -372,7 +387,10 @@ Un serveur dans un dossier déplié garde ses 40 ; la capsule du dossier dépli�
 fait 48 de large (rayon 16, bord de 1 à 4 %), le dossier replié une case de
 48 (rayon 16, marge de 4, mini-icônes écartées de 2, couleur du dossier à
 40 %) ; le dépliage dure 150 ms. Une pastille enfoncée descend d'un point.
-Pastille de mentions : 16 de large (moins de 10), 22 (moins de 100), 30 au-delà.
+Pastille de mentions : 16 de large (moins de 10), 22 (moins de 100), 30 au-delà. Elle
+donne le nombre de mentions non lues du serveur (somme de celles de ses salons, vocaux
+compris, hors salons masqués ; celle d'un dossier, la somme de ses serveurs), écrit tel
+quel jusqu'à 999 puis « 1k+ » à « 9k+ » dans les préréglages calqués (« 99+ » ailleurs).
 
 Messages privés non lus : l'avatar de chaque conversation (MP à deux ou groupe) dont
 le compte de messages non lus est supérieur à 0 prend place entre le bouton
@@ -386,6 +404,9 @@ ne porte plus de point rouge ; il garde la petite marque « non lu » seulement 
 non-lu absent du rail (sans compte, ou au-delà de 20). L'entrée grandit de 0 à sa
 hauteur en 0,2 s (opacité et échelle de 0,5 à 1) et rétrécit de même en partant ; sans
 animation au premier affichage, fenêtre sans le focus ou animations réduites.
+Un MP muet garde son non-lu, sans compte : il n'est pas dans le rail ni dans la marque de
+l'accueil ; sa ligne de la colonne des salons (préréglages calqués) a l'avatar à 30 %
+(pleine opacité au survol), le nom en texte discret et sa pilule de non-lu à 30 %.
 ### Colonne des salons
 Fond `bg1`. En-tête : nom du serveur demi-gras et chevron ; il ouvre le menu
 du serveur (paramètres, inviter, marquer comme lu, quitter). Catégories en
@@ -455,10 +476,15 @@ personnalisé, bio (trois rangées de 18, 55 au plus, dans les préréglages cal
 largeur (`menu::line` : icône ou pastille à gauche, hauteur d'un contrôle),
 chacun dans une carte arrondie (`r_embed`) dont le fond est la couleur du texte
 à 6 % : il se détache du fond de la carte, clair, foncé ou aux couleurs du thème
-du profil. Premier bloc : « Modifier le profil », le statut en cours (pastille,
-chevron) et « Définir / Modifier le statut personnalisé » (avec une croix pour
-le retirer d'un clic) ; second bloc : « Changer de compte » (chevron) et
-« Copier l'identifiant ». Aucun champ de saisie dans la carte. Les lignes à
+du profil. Dans les préréglages calqués, chaque bloc a une marge de 8 et un rayon de 8 ; son fond est la
+surface la plus haute du client (`highest_bg` : Sombre, Onyx, Clair, avec un filet de 1 dans Clair
+seulement ; Cendre et profil à thème gardent la teinte translucide) ; un filet de 1 (`edge_subtle`),
+en retrait de 4 et à 8 au-dessus et au-dessous, sépare deux lignes ; l'icône d'une ligne est de 16
+(texte à 32), le point de statut de 12 ; au repos l'encre est atténuée, au survol le gris du client à
+12 % sur le rayon de 8 (`card_row_radius`) et le texte fort ; 12 entre les deux blocs. Premier bloc :
+« Modifier le profil » et le statut en cours (pastille, chevron) ; second bloc : « Changer de compte »
+(chevron) et « Copier l'identifiant ». Le statut personnalisé se règle dans sa bulle, au-dessus de
+l'en-tête (voir plus bas), et non par une ligne. Aucun champ de saisie dans la carte. Les lignes à
 chevron ouvrent, au survol ou au clic, un sous-menu (`menu_frame`) à droite de
 la carte, à gauche si la place manque, toujours dans la fenêtre : les quatre
 statuts avec leur description, ou les comptes enregistrés et « Gérer les
@@ -597,7 +623,20 @@ garder le contraste (4,5 pour le texte, 3 pour le texte secondaire) ; les blocs
 (rangée de badges, bulle de statut) sont translucides (couleur du texte à 7 %).
 Deux boutons ronds sur la bannière, en haut à droite (calqués : 32, noir à 56 % avec un liseré blanc, icône blanche de 16, à 8 du haut et 12 du bord ; 8 et 8 dans le panneau d'un MP ; le survol ne change ni le fond ni le liseré, le clavier est montré par l'anneau de focus ; ailleurs voile `media_veil`) :
 l'amitié (menu) et « … ». Statut personnalisé en bulle de pensée à droite de
-l'avatar (deux petits ronds, trois lignes au plus). Nom en 20 demi-gras au
+l'avatar (deux petits ronds, trois lignes au plus). Dans les préréglages calqués : texte de 14 sur 18
+et deux lignes au plus, 181 de large au plus, emoji de 16 devant le texte (32 s'il est seul), rayon de
+16, fond de la surface la plus haute du client (la couleur de la carte éclaircie dans Cendre et sur un
+profil à thème), filet de 1 (`edge_muted`, `edge_strong` sur un profil à thème sombre), ombre basse,
+coin haut gauche à 105 du bord de la carte (109 dans le panneau d'un MP) et à 7 au-dessus du bas de la
+bande, ronds de 20 et de 10 posés avant la bulle ; sur la carte calquée, la bulle est posée en absolu et ne
+repousse pas le nom (réserve de 35 sous la bande), dans le panneau d'un MP elle repousse le corps. Sur ma carte (carte du compte et ma carte de
+profil), la bulle est cliquable (elle ouvre la fenêtre du statut) ; au survol, deux boutons de 24
+(modifier, effacer), nommés pour les lecteurs d'écran, paraissent sur son bord haut ; sans statut, une
+bulle d'invite en texte atténué tient la même place. Le panneau d'un MP a le rayon du profil (8), le
+fond de saisie du client (`bg3`) dans Sombre, Onyx et Clair, et un pied de 72 (bouton de 40 entre 16
+et 16) ; son contenu, bande comprise, est posé à 2 du bord (coins hauts de la bande au rayon 6). La capsule des badges, calquée : badges de 20, marges de 3 sur 1, écart de 2, fond gris à 12 %
+et filet de 1, « +N » dans une case de 20 (texte de 14) ; la ligne « en commun » : texte de 14 sur 18
+(12 sur 16 dans le panneau d'un MP), avatars de 16 ; le tag de serveur : pastille de 24 de haut, badge de 14, texte de 12. Nom en 20 demi-gras au
 style du profil (couleur ou dégradé, lueur, contour ou ombre, police du style :
 § 3, « Polices de nom » ; lisible sur le fond réel de la carte), ligne « identifiant • pronoms » et pastille du tag de serveur
 (calqués : le nom sans style en texte courant, l'identifiant en texte fort),
@@ -722,7 +761,19 @@ Niveau 2 : fond `window_bg` (à défaut `bg2`), contour, rayon 12, ombre de
 fenêtre, voile. Marge 28. Titre en `title` demi-gras. Boutons en bas, le
 principal en premier. Dans les préréglages calqués : 442 de large, contenu à 24
 des côtés, pied de 40 de haut du même fond que la fenêtre, croix à icône de 24
-dans une boîte de 32 (opacité 0,5, puis 1 au survol en 0,2 s, sans fond).
+dans une boîte de 32 (opacité 0,5, puis 1 au survol en 0,2 s, sans fond), à 24 du bord
+droit et à 16 du haut, contour du filet ordinaire et ombre moyenne (`modal_frame`).
+La fenêtre est un dialogue nommé par son titre pour les lecteurs d'écran, dans tous les
+préréglages ; la fenêtre nue (`pane`) l'est par son nom.
+
+Boutons du gabarit (`ui/widgets.rs`). Dans les préréglages calqués : marge latérale de 12
+pour les boutons de 32 et de 16 pour ceux de 40 du pied, largeur minimale de 60 et de 100
+(les cibles ne rétrécissent jamais), survol et appui pris sur le client (`button_states`),
+appui du secondaire plus marqué que son survol, contour intérieur de 1 (un seul : le bouton
+bordé des cartes d'activité n'en ajoute pas). Infobulle générique : boîte de 190 au plus
+(164 de texte) dans les calqués, texte de 190 ailleurs. Filet des menus : `menu_rule`.
+Notification : alerte nommée par son texte pour les lecteurs d'écran, cadre et texte de
+256 au plus des calqués (`toast_frame`, `toast_text_width`).
 
 Sélecteur d'expressions (`ui/emoji_picker.rs`, `ui/gif_picker.rs`). Dans les
 préréglages calqués : cadre de 498 de large (contour compris), rayon 8, marge de
@@ -750,7 +801,7 @@ super réaction reçue en direct sur un emoji (le magasin la garde fraîche un i
 ### Boutons, champs, menus
 Bouton : hauteur 33 (14 de texte, marge 12 × 6), rayon 8. Champ : fond `bg0`,
 contour léger, contour `accent` quand il a le clavier. Curseur : partie
-remplie en accent. Menu et infobulle : niveau 2, ligne survolée en `row_hover`. Dans les préréglages
+remplie en accent opaque ; dans les préréglages calqués (`widgets::slider`) rail de 4, poignée ronde blanche de 16, valeur en infobulle pendant le glisser, 180 de large au moins, flèches, Début et Fin au clavier ; le contour de focus est celui de tout élément (clavier seulement). Menu et infobulle : niveau 2, ligne survolée en `row_hover`. Dans les préréglages
 calqués, le menu a 8 de marge et de séparation, le texte au repos en
 `text_strong`, l'icône en `muted`, et une ligne dangereuse survolée est teintée
 de rouge à 8 % avec le texte `danger`. Case à cocher et radio (calqués, `ui/choice.rs`, un seul dessin pour les
@@ -765,13 +816,30 @@ gris (`choice_on_edge`). Les autres préréglages gardent le rendu d'egui.
 ### Appel
 Tuiles sur `bg3`, rayon 12 (l'image vidéo épouse les coins) ; celle de qui
 parle est cerclée de `online`. Étiquette du nom en bas à gauche sur `scrim`.
-« Regarder » sous l'avatar, jamais dessus. Barre de contrôle : boutons ronds,
-actifs en `accent`, raccrocher en rouge.
+« Regarder » sous l'avatar, jamais dessus. Préréglages calqués : tuiles sur `#1e1f22`
+(`call_tile_fill()`), scène noire Clair compris (`call_stage_bg()`, textes en `on_media`),
+8 entre les tuiles (`call_tile_gap()`), anneau de parole de 2 en vert puis 1 de noir
+(`speaking_tile_ring()`), étiquette du nom à 12 du bord, remplissage 12 × 6 sur le voile
+noir à 56 % (`tile_label_look()`).
+Barre de contrôle : la rangée de blocs du bandeau d'un MP dans tous les préréglages (micro et
+caméra avec leurs menus, partage, tableau de sons, « … », raccrocher en rouge). La sourdine est
+dans « … », avec « Masquer les participants sans vidéo » ; le menu d'une tuile propose « Ne plus
+recevoir sa vidéo ». Calqués : en-tête et barre en surimpression sur la scène, avec un dégradé
+du noir au transparent, effacés en fondu après 3 s sans geste ; un seul réveil est programmé
+pour l'échéance, le clavier (focus) et un menu ouvert gardent les commandes visibles.
+Boutons verts (Accepter, Rejoindre, Succès des robots) : `success_fill()` dans tous les
+préréglages, pour que le texte blanc se lise à 4,5:1 au moins.
 Bandeau d'un MP : `call_band_bg()`. Dans les préréglages calqués, il est sur la surface
 haute du thème sans vidéo (Cendre : `bg2`) et noir avec vidéo ; `call_bg()` reste pour le
 sélecteur de partage et les autres préréglages. Blocs de commandes : dans les calqués,
 rayon 12 et bord de 1 en gris du client à 4, 4, 16 ou 20 % ; cases et chevrons de rayon 8.
 Le fond, les états et le survol restent ceux de Ferrocord. Case « +N » sur `button_bg`.
+Dans les calqués, le bandeau n'a de filet bas qu'en Onyx (`band_rule()`), la pastille « micro
+coupé » est rouge `#da3e44` à glyphe blanc, et qui n'a pas décroché est entouré d'un anneau de 3
+qui pulse (seule animation du bandeau) à la place des points d'attente.
+Sélecteur de partage (calqués) : vignettes sur fond noir (Clair compris), 24 entre les rangées,
+icône de genre de 16 ; au survol, voile noir à 40 %, anneau de 4 à l'extérieur (rayon 12, gris du
+client) et bouton blanc au centre ; le focus clavier garde le contour du thème.
 Surimpressions d'une tuile (préréglages calqués) : « EN DIRECT » et le compte des spectateurs
 sont en haut à droite, à 8 des bords, les spectateurs à gauche de la pastille ; les boutons de
 survol sont en bas à droite, alignés sur l'étiquette du nom, et la barre de son du direct est à
@@ -998,16 +1066,16 @@ de durée ni de courbe.
   `Tooltip` qui vient d'apparaître est animée en fin de passe. Le voile d'une
   fenêtre modale se fond sans changer d'échelle.
 - **Repos.** Une animation ne demande une image que pendant sa durée ; les
-  points d'écriture et les squelettes ne battent (30 images par seconde) que
+  points d'écriture et les squelettes ne battent (25 images par seconde) que
   tant qu'ils sont dessinés. Chaque primitive a un test d'arrêt.
 - **Chargement.** Un seul indicateur dans toute l'interface, celui de
-  `ui/spinner.rs` : 30 images par seconde, et un arc immobile au cran `aucune`.
+  `ui/spinner.rs` : 25 images par seconde (12 fenêtre inactive), calées sur la grille commune de 20 ms, et un arc immobile au cran `aucune`.
   Celui d'egui demande une image à chaque image, donc toute l'interface
   redessinée à la cadence de l'écran pendant le chargement : un essai refuse
   son retour dans les sources.
 - **Fenêtre inactive.** Quand la fenêtre n'est pas au premier plan, emojis,
   autocollants et GIF ne jouent plus d'eux-mêmes ; ce que le pointeur survole
-  joue encore (`Motion::in_window`). C'est ce que dit le réglage des GIF
+  joue encore (`Motion::in_window`) ; points d'écriture et squelettes battent à 12 images par seconde et la cadence est bornée à 60. Recouverte par un jeu plein écran, la fenêtre coupe ses animations (`platform::couverture`). C'est ce que dit le réglage des GIF
   (« quand la fenêtre est active »).
 - **Réglages.** Accessibilité > « Intensité des animations » (`local.toml`,
   `intensite_animations`) : `aucune` (tout est immédiat), `discrete` (fondus
@@ -1053,5 +1121,5 @@ de durée ni de courbe.
 - **Connexion.** Deux colonnes sur ordinateur : formulaire à gauche, QR à
   droite. Le QR n’est demandé au réseau qu’après « Afficher le QR code ».
 - **Appel.** Fond `call_bg()` (`call_band_bg()` pour le bandeau d'un MP), tuiles
-  `r_media`, raccrocher en pilule rouge.
+  `r_media`, raccrocher en rouge dans la rangée de blocs.
 - **Aperçu.** `preview --scene reponse` (bande de réponse).

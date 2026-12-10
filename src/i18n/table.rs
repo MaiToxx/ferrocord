@@ -153,6 +153,11 @@ pub mod t {
         FORWARDED = "Transféré", "Forwarded";
         FORWARD_LABEL = "(message transféré)", "(forwarded message)";
         FORWARD_TITLE = "Transférer vers…", "Forward to…";
+        PREVIEW_EXPAND = "Déplier", "Expand";
+        PREVIEW_COLLAPSE = "Replier", "Collapse";
+        PREVIEW_OPEN_FULL = "Voir le fichier entier", "View the whole file";
+        FORWARD_NOTE = "Ajouter un message", "Add a message";
+        FORWARD_SEND = "Envoyer", "Send";
         SEARCH_CHANNELS = "Rechercher un salon", "Search channels";
         PINS_TITLE = "Messages épinglés", "Pinned messages";
         PINS_TIP = "Messages épinglés de ce salon", "Pinned messages of this channel";

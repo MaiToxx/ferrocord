@@ -8,6 +8,7 @@
 //!
 //! Libellés, explications et noms des choix viennent de `i18n`.
 
+use crate::ui::{form, widgets};
 use super::App;
 use crate::i18n::{self, f, t, Choice, Lang};
 use crate::theme::{
@@ -193,7 +194,7 @@ impl App {
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(RichText::new(e).color(t.colors.danger)).wrap());
-                let reset = ui.button(t::RESET_FILE.get(lang)).on_hover_text(t::RESET_FILE_TIP.get(lang));
+                let reset = ui.add(form::page(t, t::RESET_FILE.get(lang))).on_hover_text(t::RESET_FILE_TIP.get(lang));
                 if reset.clicked() {
                     look.link.reset_file(&look.edited.clone().sanitized());
                 }
@@ -248,7 +249,7 @@ impl App {
             let mut fields = look.edited.fields_mut();
             for (section, key) in ESSENTIALS {
                 if let Some(f) = fields.iter_mut().find(|f| f.section == *section && f.key == *key) {
-                    field_row(ui, lang, f);
+                    field_row(ui, t, lang, f);
                 }
             }
         }
@@ -261,19 +262,19 @@ impl App {
             for (section, title) in SECTIONS {
                 egui::CollapsingHeader::new(title.get(lang)).id_salt(*section).default_open(false).show(ui, |ui| {
                     for f in fields.iter_mut().filter(|f| f.section == *section && !is_essential(f)) {
-                        field_row(ui, lang, f);
+                        field_row(ui, t, lang, f);
                     }
                 });
             }
         }
 
         egui::CollapsingHeader::new(t::SHARE_THEME.get(lang)).id_salt("partage").default_open(false).show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut look.share_path).desired_width(f32::INFINITY));
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut look.share_path).desired_width(f32::INFINITY)));
             ui.horizontal(|ui| {
-                if ui.button(t::IMPORT.get(lang)).on_hover_text(t::IMPORT_TIP.get(lang)).clicked() {
+                if ui.add(form::page(t, t::IMPORT.get(lang))).on_hover_text(t::IMPORT_TIP.get(lang)).clicked() {
                     look.link.import(look.share_path.trim().into());
                 }
-                if ui.button(t::EXPORT.get(lang)).on_hover_text(t::EXPORT_TIP.get(lang)).clicked() {
+                if ui.add(form::page(t, t::EXPORT.get(lang))).on_hover_text(t::EXPORT_TIP.get(lang)).clicked() {
                     look.link.export(&look.edited.clone().sanitized(), look.share_path.trim().into());
                 }
             });
@@ -336,10 +337,10 @@ pub(super) fn row(ui: &mut egui::Ui, label: &str, detail: &str, add: impl FnOnce
     super::settings::shell::settings_row(ui, label, detail, false, add);
 }
 
-fn field_row(ui: &mut egui::Ui, lang: Lang, f: &mut Field<'_>) {
+fn field_row(ui: &mut egui::Ui, t: &Tokens, lang: Lang, f: &mut Field<'_>) {
     let key = f.key;
     let name = f.text.label(lang);
-    row(ui, name, f.text.detail(lang), |ui| field_ui(ui, lang, key, name, &mut f.value));
+    row(ui, name, f.text.detail(lang), |ui| field_ui(ui, t, lang, key, name, &mut f.value));
     // La police de l'interface : gg sans, trouvée parmi les polices de Windows, prend la place de
     // Figtree, seulement si c'est Figtree qui est demandée et que l'utilisateur n'a pas la sienne.
     let figtree = matches!(&f.value, FieldMut::Choice(c) if c.options().get(c.index()).is_some_and(|(k, _)| *k == "figtree"));
@@ -350,7 +351,7 @@ fn field_row(ui: &mut egui::Ui, lang: Lang, f: &mut Field<'_>) {
 }
 
 /// `name` : libellé de la ligne, nom des réglages pour les lecteurs d'écran (lot C5).
-fn field_ui(ui: &mut egui::Ui, lang: Lang, key: &str, name: &str, value: &mut FieldMut<'_>) {
+fn field_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, key: &str, name: &str, value: &mut FieldMut<'_>) {
     match value {
         FieldMut::Color(c) => {
             color_button(ui, c, name);
@@ -363,10 +364,11 @@ fn field_ui(ui: &mut egui::Ui, lang: Lang, key: &str, name: &str, value: &mut Fi
             });
         }
         FieldMut::Number(v, b) => {
-            // Curseur à la largeur restante, la case de valeur comprise.
-            let (value_box, gap) = (ui.spacing().interact_size.x + 2.0 * ui.spacing().button_padding.x, ui.spacing().item_spacing.x);
-            ui.spacing_mut().slider_width = (ui.available_width() - value_box - gap).max(value_box);
-            let r = ui.add(egui::Slider::new(*v, b.min..=b.max).step_by(f64::from(b.step)).fixed_decimals(b.decimals()));
+            // Curseur à la largeur restante, la case de valeur comprise (celui du client n'en a pas).
+            let (value_box, gap) = if t.slider_look().is_some() { (0.0, 0.0) } else { (ui.spacing().interact_size.x + 2.0 * ui.spacing().button_padding.x, ui.spacing().item_spacing.x) };
+            ui.spacing_mut().slider_width = (ui.available_width() - value_box - gap).max(if value_box == 0.0 { 60.0 } else { value_box });
+            let decimals = b.decimals();
+            let r = crate::ui::widgets::slider(ui, t, *v, b.min..=b.max, f64::from(b.step), |n| format!("{n:.decimals$}"));
             super::a11y::name(ui.ctx(), r.id, name);
         }
         FieldMut::Choice(c) => {

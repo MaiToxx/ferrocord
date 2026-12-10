@@ -19,7 +19,9 @@ pub mod t {
         VOLUME_TIP = "De 0 à 100", "From 0 to 100";
         TEST_SOUND = "Écouter", "Listen";
         BADGE = "Pastille", "Badge";
-        BADGE_TIP = "Nombre de mentions non lues dans le titre de la fenêtre, sur l'icône de la zone de notification et sur le bouton de la barre des tâches\u{a0}; la fenêtre clignote dans la barre des tâches à chaque mention.", "Unread mention count in the window title, on the notification area icon and on the taskbar button; the window flashes in the taskbar on each mention.";
+        BADGE_TIP = "Nombre de mentions non lues dans le titre de la fenêtre, sur l'icône de la zone de notification et sur le bouton de la barre des tâches.", "Unread mention count in the window title, on the notification area icon and on the taskbar button.";
+        FLASH = "Clignotement dans la barre des tâches", "Taskbar flashing";
+        FLASH_TIP = "Le bouton de Ferrocord clignote dans la barre des tâches à chaque mention (ou message privé) quand la fenêtre n'est pas au premier plan\u{a0}; indépendant de la pastille.", "Ferrocord's taskbar button flashes on each mention (or direct message) while the window is in the background; independent of the badge.";
         TRAY = "Icône dans la zone de notification", "Notification area icon";
         TRAY_TIP = "Près de l'horloge\u{a0}: afficher ou masquer la fenêtre, micro, sourdine, déconnexion, statut, redémarrer, quitter. L'icône change pendant un appel.", "Next to the clock: show or hide the window, mute, deafen, disconnect, status, restart, quit. The icon changes during a call.";
         CLOSE_TO_TRAY = "Fermer dans la zone de notification", "Close to the notification area";

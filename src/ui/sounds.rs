@@ -81,6 +81,7 @@ pub(super) fn sound_name(k: Kind) -> Text {
         Kind::ViewerJoin => ft::SND_VIEWER_JOIN,
         Kind::PttStart => ft::SND_PTT_START,
         Kind::PttStop => ft::SND_PTT_STOP,
+        Kind::StageInvite => ft::SND_STAGE_INVITE,
     }
 }
 
@@ -200,6 +201,8 @@ impl App {
     /// ceux qui sont échus, puis un seul réveil programmé pour le prochain.
     /// Rien ne tourne s'il n'y a aucun rappel connu.
     fn reminders_tick(&mut self) {
+        // Rappels posés ailleurs ou avant un redémarrage : la liste est lue une fois par session.
+        self.store.saved_prime();
         let Some(next) = self.store.saved.next_reminder() else { return };
         let now = self.store.now();
         if next > now {

@@ -11,6 +11,7 @@ use crate::i18n::table::polls::{p, t as tx};
 use crate::i18n::Lang;
 use crate::images::Images;
 use crate::state::invites::{InviteState, JoinState};
+use crate::state::system_msgs::{GameInvite, GameInviteKind};
 use crate::theme::Tokens;
 use eframe::egui::{self, Id, Rect, RichText, Sense, Vec2};
 
@@ -120,6 +121,44 @@ pub(super) fn invite_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Opt
                     }
                 }
             });
+        });
+    });
+}
+
+/// Carte d'une invitation de jeu (`activity` du message) : le nom du jeu et
+/// « Rejoindre », qui ouvre le message dans le client web, seul endroit où
+/// l'invitation peut aboutir (Ferrocord ne répond pas à ACTIVITY_JOIN).
+pub(super) fn game_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, g: &GameInvite, url: String, acts: &mut Acts) {
+    ui.add_space(t.spacing.media_gap);
+    let width = ui.available_width().min(t.layout.card_width);
+    t.card_frame().show(ui, |ui| {
+        ui.set_width(width - t.embed_margin().sum().x);
+        let head = match g.kind {
+            GameInviteKind::Join => tx::GAME_JOIN,
+            GameInviteKind::Spectate => tx::GAME_SPECTATE,
+            GameInviteKind::Listen => tx::GAME_LISTEN,
+            GameInviteKind::JoinRequest => tx::GAME_JOIN_REQUEST,
+        };
+        ui.label(RichText::new(head.get(lang)).size(t.typography.small).family(crate::ui::fonts::demi()).strong().color(t.colors.faint));
+        let side = t.layout.avatar_size;
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+            ui.painter().rect_filled(icon, t.r_avatar(side), t.colors.bg3);
+            let glyph = Rect::from_center_size(icon.center(), Vec2::splat(side * 0.5));
+            crate::theme::icons::paint(crate::theme::icons::Icon::Gamepad, ui.painter(), glyph, t.colors.muted);
+            ui.vertical(|ui| {
+                let name = g.app_name.clone().unwrap_or_else(|| tx::GAME_ELSEWHERE.get(lang).to_string());
+                ui.add(egui::Label::new(RichText::new(name).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).truncate());
+                let line = if g.app_name.is_some() { tx::GAME_ELSEWHERE.get(lang) } else { " " };
+                ui.add(egui::Label::new(RichText::new(line).size(t.typography.small).color(t.colors.muted)).truncate());
+            });
+            // Une demande pour rejoindre se règle dans le jeu, pas ici.
+            if g.kind != GameInviteKind::JoinRequest {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = button_rect(ui, t, tx::JOIN.get(lang));
+                    acts.hits.push((r, Hit::Extra(ExtraHit::OpenGame(url))));
+                });
+            }
         });
     });
 }

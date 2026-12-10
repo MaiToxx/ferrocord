@@ -209,6 +209,11 @@ impl App {
                     }
                     let Some(list) = store.members.list_for(guild, channel) else {
                         seen = Some(0..0);
+                        // Calqués : lignes fantômes qui battent ; la phrase reste pour les lecteurs d'écran.
+                        if t.calque() {
+                            let rows = (ui.available_height() / heights.0).ceil().clamp(4.0, 12.0) as usize;
+                            return super::motion::ghost_rows(ui, t.colors.row_hover, rows, heights.0, true, tx::MEMBERS_LOADING.get(*lang), |r| t.member_row_parts(r));
+                        }
                         return note(ui, t, tx::MEMBERS_LOADING.get(*lang));
                     };
                     let key = Key { list: (guild, list.id.clone()), shape: list.shape, len: list.len(), heights };
@@ -264,7 +269,9 @@ fn note(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 /// Lignes visibles d'une liste de serveur ; renvoie les index visibles et le membre cliqué.
 fn guild_rows(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, view: &MembersView, list: &MemberList) -> (Range<u32>, Option<u64>) {
     let mut out = (0..0, None);
+    let bars = super::scroll_look::begin(ui, crate::theme::ScrollKind::Thin);
     egui::ScrollArea::vertical().id_salt("members_scroll").auto_shrink(false).show_viewport(ui, |ui, viewport| {
+        super::scroll_look::inside(ui, &bars);
         let g = &view.geometry;
         ui.set_height(g.total());
         let origin = ui.min_rect().top();
@@ -283,13 +290,16 @@ fn guild_rows(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, view: 
         }
         out.0 = range;
     });
+    super::scroll_look::end(ui, bars);
     out
 }
 
 /// Destinataires d'un MP de groupe, sous un titre (index 0).
 fn group_rows(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, view: &MembersView, label: &str, people: &[&User]) -> Option<u64> {
     let mut clicked = None;
+    let bars = super::scroll_look::begin(ui, crate::theme::ScrollKind::Thin);
     egui::ScrollArea::vertical().id_salt("members_scroll").auto_shrink(false).show_viewport(ui, |ui, viewport| {
+        super::scroll_look::inside(ui, &bars);
         let g = &view.geometry;
         ui.set_height(g.total());
         let origin = ui.min_rect().top();
@@ -305,6 +315,7 @@ fn group_rows(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: &Images, view: 
             }
         }
     });
+    super::scroll_look::end(ui, bars);
     clicked
 }
 

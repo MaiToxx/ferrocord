@@ -296,7 +296,8 @@ impl Profile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileState {
     Loading,
-    Ready(Box<Profile>),
+    /// Profil reçu, partagé : la carte en prend une copie par image, ce n'est qu'un compteur.
+    Ready(std::sync::Arc<Profile>),
     /// Refusé, introuvable, illisible ou compte bot : la carte s'en passe, sans message.
     Unavailable,
     /// Discord demande un captcha : à faire dans l'application officielle.
@@ -307,6 +308,14 @@ impl ProfileState {
     pub fn profile(&self) -> Option<&Profile> {
         match self {
             ProfileState::Ready(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Le profil reçu, partagé (copie à coût d'un compteur).
+    pub fn shared(&self) -> Option<std::sync::Arc<Profile>> {
+        match self {
+            ProfileState::Ready(p) => Some(std::sync::Arc::clone(p)),
             _ => None,
         }
     }
@@ -442,6 +451,7 @@ impl ProfileTables {
     /// compte. Sans profil reçu, rien n'est inventé.
     pub fn edit_text(&mut self, user_id: u64, guild_id: Option<u64>, guild: bool, edit: impl FnOnce(&mut ProfileText)) {
         let Some(Entry { state: ProfileState::Ready(p), .. }) = self.profiles.get_mut(&(user_id, guild_id)) else { return };
+        let p = std::sync::Arc::make_mut(p);
         match guild {
             true => edit(p.guild.get_or_insert_with(ProfileText::default)),
             false => edit(&mut p.user),
@@ -451,7 +461,7 @@ impl ProfileTables {
     /// Widgets que l'on vient d'écrire : la copie gardée suit.
     pub fn set_widgets(&mut self, user_id: u64, guild_id: Option<u64>, list: &[super::widgets::GameWidget]) {
         if let Some(Entry { state: ProfileState::Ready(p), .. }) = self.profiles.get_mut(&(user_id, guild_id)) {
-            p.widgets = list.to_vec();
+            std::sync::Arc::make_mut(p).widgets = list.to_vec();
         }
     }
 
@@ -669,7 +679,7 @@ mod tests {
         let mut p = ProfileTables::default();
         assert!(p.begin(1, Some(9), 1_000));
         assert!(!p.begin(1, Some(9), 1_000 + PROFILE_TTL_MS * 2), "demande en cours");
-        p.set(1, Some(9), ProfileState::Ready(Box::default()));
+        p.set(1, Some(9), ProfileState::Ready(Default::default()));
         assert!(!p.begin(1, Some(9), 1_000 + PROFILE_TTL_MS - 1));
         assert!(p.begin(1, Some(9), 1_000 + PROFILE_TTL_MS));
         // Pendant le rafraîchissement, l'ancien profil reste ; un échec ne l'efface pas.
@@ -678,7 +688,7 @@ mod tests {
         assert!(p.profile(1, Some(9)).and_then(ProfileState::profile).is_some());
         // Autre serveur : autre demande ; le profil sans serveur sert en attendant.
         assert!(p.begin(1, None, 0));
-        p.set(1, None, ProfileState::Ready(Box::default()));
+        p.set(1, None, ProfileState::Ready(Default::default()));
         assert!(p.begin(1, Some(10), 0));
         assert!(p.best(1, Some(10)).and_then(ProfileState::profile).is_some());
         // Échec sans rien de connu : indisponible, redemandé après le délai.
@@ -696,8 +706,8 @@ mod tests {
         {
             let mut people = s.people.lock();
             let t = people.profiles_mut();
-            t.set(1, None, ProfileState::Ready(Box::default()));
-            t.set(1, Some(9), ProfileState::Ready(Box::default()));
+            t.set(1, None, ProfileState::Ready(Default::default()));
+            t.set(1, Some(9), ProfileState::Ready(Default::default()));
             t.set(1, Some(10), ProfileState::Loading);
         }
         s.own_profile_saved(Some(9), None, |p| p.bio = Some("nouvelle".into()));
@@ -762,7 +772,7 @@ mod tests {
         s.want_profile(5, None);
         s.want_profile(6, None);
         for g in [Some(9), None] {
-            s.people.lock().profiles_mut().set(5, g, ProfileState::Ready(Box::default()));
+            s.people.lock().profiles_mut().set(5, g, ProfileState::Ready(Default::default()));
         }
         s.take_commands();
         let rel = |kind| Relation { id: 5, kind, nickname: None, ignored: false, stranger: false, user: None };

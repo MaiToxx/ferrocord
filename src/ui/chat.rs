@@ -386,6 +386,8 @@ pub(super) struct MessageList {
     started: bool,
     /// Thème et échelle pour lesquels les hauteurs sont valables.
     style: Option<(Tokens, (u64, super::attachments::Shown), Lang)>,
+    /// Version des aperçus de fichiers texte à la dernière mesure.
+    previews: u64,
     /// Statut de la connexion mis en mots (en-tête, écran d'attente).
     status: Worded<Status>,
     /// Bande réservée à la notification sous la liste de cette image (la
@@ -596,6 +598,26 @@ impl App {
         // Le style d'egui suit le thème avec une image de retard : les deux comptent.
         // Les réglages « Texte et images » changent aussi la hauteur des messages.
         let applied = (style_fingerprint(ui.style()), super::attachments::shown(ui.ctx()));
+        // Un aperçu de fichier texte arrivé ou déplié change la hauteur de son message.
+        let previews = super::text_preview::rev(ui.ctx());
+        if list.previews != previews {
+            list.previews = previews;
+            let (ids, all) = super::text_preview::take_changed(ui.ctx());
+            if all {
+                list.views.values_mut().for_each(ChanView::forget_heights);
+            } else {
+                // Seuls les messages portant une pièce jointe touchée sont remesurés.
+                for (cid, view) in list.views.iter_mut() {
+                    let Some(cs) = self.store.chans.get(cid) else { continue };
+                    for m in cs.msgs.iter().filter(|m| m.attachments.iter().any(|a| ids.contains(&a.id))) {
+                        if let Some(e) = view.cache.get_mut(&m.id) {
+                            e.measured = None;
+                            view.synced = None;
+                        }
+                    }
+                }
+            }
+        }
         if list.style.as_ref().is_none_or(|(s, a, l)| s != t || *a != applied || *l != say.lang) {
             list.style = Some((t.clone(), applied, say.lang));
             list.views.values_mut().for_each(ChanView::forget_heights);
@@ -813,15 +835,20 @@ impl App {
         let mut toggle: Option<u64> = None;
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                // Pas d'élastique au bord : egui le calcule avec les bornes de l'image
-                // précédente et ramènerait la vue vers l'ancien bas quand le contenu change.
-                ui.spacing_mut().scroll.kinetic.rubber_band = false;
-                egui::ScrollArea::vertical()
-                    .id_salt(cid)
-                    .auto_shrink(false)
-                    .content_margin(egui::Margin::ZERO)
-                    .vertical_scroll_offset(scroll_to)
-                    .show_viewport(ui, |ui, viewport| {
+                // Calqués : barres du client (large), sans élastique, par un style gardé. Ailleurs, pas
+                // d'élastique au bord : egui le calcule avec les bornes de l'image précédente et
+                // ramènerait la vue vers l'ancien bas quand le contenu change.
+                let bars = super::scroll_look::begin(ui, crate::theme::ScrollKind::Chat);
+                if !bars.is_set() {
+                    ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                }
+                let mut area = egui::ScrollArea::vertical().id_salt(cid).auto_shrink(false).content_margin(egui::Margin::ZERO).vertical_scroll_offset(scroll_to);
+                // Calqués : piste raccourcie en bas (valeur relevée sur le client).
+                if let Some(track) = bars.track(list_rect, super::scroll_look::CHAT_TRACK_BOTTOM) {
+                    area = area.scroll_bar_rect(track);
+                }
+                area.show_viewport(ui, |ui, viewport| {
+                        super::scroll_look::inside(ui, &bars);
                         let origin = ui.max_rect().min;
                         ui.set_min_size(egui::vec2(width, view.geo.total()));
                         // Position à l'écran = haut de la liste + écart (petit, arrondi au

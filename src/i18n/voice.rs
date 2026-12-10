@@ -82,6 +82,11 @@ pub mod t {
         RINGING_OTHERS = "Ça sonne…", "Ringing…";
         PING_TITLE = "Latence de la connexion vocale", "Voice connection latency";
         PING_PENDING = "Aucune mesure pour l'instant.", "No measurement yet.";
+        MIC_SILENT = "Le micro n'envoie aucun son.", "The microphone isn't sending any sound.";
+        MIC_SILENT_FIX = "Voix et vidéo", "Voice & Video";
+        PING_E2EE_ON = "Chiffrement de bout en bout\u{a0}: actif", "End-to-end encryption: on";
+        PING_E2EE_PENDING = "Chiffrement de bout en bout\u{a0}: en cours de mise en place", "End-to-end encryption: being set up";
+        PING_E2EE_OFF = "Chiffrement de bout en bout\u{a0}: inactif", "End-to-end encryption: off";
         PING_NOTE = "Temps d'un aller-retour du battement de la connexion vocale avec le serveur de Discord.", "Round-trip time of the voice connection heartbeat with Discord's server.";
     }
 }
@@ -94,6 +99,8 @@ pub mod f {
         ping(ms) = "{ms}\u{a0}ms", "{ms} ms";
         step_network(tries) = "Recherche d'une route réseau… ({tries} essais)", "Looking for a network route… ({tries} tries)";
         ping_average(ms) = "Moyenne\u{a0}: {ms}\u{a0}ms", "Average: {ms} ms";
+        ping_host(host) = "Serveur vocal\u{a0}: {host}", "Voice server: {host}";
+        ping_loss(pct) = "Perte de paquets (son)\u{a0}: {pct}\u{a0}%", "Packet loss (audio): {pct}%";
         ping_last(ms) = "Dernière\u{a0}: {ms}\u{a0}ms", "Last: {ms} ms";
         place(channel, guild) = "{channel} / {guild}", "{channel} / {guild}";
         limit(count, max) = "{count}/{max}", "{count}/{max}";

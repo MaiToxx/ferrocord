@@ -11,7 +11,7 @@
 use crate::audio::clip::Pcm;
 use crate::audio::dsp::{DspSettings, VoiceChain};
 use super::recorder::{RecMsg, RecTx};
-use crate::audio::engine::{Capture, Gate, MicTap, PeerTap, Playback, DEFAULT_BITRATE, SILENCE};
+use crate::audio::engine::{Capture, Gate, MicTap, PeerTap, Playback, ShareCapture, SilentMic, SilentMicChange, DEFAULT_BITRATE, SILENCE};
 use crate::audio::io::{ring::Ring, AudioError, CaptureFn, PlaybackFn, Streams};
 use crate::audio::Processor;
 use crate::i18n::table::audio::{f as af, t as at};
@@ -122,6 +122,8 @@ pub(super) struct Shared {
     ptm: AtomicBool,
     /// Le salon exige l'appui-pour-parler : la détection de la voix n'ouvre rien.
     force_ptt: AtomicBool,
+    /// Réglage « Avertir quand le micro n'envoie aucun son ».
+    warn_silent: AtomicBool,
     /// Son partagé d'un direct : les touches du micro (appui-pour-couper) ne le touchent pas.
     share: AtomicBool,
     /// Débit voulu de l'encodeur (b/s).
@@ -155,6 +157,7 @@ impl Shared {
             ptt: AtomicBool::new(ptt),
             ptm: AtomicBool::new(false),
             force_ptt: AtomicBool::new(false),
+            warn_silent: AtomicBool::new(true),
             share: AtomicBool::new(false),
             bitrate: AtomicU32::new(DEFAULT_BITRATE),
             release_ms: AtomicU32::new(0),
@@ -175,11 +178,13 @@ impl Shared {
         self.deafened.store(s.deafened, Relaxed);
         self.voice_mode.store(p.mode == InputMode::Voice, Relaxed);
         self.force_ptt.store(s.force_ptt, Relaxed);
+        self.warn_silent.store(p.warn_silent_mic, Relaxed);
         self.share.store(s.share, Relaxed);
         self.bitrate.store(if s.bitrate == 0 { DEFAULT_BITRATE } else { s.bitrate }, Relaxed);
         self.auto.store(p.auto_threshold, Relaxed);
         self.threshold.store(f32::from(p.threshold_db).to_bits(), Relaxed);
-        let dsp = p.dsp().with(s.extras);
+        // Le son d'un partage n'est pas une voix : aucun étage (pas même le passe-haut).
+        let dsp = if s.share { crate::audio::dsp::DspSettings { high_pass: false, noise_suppression: false, echo_cancellation: false, auto_gain: false, rnnoise: 0, dfn: 0, dfn_auto: false } } else { p.dsp().with(s.extras) };
         // DeepFilterNet retarde la voix de 50 ms : la fin des phrases n'est pas coupée au relâchement.
         self.release_ms.store(u32::from(p.ptt_release_ms) + dsp.voice_delay_ms(), Relaxed);
         self.dsp.store(dsp.bits(), Relaxed);
@@ -227,6 +232,61 @@ pub(super) enum PlayMsg {
     StopClip(u64),
 }
 
+/// Paquets reçus que la file de lecture garde au plus (environ 20 s d'une
+/// personne) : au-delà, la sortie est absente ou figée, et les paquets en
+/// retard ne valent plus rien.
+pub(super) const PACKET_QUEUE: usize = 1024;
+
+/// Côté émetteur de la lecture : les paquets sur une file bornée (jetés et
+/// comptés quand elle est pleine), les commandes (volume, muet, sons courts)
+/// sur une file à part, rares et jamais perdues.
+#[derive(Clone)]
+pub(super) struct PlayTx {
+    cmd: mpsc::Sender<PlayMsg>,
+    pkt: mpsc::SyncSender<PlayMsg>,
+}
+
+/// Côté lecture : les commandes d'abord, puis les paquets.
+pub(super) struct PlayRx {
+    cmd: mpsc::Receiver<PlayMsg>,
+    pkt: mpsc::Receiver<PlayMsg>,
+}
+
+/// Les deux files de la lecture.
+pub(super) fn play_channel() -> (PlayTx, PlayRx) {
+    let (cmd, cmd_rx) = mpsc::channel();
+    let (pkt, pkt_rx) = mpsc::sync_channel(PACKET_QUEUE);
+    (PlayTx { cmd, pkt }, PlayRx { cmd: cmd_rx, pkt: pkt_rx })
+}
+
+impl PlayTx {
+    /// `Err` seulement si la lecture n'existe plus. Un paquet qui ne tient
+    /// pas dans la file pleine est jeté et compté, sans attendre.
+    pub(super) fn send(&self, m: PlayMsg) -> Result<(), mpsc::SendError<PlayMsg>> {
+        match m {
+            PlayMsg::Packet { .. } | PlayMsg::Synced { .. } => match self.pkt.try_send(m) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(_)) => {
+                    Compteurs::incr(&SANTE.paquets_lecture_jetes);
+                    Ok(())
+                }
+                Err(mpsc::TrySendError::Disconnected(m)) => Err(mpsc::SendError(m)),
+            },
+            m => self.cmd.send(m),
+        }
+    }
+}
+
+impl PlayRx {
+    pub(super) fn try_recv(&self) -> Result<PlayMsg, mpsc::TryRecvError> {
+        match self.cmd.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => self.pkt.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected) => self.pkt.try_recv(),
+            ok => ok,
+        }
+    }
+}
+
 /// Sons courts joués en même temps, au plus (le plus ancien cède sa place).
 const MAX_CLIPS: usize = 16;
 
@@ -261,6 +321,8 @@ pub(super) enum AudioUp {
     Me(bool),
     /// Qui parle parmi les autres (trié).
     Others(Vec<u64>),
+    /// Le micro ouvert n'envoie aucun son (`true`), ou le son est revenu (`false`).
+    MicSilent(bool),
 }
 
 /// La chaîne de traitement, réglée depuis l'interface sans verrou.
@@ -302,6 +364,21 @@ fn far_broke(before: usize, keep: usize, frame: usize) -> bool {
     before.saturating_sub(keep.max(frame)) > FAR_JUMP
 }
 
+/// Rappel de capture du son d'un partage : stéréo entrelacé à 48 kHz, sans
+/// traitement de la voix, vers l'encodeur musique.
+fn share_capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>) -> CaptureFn {
+    let mut eng = ShareCapture::new();
+    Box::new(move |stereo: &[f32]| {
+        eng.set_bitrate(shared.bitrate.load(Relaxed));
+        for f in eng.push(stereo) {
+            // File pleine (réseau en retard) : la trame est perdue plutôt que d'attendre.
+            if net.try_send(VoiceCtl::Opus(f)).is_err() {
+                Compteurs::incr(&SANTE.micro_perdues);
+            }
+        }
+    })
+}
+
 /// Rappel de capture.
 fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::UnboundedSender<AudioUp>, far: Arc<Ring>) -> CaptureFn {
     let mut eng = Capture::new();
@@ -317,6 +394,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
     let mut rec_seen = 0u32;
     let mut last_call: Option<std::time::Instant> = None;
     let mut reopened = crate::audio::io::StreamWatch::new();
+    let mut silent_mic = SilentMic::default();
     let s = shared;
     Box::new(move |mono: &[f32]| {
         let started = std::time::Instant::now();
@@ -387,6 +465,11 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
         if !down {
             release_left = release_left.saturating_sub(mono.len());
         }
+        // Micro ouvert qui n'envoie que du silence numérique : un avertissement, une fois.
+        let listening = !muted && !silenced && !s.deafened.load(Relaxed) && s.warn_silent.load(Relaxed);
+        if let Some(change) = silent_mic.update(eng.raw_level_db(), mono.len(), listening) {
+            let _ = up.send(AudioUp::MicSilent(change == SilentMicChange::Silent));
+        }
         let now = eng.speaking_now();
         if now != spoke {
             spoke = now;
@@ -403,7 +486,7 @@ fn capture_fn(shared: Arc<Shared>, net: tmpsc::Sender<VoiceCtl>, up: tmpsc::Unbo
 }
 
 /// Rappel de lecture.
-fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::UnboundedSender<AudioUp>, far: Option<Arc<Ring>>) -> PlaybackFn {
+fn playback_fn(shared: Arc<Shared>, rx: PlayRx, up: tmpsc::UnboundedSender<AudioUp>, far: Option<Arc<Ring>>) -> PlaybackFn {
     let mut eng = Playback::new();
     let mut mono = vec![0.0f32; PLAY_CHUNK];
     let mut since = 0usize;
@@ -502,7 +585,7 @@ fn playback_fn(shared: Arc<Shared>, rx: mpsc::Receiver<PlayMsg>, up: tmpsc::Unbo
 /// Périphériques ouverts pour un appel.
 pub(super) struct Media {
     streams: Option<Box<dyn AudioStreams>>,
-    play: mpsc::Sender<PlayMsg>,
+    play: PlayTx,
 }
 
 impl Media {
@@ -516,13 +599,14 @@ impl Media {
         up: tmpsc::UnboundedSender<AudioUp>,
         users: &HashMap<u64, (f32, bool)>,
     ) -> (Media, Option<AudioError>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         for (u, (v, m)) in users {
             let _ = tx.send(PlayMsg::Volume(*u, *v));
             let _ = tx.send(PlayMsg::Muted(*u, *m));
         }
         let far = Arc::new(Ring::new(48_000));
-        let capture = capture_fn(shared.clone(), net, up.clone(), far.clone());
+        // Le son d'un partage arrive en stéréo et ne passe par aucun étage de la voix.
+        let capture = if shared.share.load(Relaxed) { share_capture_fn(shared.clone(), net) } else { capture_fn(shared.clone(), net, up.clone(), far.clone()) };
         let playback = playback_fn(shared, rx, up, Some(far));
         let (input, output) = (prefs.input_device.clone(), prefs.output_device.clone());
         let (streams, err) = match backend.open(input.as_deref(), output.as_deref(), capture, playback) {
@@ -541,7 +625,7 @@ impl Media {
     /// Windows reste éteint). « Qui parle » et les volumes par personne
     /// marchent comme en appel complet.
     pub(super) fn open_listen(backend: &dyn AudioBackend, prefs: &AudioPrefs, shared: Arc<Shared>, up: tmpsc::UnboundedSender<AudioUp>, users: &HashMap<u64, (f32, bool)>) -> (Media, Option<AudioError>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         for (u, (v, m)) in users {
             let _ = tx.send(PlayMsg::Volume(*u, *v));
             let _ = tx.send(PlayMsg::Muted(*u, *m));
@@ -561,7 +645,7 @@ impl Media {
     /// Sortie seule, hors appel (son d'un direct regardé, sons courts) : le
     /// micro n'est pas ouvert. Peut prendre une seconde.
     pub(super) fn open_output(backend: &dyn AudioBackend, prefs: &AudioPrefs, shared: Arc<Shared>) -> (Media, Option<AudioError>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         // Personne n'écoute « qui parle » hors appel.
         let (up, _) = tmpsc::unbounded_channel();
         let playback = playback_fn(shared, rx, up, None);
@@ -575,7 +659,7 @@ impl Media {
 
     /// Aucun périphérique ouvert.
     pub(super) fn closed() -> Media {
-        let (play, _) = mpsc::channel();
+        let (play, _) = play_channel();
         Media { streams: None, play }
     }
 
@@ -584,7 +668,7 @@ impl Media {
     }
 
     /// File du fil de lecture (le son des directs regardés y passe aussi).
-    pub(super) fn player(&self) -> mpsc::Sender<PlayMsg> {
+    pub(super) fn player(&self) -> PlayTx {
         self.play.clone()
     }
 
@@ -872,11 +956,72 @@ mod tests {
         assert_eq!(sh.bitrate.load(Relaxed), 96_000);
     }
 
+    /// Le son d'un partage n'a aucun étage de la voix, passe-haut compris, même
+    /// avec des réglages de micro qui les demandent tous.
+    #[test]
+    fn the_share_sound_has_no_voice_stage_at_all() {
+        let voice = Settings { prefs: AudioPrefs { noise_suppression: true, echo_cancellation: true, auto_gain: true, ..Default::default() }, ..Default::default() };
+        assert_ne!(Shared::new(&voice, false).dsp.load(Relaxed) & 1, 0, "la voix garde son passe-haut");
+        let share = Settings { share: true, ..voice };
+        assert_eq!(Shared::new(&share, true).dsp.load(Relaxed), 0);
+    }
+
+    /// Du stéréo entrelacé entre, des paquets Opus stéréo (musique) sortent vers
+    /// la connexion, sans porte.
+    #[test]
+    fn the_share_capture_sends_stereo_music_packets() {
+        let s = Settings { share: true, bitrate: crate::audio::engine::SHARE_BITRATE, ..Default::default() };
+        let shared = Arc::new(Shared::new(&s, true));
+        let (ntx, mut net) = tmpsc::channel(512);
+        let mut cap = share_capture_fn(shared, ntx);
+        let stereo: Vec<f32> = (0..FRAME * 10).flat_map(|i| [0.4 * (i as f32 * 0.05).sin(), 0.0]).collect();
+        cap(&stereo);
+        let mut sent = Vec::new();
+        while let Ok(VoiceCtl::Opus(f)) = net.try_recv() {
+            sent.push(f);
+        }
+        assert_eq!(sent.len(), 10);
+        assert!(sent.iter().all(|f| f[0] & 0x04 != 0 && f[0] >> 3 >= 16), "paquets stéréo en mode CELT");
+    }
+
+    /// La file des paquets est bornée : sortie absente, 10 000 paquets envoyés,
+    /// seuls 1 024 restent et les autres sont comptés ; volume, muet et sons
+    /// courts passent malgré la file pleine.
+    #[test]
+    fn the_packet_queue_is_bounded_and_commands_always_pass() {
+        let (tx, rx) = play_channel();
+        let before = SANTE.paquets_lecture_jetes.load(Relaxed);
+        for seq in 0..10_000u32 {
+            tx.send(PlayMsg::Packet { user_id: 1, seq: seq as u16, opus: vec![0u8; 80] }).expect("la lecture existe");
+        }
+        let dropped = SANTE.paquets_lecture_jetes.load(Relaxed) - before;
+        assert!(dropped >= 10_000 - PACKET_QUEUE as u32, "{dropped} paquets jetés comptés");
+        tx.send(PlayMsg::Volume(1, 0.5)).expect("volume");
+        tx.send(PlayMsg::Muted(1, true)).expect("muet");
+        tx.send(PlayMsg::StopClip(3)).expect("arrêt");
+        let (mut packets, mut commands) = (0, 0);
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                PlayMsg::Packet { .. } => packets += 1,
+                PlayMsg::Volume(..) | PlayMsg::Muted(..) | PlayMsg::StopClip(_) => {
+                    commands += 1;
+                    assert_eq!(packets, 0, "les commandes passent avant les paquets");
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!((packets, commands), (PACKET_QUEUE, 3));
+        // La lecture partie, l'envoi le dit.
+        drop(rx);
+        assert!(tx.send(PlayMsg::Volume(1, 1.0)).is_err());
+        assert!(tx.send(PlayMsg::Packet { user_id: 1, seq: 0, opus: vec![] }).is_err());
+    }
+
     #[test]
     fn clips_are_mixed_with_their_volume_and_the_output_volume() {
         let s = settings(|p| p.output_volume = 50);
         let shared = Arc::new(Shared::new(&s, false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         let (utx, _up) = tmpsc::unbounded_channel();
         let mut play = playback_fn(shared.clone(), rx, utx, Some(Arc::new(Ring::new(48_000))));
         let pcm = Pcm { channels: 1, data: vec![16384i16; 1500].into() };
@@ -904,7 +1049,7 @@ mod tests {
     fn playback_without_echo_reader_counts_no_overflow() {
         let s = settings(|_| {});
         let shared = Arc::new(Shared::new(&s, false));
-        let (_tx, rx) = mpsc::channel();
+        let (_tx, rx) = play_channel();
         let (utx, _up) = tmpsc::unbounded_channel();
         let mut play = playback_fn(shared, rx, utx, None);
         let avant = SANTE.debordements_lecture.load(Relaxed);
@@ -922,7 +1067,7 @@ mod tests {
     fn a_full_scale_clip_at_double_output_volume_is_limited_not_clipped() {
         let s = settings(|p| p.output_volume = 200);
         let shared = Arc::new(Shared::new(&s, false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         let (utx, _up) = tmpsc::unbounded_channel();
         let far = Arc::new(Ring::new(48_000));
         let mut play = playback_fn(shared, rx, utx, Some(far.clone()));
@@ -955,7 +1100,7 @@ mod tests {
         let (utx, _up) = tmpsc::unbounded_channel();
         let far = Arc::new(Ring::new(48_000));
         let mut cap = capture_fn(shared.clone(), ntx, utx.clone(), far.clone());
-        let (ptx, prx) = mpsc::channel();
+        let (ptx, prx) = play_channel();
         let mut play = playback_fn(shared.clone(), prx, utx, Some(far));
         let mut enc = Engine::new();
         enc.set_gate(Gate::PushToTalk { pressed: true });
@@ -1019,7 +1164,7 @@ mod tests {
         let run = |first: [i8; 3], then: [i8; 3]| {
             let s = Settings { extras: crate::audio::dsp::Extras { eq: first, ..Default::default() }, ..settings(|_| {}) };
             let shared = Arc::new(Shared::new(&s, false));
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = play_channel();
             let (utx, _up) = tmpsc::unbounded_channel();
             let mut play = playback_fn(shared.clone(), rx, utx, Some(Arc::new(Ring::new(48_000))));
             let mut all = Vec::new();
@@ -1051,7 +1196,7 @@ mod tests {
     fn playback_mixes_with_output_volume_deafen_and_reports_speakers() {
         let s = settings(|p| p.output_volume = 50);
         let shared = Arc::new(Shared::new(&s, false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = play_channel();
         let (utx, mut up) = tmpsc::unbounded_channel();
         let far = Arc::new(Ring::new(48_000));
         let mut play = playback_fn(shared.clone(), rx, utx, Some(far.clone()));

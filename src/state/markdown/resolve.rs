@@ -2,10 +2,10 @@
 //! magasin (noms de salons, rôles du serveur) et du message lui-même
 //! (utilisateurs mentionnés).
 
-use super::{parse, parse_from, Doc, Resolve, TimeStyle};
+use super::{parse, parse_from, ChannelMark, Doc, Guide, Resolve, TimeStyle};
 use crate::i18n::{t, time, Lang};
 use crate::state::chat_link::{self, ChatLink, MAX_NAME};
-use crate::state::model::Message;
+use crate::state::model::{ChannelKind, Message};
 use crate::state::perms::{Permissions, Verdict};
 use crate::state::store::{now_ms, Store};
 
@@ -40,7 +40,38 @@ impl Resolve for MessageContext<'_> {
     }
 
     fn channel(&self, id: u64) -> String {
-        self.store.channel_name(id).unwrap_or_else(|| t::UNKNOWN_CHANNEL.get(self.lang)).to_string()
+        // Les salons vocaux et les conférences ne sont pas dans la liste des salons de texte.
+        let name = self.store.channel_name(id).or_else(|| self.store.voice.channel(id).map(|v| v.name.as_str()));
+        name.unwrap_or_else(|| t::UNKNOWN_CHANNEL.get(self.lang)).to_string()
+    }
+
+    fn channel_mark(&self, id: u64) -> Option<ChannelMark> {
+        let store = self.store;
+        if store.threads.get(id).is_some() {
+            return Some(ChannelMark::Thread);
+        }
+        if let Some(v) = store.voice.channel(id) {
+            return Some(if v.stage { ChannelMark::Stage } else { ChannelMark::Voice });
+        }
+        match store.channel_of(id)?.kind {
+            ChannelKind::Announcement => Some(ChannelMark::Announcement),
+            ChannelKind::Forum => Some(ChannelMark::Forum),
+            ChannelKind::Media => Some(ChannelMark::Media),
+            ChannelKind::Text | ChannelKind::Category => None,
+        }
+    }
+
+    fn guide(&self, which: Guide) -> Option<String> {
+        use crate::i18n::table::tagcard::t as g;
+        Some(
+            match which {
+                Guide::Customize => g::GUIDE_CUSTOMIZE,
+                Guide::Browse => g::GUIDE_BROWSE,
+                Guide::Guide => g::GUIDE_GUIDE,
+            }
+            .get(self.lang)
+            .to_string(),
+        )
     }
 
     /// Pastille d'une adresse de salon ou de message (lot L117) : seulement ce que je peux déjà
@@ -226,6 +257,28 @@ mod pill_tests {
         // MP : nom nettoyé de la conversation, ou texte neutre.
         assert_eq!(pill(&s, None, 50, None), "Alice");
         assert_eq!(pill(&s, None, 51, None), crate::i18n::table::tagcard::t::PILL_UNKNOWN_DM.get(Lang::Fr));
+    }
+
+    /// Le type du salon cité vient du magasin : forum, annonces, vocal ; le salon textuel garde son « # ».
+    #[test]
+    fn channel_mentions_know_their_kind() {
+        let mut s = store();
+        s.guilds[0].channels.push(channel(24, "infos", ChannelKind::Announcement, Vec::new()));
+        s.refresh_permissions();
+        let m = tests_message(G);
+        // Un salon vocal n'est pas dans la liste des salons de texte : son nom vient du vocal.
+        let vocal = crate::state::voice::VoiceChannel { id: 90, guild_id: G, name: "Veillée".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0, bitrate: 0 };
+        s.apply(crate::state::Event::Voice(crate::state::voice::VoiceEvent::ChannelUpsert(vocal)));
+        let cx = MessageContext { store: &s, message: &m, lang: Lang::Fr, h24: true };
+        assert_eq!((cx.channel(90).as_str(), cx.channel_mark(90)), ("Veillée", Some(ChannelMark::Voice)));
+        assert_eq!(cx.channel_mark(FORUM), Some(ChannelMark::Forum));
+        assert_eq!(cx.channel_mark(24), Some(ChannelMark::Announcement));
+        assert_eq!((cx.channel_mark(OPEN), cx.channel_mark(999)), (None, None));
+        let d = parse("<#23> <#20>", &cx);
+        let kinds: Vec<_> = d.blocks[0].spans.iter().filter_map(|x| if let crate::state::markdown::SpanKind::Mention(m) = &x.kind { Some(*m) } else { None }).collect();
+        assert_eq!(kinds, vec![crate::state::markdown::Mention::Typed { id: FORUM, mark: ChannelMark::Forum }, crate::state::markdown::Mention::Channel(OPEN)]);
+        // `<id:browse>` : texte traduit dans la langue du message.
+        assert_eq!(cx.guide(Guide::Browse).as_deref(), Some("Parcourir les salons"));
     }
 }
 

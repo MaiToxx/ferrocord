@@ -4,6 +4,7 @@
 //! avertissement si l'on se retire l'accès. Le brouillon part des
 //! dérogations du salon tel que la passerelle l'a donné.
 
+use crate::ui::{form, widgets};
 use super::{unsaved_bar, App};
 use crate::i18n::table::chadmin::{f, t as tx};
 use crate::i18n::{Lang, Text};
@@ -219,7 +220,7 @@ impl App {
                         ui.label(f::synced_with(lang, &cat));
                     } else {
                         ui.label(f::not_synced(lang, &cat));
-                        sync = ui.add_enabled(!busy, egui::Button::new(tx::SYNC_NOW.get(lang))).clicked();
+                        sync = ui.add_enabled(!busy, form::page(t, tx::SYNC_NOW.get(lang))).clicked();
                     }
                 });
             });
@@ -236,6 +237,11 @@ impl App {
         // Dérogations changées par CHANNEL_UPDATE : brouillon refait s'il n'a pas été touché.
         if e.perms.as_ref().is_none_or(|d| !d.changed() && sorted(&d.base) != sorted(&base)) {
             e.perms = Some(Draft::new(&base, guild));
+        }
+        if std::mem::take(&mut e.preview)
+            && let Some(d) = e.perms.as_mut()
+        {
+            d.set(P::VIEW_CHANNEL, Tri::Deny);
         }
         let Some(list) = e.perms.as_ref().map(|d| d.list.clone()) else { return };
         let adding = e.perms.as_ref().is_some_and(|d| d.adding);
@@ -277,7 +283,7 @@ impl App {
                 }
             });
             if d.adding {
-                ui.add(egui::TextEdit::singleline(&mut d.filter).hint_text(tx::SEARCH_HINT.get(lang)).desired_width(f32::INFINITY));
+                ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.filter).hint_text(tx::SEARCH_HINT.get(lang)).desired_width(f32::INFINITY)));
                 if candidates.is_empty() {
                     ui.label(RichText::new(tx::NO_MATCH.get(lang)).small().color(t.colors.muted));
                 }
@@ -304,7 +310,7 @@ impl App {
         let perms_ui = |ui: &mut egui::Ui, d: &mut Draft| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&selected_name).family(crate::ui::fonts::demi()).strong().size(t.typography.title).color(t.colors.text_strong));
-                if selected != (OverwriteKind::Role, guild) && ui.button(tx::REMOVE_OVERWRITE.get(lang)).clicked() {
+                if selected != (OverwriteKind::Role, guild) && ui.add(form::page(t, tx::REMOVE_OVERWRITE.get(lang))).clicked() {
                     d.remove(selected, guild);
                 }
             });
@@ -361,12 +367,10 @@ impl App {
         let new_list = d.list.clone();
         let confirm = d.confirm_loss;
         let loses = self.store.would_lose_access(channel, &new_list);
-        if loses && confirm {
-            ui.label(RichText::new(tx::LOSE_ACCESS.get(lang)).color(t.colors.danger));
-        }
+        let warning = (loses && confirm).then(|| tx::LOSE_ACCESS.get(lang));
         let label = if loses && confirm { tx::SAVE_ANYWAY } else { tx::SAVE };
         let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, label.get(lang), guard);
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, label.get(lang), guard, warning);
         if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
             e.guard.clear();
         }

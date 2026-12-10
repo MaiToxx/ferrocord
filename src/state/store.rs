@@ -630,7 +630,7 @@ pub struct Store {
     pub(crate) probes: Probes,
     /// Fin de la plus proche exclusion temporaire en cours (tiré de `access`).
     timeout_end: Option<i64>,
-    /// Par serveur : (salons non lus visibles, salons mentionnés visibles).
+    /// Par serveur : (salons non lus visibles, mentions non lues visibles : somme des comptes de leurs salons).
     /// Lu tel quel par le rail ; changé seulement quand un non-lu ou les
     /// permissions changent.
     unread_index: HashMap<u64, (u32, u32)>,
@@ -971,6 +971,8 @@ impl Store {
             }
             Event::Ready { me, guilds, dms } => {
                 self.activity.on_ready();
+                // Session neuve : la liste des enregistrés et des rappels est à relire (`saved_prime`).
+                self.saved.prime = super::saved::Prime::Due;
                 self.unread_rev.bump();
                 let previous = self.me.as_ref().map(|u| u.id);
                 let same_account = previous == Some(me.id);
@@ -1204,12 +1206,13 @@ impl Store {
                 }
                 if (self.channel != Some(m.channel_id) || self.reads.manual()) && m.author_id != me && self.thread_counts_unread(m.channel_id) {
                     // Salon, catégorie ou serveur muet : ni non-lu ni pastille, sauf
-                    // mention directe (comme Discord) ; @everyone peut être ignoré.
-                    let parent = self.chan_guild.get(&m.channel_id).and_then(|g| self.guilds.iter().find(|x| x.id == *g)).and_then(|g| g.channels.iter().find(|c| c.id == m.channel_id)).and_then(|c| c.parent);
+                    // mention directe (comme Discord) ; @everyone peut être ignoré. Un MP
+                    // muet reste non lu, sans compte (la liste l'atténue, le rail l'ignore).
+                    let parent = self.parent_of_channel(m.channel_id);
                     let muted = self.account.notifs.muted(m.guild_id, m.channel_id, parent, now_ms());
                     let everyone = m.mention_everyone && !self.account.notifs.suppresses_everyone(m.guild_id);
                     let pinged = (m.guild_id.is_none() && !muted) || everyone || m.mentions.iter().any(|(id, _)| *id == me) || super::notify::role_ping(self, &m);
-                    if pinged || !muted {
+                    if pinged || !muted || m.guild_id.is_none() {
                         self.mark_unread(m.channel_id, pinged);
                         self.unread_from.entry(m.channel_id).or_insert(m.id);
                     }
@@ -1642,7 +1645,20 @@ impl Store {
 
     /// Salon ou catégorie masqué (VIEW_CHANNEL refusé de façon certaine).
     pub fn is_hidden(&self, channel: u64) -> bool {
-        self.chan_guild.get(&channel).and_then(|g| self.access.get(g)).is_some_and(|a| a.hidden.contains(&channel))
+        self.chan_guild.get(&channel).and_then(|g| self.access.get(g)).is_some_and(|a| a.hidden.contains(&channel)) || self.voice.hidden(channel)
+    }
+
+    /// Serveur d'un salon, vocal compris (ceux-ci sont dans la table du vocal).
+    pub(super) fn guild_id_of_channel(&self, channel: u64) -> Option<u64> {
+        self.chan_guild.get(&channel).copied().or_else(|| self.voice.guild_of(channel))
+    }
+
+    /// Catégorie d'un salon, vocal compris.
+    pub(super) fn parent_of_channel(&self, channel: u64) -> Option<u64> {
+        if let Some(g) = self.chan_guild.get(&channel) {
+            return self.guilds.iter().find(|x| x.id == *g).and_then(|g| g.channels.iter().find(|c| c.id == channel)).and_then(|c| c.parent);
+        }
+        self.voice.channel(channel).and_then(|c| c.parent)
     }
 
     /// Raison pour laquelle on ne peut pas écrire ici, s'il y en a une sûre.
@@ -2323,9 +2339,16 @@ impl Store {
         self.unread_index.get(&g.id).map_or((false, false), |(u, m)| (*u > 0, *m > 0))
     }
 
-    /// Salons mentionnés visibles d'un serveur (pastille du rail et des dossiers).
+    /// Mentions non lues visibles d'un serveur, somme des comptes de ses salons (pastille du rail et des dossiers).
     pub fn guild_mentions(&self, id: u64) -> u32 {
         self.unread_index.get(&id).map_or(0, |(_, m)| *m)
+    }
+
+    /// Mentions non lues de tout le compte (titre de la fenêtre, icône, bouton de la barre des
+    /// tâches) : somme des comptes des salons mentionnés, hors salons masqués. L'ensemble est
+    /// court, rien n'est alloué.
+    pub fn mention_total(&self) -> u32 {
+        self.mentioned.iter().filter(|c| !self.is_hidden(**c)).map(|c| self.mention_count(*c)).fold(0, u32::saturating_add)
     }
 
     pub fn unread(&self) -> &HashSet<u64> {
@@ -2345,20 +2368,29 @@ impl Store {
     pub(super) fn set_mention_count(&mut self, channel: u64, n: u32) {
         if n > 0 && self.mentioned.contains(&channel) {
             self.unread_rev.bump();
+            let old = self.mention_count(channel);
             self.mention_counts.insert(channel, n);
+            // La pastille du serveur suit : elle somme les comptes de ses salons.
+            if let Some(g) = self.counted_in(channel)
+                && let Some(e) = self.unread_index.get_mut(&g)
+            {
+                e.1 = e.1.saturating_sub(old).saturating_add(n);
+            }
         }
     }
 
     /// Serveur dont les pastilles comptent ce salon (aucun s'il est masqué ou privé).
     fn counted_in(&self, c: u64) -> Option<u64> {
-        let g = *self.chan_guild.get(&c)?;
+        let g = self.guild_id_of_channel(c)?;
         (!self.is_hidden(c)).then_some(g)
     }
 
     fn mark_unread(&mut self, c: u64, ping: bool) {
         let g = self.counted_in(c);
         let new_unread = self.unread.insert(c);
-        let new_ping = ping && self.mentioned.insert(c);
+        if ping {
+            self.mentioned.insert(c);
+        }
         if new_unread || ping {
             self.unread_rev.bump();
         }
@@ -2366,19 +2398,22 @@ impl Store {
             let n = self.mention_counts.entry(c).or_insert(0);
             *n = n.saturating_add(1);
         }
+        // La pastille d'un serveur compte les mentions : chaque ping en ajoute une.
         if let Some(g) = g
-            && (new_unread || new_ping)
+            && (new_unread || ping)
         {
             let e = self.unread_index.entry(g).or_default();
             e.0 += u32::from(new_unread);
-            e.1 += u32::from(new_ping);
+            e.1 = e.1.saturating_add(u32::from(ping));
         }
     }
 
-    fn clear_unread(&mut self, c: u64) {
+    pub(super) fn clear_unread(&mut self, c: u64) {
         self.unread_from.remove(&c);
-        self.mention_counts.remove(&c);
         let g = self.counted_in(c);
+        // Compte retiré de la pastille du serveur : lu avant d'oublier celui du salon.
+        let mentions = self.mention_count(c);
+        self.mention_counts.remove(&c);
         let (was_unread, was_ping) = (self.unread.remove(&c), self.mentioned.remove(&c));
         if was_unread || was_ping {
             self.unread_rev.bump();
@@ -2387,7 +2422,7 @@ impl Store {
             && let Some(e) = self.unread_index.get_mut(&g)
         {
             e.0 = e.0.saturating_sub(u32::from(was_unread));
-            e.1 = e.1.saturating_sub(u32::from(was_ping));
+            e.1 = e.1.saturating_sub(mentions);
             if *e == (0, 0) {
                 self.unread_index.remove(&g);
             }
@@ -2396,7 +2431,7 @@ impl Store {
 
     /// Reconstruit `unread_index` (après un changement de permissions ou de
     /// salons) : parcourt les non-lus, pas les salons.
-    fn rebuild_unread_index(&mut self) {
+    pub(super) fn rebuild_unread_index(&mut self) {
         #[cfg(test)]
         self.probes.unread_rebuilds.set(self.probes.unread_rebuilds.get() + 1);
         let mut index: HashMap<u64, (u32, u32)> = HashMap::new();
@@ -2407,7 +2442,8 @@ impl Store {
         }
         for c in &self.mentioned {
             if let Some(g) = self.counted_in(*c) {
-                index.entry(g).or_default().1 += 1;
+                let e = index.entry(g).or_default();
+                e.1 = e.1.saturating_add(self.mention_count(*c));
             }
         }
         self.unread_index = index;
@@ -4186,11 +4222,11 @@ mod tests {
             let mut out: HashMap<u64, (u32, u32)> = HashMap::new();
             for g in &s.guilds {
                 for c in g.channels.iter().filter(|c| !s.is_hidden(c.id)) {
-                    let (u, m) = (s.unread.contains(&c.id), s.mentioned.contains(&c.id));
-                    if u || m {
+                    let (u, m) = (s.unread.contains(&c.id), s.mention_count(c.id));
+                    if u || m > 0 {
                         let e = out.entry(g.id).or_default();
                         e.0 += u32::from(u);
-                        e.1 += u32::from(m);
+                        e.1 += m;
                     }
                 }
             }
@@ -4234,6 +4270,58 @@ mod tests {
             s.apply(Event::GuildDelete(G));
             assert_eq!(s.unread_index, exhaustive(&s));
             assert!(s.unread_index.is_empty());
+        }
+
+        /// Pastille d'un serveur : la somme des mentions de ses salons, pas leur nombre.
+        #[test]
+        fn guild_mentions_sum_the_mentions_of_its_channels() {
+            let mut s = known();
+            let ping = |id, ch| {
+                let mut m = msg(id, ch, 2, "<@1>");
+                m.mentions = vec![(ME, "moi".into())];
+                m
+            };
+            for i in 0..3 {
+                s.apply(Event::MessageCreate(ping(10 + i, CHAN)));
+            }
+            for i in 0..2 {
+                s.apply(Event::MessageCreate(ping(20 + i, READONLY)));
+            }
+            assert_eq!(s.guild_mentions(G), 5);
+            assert_eq!(s.unread_index, exhaustive(&s));
+            assert_eq!(s.guild_has_unread(&s.guilds[0]), (true, true));
+            // Compte annoncé par Discord (READY, « marquer comme non lu » ailleurs) : il remplace celui du salon.
+            s.set_mention_count(CHAN, 4);
+            assert_eq!(s.guild_mentions(G), 6);
+            assert_eq!(s.unread_index, exhaustive(&s));
+            // Un salon lu retire son compte, pas un seul.
+            s.clear_unread(CHAN);
+            assert_eq!(s.guild_mentions(G), 2);
+            assert_eq!(s.unread_index, exhaustive(&s));
+            s.clear_unread(READONLY);
+            assert_eq!(s.guild_mentions(G), 0);
+            assert_eq!(s.guild_has_unread(&s.guilds[0]), (false, false));
+        }
+
+        /// Le titre, la zone de notification et le bouton de la barre des tâches lisent le magasin :
+        /// la somme des comptes (READY compris), sans les salons masqués.
+        #[test]
+        fn mention_total_reads_the_store_counts() {
+            let mut s = known();
+            let dms = vec![crate::state::model::Dm::new(900, "mp".into(), 1)];
+            let mut guilds = s.guilds.clone();
+            guilds[0].me = Some(Member { roles: vec![R_MOD], ..Default::default() });
+            s.apply(Event::Ready { me: User::new(ME, "moi".into()), guilds, dms });
+            let reads = vec![
+                crate::state::relations::ReadState { channel_id: 900, last_acked: 1, mentions: 4 },
+                crate::state::relations::ReadState { channel_id: CHAN, last_acked: 1, mentions: 2 },
+                crate::state::relations::ReadState { channel_id: SECRET, last_acked: 1, mentions: 7 },
+            ];
+            s.apply(Event::Relations(crate::state::relations::RelationsEvent::Ready { relations: vec![], people: vec![], dms: vec![], reads: Some(reads), heads: vec![(900, 50), (CHAN, 50), (SECRET, 50)] }));
+            assert_eq!(s.mention_total(), 13, "MP 4, salon 2, salon réservé 7 (visible avec le rôle)");
+            assert_eq!(crate::state::notify::window_title(s.mention_total()), "(13) Ferrocord");
+            set_me(&mut s, Member::default());
+            assert_eq!(s.mention_total(), 6, "salon masqué : exclu");
         }
 
         #[test]

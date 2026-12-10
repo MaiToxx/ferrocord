@@ -13,7 +13,12 @@
 //!   /guilds/{id}/members/{user}/roles/{role}` (204), Get Guild Member,
 //!   Modify Guild Member (`nick`, `null` pour le retirer ; réponse : le
 //!   membre), Search Guild Members `GET /guilds/{id}/members/search`
-//!   (`query`, `limit` de 1 à 1 000).
+//!   (`query`, `limit` de 1 à 1 000) ;
+//! - recherche avancée `POST /guilds/{id}/members-search` (docs.discord.food,
+//!   « Search Guild Members » ; clés relues sur cette source, jeu synthétique
+//!   `tests/fixtures/rest_guild_members_search_advanced.json`) : corps `{ or_query?, and_query?,
+//!   limit }`, réponse `{ members: [{ member, … }], page_result_count,
+//!   total_result_count }` ; seule la première page est lue.
 //!
 //! Le reste de l'objet Role (`hoist`, `icon`, `unicode_emoji`, `managed`,
 //! `colors`, `tags`, `flags`) et les fonctions du serveur (`features`,
@@ -26,7 +31,7 @@ use super::super::raw::{de_lenient, de_loose_id, Item, RawGuild, RawGuildMember,
 use super::super::ratelimit::Route;
 use super::super::rest::{api, Ctx};
 use super::super::Out;
-use crate::state::admin::roles::{Boost, RoleAction, RoleExtra, RoleFields, RoleTags, RolesCmd, RolesEvent, SEARCH_LIMIT};
+use crate::state::admin::roles::{Boost, MemberQuery, RoleAction, RoleExtra, RoleFields, RoleTags, RolesCmd, RolesEvent, SEARCH_LIMIT};
 use crate::state::model::{ImageHash, Role};
 use crate::state::{Event, Problem};
 use reqwest::Method;
@@ -206,7 +211,85 @@ fn request(cmd: &RolesCmd) -> Request {
         }
         // La requête est ajoutée par `url` (encodée).
         RolesCmd::Search { guild_id, .. } => r("GET /guilds/{}/members/search", *guild_id, Method::GET, format!("/guilds/{guild_id}/members/search"), None),
+        RolesCmd::Filter { guild_id, query } => r("POST /guilds/{}/members-search", *guild_id, Method::POST, format!("/guilds/{guild_id}/members-search"), Some(search_body(query, SEARCH_LIMIT))),
     }
+}
+
+/// Plus petit flocon d'un instant (millisecondes Unix), borné à 0 avant 2015, en chaîne.
+fn snowflake_at(ms: i64) -> String {
+    (ms.saturating_sub(DISCORD_EPOCH_MS).max(0) << 22).to_string()
+}
+
+const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+
+/// Intervalle de bornes : nombres pour les dates, chaînes pour les flocons.
+fn range<T: Into<Value>>((gte, lte): (Option<T>, Option<T>)) -> Value {
+    let mut r = Map::new();
+    if let Some(v) = gte {
+        r.insert("gte".into(), v.into());
+    }
+    if let Some(v) = lte {
+        r.insert("lte".into(), v.into());
+    }
+    json!({ "range": r })
+}
+
+/// Corps de « Search Guild Members » : les noms d'utilisateur en `or_query`, le rôle, la date
+/// d'arrivée et l'ancienneté du compte (`user_id` en `range`) en `and_query` ; une partie sans filtre n'est pas envoyée.
+pub(super) fn search_body(q: &MemberQuery, limit: u32) -> Value {
+    let mut and = Map::new();
+    if let Some(role) = q.role {
+        and.insert("role_ids".into(), json!({ "and_query": [role.to_string()] }));
+    }
+    if q.joined != (None, None) {
+        and.insert("guild_joined_at".into(), range(q.joined));
+    }
+    if q.created != (None, None) {
+        // Pas de clé de date de création du compte : l'identifiant d'utilisateur est un
+        // flocon dont les bits de poids fort sont les millisecondes depuis 2015.
+        let (gte, lte) = q.created;
+        and.insert("user_id".into(), range((gte.map(snowflake_at), lte.map(snowflake_at))));
+    }
+    let mut body = Map::new();
+    if !q.usernames.is_empty() {
+        body.insert("or_query".into(), json!({ "usernames": { "or_query": q.usernames } }));
+    }
+    if !and.is_empty() {
+        body.insert("and_query".into(), Value::Object(and));
+    }
+    body.insert("limit".into(), limit.into());
+    Value::Object(body)
+}
+
+#[derive(Deserialize)]
+struct Hit {
+    #[serde(default, deserialize_with = "de_lenient")]
+    member: Option<RawGuildMember>,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    #[serde(default, deserialize_with = "de_lenient")]
+    members: Option<Vec<Item<Hit>>>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    total_result_count: Option<u64>,
+}
+
+/// Serveur pas encore indexé : réponse 202 `{ "retry_after": secondes }`. Attente bornée.
+fn index_wait(body: &str) -> Option<Duration> {
+    let secs = serde_json::from_str::<Value>(body).ok()?.get("retry_after")?.as_f64()?;
+    secs.is_finite().then(|| Duration::from_secs_f64(secs.clamp(0.0, INDEX_WAIT_MAX.as_secs_f64())))
+}
+
+/// Attente maximale avant l'unique relance d'une recherche sur un serveur non indexé.
+const INDEX_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// Réponse de la recherche avancée : membres lus (les illisibles sont écartés) et total annoncé.
+/// `None` : pas un objet avec une liste `members`.
+pub(super) fn decode_search(body: &str) -> Option<(Vec<RawGuildMember>, Option<u64>)> {
+    let f: Found = serde_json::from_str(body).ok()?;
+    let members = f.members?.into_iter().filter_map(|h| h.0?.member).collect();
+    Some((members, f.total_result_count))
 }
 
 fn url(api_root: &str, cmd: &RolesCmd, path: &str) -> Option<String> {
@@ -226,12 +309,13 @@ fn action(cmd: &RolesCmd) -> RoleAction {
         RolesCmd::MemberRole { .. } => RoleAction::MemberRole,
         RolesCmd::Nick { .. } => RoleAction::Nick,
         RolesCmd::Search { .. } => RoleAction::Search,
+        RolesCmd::Filter { .. } => RoleAction::Filter,
     }
 }
 
 fn failed(cmd: &RolesCmd, problem: Problem) -> RolesEvent {
     let (guild_id, user_id, role_id) = match cmd {
-        RolesCmd::Create { guild_id, .. } | RolesCmd::Reorder { guild_id, .. } | RolesCmd::Search { guild_id, .. } => (*guild_id, None, None),
+        RolesCmd::Create { guild_id, .. } | RolesCmd::Reorder { guild_id, .. } | RolesCmd::Search { guild_id, .. } | RolesCmd::Filter { guild_id, .. } => (*guild_id, None, None),
         RolesCmd::Edit { guild_id, role_id, .. } | RolesCmd::Delete { guild_id, role_id } => (*guild_id, None, Some(*role_id)),
         RolesCmd::MemberRole { guild_id, user_id, role_id, .. } => (*guild_id, Some(*user_id), Some(*role_id)),
         RolesCmd::Nick { guild_id, user_id, .. } => (*guild_id, Some(*user_id), None),
@@ -267,7 +351,7 @@ fn answer(cmd: &RolesCmd, body: &str) -> Result<RolesEvent, Problem> {
         }
         RolesCmd::Delete { guild_id, role_id } => Ok(RolesEvent::Deleted { guild_id: *guild_id, role_id: *role_id }),
         // Membres : traités par `run` (ils écrivent dans les tables des membres).
-        RolesCmd::MemberRole { .. } | RolesCmd::Nick { .. } | RolesCmd::Search { .. } => Err(unreadable()),
+        RolesCmd::MemberRole { .. } | RolesCmd::Nick { .. } | RolesCmd::Search { .. } | RolesCmd::Filter { .. } => Err(unreadable()),
     }
 }
 
@@ -326,6 +410,19 @@ async fn exec(ctx: &Ctx, cmd: &RolesCmd) -> Result<RolesEvent, super::super::res
             let users = store_members(ctx, *guild_id, &members);
             Ok(RolesEvent::Found { guild_id: *guild_id, query: query.clone(), users })
         }
+        RolesCmd::Filter { guild_id, .. } => {
+            let mut body = body;
+            // Serveur pas encore indexé : une seule relance après le délai annoncé.
+            if decode_search(&body).is_none()
+                && let Some(wait) = index_wait(&body)
+            {
+                tokio::time::sleep(wait).await;
+                body = call(ctx, &req, &url).await?;
+            }
+            let (members, total) = decode_search(&body).ok_or_else(|| ApiError::Other(unreadable()))?;
+            let users = store_members(ctx, *guild_id, &members);
+            Ok(RolesEvent::Filtered { guild_id: *guild_id, users, total })
+        }
         _ => answer(cmd, &body).map_err(ApiError::Other),
     }
 }
@@ -377,6 +474,43 @@ mod tests {
         let s = RolesCmd::Search { guild_id: 5, query: "al é&x".into() };
         let r = request(&s);
         assert_eq!(url("http://127.0.0.1:9/api/v10", &s, &r.path).as_deref(), Some("http://127.0.0.1:9/api/v10/guilds/5/members/search?query=al+%C3%A9%26x&limit=100"));
+    }
+
+    #[test]
+    fn members_search_body_and_answer() {
+        let q = MemberQuery { usernames: vec!["alice".into(), "bob".into()], role: Some(7), joined: (Some(1_700_000_000_000), None), created: (None, Some(1_600_000_000_000)) };
+        let r = request(&RolesCmd::Filter { guild_id: 5, query: q.clone() });
+        assert_eq!((r.method, r.path.as_str(), r.route.template, r.route.major), (Method::POST, "/guilds/5/members-search", "POST /guilds/{}/members-search", 5));
+        assert_eq!(
+            r.body,
+            Some(json!({
+                "or_query": { "usernames": { "or_query": ["alice", "bob"] } },
+                "and_query": { "role_ids": { "and_query": ["7"] }, "guild_joined_at": { "range": { "gte": 1_700_000_000_000_i64 } }, "user_id": { "range": { "lte": "754679440998400000" } } },
+                "limit": 100
+            }))
+        );
+        assert_eq!(search_body(&MemberQuery { role: Some(7), ..Default::default() }, 25), json!({ "and_query": { "role_ids": { "and_query": ["7"] } }, "limit": 25 }));
+        // Réponse : le membre est dans `member`, un élément illisible est écarté.
+        let (members, total) = decode_search(&fixture("rest_guild_members_search_advanced.json")).unwrap_or_else(|| panic!("réponse lisible"));
+        assert_eq!((members.len(), total), (2, Some(37)));
+        assert_eq!(members.iter().filter_map(RawGuildMember::user_id).collect::<Vec<_>>(), vec![1000000000000000101, 1000000000000000102]);
+        assert!(decode_search("[]").is_none() && decode_search("{}").is_none());
+        // Avant 2015 : plancher à 0 ; deux bornes.
+        assert_eq!(snowflake_at(1_000), "0");
+        let both = search_body(&MemberQuery { created: (Some(1_420_070_400_001), Some(1_420_070_400_002)), ..Default::default() }, 1);
+        assert_eq!(both["and_query"]["user_id"]["range"], json!({ "gte": "4194304", "lte": "8388608" }));
+        assert!(both["and_query"].get("joined_discord_at").is_none());
+    }
+
+    #[test]
+    fn unindexed_server_answers_retry_after() {
+        // 202 : pas de liste, mais un délai (borné) avant la relance.
+        assert!(decode_search(r#"{"retry_after":0}"#).is_none());
+        assert_eq!(index_wait(r#"{"retry_after":0}"#), Some(Duration::ZERO));
+        assert_eq!(index_wait(r#"{"retry_after":2.5}"#), Some(Duration::from_millis(2500)));
+        assert_eq!(index_wait(r#"{"retry_after":600}"#), Some(INDEX_WAIT_MAX));
+        assert_eq!(index_wait("{}"), None);
+        assert_eq!(index_wait("[]"), None);
     }
 
     #[test]

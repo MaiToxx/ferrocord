@@ -218,6 +218,8 @@ impl Running {
             .spawn(move || {
                 // SAFETY: initialise COM (MTA) pour ce fil seulement, avant tout appel COM.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                // Boucle de capture : fil audio à la priorité MMCSS, comme les rappels de cpal.
+                crate::platform::mmcss::elever_fil_audio();
                 let client = match activate(&target) {
                     Ok(c) => c,
                     Err(e) => {

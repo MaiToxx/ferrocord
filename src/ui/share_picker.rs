@@ -205,6 +205,27 @@ fn well(t: &Tokens) -> egui::Color32 {
     if t.is_light() { t.colors.bg1 } else { t.call_bg() }
 }
 
+/// Fond d'une vignette : noir dans les quatre calqués, Clair compris (valeur relevée sur le
+/// client) ; ailleurs celui de la barre d'onglets.
+fn thumb_well(t: &Tokens) -> egui::Color32 {
+    if t.calque() { egui::Color32::BLACK } else { well(t) }
+}
+
+/// Écart vertical entre deux rangées de vignettes : 24 dans les calqués (valeur relevée sur le
+/// client), la moitié de `GAP` ailleurs.
+fn row_gap(t: &Tokens) -> f32 {
+    if t.calque() { 24.0 } else { GAP / 2.0 }
+}
+
+/// Côté de l'icône de genre sous une vignette : 16 dans les calqués, celui d'une icône de corps ailleurs.
+fn thumb_icon(t: &Tokens) -> f32 {
+    if t.calque() { 16.0 } else { Tokens::icon_side(t.typography.body) }
+}
+
+/// Anneau de survol d'une vignette (calqués) : épaisseur, à l'extérieur, et rayon (valeurs relevées sur le client).
+const HOVER_RING: f32 = 4.0;
+const HOVER_RADIUS: u8 = 12;
+
 /// Barre des trois onglets, sur toute la largeur : fond sombre arrondi,
 /// l'onglet actif sur un aplat plus clair, icône et libellé centrés.
 /// Rend l'onglet cliqué.
@@ -248,7 +269,7 @@ fn caption_height(t: &Tokens) -> f32 {
 
 /// Une vignette de la grille : image 16:9 aux coins arrondis, puis icône et
 /// nom. Toute la tuile se clique ; rend vrai si on la choisit.
-fn tile(ui: &mut egui::Ui, t: &Tokens, s: &Source, label: &str, tip: &str, image: Option<&egui::TextureHandle>, width: f32) -> bool {
+fn tile(ui: &mut egui::Ui, t: &Tokens, lang: Lang, s: &Source, (label, tip): (&str, &str), image: Option<&egui::TextureHandle>, width: f32) -> bool {
     let image_h = (width * 9.0 / 16.0).round();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, image_h + caption_height(t)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -256,7 +277,7 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, s: &Source, label: &str, tip: &str, image
         let frame = Rect::from_min_size(rect.min, vec2(width, image_h));
         let hot = resp.hovered() || resp.has_focus();
         let r = t.r_media();
-        ui.painter().rect_filled(frame, r, well(t));
+        ui.painter().rect_filled(frame, r, thumb_well(t));
         match image {
             Some(tex) => paint_rounded(ui, frame, tex, r),
             // Pas d'image (caméra éteinte, fenêtre sans contenu, capture en attente) : l'icône du genre.
@@ -265,11 +286,27 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, s: &Source, label: &str, tip: &str, image
                 icons::paint(kind_icon(s.kind), ui.painter(), Rect::from_center_size(frame.center(), Vec2::splat(side)), t.colors.faint);
             }
         }
-        let k = super::motion::hover(ui.ctx(), resp.id, hot);
-        if k > 0.0 {
-            ui.painter().rect_stroke(frame, r, egui::Stroke::new(2.0, t.colors.accent.gamma_multiply(k)), egui::StrokeKind::Inside);
+        if t.calque() {
+            // Survol : voile noir à 40 %, anneau de 4 à l'extérieur (rayon 12, gris du client) et bouton
+            // blanc au centre. Le focus clavier garde le contour ordinaire du thème.
+            let k = super::motion::hover(ui.ctx(), resp.id, resp.hovered());
+            if k > 0.0 {
+                ui.painter().rect_filled(frame, r, egui::Color32::from_black_alpha(102).gamma_multiply(k));
+                ui.painter().rect_stroke(frame, egui::CornerRadius::same(HOVER_RADIUS), egui::Stroke::new(HOVER_RING, t.tint_strong().gamma_multiply(k)), egui::StrokeKind::Outside);
+                let text = if s.kind == SourceKind::Camera { st::CAMERA_ON } else { st::TITLE }.get(lang);
+                let galley = ui.painter().layout_no_wrap(text.to_owned(), super::fonts::medium_font(t.typography.button), egui::Color32::BLACK.gamma_multiply(k));
+                let button = Rect::from_center_size(frame.center(), galley.size() + vec2(48.0, 24.0));
+                ui.painter().rect_filled(button, 8.0, egui::Color32::WHITE.gamma_multiply(k));
+                ui.painter().galley(button.center() - galley.size() / 2.0, galley, egui::Color32::BLACK);
+            }
+            super::keys::focus_ring(ui, t, &resp);
+        } else {
+            let k = super::motion::hover(ui.ctx(), resp.id, hot);
+            if k > 0.0 {
+                ui.painter().rect_stroke(frame, r, egui::Stroke::new(2.0, t.colors.accent.gamma_multiply(k)), egui::StrokeKind::Inside);
+            }
         }
-        let side = Tokens::icon_side(t.typography.body);
+        let side = thumb_icon(t);
         let mid = frame.bottom() + caption_height(t) / 2.0 + 1.0;
         let ink = if hot { t.colors.text_strong } else { t.colors.text };
         icons::paint(kind_icon(s.kind), ui.painter(), Rect::from_center_size(pos2(rect.left() + side / 2.0, mid), Vec2::splat(side)), t.colors.muted);
@@ -508,17 +545,21 @@ impl App {
                 None => say(ui, &t, mid, st::LOADING.get(lang), t.colors.faint),
                 Some(lists) if lists.of(p.tab).is_empty() => say(ui, &t, mid, empty_label(lang, p.tab), t.colors.faint),
                 Some(lists) => {
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(mid), |ui| {
+                    // Calqués : l'anneau de survol déborde de 4 ; une marge de cette taille autour de la grille
+                    // évite qu'il soit rogné par le bord de la zone qui défile.
+                    let inset = if t.calque() { HOVER_RING } else { 0.0 };
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(inset, 0.0))), |ui| {
                         egui::ScrollArea::vertical().id_salt(("partage-sources", p.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add_space(inset);
                             let columns = if mid.width() >= TWO_COLUMNS_FROM { 2 } else { 1 };
                             let tile_w = ((ui.available_width() - GAP * (columns - 1) as f32) / columns as f32).floor();
-                            ui.spacing_mut().item_spacing = vec2(GAP, GAP / 2.0);
+                            ui.spacing_mut().item_spacing = vec2(GAP, row_gap(&t));
                             for row in lists.of(p.tab).chunks(columns) {
                                 ui.horizontal(|ui| {
                                     for s in row {
                                         let (label, tip) = source_label(lang, lists, s);
                                         let image = p.thumbs.get(&s.id).and_then(Option::as_ref);
-                                        if tile(ui, &t, s, &label, &tip, image, tile_w) {
+                                        if tile(ui, &t, lang, s, (&label, &tip), image, tile_w) {
                                             asked.pick = Some(s.clone());
                                         }
                                     }
@@ -932,6 +973,23 @@ mod tests {
             // Les dernières vignettes sont plus bas dans la grille : elle défile.
             let last = find(&out, "Fenêtre d'essai 9").unwrap();
             assert!(last.top() > gear.top(), "{size:?} : la grille dépasse sa zone, donc défile");
+        }
+    }
+
+    /// Vignettes : fond noir (Clair compris), rangées à 24, icône de 16 dans les calqués ;
+    /// la barre d'onglets garde son fond, identique en Clair.
+    #[test]
+    fn thumbnails_follow_the_client_in_traced_presets() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            assert_eq!((thumb_well(&t), row_gap(&t), thumb_icon(&t)), (egui::Color32::BLACK, 24.0, 16.0), "{}", p.key());
+        }
+        let clair = Preset::Clair.tokens();
+        assert_eq!(well(&clair), clair.colors.bg1, "barre d'onglets inchangée en Clair");
+        for p in [Preset::Rouille, Preset::Minuit, Preset::Contraste, Preset::Compact, Preset::Aere] {
+            let t = p.tokens();
+            assert_eq!((thumb_well(&t), row_gap(&t), thumb_icon(&t)), (well(&t), GAP / 2.0, Tokens::icon_side(t.typography.body)), "{}", p.key());
         }
     }
 }

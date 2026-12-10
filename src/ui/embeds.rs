@@ -86,6 +86,15 @@ pub(super) fn clip<'a>(msg: u64, index: usize, e: &'a Embed) -> Option<Clip<'a>>
     crate::net::cdn::served_by_discord(url).then(|| Clip::embed(msg, index, url, e.kind == EmbedKind::Gifv))
 }
 
+/// MP4 d'un GIF de Tenor (`gifv`) que Discord sert, à jouer de lui-même
+/// dans la vignette ; `None` pour tout autre embed.
+fn gifv_clip(e: &Embed) -> Option<&str> {
+    if e.kind != EmbedKind::Gifv {
+        return None;
+    }
+    e.video.as_ref()?.proxy_url.as_deref().filter(|u| crate::net::cdn::served_by_discord(u))
+}
+
 /// Clic sur l'image d'un aperçu : visionneuse pour une image ; pour une
 /// vidéo ou un GIF, lecture sur place si Discord en sert le fichier, sinon
 /// navigateur (lecture hors de l'application).
@@ -96,7 +105,7 @@ fn media_click<'a>(e: &'a Embed, msg: u64, index: usize, media: &'a EmbedMedia, 
             None => e.url.as_deref().or(e.video.as_ref().map(|v| v.url.as_str())).map(Action::OpenDirect),
         },
         _ => media.proxy_url.as_deref().map(|fetch| {
-            Action::View(ViewSrc { image, fetch, original: &media.url, width: media.width, height: media.height, alt: None, name: e.title.as_deref().unwrap_or(&media.url) })
+            Action::View(ViewSrc { image, fetch, original: &media.url, width: media.width, height: media.height, alt: None, name: e.title.as_deref().unwrap_or(&media.url), animated: media.animated })
         }),
     }
 }
@@ -112,6 +121,8 @@ fn tile<'a>(e: &'a Embed, msg: u64, index: usize, slot: EmbedSlot, media: &'a Em
         spoiler: false,
         sensitive: false,
         gif: e.kind == EmbedKind::Gifv || media.animated,
+        // Le grand média et la vignette jouent le MP4 ; jamais l'auteur ni le pied.
+        clip: gifv_clip(e).filter(|_| slot != EmbedSlot::Author && slot != EmbedSlot::Footer),
         play: video,
         click: if clickable { media_click(e, msg, index, media, image) } else { None },
         alt: None,
@@ -438,6 +449,25 @@ mod tests {
         // Une image n'est jamais une vidéo, même avec un champ `video`.
         let picture = Embed { kind: EmbedKind::Image, ..gif.clone() };
         assert!(clip(7, 0, &picture).is_none());
+    }
+
+    /// Un GIF de Tenor joue le MP4 de Discord dans sa vignette ; rien d'autre ne le fait.
+    #[test]
+    fn gifv_tile_carries_the_clip_only_when_discord_serves_it() {
+        let proxied = "https://images-ext-1.discordapp.net/external/sig/https/gif.exemple.invalid/chat.mp4";
+        let gif = Embed { kind: EmbedKind::Gifv, thumbnail: Some(media("https://gif.exemple.invalid/chat.png", Some("https://images-ext-1.discordapp.net/external/sig/https/gif.exemple.invalid/chat.png"))), video: Some(media("https://gif.exemple.invalid/chat.mp4", Some(proxied))), ..Embed::default() };
+        let th = gif.thumbnail.as_ref().unwrap_or_else(|| panic!("vignette"));
+        assert_eq!(tile(&gif, 7, 0, EmbedSlot::Thumbnail, th, true).clip, Some(proxied));
+        assert_eq!(tile(&gif, 7, 0, EmbedSlot::Image, th, true).clip, Some(proxied));
+        assert_eq!(tile(&gif, 7, 0, EmbedSlot::Author, th, false).clip, None, "ni l'auteur ni le pied");
+        // Copie hors de Discord, ou pas de copie : la vignette reste fixe, le clic ouvre le navigateur.
+        let foreign = Embed { video: Some(media("https://x.invalid/a.mp4", Some("https://media.tenor.com/a.mp4"))), ..gif.clone() };
+        assert_eq!(tile(&foreign, 7, 0, EmbedSlot::Thumbnail, th, true).clip, None);
+        let bare = Embed { video: Some(media("https://x.invalid/a.mp4", None)), ..gif.clone() };
+        assert_eq!(tile(&bare, 7, 0, EmbedSlot::Thumbnail, th, true).clip, None);
+        // Une vidéo ordinaire n'est pas un GIF : pas d'animation d'elle-même.
+        let video = Embed { kind: EmbedKind::Video, ..gif.clone() };
+        assert_eq!(tile(&video, 7, 0, EmbedSlot::Thumbnail, th, true).clip, None);
     }
 
     // --- Largeur des embeds sans grand média (L58) ---

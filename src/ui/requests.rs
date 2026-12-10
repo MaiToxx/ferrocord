@@ -191,6 +191,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut store = Store::new();
         store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![Dm::new(ASK, "Inconnu".into(), 5), Dm::new(PLAIN, "Alice".into(), 6)] });
+        // La lecture des rappels qui suit READY (`saved_prime`) est faite : l'essai juge ce qu'il envoie ensuite.
+        store.saved_prime();
+        store.take_commands();
         let person = |id: u64, name: &str| Person { id, name: name.into(), username: name.to_lowercase(), avatar: crate::state::model::Avatar::default_for(id) };
         let dms = vec![DmInfo { id: ASK, recipients: vec![9], request: true, ..Default::default() }, DmInfo { id: PLAIN, recipients: vec![2], ..Default::default() }];
         store.apply(Event::Relations(RelationsEvent::Ready { relations: vec![], people: vec![person(9, "Inconnu"), person(2, "Alice")], dms, reads: Some(vec![]), heads: vec![] }));

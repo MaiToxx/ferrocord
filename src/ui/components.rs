@@ -219,7 +219,7 @@ fn button(ui: &mut egui::Ui, cx: &Cx, m: &Message, b: &Button, acts: &mut Acts) 
     let t = cx.t;
     let (fill, color) = match b.style {
         ButtonStyle::Primary => (t.colors.accent, t.colors.on_accent),
-        ButtonStyle::Success => (t.colors.online, t.colors.on_accent),
+        ButtonStyle::Success => (t.success_fill(), t.colors.on_accent),
         ButtonStyle::Danger => (t.danger_fill(), t.colors.on_accent),
         ButtonStyle::Secondary | ButtonStyle::Link | ButtonStyle::Premium => (t.colors.button_bg, t.colors.button_text),
     };

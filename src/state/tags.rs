@@ -13,6 +13,15 @@ use super::event::Cmd;
 use super::quests::Refused;
 use super::Store;
 
+/// Longueur minimale du tag d'un serveur (la source en veut de 2 à 4 ; `GuildTag` plafonne à 4).
+pub const SERVER_TAG_MIN: usize = 2;
+
+/// Le texte, rogné, est-il un tag de serveur permis (2 à 4 caractères) ?
+pub fn server_tag_valid(guild: u64, tag: &str) -> bool {
+    let tag = tag.trim();
+    tag.chars().count() >= SERVER_TAG_MIN && GuildTag::new(guild, tag, None).is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TagCmd {
     /// `None` : ne plus afficher de tag.
@@ -26,6 +35,8 @@ pub enum TagCmd {
     /// `display_name_colors`, deux couleurs au plus, réservé à Nitro) ;
     /// `None` : retiré.
     Style { style: Option<StyleEdit> },
+    /// Tag du serveur lui-même (`PATCH /guilds/{id}/profile`, MANAGE_GUILD) ; `None` : retiré.
+    Guild { guild: u64, tag: Option<String> },
 }
 
 /// Style du nom d'affichage tel qu'il part (identifiants de la source).
@@ -69,6 +80,7 @@ pub enum TagEvent {
     Set { guild: Option<u64>, result: Result<(), Refused> },
     Worn { slot: Slot, sku: Option<u64>, result: Result<(), Refused> },
     Styled { style: Option<StyleEdit>, result: Result<(), Refused> },
+    GuildSet { guild: u64, tag: Option<String>, result: Result<(), Refused> },
 }
 
 #[derive(Default)]
@@ -114,6 +126,22 @@ impl Store {
         self.tags.busy = true;
         self.tags.refused = None;
         self.push_command(Cmd::Tags(TagCmd::Set { guild }));
+        true
+    }
+
+    /// Tag du serveur que j'administre (MANAGE_GUILD) : texte de 2 à 4 caractères, ou vide pour le
+    /// retirer. `PATCH /guilds/{id}/profile` (docs.discord.food, resources/discovery, « Modify Guild Profile ») ; une
+    /// requête à la fois, rien si c'est déjà le tag du serveur.
+    pub fn set_server_tag(&mut self, guild: u64, tag: &str) -> bool {
+        let tag = tag.trim();
+        let current = self.guilds.iter().find(|g| g.id == guild).and_then(|g| g.tag);
+        let wanted = (!tag.is_empty()).then(|| GuildTag::new(guild, tag, None)).flatten();
+        if (!tag.is_empty() && !server_tag_valid(guild, tag)) || self.tags.busy || !self.guild_can(guild, super::perms::Permissions::MANAGE_GUILD) || current.map(|t| t.text().to_owned()) == wanted.map(|t| t.text().to_owned()) {
+            return false;
+        }
+        self.tags.busy = true;
+        self.tags.refused = None;
+        self.push_command(Cmd::Tags(TagCmd::Guild { guild, tag: wanted.map(|t| t.text().to_owned()) }));
         true
     }
 
@@ -176,6 +204,20 @@ impl Store {
                         if let Some(mut user) = people.user(me).cloned() {
                             user.look.name_style = Some(style.as_ref().and_then(StyleEdit::shown));
                             people.upsert_user(user);
+                        }
+                    }
+                    Err(r) => self.tags.refused = Some(r),
+                }
+                return;
+            }
+            TagEvent::GuildSet { guild, tag, result } => {
+                self.tags.busy = false;
+                match result {
+                    Ok(()) => {
+                        // Discord l'annonce par la passerelle ; en attendant, le serveur porte déjà ce tag (son badge reste).
+                        if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
+                            let badge = g.tag.and_then(|t| t.badge);
+                            g.tag = tag.as_deref().and_then(|t| GuildTag::new(guild, t, badge));
                         }
                     }
                     Err(r) => self.tags.refused = Some(r),
@@ -259,6 +301,35 @@ mod tests {
         assert_eq!(s.tags.refused(), None);
         s.apply(Event::Tags(TagEvent::Set { guild: None, result: Err(Refused::Other(Problem::Forbidden)) }));
         assert!(!s.tags.busy());
+    }
+
+    #[test]
+    fn the_server_tag_needs_manage_guild_and_changes_only_when_different() {
+        use crate::state::model::Role;
+        let mut s = store();
+        assert!(!s.set_server_tag(9, "NEW"), "sans Gérer le serveur");
+        // Moi, avec « Gérer le serveur » dans le serveur 9.
+        let mut g = Guild::new(9, "Avec tag".into(), Vec::new());
+        g.tag = GuildTag::new(9, "RUST", None);
+        g.owner_id = Some(999);
+        g.roles = vec![Role { id: 9, name: "@everyone".into(), color: 0, position: 0, permissions: crate::state::Permissions::VIEW_CHANNEL, mentionable: false }, Role { id: 50, name: "r".into(), color: 0, position: 1, permissions: crate::state::Permissions::MANAGE_GUILD, mentionable: false }];
+        g.me = Some(crate::state::model::Member { roles: vec![50], ..Default::default() });
+        s.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![g], dms: vec![] });
+        s.take_commands();
+        assert!(!s.set_server_tag(9, " RUST "), "déjà ce tag");
+        assert!(!s.set_server_tag(9, "TROPLONG"), "plus de quatre caractères");
+        assert!(!s.set_server_tag(9, "A"), "moins de deux caractères");
+        assert!(!s.set_server_tag(9, " A "), "un seul caractère une fois rogné");
+        assert!(server_tag_valid(9, "AB") && server_tag_valid(9, "ÉTÉ1") && !server_tag_valid(9, "") && !server_tag_valid(9, "ABCDE"));
+        assert!(s.set_server_tag(9, " NEW "));
+        assert!(!s.set_server_tag(9, ""), "une requête à la fois");
+        assert_eq!(s.take_commands(), vec![Cmd::Tags(TagCmd::Guild { guild: 9, tag: Some("NEW".into()) })]);
+        s.apply(Event::Tags(TagEvent::GuildSet { guild: 9, tag: Some("NEW".into()), result: Err(Refused::Captcha) }));
+        assert_eq!((s.guilds[0].tag.map(|t| t.text().to_owned()), s.tags.refused()), (Some("RUST".to_owned()), Some(&Refused::Captcha)), "refus : rien ne change");
+        assert!(s.set_server_tag(9, ""));
+        assert_eq!(s.take_commands(), vec![Cmd::Tags(TagCmd::Guild { guild: 9, tag: None })]);
+        s.apply(Event::Tags(TagEvent::GuildSet { guild: 9, tag: None, result: Ok(()) }));
+        assert!(s.guilds[0].tag.is_none() && !s.tags.busy());
     }
 
     /// Style du nom : les effets que la source ne décrit qu'en lecture

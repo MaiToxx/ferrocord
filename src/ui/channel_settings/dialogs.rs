@@ -130,7 +130,7 @@ impl App {
             ui.add_space(t.spacing.item_y);
             let label = if c.category { tx::CATEGORY_NAME } else { tx::CHANNEL_NAME };
             ui.label(RichText::new(label.get(lang).to_uppercase()).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
-            let field = ui.add(egui::TextEdit::singleline(&mut c.name).char_limit(NAME_MAX).desired_width(f32::INFINITY));
+            let field = ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut c.name).char_limit(NAME_MAX).desired_width(f32::INFINITY)));
             if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 enter = true;
             }
@@ -193,7 +193,7 @@ impl App {
             crate::ui::settings::shell::page_style(ui, &t);
             ui.add(egui::Label::new(RichText::new(tx::CLONE_TIP.get(lang)).small().color(t.colors.faint)).wrap());
             ui.label(RichText::new(tx::CHANNEL_NAME.get(lang).to_uppercase()).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
-            ui.add(egui::TextEdit::singleline(&mut c.name).char_limit(NAME_MAX).desired_width(f32::INFINITY));
+            ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut c.name).char_limit(NAME_MAX).desired_width(f32::INFINITY)));
         }, |ui| {
             go = ui.add_enabled_ui(ok, |ui| crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Primary, tx::CLONE.get(lang))).inner.clicked();
             close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();
@@ -230,7 +230,7 @@ impl App {
                 ui.label(tx::DELETE_CATEGORY_NOTE.get(lang));
             }
             ui.label(RichText::new(tx::TYPE_NAME.get(lang)).small().color(t.colors.muted));
-            ui.add(egui::TextEdit::singleline(&mut d.typed).hint_text(name.as_str()).desired_width(f32::INFINITY));
+            ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut d.typed).hint_text(name.as_str()).desired_width(f32::INFINITY)));
         }, |ui| {
             go = ui.add_enabled_ui(ok, |ui| crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Danger, tx::DELETE.get(lang))).inner.clicked();
             close = crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();

@@ -5,8 +5,6 @@ use eframe::egui::{pos2, Color32, Painter, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Glyph {
-    /// Caméra barrée.
-    CameraOff,
     /// Écran (partage).
     Screen,
     /// Écran barré (arrêter le partage).
@@ -25,7 +23,6 @@ pub(super) fn paint(g: Glyph, painter: &Painter, rect: Rect, color: Color32) {
     // Jeu plein du thème (lot V1) ; « détacher » n'y est pas.
     use crate::theme::icons::Icon;
     let full = match g {
-        Glyph::CameraOff => Icon::CameraOff,
         Glyph::Screen => Icon::Screen,
         Glyph::ScreenOff => Icon::ScreenOff,
         Glyph::Fullscreen => Icon::Fullscreen,

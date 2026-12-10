@@ -214,6 +214,8 @@ impl App {
             _ => None,
         };
         let pings = v.pings;
+        let details = super::ping::Details { host: v.host.clone(), loss: v.audio_loss, e2ee: v.e2ee };
+        let mic_silent = v.mic_silent;
         let channel = v.channel(my.channel_id).map(|c| c.name.clone()).unwrap_or_default();
         let guild = my.guild_id.and_then(|g| self.store.guilds.iter().find(|x| x.id == g)).map(|g| crate::ui::words::guild_name(lang, &g.name).to_string()).unwrap_or_default();
         // Appel d'un MP : le nom de la conversation (ni salon ni serveur).
@@ -241,6 +243,7 @@ impl App {
             Share,
             Sounds,
             Keys,
+            VoiceSettings,
         }
         let mut act = None;
         let gap = t.spacing.item_x;
@@ -296,7 +299,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Label::new(RichText::new(status).family(crate::ui::fonts::demi()).strong().color(color)).truncate().selectable(false));
                                 if let Some(p) = ping {
-                                    super::ping::label(ui, &t, lang, p, &pings);
+                                    super::ping::label(ui, &t, lang, p, &pings, &details);
                                 }
                             });
                             if place_link(ui, &t, &place).clicked() {
@@ -313,6 +316,13 @@ impl App {
                             }
                             if let Some(p) = &audio_problem {
                                 ui.add(egui::Label::new(RichText::new(p).small().color(t.colors.danger)).truncate().selectable(false));
+                            }
+                            // Micro ouvert qui n'envoie que du silence : bandeau et lien vers Voix et vidéo.
+                            if mic_silent {
+                                ui.add(egui::Label::new(RichText::new(vt::MIC_SILENT.get(lang)).small().color(t.colors.danger)).truncate().selectable(false));
+                                if place_link(ui, &t, vt::MIC_SILENT_FIX.get(lang)).clicked() {
+                                    act = Some(Act::VoiceSettings);
+                                }
                             }
                             self.voice_codes_link(ui);
                             // Caméra ou partage actifs (phase 5).
@@ -352,6 +362,7 @@ impl App {
             Some(Act::Leave) => self.store.voice_leave(),
             Some(Act::Place) => self.voice_open_place(my),
             Some(Act::Keys) => self.show_settings(crate::ui::settings::Page::Keybinds),
+            Some(Act::VoiceSettings) => self.show_settings(crate::ui::settings::Page::Voice),
             Some(Act::Record) => self.voice_rec_request(),
             Some(Act::Noise) => {
                 let mut p = self.local.prefs.clone();

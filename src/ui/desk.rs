@@ -12,7 +12,7 @@ use super::App;
 use crate::desk::{tray_channel, DeskEvent, Desktop, TrayState, TrayVoice};
 use crate::i18n::table::notify::{f as nf, t as nt};
 use crate::state::model::Message;
-use crate::state::notify::{self, DeskPrefs, Kind, Mentions, Throttle};
+use crate::state::notify::{self, DeskPrefs, Kind, Throttle};
 use crate::state::usersettings::schema::{Key, SValue};
 use crate::theme::Tokens;
 use eframe::egui::{self, ViewportCommand};
@@ -76,7 +76,6 @@ pub(super) struct DeskUi {
     touched: bool,
     backend: Box<dyn Desktop>,
     pub(super) throttle: Throttle,
-    mentions: Mentions,
     title: Option<String>,
     tray: Option<TrayState>,
     /// « Je parle » lissé pour l'icône, et l'instant de la dernière mise à jour de l'icône.
@@ -93,6 +92,8 @@ pub(super) struct DeskUi {
     pub(super) hidden: bool,
     /// Depuis quand la fenêtre principale est masquée ou réduite, et si ses textures ont été rendues (lot L92).
     pub(super) away_since: Option<Instant>,
+    /// Un jeu plein écran recouvre la fenêtre principale (relevé à chaque image : `App::presence`).
+    pub(super) covered: bool,
     pub(super) away_released: bool,
     /// Fil de la mémoire de travail (Windows, branché avec le vrai bureau).
     memory: Option<crate::platform::memoire::Guard>,
@@ -113,6 +114,8 @@ pub(super) struct DeskUi {
 const TOASTED_MAX: usize = 32;
 /// Écart minimal entre deux lectures du réglage de Windows sur les notifications.
 const BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Fenêtre recouverte : écart entre deux relevés du premier plan, faute d'événement qui les provoque.
+const COVER_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Default for DeskUi {
     fn default() -> Self {
@@ -121,7 +124,6 @@ impl Default for DeskUi {
             touched: false,
             backend: Box::new(Quiet),
             throttle: Throttle::default(),
-            mentions: Mentions::default(),
             title: None,
             tray: None,
             speak: SpeakHold::default(),
@@ -131,6 +133,7 @@ impl Default for DeskUi {
             quitting: false,
             hidden: false,
             away_since: None,
+            covered: false,
             away_released: false,
             memory: None,
             attached: false,
@@ -146,7 +149,6 @@ impl Default for DeskUi {
 pub(super) struct Pending {
     channel: u64,
     message: u64,
-    ping: bool,
     alert: Option<notify::Alert>,
     /// Son d'un message du salon ouvert, sans notification (lot L115).
     cue: Option<Kind>,
@@ -233,23 +235,48 @@ impl App {
         self.window_focused() || self.ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)))
     }
 
-    /// Avant que le magasin range `m` : faut-il notifier, et me mentionne-t-il ?
+    /// Où est la fenêtre pour la cadence et les animations, relevé au début de chaque image :
+    /// recouverte par un jeu plein écran d'un autre programme (animations coupées, cadence au plus
+    /// bas), inactive (cadence bornée à 60), ou active. Recouverte, la décision est refaite chaque
+    /// seconde même sans événement : un jeu fermé rend ses animations à la fenêtre.
+    pub(super) fn presence(&mut self) -> crate::rendu::cadence::Presence {
+        use crate::rendu::cadence::Presence;
+        // Fenêtre réduite ou masquée : le relevé garderait le rectangle d'avant, donc un jeu
+        // plein écran la dirait recouverte et le réveil d'une seconde ne s'arrêterait plus.
+        // Invisible, elle ne dessine rien : inutile de relever, ni de redemander une image.
+        if self.main_hidden || self.desk.hidden {
+            self.desk.covered = false;
+            return Presence::Inactive;
+        }
+        let covered = crate::platform::couverture::covered();
+        if covered {
+            self.ctx.request_repaint_after(COVER_RECHECK);
+        }
+        if std::mem::replace(&mut self.desk.covered, covered) != covered {
+            self.ctx.request_repaint();
+        }
+        if covered {
+            Presence::Covered
+        } else if self.any_window_focused() {
+            Presence::Active
+        } else {
+            Presence::Inactive
+        }
+    }
+
+    /// Avant que le magasin range `m` : faut-il notifier ?
     pub(super) fn desk_before(&self, m: &Message) -> Pending {
         let facts = notify::facts(&self.store, m, self.window_focused());
-        let ping = facts.author != facts.me && (m.guild_id.is_none() || notify::pings(&self.store.account.notifs, &facts));
         let alert = notify::alert(&self.store, m, self.window_focused(), self.lang, self.h24());
         // Salon ouvert, fenêtre au premier plan, bas du salon à l'écran : pas de
         // notification, mais le son discret du client officiel.
         let latest = self.store.chans.get(&m.channel_id).is_some_and(|cs| cs.at_latest());
         let cue = notify::open_channel_cue(&self.store.account.notifs, &facts, latest);
-        Pending { channel: m.channel_id, message: m.id, ping, alert, cue }
+        Pending { channel: m.channel_id, message: m.id, alert, cue }
     }
 
-    /// Après : mention comptée (si le magasin a marqué le salon), notification, son, clignotement.
+    /// Après : notification, son, clignotement.
     pub(super) fn desk_after(&mut self, p: Pending) {
-        if p.ping && self.store.mentioned().contains(&p.channel) {
-            self.desk.mentions.add(p.channel);
-        }
         if let Some(kind) = p.cue
             && self.desk.throttle.allow(p.channel, Instant::now())
         {
@@ -278,7 +305,7 @@ impl App {
         if prefs.sound_on(a.kind) && !self.local.prefs.sounds_muted() {
             self.desk.backend.sound(a.kind, prefs.volume);
         }
-        if prefs.badge && (a.kind == Kind::Mention || a.guild.is_none()) && !self.window_focused() {
+        if prefs.flash && (a.kind == Kind::Mention || a.guild.is_none()) && !self.window_focused() {
             self.ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
     }
@@ -327,7 +354,7 @@ impl App {
             if prefs.toasts && !self.local.prefs.toasts_muted() {
                 self.desk.backend.toast(a);
             }
-            if prefs.badge && !self.window_focused() {
+            if prefs.flash && !self.window_focused() {
                 self.ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
             }
         }
@@ -479,7 +506,7 @@ impl App {
         if self.desk.hidden && !prefs.tray {
             self.show_window();
         }
-        let count = if self.online() { self.desk.mentions.total(self.store.mentioned()) } else { 0 };
+        let count = if self.online() { self.store.mention_total() } else { 0 };
         let count = if prefs.badge { count } else { 0 };
         let title = notify::window_title(count);
         if self.desk.title.as_ref() != Some(&title) {
@@ -499,7 +526,7 @@ impl App {
             lang: self.lang,
             status,
             accent: rgb(self.theme.colors.accent),
-            badge: rgb(self.theme.colors.danger),
+            badge: danger,
             voice,
             self_mute: self.store.voice.self_mute,
             self_deaf: self.store.voice.self_deaf,
@@ -635,6 +662,9 @@ impl App {
         });
         if let Some(v) = toggle(ui, nt::BADGE.get(lang), nt::BADGE_TIP.get(lang), Some(p.badge), true) {
             p.badge = v;
+        }
+        if let Some(v) = toggle(ui, nt::FLASH.get(lang), nt::FLASH_TIP.get(lang), Some(p.flash), true) {
+            p.flash = v;
         }
         if let Some(v) = toggle(ui, nt::TRAY.get(lang), nt::TRAY_TIP.get(lang), Some(p.tray), true) {
             p.tray = v;
@@ -907,6 +937,36 @@ mod tests {
         assert!(app.desk.hidden, "la fenêtre est restée masquée");
     }
 
+    /// Fenêtre masquée : ni relevé de recouvrement, ni réveil d'une seconde, même si l'état
+    /// d'avant disait « recouverte ».
+    #[test]
+    fn a_hidden_window_never_asks_for_the_cover_recheck() {
+        use crate::rendu::cadence::Presence;
+        let r = Recorder::default();
+        let (mut app, _log) = app(&r);
+        // Sans la garde, covered() resterait vrai et le relevé d'une seconde serait demandé à chaque passe.
+        crate::platform::couverture::force_covered(true);
+        for (main, tray) in [(true, false), (false, true)] {
+            app.main_hidden = main;
+            app.desk.hidden = tray;
+            app.desk.covered = true;
+            let ctx = app.ctx.clone();
+            let mut seen = None;
+            let mut delay = Duration::ZERO;
+            for i in 0..4 {
+                let input = egui::RawInput { time: Some(f64::from(i)), ..Default::default() };
+                let out = ctx.run_ui(input, |_ui| {
+                    seen = Some(app.presence());
+                });
+                delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).expect("fenêtre principale");
+            }
+            assert_eq!(seen, Some(Presence::Inactive));
+            assert!(!app.desk.covered, "recouvrement remis à faux");
+            assert!(delay > Duration::from_secs(1), "aucune image demandée dans la seconde : {delay:?}");
+        }
+        crate::platform::couverture::force_covered(false);
+    }
+
     fn badges(r: &Recorder) -> Vec<u32> {
         r.calls().into_iter().filter_map(|c| if let Call::Badge(n) = c { Some(n) } else { None }).collect()
     }
@@ -976,5 +1036,55 @@ mod tests {
             app.desk_badge(0);
         }
         assert_eq!(badges(&r), [3, 4, 0]);
+    }
+
+    /// Titre, icône de la zone de notification et pastille lisent le magasin : juste après un
+    /// redémarrage (comptes du READY, aucun message reçu ici), le compte est déjà le bon ; le point
+    /// de la zone de notification est au rouge des aplats.
+    #[test]
+    fn the_count_comes_from_the_store_after_a_restart() {
+        use crate::state::relations::{ReadState, RelationsEvent};
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        let reads = vec![ReadState { channel_id: MP, last_acked: 1, mentions: 4 }];
+        app.store.apply(Event::Relations(RelationsEvent::Ready { relations: vec![], people: vec![], dms: vec![], reads: Some(reads), heads: vec![(MP, 50)] }));
+        frame(&mut app);
+        assert_eq!(app.desk.title.as_deref(), Some("(4) Ferrocord"));
+        let tray = last_tray(&r);
+        assert_eq!(tray.mentions, 4);
+        assert_eq!(tray.badge, rgb(app.theme.danger_fill()), "point de la zone de notification : le rouge des aplats");
+        assert_eq!(badges(&r).last(), Some(&4));
+    }
+
+    fn attention_requests(app: &mut super::super::App) -> usize {
+        let out = app.ctx.clone().run_ui(egui::RawInput::default(), |_ui| {});
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(0, |v| v.commands.iter().filter(|c| matches!(c, ViewportCommand::RequestUserAttention(_))).count())
+    }
+
+    /// « Clignotement » est un réglage à part de « Pastille » : coupé, la fenêtre ne clignote pas
+    /// mais le titre garde son compte ; la pastille coupée laisse le clignotement.
+    #[test]
+    fn flashing_is_separate_from_the_badge() {
+        use crate::state::notify::Alert;
+        let alert = || Alert { guild: None, channel: MP, kind: Kind::Message, title: "Alice".into(), place: None, body: "salut".into(), avatar: None, header: None };
+        let r = Recorder::default();
+        let (mut app, _) = app(&r);
+        app.desk.hidden = true;
+        let _ = attention_requests(&mut app);
+        app.desk.prefs = DeskPrefs { flash: false, ..DeskPrefs::default() };
+        app.desk_alert(alert());
+        assert_eq!(attention_requests(&mut app), 0, "clignotement coupé");
+        app.desk.throttle = Throttle::default();
+        app.desk.prefs = DeskPrefs { badge: false, flash: true, ..DeskPrefs::default() };
+        app.desk_alert(alert());
+        assert_eq!(attention_requests(&mut app), 1, "pastille coupée : la fenêtre clignote");
+        // Pastille coupée : titre sans compte ; pastille posée : le titre le dit.
+        app.store.apply(Event::Relations(crate::state::relations::RelationsEvent::Ready { relations: vec![], people: vec![], dms: vec![], reads: Some(vec![crate::state::relations::ReadState { channel_id: MP, last_acked: 1, mentions: 2 }]), heads: vec![(MP, 50)] }));
+        app.desk.hidden = false;
+        frame(&mut app);
+        assert_eq!(app.desk.title.as_deref(), Some("Ferrocord"));
+        app.desk.prefs = DeskPrefs { flash: false, ..DeskPrefs::default() };
+        frame(&mut app);
+        assert_eq!(app.desk.title.as_deref(), Some("(2) Ferrocord"), "clignotement coupé : le titre compte quand même");
     }
 }

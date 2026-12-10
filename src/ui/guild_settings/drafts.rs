@@ -246,3 +246,96 @@ fn app_settings() -> App {
     frame(&mut app, Vec::new());
     app
 }
+
+/// Quelques images de suite (la mise en page se pose), la dernière rendue.
+fn settled(app: &mut App) -> egui::FullOutput {
+    let mut out = shown(app);
+    for _ in 0..3 {
+        out = shown(app);
+    }
+    out
+}
+
+/// Vue d'ensemble du serveur, nom modifié : « Enregistrer » est dans l'écran sans défilement, dans les
+/// préréglages calqués (barre flottante) comme dans les autres (panneau du bas). Les calqués montrent
+/// le texte et les deux boutons communs.
+#[test]
+fn overview_save_button_is_visible_without_scrolling() {
+    use crate::theme::Preset;
+    let find = super::super::tests::find;
+    for preset in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair, Preset::Rouille, Preset::Minuit] {
+        let (mut app, _) = with_overview_draft();
+        app.theme = preset.tokens();
+        let win = app.guild_settings.win.expect("fenêtre");
+        app.guild_settings.win = Some(GuildSettings { page: Page::Overview, ..win });
+        let out = settled(&mut app);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let save = find(&out, crate::i18n::table::admin::t::SAVE.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Enregistrer » introuvable", preset.key()));
+        let reset = find(&out, crate::i18n::table::admin::t::RESET.get(Lang::Fr)).unwrap_or_else(|| panic!("{} : « Réinitialiser » introuvable", preset.key()));
+        assert!(screen.contains_rect(save) && screen.contains_rect(reset), "{} : boutons hors de l'écran ({save:?})", preset.key());
+        if app.theme.calque() {
+            use super::super::settings::shell::{notice_save, notice_text};
+            assert!(super::super::tests::find_text(&out, notice_text(Lang::Fr)).is_some(), "{} : texte commun de la barre introuvable", preset.key());
+            assert!(find(&out, notice_save(Lang::Fr, false)).is_some(), "{} : « Enregistrer les modifications » introuvable", preset.key());
+            assert!(save.bottom() <= 700.0 - 20.0 && reset.bottom() <= 700.0 - 20.0, "{} : barre flottante à 20 du bas", preset.key());
+        }
+    }
+}
+
+/// Hors calqués, le panneau du bas est décidé avant la page : profil chargé sans aucune saisie, ou
+/// mis à jour par la passerelle, la première image n'a pas de barre « Réinitialiser » (le brouillon
+/// suit le profil avant le panneau).
+#[test]
+fn overview_bar_is_not_shown_without_edits_on_the_first_frame() {
+    use crate::theme::Preset;
+    let reset = crate::i18n::table::admin::t::RESET.get(Lang::Fr);
+    for preset in [Preset::Minuit, Preset::Rouille, Preset::Sombre] {
+        let mut app = app();
+        app.theme = preset.tokens();
+        app.open_guild_settings(G, Some(Page::Overview));
+        // Fenêtre posée (profil pas encore chargé), puis le profil arrive : première image avec lui.
+        settled(&mut app);
+        app.store.guild_admin.profile = Some(Load::Ready(profile()));
+        assert!(!app.overview_bar_shown(), "{} : brouillon pas encore parti du profil, pas de barre", preset.key());
+        let first = shown(&mut app);
+        assert!(super::super::tests::find(&first, reset).is_none(), "{} : barre à tort à la première image", preset.key());
+        settled(&mut app);
+        // Mise à jour du profil par la passerelle : aucune modification de ma part.
+        app.store.guild_admin.profile = Some(Load::Ready(GuildProfile { name: "Autre".into(), ..profile() }));
+        assert!(!app.overview_bar_shown(), "{} : base différente du profil, pas de barre", preset.key());
+        let next = shown(&mut app);
+        assert!(super::super::tests::find(&next, reset).is_none(), "{} : barre à tort après une mise à jour", preset.key());
+    }
+}
+
+/// Éditeur de rôle : le brouillon qui devient modifié ne fait pas bouger l'éditeur (la barre n'est plus
+/// dans le flux, qui descendait d'environ 84), dans aucun préréglage ; la barre apparaît, visible.
+#[test]
+fn role_editor_does_not_move_when_the_draft_turns_dirty() {
+    use crate::theme::Preset;
+    let find = super::super::tests::find;
+    let tab = crate::i18n::table::roles::t::TAB_PERMISSIONS.get(Lang::Fr);
+    let note = crate::i18n::table::roles::t::P_ADMINISTRATOR.get(Lang::Fr);
+    let reset = crate::i18n::table::roles::t::RESET.get(Lang::Fr);
+    for preset in [Preset::Sombre, Preset::Clair, Preset::Rouille, Preset::Compact] {
+        let mut app = app();
+        app.theme = preset.tokens();
+        app.open_guild_settings(G, Some(Page::Roles));
+        frame(&mut app, Vec::new());
+        roles::open_role_for_test(&mut app, G, false);
+        let before = settled(&mut app);
+        assert!(find(&before, reset).is_none(), "{} : pas de barre sans brouillon", preset.key());
+        let (tab0, note0) = (find(&before, tab).expect("onglet"), find(&before, note).expect("note"));
+        roles::open_role_for_test(&mut app, G, true);
+        let after = settled(&mut app);
+        assert_eq!(find(&after, tab), Some(tab0), "{} : l'onglet ne bouge pas", preset.key());
+        assert_eq!(find(&after, note), Some(note0), "{} : un interrupteur ne bouge pas", preset.key());
+        let bar = find(&after, reset).unwrap_or_else(|| panic!("{} : barre absente", preset.key()));
+        if app.theme.calque() {
+            use super::super::settings::shell::{notice_save, notice_text};
+            assert!(super::super::tests::find_text(&after, notice_text(Lang::Fr)).is_some(), "{} : texte commun de la barre introuvable", preset.key());
+            assert!(find(&after, notice_save(Lang::Fr, false)).is_some(), "{} : « Enregistrer les modifications » introuvable", preset.key());
+        }
+        assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)).contains_rect(bar), "{} : barre hors de l'écran", preset.key());
+    }
+}

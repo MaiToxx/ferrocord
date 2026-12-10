@@ -47,6 +47,9 @@ pub struct AudioPrefs {
     /// Windows a les extensions). Coupé par défaut : pas encore éprouvé sur
     /// de vrais appels, et H.264 marche partout.
     pub extra_codecs: bool,
+    /// Avertit en appel quand le micro n'envoie aucun son (niveau sous −90 dBFS
+    /// pendant 5 s, micro ouvert), une fois par appel. Actif par défaut.
+    pub warn_silent_mic: bool,
 }
 
 impl Default for AudioPrefs {
@@ -65,6 +68,7 @@ impl Default for AudioPrefs {
             auto_gain: true,
             global_keys: false,
             extra_codecs: false,
+            warn_silent_mic: true,
         }
     }
 }
@@ -98,6 +102,7 @@ const K_ECHO: &str = "annulation_echo";
 const K_GAIN: &str = "gain_automatique";
 const K_GLOBAL: &str = "raccourcis_globaux";
 const K_EXTRA_CODECS: &str = "codecs_vp9_av1";
+const K_WARN_SILENT: &str = "avertir_micro_silencieux";
 const MODE_VOICE: &str = "voix";
 const MODE_PTT: &str = "appui";
 
@@ -133,7 +138,7 @@ impl AudioPrefs {
             self.input_volume, self.output_volume, self.auto_threshold, self.threshold_db
         );
         s += &format!("{K_RELEASE} = {}\n{K_NOISE} = {}\n{K_ECHO} = {}\n{K_GAIN} = {}\n", self.ptt_release_ms, self.noise_suppression, self.echo_cancellation, self.auto_gain);
-        s += &format!("{K_GLOBAL} = {}\n{K_EXTRA_CODECS} = {}\n", self.global_keys, self.extra_codecs);
+        s += &format!("{K_GLOBAL} = {}\n{K_EXTRA_CODECS} = {}\n{K_WARN_SILENT} = {}\n", self.global_keys, self.extra_codecs, self.warn_silent_mic);
         s
     }
 
@@ -163,6 +168,7 @@ impl AudioPrefs {
                 K_GAIN => p.auto_gain = v.as_bool().unwrap_or(p.auto_gain),
                 K_GLOBAL => p.global_keys = v.as_bool().unwrap_or(p.global_keys),
                 K_EXTRA_CODECS => p.extra_codecs = v.as_bool().unwrap_or(p.extra_codecs),
+                K_WARN_SILENT => p.warn_silent_mic = v.as_bool().unwrap_or(p.warn_silent_mic),
                 _ => {}
             }
         }
@@ -249,6 +255,7 @@ mod tests {
             auto_gain: false,
             global_keys: true,
             extra_codecs: true,
+            warn_silent_mic: false,
         };
         assert_eq!(parse(&p.to_toml()), p);
         assert_eq!(parse(&AudioPrefs::default().to_toml()), AudioPrefs::default());
@@ -270,6 +277,13 @@ mod tests {
     fn damaged_values_fall_back() {
         let got = parse("[voix]\nvolume_entree = 900\nseuil_db = -500\nmode = \"telepathie\"\ngain_automatique = 3\nentree = \"\"\ninconnu = 1\n");
         assert_eq!((got.input_volume, got.threshold_db, got.mode, got.auto_gain, got.input_device), (VOLUME_MAX, THRESHOLD_MIN_DB, InputMode::Voice, true, None));
+    }
+
+    #[test]
+    fn the_silent_mic_warning_is_on_by_default_and_saved() {
+        assert!(AudioPrefs::default().warn_silent_mic);
+        assert!(parse("[voix]\n").warn_silent_mic, "clé absente : actif");
+        assert!(!parse("[voix]\navertir_micro_silencieux = false\n").warn_silent_mic);
     }
 
     #[test]

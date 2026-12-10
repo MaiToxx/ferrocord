@@ -9,6 +9,9 @@
 //! - chaque couche est décodée **en flux** par un fil à elle, une image à la
 //!   fois, à la taille affichée (au plus [`MAX_LAYER_PIXELS`] pixels) ; le fil
 //!   attend que l'interface ait pris une image avant de décoder la suivante ;
+//! - les fichiers des couches passent par le cache d'images
+//!   ([`Images::fetch_cached`]) : mémoire quelques minutes, puis disque ;
+//!   rouvrir la même carte ne retélécharge rien ;
 //! - par couche : le fichier compressé, le canevas du décodeur, une texture
 //!   et une image en attente. Au plus [`MAX_LAYERS`](crate::state::effects::MAX_LAYERS)
 //!   couches et [`MAX_BYTES`] octets compressés par effet ;
@@ -118,10 +121,11 @@ fn start_fetch(images: &Images, ctx: &egui::Context, slot: &Slot, url: &str) {
     *f = Fetch::Pending;
     drop(f);
     let (back, ctx) = (slot.clone(), ctx.clone());
-    let sent = images.fetch_raw(url.to_string(), move |res| {
+    // Par le cache (mémoire, puis disque) : refermer et rouvrir la carte ne retélécharge rien.
+    let sent = images.fetch_cached(url.to_string(), move |res| {
         if let Ok(mut f) = back.lock() {
             *f = match res {
-                Ok(b) if b.len() <= MAX_BYTES => Fetch::Ready(b.into()),
+                Ok(b) if b.len() <= MAX_BYTES => Fetch::Ready(b),
                 _ => Fetch::Failed,
             };
         }
@@ -348,7 +352,8 @@ impl Stage {
             }
         }
         if let Some(d) = wake {
-            ctx.request_repaint_after(d);
+            // Sur la grille commune des animations : les échéances voisines se réunissent.
+            ctx.request_repaint_after(crate::rendu::cadence::wake_after(d));
         }
     }
 }
@@ -356,7 +361,7 @@ impl Stage {
 impl super::App {
     /// Un profil affiché porte un effet : sa configuration est demandée (une fois).
     pub(super) fn want_profile_effect(&mut self, s: &super::profile::Shown) {
-        if let Some((id, sku)) = s.profile.as_ref().and_then(crate::state::profiles::Profile::effect_ref) {
+        if let Some((id, sku)) = s.profile.as_deref().and_then(crate::state::profiles::Profile::effect_ref) {
             self.store.want_effect(id, sku);
         }
     }
@@ -364,7 +369,7 @@ impl super::App {
     /// Effet du profil `s` par-dessus sa fenêtre `card`. Animé seulement si
     /// les GIF jouent d'eux-mêmes (« réduire les animations » : image fixe).
     pub(super) fn paint_profile_effect(&self, painter: &egui::Painter, s: &super::profile::Shown, card: Rect, radius: CornerRadius) {
-        let Some(cfg) = s.profile.as_ref().and_then(crate::state::profiles::Profile::effect).and_then(|id| self.store.effects.config(id)) else { return };
+        let Some(cfg) = s.profile.as_deref().and_then(crate::state::profiles::Profile::effect).and_then(|id| self.store.effects.config(id)) else { return };
         let play = super::motion::get_in(painter.ctx(), painter.layer_id()).gifs == super::motion::Play::Always;
         self.profile_fx.paint(painter, &self.images, &cfg, card, radius, play);
     }

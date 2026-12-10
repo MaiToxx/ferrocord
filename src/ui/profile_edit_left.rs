@@ -321,7 +321,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap(t);
             let (rect, r) = tile(ui, t, square, qt::ED_THEME_COLORS.get(lang));
-            let theme = shown.profile.as_ref().and_then(Profile::theme).map(|th| th.map(cosmetics::rgb));
+            let theme = shown.profile.as_deref().and_then(Profile::theme).map(|th| th.map(cosmetics::rgb));
             let inner = rect.shrink(1.0);
             if let Some([a, b]) = theme {
                 ui.painter().add(cosmetics::gradient_rect(inner, t.r_embed(), |p| cosmetics::mix(a, b, (p.y - inner.top()) / inner.height().max(1.0))));
@@ -351,7 +351,7 @@ impl App {
         if !e.on_guild {
             section_title(ui, t, lang, nt::EFFECT.get(lang), false, false);
             let (rect, r) = tile(ui, t, square, nt::EFFECT.get(lang));
-            let cfg = shown.profile.as_ref().and_then(Profile::effect).and_then(|id| self.store.effects.config(id));
+            let cfg = shown.profile.as_deref().and_then(Profile::effect).and_then(|id| self.store.effects.config(id));
             match &cfg {
                 Some(cfg) => {
                     // Proportions du canevas d'un effet (450 × 880), au milieu de la tuile.

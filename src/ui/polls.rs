@@ -35,6 +35,8 @@ pub(super) enum ExtraHit {
     Target(Ref),
     /// « Rejoindre » d'une carte d'invitation.
     Join(String),
+    /// « Rejoindre » d'une invitation de jeu : le message dans le client web.
+    OpenGame(String),
 }
 
 /// Geste à appliquer après la liste.
@@ -46,6 +48,7 @@ pub(super) enum ExtraAction {
     End(u64),
     Target(Ref),
     Join(String),
+    OpenGame(String),
     Publish(u64),
 }
 
@@ -229,7 +232,7 @@ pub(super) fn interact(lang: Lang, m: &Message, acts: &mut Acts, r: egui::Respon
         ExtraHit::Remove => super::a11y::button(&r, tx::REMOVE_VOTE.get(lang)),
         ExtraHit::End => super::a11y::button(&r, tx::END_POLL.get(lang)),
         ExtraHit::Target(_) => super::a11y::button(&r, crate::i18n::table::lotv::t::ALERT_JUMP.get(lang)),
-        ExtraHit::Join(_) => super::a11y::button(&r, tx::JOIN.get(lang)),
+        ExtraHit::Join(_) | ExtraHit::OpenGame(_) => super::a11y::button(&r, tx::JOIN.get(lang)),
     }
     let action = match hit {
         ExtraHit::Answer(id) => {
@@ -280,6 +283,12 @@ pub(super) fn interact(lang: Lang, m: &Message, acts: &mut Acts, r: egui::Respon
             }
             ExtraAction::Join(code)
         }
+        ExtraHit::OpenGame(url) => {
+            if !r.clicked() {
+                return;
+            }
+            ExtraAction::OpenGame(url)
+        }
     };
     acts.st.push(Action::Extra(action));
 }
@@ -292,6 +301,9 @@ pub(super) fn extras(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&
     poll_ui(ui, t, lang, m, acts, live);
     for code in &x.invites {
         super::invites::invite_card(ui, t, lang, images, code, acts);
+    }
+    if let Some(g) = &x.game {
+        super::invites::game_card(ui, t, lang, g, super::msg_actions::message_link(m), acts);
     }
     if x.crossposted {
         ui.label(RichText::new(tx::PUBLISHED.get(lang)).size(t.typography.small).color(t.colors.faint));
@@ -351,6 +363,7 @@ impl App {
             ExtraAction::Join(code) => {
                 self.store.join_invite_card(&code);
             }
+            ExtraAction::OpenGame(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
             ExtraAction::Publish(mid) => {
                 self.store.publish(cid, mid);
             }
@@ -408,7 +421,7 @@ impl App {
             return;
         }
         let busy = self.store.announce.following(cid);
-        if ui.add_enabled(!busy, egui::Button::new(RichText::new(tx::FOLLOW.get(self.lang)).small())).clicked() {
+        if ui.add_enabled(!busy, egui::Button::new(tx::FOLLOW.get(self.lang))).clicked() {
             self.polls_ui.follow = Some(cid);
         }
     }
@@ -472,7 +485,7 @@ impl App {
             |ui| {
                 crate::ui::settings::shell::page_style(ui, t);
                 ui.label(RichText::new(tx::QUESTION.get(lang)).small().color(t.colors.muted));
-                let q = ui.add(egui::TextEdit::singleline(&mut draft.question).char_limit(MAX_QUESTION).hint_text(tx::QUESTION_HINT.get(lang)).desired_width(f32::INFINITY));
+                let q = ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(&mut draft.question).char_limit(MAX_QUESTION).hint_text(tx::QUESTION_HINT.get(lang)).desired_width(f32::INFINITY)));
                 if draft.question.is_empty() && !q.has_focus() && !ui.memory(|m| m.focused().is_some()) {
                     q.request_focus();
                 }
@@ -484,7 +497,7 @@ impl App {
                         if n > 1 && super::util::icon_button(ui, t, Icon::Close, tx::REMOVE_ANSWER.get(lang)).clicked() {
                             remove = Some(i);
                         }
-                        ui.add(egui::TextEdit::singleline(a).char_limit(MAX_ANSWER).hint_text(tx::ANSWER_HINT.get(lang)).desired_width(f32::INFINITY));
+                        ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(a).char_limit(MAX_ANSWER).hint_text(tx::ANSWER_HINT.get(lang)).desired_width(f32::INFINITY)));
                     });
                 }
                 if let Some(i) = remove {

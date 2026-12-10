@@ -15,6 +15,7 @@ pub(super) mod list;
 mod overview;
 mod permissions;
 
+use crate::ui::form;
 use super::settings::nav::entry_row;
 use super::{settings::shell, App, ToastText};
 use crate::i18n::table::chadmin::{f, t as tx};
@@ -60,6 +61,9 @@ pub(super) struct EditWindow {
     perms: Option<permissions::Draft>,
     /// Fenêtre étroite : la liste des pages est affichée à la place de la page.
     nav_shown: bool,
+    /// Aperçu : le brouillon de la page prend une modification dès qu'il existe (`Some(true)` : sur les
+    /// permissions, l'avertissement de perte d'accès est déjà montré).
+    preview: bool,
     /// Fermeture refusée à cause d'un brouillon : la barre rougit et tremble.
     guard: shell::Guard,
 }
@@ -103,13 +107,25 @@ pub(super) fn channel_link(guild: u64, channel: u64) -> String {
     format!("https://discord.com/channels/{guild}/{channel}")
 }
 
-/// Bouton principal (couleur d'accent).
-fn primary(t: &Tokens, text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(t.colors.on_accent)).fill(t.colors.accent)
-}
-
-/// Bandeau « modifications non enregistrées » : (réinitialiser, enregistrer).
-fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: &str, guard: shell::Guard) -> (bool, bool) {
+/// Bandeau « modifications non enregistrées » : (réinitialiser, enregistrer). Préréglages calqués :
+/// la barre commune des paramètres, flottante au bas de la page (`warning` remplace le texte, en
+/// rouge) ; ailleurs, le bandeau du panneau du bas.
+fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label: &str, guard: shell::Guard, warning: Option<&str>) -> (bool, bool) {
+    if t.calque() {
+        let notice = shell::Notice {
+            text: warning.unwrap_or_else(|| shell::notice_text(lang)),
+            ink: warning.map(|_| t.colors.danger),
+            reset: shell::notice_reset(lang),
+            save: if busy { shell::notice_save(lang, true) } else { save_label },
+            busy,
+            can_save: true,
+            guard,
+        };
+        return shell::unsaved_notice(ui, t, shell::notice_view(ui), &notice);
+    }
+    if let Some(w) = warning {
+        ui.label(RichText::new(w).color(t.colors.danger));
+    }
     let (mut reset, mut save) = (false, false);
     ui.add_space(t.spacing.category_gap);
     let shift = guard.offset(ui.ctx());
@@ -117,7 +133,7 @@ fn unsaved_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, busy: bool, save_label
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
             reset = ui.add_enabled(!busy, egui::Button::new(tx::RESET.get(lang)).frame(false)).clicked();
-            save = ui.add_enabled(!busy, primary(t, save_label)).clicked();
+            save = ui.add_enabled(!busy, form::page_accent(t, save_label)).clicked();
             if busy {
                 crate::ui::spinner::spinner(ui);
             }
@@ -134,7 +150,7 @@ impl App {
         }
         let same = self.chan_ui.edit.as_ref().is_some_and(|e| e.channel == channel);
         if !same {
-            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false, guard: Default::default() });
+            self.chan_ui.edit = Some(EditWindow { channel, page, overview: None, perms: None, nav_shown: false, preview: false, guard: Default::default() });
             self.store.load_channel(channel);
             // Salon vocal : sa page propose les régions.
             if self.store.voice.channel(channel).is_some() {
@@ -144,6 +160,13 @@ impl App {
             e.page = page;
         }
         true
+    }
+
+    /// Aperçu : un brouillon modifié dans « Modifier le salon » (la barre des modifications s'affiche).
+    pub fn preview_channel_draft(&mut self) {
+        if let Some(e) = self.chan_ui.edit.as_mut() {
+            e.preview = true;
+        }
     }
 
     /// « Modifier le salon » sur une page (aperçu, tests) : « vue », « permissions », « invitations ».
@@ -244,7 +267,7 @@ impl App {
                         if self.chan_ui.edit.as_ref().is_some_and(|e| e.nav_shown) {
                             self.edit_nav(ui, &t);
                         } else {
-                            if ui.button(tx::ALL_PAGES.get(self.lang)).clicked()
+                            if ui.add(form::page(&t, tx::ALL_PAGES.get(self.lang))).clicked()
                                 && let Some(e) = self.chan_ui.edit.as_mut()
                             {
                                 e.nav_shown = true;
@@ -395,7 +418,8 @@ impl App {
             Page::Permissions => e.perms.as_ref().is_some_and(permissions::Draft::changed),
             _ => false,
         });
-        if dirty {
+        // Calqués : la barre flotte au bas de la page, dessinée dans la zone de défilement.
+        if dirty && !t.calque() {
             egui::Panel::bottom(if page == Page::Overview { "barre-salon-vue" } else { "barre-salon-permissions" }).frame(egui::Frame::new()).resizable(false).show(ui, |ui| match page {
                 Page::Overview => self.overview_bar(ui, t, channel),
                 Page::Permissions => self.permissions_bar(ui, t, channel),
@@ -412,6 +436,13 @@ impl App {
                 Page::Integrations => integrations::open(self, channel),
             }
             shell::page_end(ui);
+            if dirty && t.calque() {
+                match page {
+                    Page::Overview => self.overview_bar(ui, t, channel),
+                    Page::Permissions => self.permissions_bar(ui, t, channel),
+                    _ => {}
+                }
+            }
         });
     }
 }
@@ -524,6 +555,24 @@ mod tests {
         let cmds = sent(&net);
         let [ChanCmd::Modify { channel_id: TEXT, patch }] = cmds.as_slice() else { panic!("{cmds:?}") };
         assert_eq!((patch.slowmode, patch.name.clone(), patch.topic.clone()), (Some(30), None, None));
+    }
+
+    /// Brouillon sale dans les préréglages calqués : le texte et les boutons sont ceux des autres barres
+    /// (rôle, serveur, profil), « Enregistrer les modifications » compris.
+    #[test]
+    fn dirty_draft_shows_the_common_bar_texts() {
+        let mut a = app(Online::default());
+        a.set_theme(crate::theme::Preset::Sombre.tokens());
+        assert!(a.show_channel_settings(TEXT, "vue"));
+        a.store.apply(Event::ChannelAdmin(ChanEvent::Details(Details { id: TEXT, guild_id: Some(G), kind: 0, name: "général".into(), ..Details::default() })));
+        shown(&mut a);
+        if let Some(d) = a.chan_ui.edit.as_mut().and_then(|e| e.overview.as_mut()) {
+            d.set_slowmode(30);
+        }
+        let out = shown(&mut a);
+        assert!(super::super::tests::find_text(&out, shell::notice_text(Lang::Fr)).is_some(), "texte commun : {:?}", labels(&out));
+        assert!(find(&out, shell::notice_reset(Lang::Fr)).is_some());
+        assert!(find(&out, shell::notice_save(Lang::Fr, false)).is_some());
     }
 
     /// « Intégrations » ferme la fenêtre : avec un brouillon sale, le choix de la page est refusé.

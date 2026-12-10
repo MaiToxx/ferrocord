@@ -41,6 +41,8 @@ pub(super) enum Action<'a> {
     Media(super::player::Hit<'a>),
     /// « Afficher l'original » sous une traduction (lot E3) : (salon, message).
     Original(u64, u64),
+    /// « Déplier » / « Replier » l'aperçu d'un fichier texte (pièce jointe) : son identifiant.
+    Preview(u64),
 }
 
 /// Zones cliquables des pièces jointes et embeds d'un message.
@@ -116,6 +118,7 @@ impl<'a> Hot<'a> {
                 }
                 Action::Media(_) => {}
                 Action::Original(channel, message) => super::translate::ask(ui.ctx(), channel, message, false),
+                Action::Preview(id) => super::text_preview::toggle(ui.ctx(), id),
             }
         }
     }
@@ -216,6 +219,9 @@ pub(super) struct Tile<'a> {
     /// Marquée « contenu sensible » : masquée selon le réglage du compte.
     pub sensitive: bool,
     pub gif: bool,
+    /// GIF servi en vidéo (embed `gifv`) : adresse du MP4 que `fetch`, sa
+    /// vignette, anime selon « Lire les GIF ».
+    pub clip: Option<&'a str>,
     /// Vidéo : triangle de lecture par-dessus.
     pub play: bool,
     /// Clic : visionneuse ou ouverture externe.
@@ -302,14 +308,20 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
         match &a.voice {
             Some(note) => super::voice_note::voice_card(ui, t, lang, images.is_some(), a, note, hot),
             None if inline && super::player::playable(a) => super::player::card(ui, t, lang, images, a, hot),
-            None => file_card(ui, t, lang, images.is_some(), a, hot),
+            None => {
+                file_card(ui, t, lang, images.is_some(), a, hot);
+                // Fichier texte ou de code : ses premières lignes, sous la carte (lot L39).
+                if inline {
+                    super::text_preview::show(ui, t, lang, images, a, hot);
+                }
+            }
         }
     }
 }
 
 pub(super) fn attachment_tile(a: &Attachment) -> Tile<'_> {
     let image = a.image_ref();
-    let src = ViewSrc { image, fetch: a.fetch_url(), original: &a.url, width: a.width, height: a.height, alt: a.description.as_deref(), name: a.display_name() };
+    let src = ViewSrc { image, fetch: a.fetch_url(), original: &a.url, width: a.width, height: a.height, alt: a.description.as_deref(), name: a.display_name(), animated: a.animated };
     Tile {
         image,
         fetch: Some(a.fetch_url()),
@@ -318,6 +330,7 @@ pub(super) fn attachment_tile(a: &Attachment) -> Tile<'_> {
         spoiler: a.spoiler,
         sensitive: a.explicit,
         gif: a.animated,
+        clip: None,
         play: false,
         click: Some(Action::View(src)),
         alt: a.description.as_deref(),
@@ -381,7 +394,11 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
     let state = match tile.fetch {
         Some(url) if tile.gif && veil.is_none() => {
             let play = super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(super::motion::hovered(ui, rect));
-            images.get_media_moving(tile.image, url, request_size(rect.size(), cover, tile.width, tile.height), play)
+            let size = request_size(rect.size(), cover, tile.width, tile.height);
+            match tile.clip {
+                Some(clip) => images.get_clip_moving(tile.image, url, clip, size, play),
+                None => images.get_media_moving(tile.image, url, size, play),
+            }
         }
         Some(url) => images.get_media(tile.image, url, request_size(rect.size(), cover, tile.width, tile.height)),
         None => Image::Failed,

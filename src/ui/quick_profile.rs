@@ -23,7 +23,7 @@ use crate::state::model::User;
 use crate::state::people::{Activity, ActivityEmoji, ActivityKind, Presence, Status};
 use crate::state::profiles::Profile;
 use crate::state::usersettings::schema::{CustomStatus, Key, SValue};
-use crate::theme::icons::{self, Icon};
+use crate::theme::icons::Icon;
 use crate::theme::{Elevation, Tokens};
 use eframe::egui::{self, Align2, Color32, Id, RichText, Sense};
 use std::cell::{Cell, RefCell};
@@ -110,20 +110,44 @@ fn status_modal_id() -> Id {
     Id::unique("ferrocord.mon-compte.statut")
 }
 
-/// Bouton « retirer » posé sur la ligne du statut personnalisé.
-fn clear_button_id() -> Id {
-    Id::unique("ferrocord.mon-compte.retirer-statut")
-}
-
 /// Fond d'un bloc de lignes, à poser sur le fond de la carte.
 fn block_fill(t: &Tokens) -> Color32 {
     t.colors.text_strong.gamma_multiply(BLOCK_TINT)
 }
 
+/// Cadre d'un bloc de lignes. Calqués : marge de 8, rayon de 8 ; le fond est la surface la plus haute
+/// du client (Sombre, Onyx, Clair), cernée d'un filet de 1 dans Clair seulement ; Cendre et profil à
+/// thème (`themed`) gardent la teinte translucide. Ailleurs : le bloc teinté d'avant.
+fn block_frame(t: &Tokens, themed: bool, margin: i8) -> egui::Frame {
+    if !t.calque() {
+        return egui::Frame::new().fill(block_fill(t)).corner_radius(t.r_embed()).inner_margin(egui::Margin::same(margin));
+    }
+    let fill = if themed { block_fill(t) } else { t.highest_fill(block_fill(t)) };
+    let outlined = !themed && t.exact() && t.is_light();
+    let frame = egui::Frame::new().fill(fill).corner_radius(t.card_row_radius());
+    if outlined { frame.stroke(egui::Stroke::new(1.0, t.edge_muted())).inner_margin(egui::Margin::same(margin - 1)) } else { frame.inner_margin(egui::Margin::same(margin)) }
+}
+
+/// Filet entre deux lignes d'un bloc (calqués : 1 de haut, en retrait de 4, 8 au-dessus et au-dessous,
+/// soit 17 en tout ; valeurs relevées sur le client). Rien ailleurs, où les lignes se touchent.
+fn rule(ui: &mut egui::Ui, t: &Tokens) {
+    if !t.calque() {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), RULE_HEIGHT), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().hline(rect.x_range().shrink(4.0), rect.center().y.floor() + 0.5, egui::Stroke::new(1.0, t.edge_subtle()));
+    }
+}
+
+/// Hauteur du filet entre deux lignes d'un bloc : 8, 1, 8.
+const RULE_HEIGHT: f32 = 17.0;
+
 /// Bloc de lignes de menu : carte arrondie au fond légèrement contrasté.
-fn block(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
-    let pad = t.spacing.item_y.round().clamp(0.0, 127.0) as i8;
-    egui::Frame::new().fill(block_fill(t)).corner_radius(t.r_embed()).inner_margin(egui::Margin::same(pad)).show(ui, |ui| {
+fn block(ui: &mut egui::Ui, t: &Tokens, themed: bool, add: impl FnOnce(&mut egui::Ui)) {
+    // Calqués : marge de 8 ; ailleurs, `item_y`.
+    let pad = if t.calque() { 8 } else { t.spacing.item_y.round().clamp(0.0, 127.0) as i8 };
+    block_frame(t, themed, pad).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui);
@@ -370,6 +394,23 @@ impl App {
         false
     }
 
+    /// Geste fait sur ma bulle de statut (carte du compte ou ma carte de profil) : la fenêtre du
+    /// statut s'ouvre, ou le statut est effacé. Vrai si un geste a été fait.
+    pub(super) fn own_bubble_gesture(&mut self, ctx: &egui::Context) -> bool {
+        use super::profile_parts::{take_bubble_gesture, BubbleGesture};
+        let Some(g) = take_bubble_gesture(ctx) else { return false };
+        match g {
+            BubbleGesture::Edit => {
+                self.quick.card = false;
+                self.open_custom_status();
+            }
+            BubbleGesture::Clear => {
+                self.quick_pick(ctx, Pick::SaveCustom(None));
+            }
+        }
+        true
+    }
+
     /// Carte de mon compte, ancrée au-dessus du panneau utilisateur `panel`,
     /// son sous-menu, et la fenêtre du statut personnalisé ; Échap ou un clic
     /// en dehors ferme le sous-menu, puis la carte. Vrai si « Gérer les
@@ -425,6 +466,11 @@ impl App {
             pick = self.account_card(ui, t, themed.as_ref(), &me, guild, &shown, avail);
         });
         let sub_rect = self.account_submenu(&ctx, &mut pick);
+        // Ma bulle de statut : un clic ouvre la fenêtre du statut, la croix l'efface.
+        if self.own_bubble_gesture(&ctx) {
+            self.quick.fresh = false;
+            return switch;
+        }
         // Pointeur sorti de la ligne et du sous-menu (ailleurs sur la carte,
         // dans la discussion, hors de la fenêtre) : le sous-menu se ferme
         // après un court délai, comme dans Discord. Avant 0.1.17, seule une
@@ -488,18 +534,18 @@ impl App {
                         // Comme dans le client : statut personnalisé en bulle (en-tête), badges en
                         // capsule, bio repliée sans titre, puis l'activité en cours dans sa carte.
                         self.identity_card(ui, t, &name, s, fill, false);
-                        if let Some(bio) = s.profile.as_ref().and_then(Profile::bio) {
+                        if let Some(bio) = s.profile.as_deref().and_then(Profile::bio) {
                             ui.add_space(super::profile::part_gap(t, t.spacing.item_y));
                             self.bio_folded(ui, t, me.id, guild, bio);
                         }
-                        self.games_row(ui, t, s);
+                        self.games_row(ui, t, s, themed.is_some());
                         match self.activity_cards(ui, t, s) {
                             Some(super::activity::CardClick::Settings) => activity = Some(Pick::ActivitySettings),
                             Some(super::activity::CardClick::Full) => activity = Some(Pick::FullProfile),
                             _ => {}
                         }
                         ui.add_space(t.spacing.item_x);
-                        pick = self.account_rows(ui, t, left..=left + width);
+                        pick = self.account_rows(ui, t, themed.is_some(), left..=left + width);
                         pick = pick.take().or(activity.take());
                     });
                 })
@@ -517,7 +563,7 @@ impl App {
     /// profil déjà reçu les donne (aucune requête d'ici). Une vignette par jeu
     /// dont l'image est connue (noms déjà demandés par l'éditeur de profil, ou
     /// liste des jeux détectables), trois au plus ; sinon le nombre de jeux.
-    fn games_row(&self, ui: &mut egui::Ui, t: &Tokens, s: &super::profile::Shown) {
+    fn games_row(&self, ui: &mut egui::Ui, t: &Tokens, s: &super::profile::Shown, themed: bool) {
         let Some(p) = s.profile.as_ref() else { return };
         let mut ids: Vec<u64> = Vec::new();
         for g in p.widgets.iter().flat_map(|w| &w.games) {
@@ -534,15 +580,17 @@ impl App {
         };
         let tiles: Vec<crate::state::model::ImageRef> = ids.iter().filter_map(|id| image(*id)).take(GAME_TILES).collect();
         let lang = self.lang;
-        let side = t.spacing.control_height.min(t.layout.small_avatar.max(24.0));
+        // Calqués : vignettes de 24 au rayon de 4, titre de 12 en 500 (valeurs relevées sur le client).
+        let side = if t.calque() { 24.0 } else { t.spacing.control_height.min(t.layout.small_avatar.max(24.0)) };
         ui.add_space(t.spacing.item_x);
         let pad = t.spacing.item_x.round().clamp(0.0, 127.0) as i8;
-        egui::Frame::new().fill(block_fill(t)).corner_radius(t.r_embed()).inner_margin(egui::Margin::symmetric(pad, (pad / 2).max(4))).show(ui, |ui| {
+        let frame = if t.calque() { block_frame(t, themed, 8) } else { block_frame(t, themed, pad).inner_margin(egui::Margin::symmetric(pad, (pad / 2).max(4))) };
+        frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(side);
                 let title = crate::i18n::table::profile::t::GAME_COLLECTION.get(lang);
-                ui.label(RichText::new(title).font(super::fonts::demi_font(t.typography.small + 1.0)).color(t.colors.text_strong));
+                ui.label(RichText::new(title).font(if t.calque() { super::fonts::medium_font(12.0) } else { super::fonts::demi_font(t.typography.small + 1.0) }).color(t.colors.text_strong));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = t.spacing.item_y;
                     if tiles.is_empty() {
@@ -550,8 +598,9 @@ impl App {
                     }
                     for tile in tiles.iter().rev() {
                         let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
-                        ui.painter().rect_filled(rect, t.r_row(), t.colors.bg3);
-                        super::util::paint_image(ui, &self.images, rect, Some(*tile), t.r_row());
+                        let radius = if t.calque() { egui::CornerRadius::same(4) } else { t.r_row() };
+                        ui.painter().rect_filled(rect, radius, t.colors.bg3);
+                        super::util::paint_image(ui, &self.images, rect, Some(*tile), radius);
                     }
                 });
             });
@@ -560,69 +609,45 @@ impl App {
 
     /// Les deux blocs de lignes de menu de la carte. `card_x` : bords gauche
     /// et droit de la carte, d'où partent les sous-menus.
-    fn account_rows(&mut self, ui: &mut egui::Ui, t: &Tokens, card_x: std::ops::RangeInclusive<f32>) -> Option<Pick> {
+    fn account_rows(&mut self, ui: &mut egui::Ui, t: &Tokens, themed: bool, card_x: std::ops::RangeInclusive<f32>) -> Option<Pick> {
         let lang = self.lang;
         let ready = self.store.account.proto_ready();
-        let enabled = ready && !self.store.account.proto_busy();
-        let now = self.store.now();
         let code = self.own_status_code().map(str::to_string);
         let status = code.as_deref().and_then(|c| STATUSES.iter().find(|(k, _)| *k == c)).map_or(qt::STATUS, |(_, l)| *l);
         let dot = code.as_deref().map_or(t.colors.muted, |c| status_color(t, c));
-        let custom = self.saved_custom_status().filter(|c| !c.expired(now)).is_some();
         let open = self.quick.sub.as_ref().map(|s| s.kind);
         // Aperçu : pas à la passe de mesure de la carte, où ses lignes ne sont pas à leur place.
         let forced = if ui.is_sizing_pass() { None } else { self.quick.sub_wanted.take() };
         let dismissed = self.quick.sub_dismissed;
         // Lignes à sous-menu : place (le sous-menu ouvert la suit) et survol.
         let mut subs = [(SubKind::Status, egui::Rect::NOTHING, false), (SubKind::Accounts, egui::Rect::NOTHING, false)];
-        let card = |lead: Lead, text: &'static str| Line { on_card: true, ..Line::new(lead, text) };
+        let card = |lead: Lead, text: &'static str| Line { on_card: true, themed, ..Line::new(lead, text) };
         let mut pick = None;
         // Ligne à sous-menu survolée ou activée, et ligne ordinaire survolée.
         let mut wanted = None;
         let mut plain = false;
-        block(ui, t, |ui| {
+        block(ui, t, themed, |ui| {
             let r = menu::line(ui, t, card(Lead::Icon(Icon::Pencil), qt::EDIT_PROFILE.get(lang)));
             plain |= r.hovered();
             if r.clicked() {
                 pick = Some(Pick::Edit);
             }
+            rule(ui, t);
             let r = menu::line(ui, t, Line { mark: Mark::Submenu, open: open == Some(SubKind::Status), ..card(Lead::Dot(dot), status.get(lang)) });
             subs[0] = (SubKind::Status, r.rect, r.hovered());
             if (r.hovered() && dismissed != Some(SubKind::Status)) || r.clicked() || forced == Some(SubKind::Status) {
                 wanted = Some((SubKind::Status, r.rect));
             }
-            let label = if custom { qt::EDIT_CUSTOM_STATUS } else { qt::SET_CUSTOM_STATUS };
-            let r = menu::line(ui, t, Line { mark: if custom { Mark::Slot } else { Mark::None }, ..card(Lead::Icon(Icon::Smile), label.get(lang)) });
-            plain |= r.hovered();
-            let mut cleared = false;
-            if custom {
-                // Croix posée sur la ligne : retire le statut d'un clic, sans ouvrir la fenêtre.
-                let slot = menu::mark_slot(t, r.rect);
-                let tip = qt::CLEAR_CUSTOM_STATUS.get(lang);
-                let cross = ui.interact(slot.expand(t.spacing.item_y), clear_button_id(), if enabled { Sense::click() } else { Sense::hover() });
-                cross.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
-                let hot = enabled && (cross.hovered() || cross.has_focus());
-                if hot {
-                    ui.painter().circle_filled(slot.center(), slot.width() / 2.0 + t.spacing.item_y / 2.0, block_fill(t).gamma_multiply(2.0));
-                }
-                let ink = if hot { t.colors.text_strong } else { t.colors.text };
-                icons::paint(Icon::Close, ui.painter(), slot.shrink(2.0), ink.gamma_multiply(if enabled { 1.0 } else { 0.45 }));
-                cleared = cross.clicked();
-                widgets::tip(cross, t, tip).on_hover_cursor(egui::CursorIcon::PointingHand);
-            }
-            if cleared {
-                pick = Some(Pick::SaveCustom(None));
-            } else if r.clicked() {
-                pick = Some(Pick::CustomStatus);
-            }
         });
-        ui.add_space(t.spacing.item_x);
-        block(ui, t, |ui| {
+        // Calqués : 12 entre les deux blocs (valeur relevée sur le client).
+        ui.add_space(if t.calque() { 12.0 } else { t.spacing.item_x });
+        block(ui, t, themed, |ui| {
             let r = menu::line(ui, t, Line { mark: Mark::Submenu, open: open == Some(SubKind::Accounts), ..card(Lead::Icon(Icon::Members), qt::SWITCH_ACCOUNT.get(lang)) });
             subs[1] = (SubKind::Accounts, r.rect, r.hovered());
             if (r.hovered() && dismissed != Some(SubKind::Accounts)) || r.clicked() || forced == Some(SubKind::Accounts) {
                 wanted = Some((SubKind::Accounts, r.rect));
             }
+            rule(ui, t);
             let r = menu::line(ui, t, card(Lead::Icon(Icon::Id), crate::i18n::t::PROFILE_COPY_ID.get(lang)));
             plain |= r.hovered();
             if r.clicked() {

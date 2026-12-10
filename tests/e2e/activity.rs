@@ -70,7 +70,16 @@ async fn setting_off_or_unknown_list_sends_nothing() {
     s.client.until("échec", |e| matches!(e, Event::Activity(ActivityEvent::DetectableFailed))).await;
     assert!(s.client.store.activity.failed);
     s.client.flush();
-    let quiet = tokio::time::timeout(Duration::from_millis(300), s.conn.recv()).await;
+    // Un battement de cœur (op 1) peut tomber dans la fenêtre sur un PC chargé : il ne compte pas.
+    let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let p = s.conn.recv().await;
+            if p["op"] != 1 {
+                return p;
+            }
+        }
+    })
+    .await;
     assert!(quiet.is_err(), "aucun paquet : {quiet:?}");
 }
 

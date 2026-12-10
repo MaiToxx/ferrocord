@@ -31,7 +31,7 @@ use crate::state::crop::{Crop, ImageKind};
 use crate::state::effects::Wearable;
 use crate::state::model::User;
 use crate::state::people::UserInfo;
-use crate::state::profiles::{Profile as FullProfile, ProfileState, ProfileText};
+use crate::state::profiles::{ProfileState, ProfileText};
 use crate::state::quests::Refused;
 use crate::state::tags::{Slot, StyleEdit};
 use crate::state::usersettings::extra::ImageTarget;
@@ -416,7 +416,7 @@ impl Editor {
             look: Default::default(),
         });
         let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
-        let profile = s.profile.get_or_insert_with(FullProfile::default);
+        let profile = std::sync::Arc::make_mut(s.profile.get_or_insert_with(Default::default));
         if let Some(m) = &self.main {
             let d = &m.draft;
             user.global_name = text(d.global_name.trim());
@@ -836,7 +836,7 @@ impl App {
             && let Some(mut p) = self.store.people.lock().profiles().profile(me.id, e.here).and_then(ProfileState::profile).cloned()
         {
             p.guild = None;
-            shown.profile = Some(p);
+            shown.profile = Some(std::sync::Arc::new(p));
         }
         e.apply_to(&mut shown, &me, &self.store);
         self.want_profile_effect(&shown);

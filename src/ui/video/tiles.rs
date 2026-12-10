@@ -49,10 +49,13 @@ pub(super) struct TileView {
     /// Voix d'une autre personne connectée : son identifiant, son volume et
     /// son muet pour moi, réglables depuis sa tuile.
     pub voice: Option<(u64, crate::state::voice::UserVoice)>,
+    /// Caméra d'une autre personne : son identifiant et « je ne reçois plus sa vidéo » (la tuile
+    /// montre alors son avatar), pour le menu de la tuile.
+    pub video_toggle: Option<(u64, bool)>,
 }
 
 impl TileView {
-    fn has_video(&self) -> bool {
+    pub(super) fn has_video(&self) -> bool {
         matches!(self.kind, TileKind::Person { camera: true } | TileKind::Stream { watching: true, .. })
     }
 
@@ -89,6 +92,8 @@ pub(super) enum TileAct {
     Volume { user: u64, volume: u16, done: bool },
     /// Voix, ou son d'un direct, coupé pour moi.
     LocalMute(u64, bool),
+    /// Ne plus recevoir (vrai) ou recevoir de nouveau (faux) la vidéo d'une personne.
+    VideoOff(u64, bool),
 }
 
 /// Largeur minimale du volet de volume d'une personne.
@@ -337,6 +342,8 @@ pub(super) struct Cx<'a> {
     /// Rectangles que l'appelant peint par-dessus la tuile (croix du plein écran,
     /// épingle de la fenêtre détachée) : les surimpressions des préréglages calqués les évitent.
     pub avoid: &'a [Rect],
+    /// Petites tuiles de la bande des autres : marges réduites des surimpressions (calqués).
+    pub compact: bool,
 }
 
 /// Rectangle de proportions `size` centré dans `area`, aussi grand que possible.
@@ -491,6 +498,12 @@ pub(super) fn overlay_places(t: &Tokens, rect: Rect, inp: &OverlayIn, avoid: &[R
     out
 }
 
+/// Coins d'un rectangle réduit de `by` de chaque côté : le rayon diminue d'autant.
+fn shrink_radius(r: egui::CornerRadius, by: f32) -> egui::CornerRadius {
+    let f = |v: u8| (f32::from(v) - by).max(0.0).round() as u8;
+    egui::CornerRadius { nw: f(r.nw), ne: f(r.ne), sw: f(r.sw), se: f(r.se) }
+}
+
 /// Petit bouton-icône posé sur une tuile.
 fn overlay_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, id: egui::Id, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> bool {
     let r = ui.interact(rect, id, Sense::click());
@@ -511,7 +524,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     let id = ui.scope_id().with(("tuile", &v.tile));
     let resp = ui.interact(rect, id, Sense::click());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    painter.rect_filled(rect, t.r_media(), t.colors.bg3);
+    painter.rect_filled(rect, t.r_media(), t.call_tile_fill());
     let tex = if v.has_video() { cx.screens.texture(ui.ctx(), cx.sink, &v.tile, rect, &painter) } else { None };
     let small = FontId::proportional(t.typography.small);
     // Où cliquer pour régler la voix de la personne : son avatar, ou son nom
@@ -538,15 +551,21 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
                 _ => None,
             });
             if let Some(n) = note {
-                painter.text(pos2(rect.center().x, a.bottom() + t.spacing.media_gap), egui::Align2::CENTER_TOP, n.get(lang), small.clone(), t.colors.muted);
+                painter.text(pos2(rect.center().x, a.bottom() + t.spacing.media_gap), egui::Align2::CENTER_TOP, n.get(lang), small.clone(), if t.calque() { t.on_media_dim() } else { t.colors.muted });
             }
         }
     }
     let pad = t.spacing.media_gap.max(2.0);
     // Anneau de parole.
     if v.speaking && matches!(v.kind, TileKind::Person { .. }) {
-        let w = (t.shapes.unread_ring * 1.5).max(2.0);
-        painter.rect_stroke(rect, t.r_media(), Stroke::new(w, t.colors.online), egui::StrokeKind::Inside);
+        if let Some((green, black)) = t.speaking_tile_ring() {
+            // Calqués : 2 de vert, puis 1 de noir au dedans.
+            painter.rect_stroke(rect, t.r_media(), green, egui::StrokeKind::Inside);
+            painter.rect_stroke(rect.shrink(green.width), shrink_radius(t.r_media(), green.width), black, egui::StrokeKind::Inside);
+        } else {
+            let w = (t.shapes.unread_ring * 1.5).max(2.0);
+            painter.rect_stroke(rect, t.r_media(), Stroke::new(w, t.colors.online), egui::StrokeKind::Inside);
+        }
     } else if focused {
         painter.rect_stroke(rect, t.r_media(), Stroke::new(t.shapes.focus.max(1.0), t.colors.accent), egui::StrokeKind::Inside);
     }
@@ -583,8 +602,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     let stopping = matches!((v.kind, &v.tile), (TileKind::Stream { watching: true, mine: false }, Tile::Stream(_)));
     let buttons = if hovered { usize::from(v.has_video()) * 2 + usize::from(stopping) } else { 0 };
     let inp = OverlayIn {
-        // Le drapeau des petites tuiles de la bande n'existe pas encore : marges de la grande tuile.
-        compact: false,
+        compact: cx.compact,
         live: live_galley.as_ref().map(|l| l.size() + vec2(pad * 2.0, pad / 2.0)),
         viewers_w: viewers_galley.as_ref().map(|g| g.size().x + icon + pad * 2.0),
         buttons,
@@ -593,32 +611,63 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
     };
     let places = overlay_places(t, rect, &inp, cx.avoid);
     let icons_n = usize::from(v.muted) + usize::from(v.deafened);
-    let extras = pad * 2.0 + icons_n as f32 * (icon + pad / 2.0);
+    // Étiquette du nom : marge au bord, remplissage, rayon, voile et encre. Calqués : valeurs du
+    // client, icônes d'état en encre de média (jamais en rouge sur ce voile) ; ailleurs, d'avant.
+    let look = t.tile_label_look(cx.compact);
+    let (margin, pad_x, pad_y, radius, veil, ink) = match look {
+        Some(l) => (l.margin, l.pad.x, l.pad.y, egui::CornerRadius::same(l.radius), l.veil, l.ink),
+        None => (pad, pad, pad / 2.0, t.r_row(), t.media_veil(), t.on_media()),
+    };
+    // Tuile avec vidéo (calqués) : les icônes d'état sont dans un disque à part, à côté du nom ;
+    // sans vidéo, elles sont dans l'étiquette.
+    let disc = look.filter(|_| v.has_video()).map(|l| (l.disc, l.disc_gap));
+    let in_pill = if disc.is_some() { 0 } else { icons_n };
+    let side_room = disc.map_or(0.0, |(d, g)| icons_n as f32 * (d + g));
+    let extras = pad_x * 2.0 + in_pill as f32 * (icon + pad / 2.0);
     let name_h = ui.fonts_mut(|f| f.row_height(&small));
     // Le nom s'arrête avant le bouton quand ils partagent la même hauteur, avec des points de suspension.
     let room = match watch {
-        Some(b) if b.bottom() > rect.bottom() - pad * 2.0 - name_h => b.left() - pad - (rect.left() + pad),
-        _ => rect.width() - pad * 2.0,
+        Some(b) if b.bottom() > rect.bottom() - pad * 2.0 - name_h => b.left() - pad - (rect.left() + margin),
+        _ => rect.width() - margin * 2.0,
     };
     // Au survol, les boutons du bas à droite et la barre de son prennent la place du nom.
     let room = match places.cluster_left {
-        Some(l) if t.calque() => room.min(l - places.gap - (rect.left() + pad)),
+        Some(l) if t.calque() => room.min(l - places.gap - (rect.left() + margin)),
         _ => room,
     };
-    let mut job = egui::text::LayoutJob::simple_singleline(v.name.clone(), small.clone(), t.on_media());
+    let room = (room - side_room).max(0.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(v.name.clone(), small.clone(), ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width((room - extras).max(0.0));
     let name = painter.layout_job(job);
     let pill_w = (name.size().x + extras).min(room);
-    let pill = Rect::from_min_size(pos2(rect.left() + pad, rect.bottom() - pad - name.size().y - pad), vec2(pill_w.max(0.0), name.size().y + pad));
-    painter.rect_filled(pill, t.r_row(), t.media_veil());
-    let mut x = pill.left() + pad;
-    for (on, ic) in [(v.muted, VIcon::MicOff), (v.deafened, VIcon::HeadphonesOff)] {
-        if on {
-            vicons::paint(ic, &painter, Rect::from_center_size(pos2(x + icon / 2.0, pill.center().y), Vec2::splat(icon)), t.on_media_danger());
-            x += icon + pad / 2.0;
+    let pill_h = name.size().y + 2.0 * pad_y;
+    let pill = Rect::from_min_size(pos2(rect.left() + margin, rect.bottom() - margin - pill_h), vec2(pill_w.max(0.0), pill_h));
+    painter.rect_filled(pill, radius, veil);
+    let mut x = pill.left() + pad_x;
+    let state_icons = [(v.muted, VIcon::MicOff), (v.deafened, VIcon::HeadphonesOff)];
+    let icon_ink = if look.is_some() { ink } else { t.on_media_danger() };
+    match disc {
+        None => {
+            for (on, ic) in state_icons {
+                if on {
+                    vicons::paint(ic, &painter, Rect::from_center_size(pos2(x + icon / 2.0, pill.center().y), Vec2::splat(icon)), icon_ink);
+                    x += icon + pad / 2.0;
+                }
+            }
+        }
+        Some((d, g)) => {
+            let mut left = pill.right() + g;
+            for (on, ic) in state_icons {
+                if on {
+                    let c = pos2(left + d / 2.0, pill.center().y);
+                    painter.circle_filled(c, d / 2.0, veil);
+                    vicons::paint(ic, &painter, Rect::from_center_size(c, Vec2::splat(icon)), icon_ink);
+                    left += d + g;
+                }
+            }
         }
     }
-    painter.with_clip_rect(pill.intersect(rect)).galley(pos2(x, pill.center().y - name.size().y / 2.0), name, t.on_media());
+    painter.with_clip_rect(pill.intersect(rect)).galley(pos2(x, pill.center().y - name.size().y / 2.0), name, ink);
     let voice_spot = voice_spot.unwrap_or(pill);
     // Direct : vignette « EN DIRECT » et spectateurs (en haut à droite dans les préréglages calqués).
     if let Some(r) = places.live
@@ -700,7 +749,7 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
         act = picked.or(act);
     }
     // Clic droit : les mêmes gestes, nommés.
-    if v.has_video() || v.sound.is_some() || v.voice.is_some() {
+    if v.has_video() || v.sound.is_some() || v.voice.is_some() || v.video_toggle.is_some() {
         let mut picked = None;
         resp.context_menu(|ui| {
             if let Some((user, p)) = v.voice {
@@ -738,6 +787,17 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
             {
                 picked = Some(TileAct::StopWatching(key.clone()));
                 ui.close();
+            }
+            // Caméra d'une autre personne : ne plus en recevoir la vidéo (aucune image n'est demandée), ou la reprendre.
+            if let Some((user, off)) = v.video_toggle {
+                if v.has_video() || v.sound.is_some() || v.voice.is_some() {
+                    crate::ui::menu::separator(ui, t);
+                }
+                let (text, icon) = if off { (vt::RECEIVE_VIDEO, crate::theme::icons::Icon::Camera) } else { (vt::STOP_VIDEO, crate::theme::icons::Icon::CameraOff) };
+                if crate::ui::menu::item(ui, t, text.get(lang), Some(icon), false).clicked() {
+                    picked = Some(TileAct::VideoOff(user, !off));
+                    ui.close();
+                }
             }
         });
         act = picked.or(act);
@@ -793,6 +853,7 @@ mod tests {
             gave_up: false,
             sound: None,
             voice: None,
+            video_toggle: None,
         }
     }
 
@@ -931,5 +992,128 @@ mod overlay_tests {
         let avoid = [Rect::from_min_size(pos2(560.0, 0.0), vec2(80.0, 80.0))];
         let b = overlay_places(&t, r, &inp(3, true), &avoid);
         assert_eq!((b.live, b.viewers, b.buttons, b.sound), (o.live, o.viewers, o.buttons, o.sound));
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use crate::theme::Preset;
+
+    fn view(speaking: bool, muted: bool, camera: bool) -> TileView {
+        TileView {
+            tile: Tile::Camera(7),
+            kind: TileKind::Person { camera },
+            name: "Alice".into(),
+            who: "Alice".into(),
+            avatar: Avatar::default_for(7),
+            speaking,
+            muted,
+            deafened: false,
+            viewers: 0,
+            paused: false,
+            connecting: false,
+            gave_up: false,
+            sound: None,
+            voice: None,
+            video_toggle: None,
+        }
+    }
+
+    /// Une tuile peinte dans `area` : toutes les formes rectangulaires.
+    fn paint(preset: Preset, v: &TileView, compact: bool, area: Rect) -> Vec<egui::epaint::RectShape> {
+        fn rects(s: &egui::Shape, into: &mut Vec<egui::epaint::RectShape>) {
+            match s {
+                egui::Shape::Rect(r) => into.push(r.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, into)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let images = crate::images::Images::disabled(ctx.clone());
+        let sink = VideoSink::default();
+        let mut screens = Screens::default();
+        let t = preset.tokens();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let mut cx = Cx { t: &t, lang: Lang::Fr, images: &images, sink: &sink, screens: &mut screens, avoid: &[], compact };
+            tile_ui(ui, area, v, false, &mut cx);
+        });
+        out.textures_delta.clear();
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| rects(&c.shape, &mut all));
+        all
+    }
+
+    fn area() -> Rect {
+        Rect::from_min_size(pos2(100.0, 100.0), vec2(640.0, 360.0))
+    }
+
+    /// Anneau de parole : 2 de vert puis 1 de noir dans les calqués ; l'épaisseur d'avant ailleurs.
+    #[test]
+    fn the_speaking_ring_is_two_green_then_one_black_in_traced_presets() {
+        for preset in Preset::ALL {
+            let t = preset.tokens();
+            let shapes = paint(preset, &view(true, false, false), false, area());
+            let strokes: Vec<egui::Stroke> = shapes.iter().map(|r| r.stroke).filter(|s| s.width > 0.0).collect();
+            match t.speaking_tile_ring() {
+                Some((green, black)) => {
+                    assert!(strokes.contains(&green) && strokes.contains(&black), "{} : {strokes:?}", preset.key());
+                    let at = |s: egui::Stroke| strokes.iter().position(|x| *x == s);
+                    assert!(at(green) < at(black), "{} : le vert d'abord, le noir au dedans", preset.key());
+                }
+                None => {
+                    let w = (t.shapes.unread_ring * 1.5).max(2.0);
+                    assert!(strokes.contains(&egui::Stroke::new(w, t.colors.online)), "{} : l'anneau d'avant", preset.key());
+                }
+            }
+        }
+    }
+
+    /// Étiquette du nom : à 12 du bord, rayon 8, voile à 56 % dans les calqués (4 sur une petite tuile) ; d'avant ailleurs.
+    #[test]
+    fn the_name_label_follows_the_client_in_traced_presets() {
+        for preset in Preset::ALL {
+            let t = preset.tokens();
+            let a = area();
+            for compact in [false, true] {
+                let shapes = paint(preset, &view(false, false, false), compact, a);
+                match t.tile_label_look(compact) {
+                    Some(look) => {
+                        let pill = shapes.iter().find(|r| r.fill == look.veil && r.corner_radius.nw == look.radius).unwrap_or_else(|| panic!("{} : étiquette", preset.key()));
+                        assert!((pill.rect.left() - (a.left() + look.margin)).abs() < 0.5 && (a.bottom() - look.margin - pill.rect.bottom()).abs() < 0.5, "{} : marge {}", preset.key(), look.margin);
+                        assert!(pill.rect.height() >= 2.0 * look.pad.y, "{} : remplissage vertical", preset.key());
+                    }
+                    None => {
+                        let pad = t.spacing.media_gap.max(2.0);
+                        let pill = shapes.iter().find(|r| r.fill == t.media_veil() && r.rect.height() < 60.0).unwrap_or_else(|| panic!("{} : étiquette", preset.key()));
+                        assert!((pill.rect.left() - (a.left() + pad)).abs() < 0.5, "{} : marge d'avant", preset.key());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tuile sans vidéo : fond `#1e1f22` dans les calqués, `bg3` ailleurs.
+    #[test]
+    fn the_tile_fill_follows_the_preset() {
+        for preset in Preset::ALL {
+            let t = preset.tokens();
+            let shapes = paint(preset, &view(false, false, false), false, area());
+            assert!(shapes.iter().any(|r| r.fill == t.call_tile_fill() && r.rect == area()), "{}", preset.key());
+        }
+    }
+
+    /// Icônes d'état d'une tuile avec vidéo (calqués) : dans un disque de 32 à 8 du nom ; sans vidéo, dans l'étiquette.
+    #[test]
+    fn state_icons_sit_in_a_disc_only_on_video_tiles() {
+        let t = Preset::Sombre.tokens();
+        let look = t.tile_label_look(false).expect("calque");
+        let width = |muted: bool, camera: bool| {
+            let shapes = paint(Preset::Sombre, &view(false, muted, camera), false, area());
+            shapes.iter().find(|r| r.fill == look.veil && r.corner_radius.nw == look.radius).expect("étiquette").rect.width()
+        };
+        assert!(width(true, false) > width(false, false), "sans vidéo : l'icône est dans l'étiquette");
+        assert_eq!(width(true, true), width(false, true), "avec vidéo : l'icône est dans un disque à part");
     }
 }
