@@ -212,7 +212,8 @@ fn card_line(ui: &mut egui::Ui, text: RichText) {
 pub(super) fn bordered_button(ui: &mut egui::Ui, t: &Tokens, text: &str, width: f32, height: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let resp = super::widgets::button_in(ui, t, super::widgets::Kind::Secondary, text, None, rect);
-    if ui.is_rect_visible(rect) {
+    // Dans les calqués, le bouton secondaire porte déjà son contour : un seul trait.
+    if ui.is_rect_visible(rect) && t.button_states(crate::theme::ButtonTone::Secondary).is_none() {
         ui.painter().rect_stroke(rect, t.r_control(), egui::Stroke::new(t.shapes.border.max(1.0), t.hairline(true)), egui::StrokeKind::Inside);
     }
     resp
@@ -580,7 +581,7 @@ impl App {
         let choices: Vec<String> = m.list.iter().filter(|f| !added.contains(&crate::state::activity::normalize(f))).cloned().collect();
         let mut pick = None;
         ui.horizontal(|ui| {
-            if ui.small_button(at::RUNNING_REFRESH.get(lang)).clicked() {
+            if super::widgets::compact(ui, at::RUNNING_REFRESH.get(lang)).clicked() {
                 m.running.refresh();
             }
         });

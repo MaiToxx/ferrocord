@@ -268,6 +268,10 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut others: Vec<u64> = Vec::new();
     let mut me_speaking = false;
+    // « Micro silencieux » : dit au plus une fois par appel (le retour du son, lui, se dit).
+    let mut mic_warned = false;
+    // Le bandeau est affiché en ce moment (levé au retour du son ou à la réouverture de la capture).
+    let mut mic_banner = false;
     loop {
         tokio::select! {
             o = joined(&mut opening) => {
@@ -337,6 +341,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     }
                 }
                 Some(NetEvent::Ping(ms)) => out.event(VoiceEvent::Ping(ms)),
+                Some(NetEvent::AudioLoss(tenths)) => out.event(VoiceEvent::AudioLoss(tenths)),
                 Some(NetEvent::Reconnecting) => {
                     crate::sharelog::line(format_args!("appel : coupure, reprise en cours"));
                     out.event(VoiceEvent::Reconnecting);
@@ -421,6 +426,17 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                     }
                     others = now;
                 }
+                Some(AudioUp::MicSilent(silent)) => {
+                    if silent && !mic_warned {
+                        mic_warned = true;
+                        mic_banner = true;
+                        crate::sharelog::line(format_args!("appel : le micro n'envoie aucun son (silence numérique depuis 5 s)"));
+                        out.event(VoiceEvent::MicSilent(true));
+                    } else if !silent && mic_banner {
+                        mic_banner = false;
+                        out.event(VoiceEvent::MicSilent(false));
+                    }
+                }
                 None => {}
             },
             m = rx.recv() => match m {
@@ -459,6 +475,13 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
                             me_speaking = false;
                             out.event(VoiceEvent::Speaking { user_id: me, speaking: false });
                             let _ = net.try_send(VoiceCtl::Speaking(false));
+                        }
+                        // La nouvelle capture repart d'un détecteur neuf : aucun retour du
+                        // son ne lèverait le bandeau (changer de micro en est le remède).
+                        // `mic_warned` reste vrai : un seul avertissement par appel.
+                        if mic_banner {
+                            mic_banner = false;
+                            out.event(VoiceEvent::MicSilent(false));
                         }
                         retries = 0;
                         retry_at = None;
@@ -510,7 +533,7 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     out.up(Up::Ended);
 }
 
-fn lock_player(p: &Player) -> MutexGuard<'_, Option<mpsc::Sender<super::media::PlayMsg>>> {
+fn lock_player(p: &Player) -> MutexGuard<'_, Option<super::media::PlayTx>> {
     p.lock().unwrap_or_else(|e| e.into_inner())
 }
 

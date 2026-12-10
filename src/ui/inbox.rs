@@ -421,7 +421,7 @@ impl App {
         if unread.is_empty() {
             return Vec::new();
         }
-        nav::all_channels(&self.store).into_iter().filter(|p| p.channel.is_some_and(|c| unread.contains(&c))).collect()
+        nav::all_channels(&self.store).into_iter().filter(|p| p.channel.is_some_and(|c| unread.contains(&c) && !nav::muted_dm(&self.store, c))).collect()
     }
 
     /// Onglets montrés : « Programmés » seulement quand le plugin est activé.
@@ -958,6 +958,8 @@ mod tests {
         // Le salon ouvert a son historique (pas de squelette de chargement derrière la boîte).
         store.apply(Event::History { channel_id: 20, before: None, messages: Vec::new() });
         store.apply(Event::History { channel_id: 10, before: None, messages: Vec::new() });
+        // Liste de membres connue : une liste en chargement bat (lignes fantômes), ce n'est pas le repos.
+        super::super::tests::load_members(&mut store, 9);
         let ctx = egui::Context::default();
         let net = Net::default();
         let mut app = App::with_context(ctx.clone(), offline_boot(Box::new(net.clone()), store, crate::images::Images::disabled(ctx)));

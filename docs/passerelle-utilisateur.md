@@ -1748,7 +1748,8 @@ sans jeton (client HTTP du CDN ou des sons, `User-Agent` seul).
 |---|---|---|
 | `GET https://media.discordapp.net/attachments/…/video.mp4?…&format=jpeg&width=…&height=…` | affiche d'une vidéo jointe visible (sa première image), comme une vignette d'image : même cache, même réglage « charger les médias » ; jamais pour un spoiler | non : paramètre `format` du proxy média. Forme relevée dans une source publique : `https://github.com/dannycake/discord-resolution-vuln` (README, lu le 15 novembre 2026), qui montre la vignette d'une vidéo jointe à l'adresse `https://media.discordapp.net/attachments/…/output.mp4?format=jpeg&width=400&height=225` ; en cas de refus, la case reste sombre avec son bouton de lecture |
 | `GET https://media.discordapp.net/attachments/…/image.jpg?…&width=…&height=…&format=webp&quality=lossless` (de même sur `images-ext-N.discordapp.net`) | vignette ou image agrandie d'un message visible : la même demande qu'avant, avec deux paramètres de plus pour que le proxy ne recompresse pas l'image (JPEG, PNG : `format=webp&quality=lossless` ; WebP : `quality=lossless` seul ; GIF, extension inconnue ou `format` déjà présent : rien). La taille demandée est arrondie au palier supérieur (32, 64 ou 128 pixels) ; zoomée dans la visionneuse, l'image est redemandée à la taille de la source (12 Mio de texture au plus) | en partie : `quality` (`lossless`, `high`, `low`, « Only supported with WebP and JPG formats ») et `format` sont décrits par `https://docs.discord.food/reference` (« CDN Formats », lu le 15 novembre 2026) ; leur emploi sur le proxy média est la forme des liens d'images que le client officiel copie (`…&format=webp&quality=lossless&width=…&height=…`). Non vérifié face au vrai proxy (aucun test ne contacte Discord) : en cas de refus, la vignette reste sur son fond d'attente |
-| `GET` de `video.proxy_url` d'un embed `video` ou `gifv` (hôtes `cdn.discordapp.com`, `media.discordapp.net`, `images-ext-N.discordapp.net` seulement, 64 Mio au plus) | clic sur la vignette : lecture sur place (lien direct vers un fichier vidéo, GIF de Tenor en MP4 lu en boucle et sans son) ; jamais avant le clic, un seul fichier à la fois | oui (objet Embed, « Embed Video Structure » : `proxy_url`) |
+| `GET` de `video.proxy_url` d'un embed `video` ou `gifv` (hôtes `cdn.discordapp.com`, `media.discordapp.net`, `images-ext-N.discordapp.net` seulement, 64 Mio au plus) | clic sur la vignette : lecture sur place (lien direct vers un fichier vidéo, GIF de Tenor en MP4 lu en boucle et sans son) ; jamais avant le clic pour le lecteur, un seul fichier à la fois (l'animation d'un `gifv` dans sa vignette, sans clic : ligne suivante) | oui (objet Embed, « Embed Video Structure » : `proxy_url`) |
+| `GET` de `video.proxy_url` d'un embed `gifv` (mêmes hôtes, 8 Mio au plus, adresse demandée telle quelle) | GIF de Tenor affiché : le MP4 est téléchargé puis décodé en images par Windows (son ignoré) pour jouer de lui-même dans la vignette, comme un GIF joint : seulement si « Lire les GIF » l'autorise (toujours, au survol, jamais), si la vignette serait elle-même chargée (réglage des médias, spoiler, contenu sensible, mode discret) et si le message est visible ; la vignette reste l'image fixe tant que l'animation charge et si elle échoue (fichier illisible ou décodeur H.264 absent : aucune nouvelle demande), et le clic ouvre toujours le lecteur | oui (objet Embed, « Embed Video Structure » : `proxy_url`) |
 | `GET` du fichier d'une image (pièce jointe : adresse d'origine du CDN ; image d'embed : copie du proxy) | « Copier l'image » ou « Enregistrer l'image » (visionneuse, clic droit) ; 10 Mio au plus | oui (CDN) |
 
 Le site d'origine d'une vidéo ou d'une image d'embed n'est jamais contacté :
@@ -1769,6 +1770,8 @@ les domaines de Discord et ceux que l'utilisateur a cochés « de confiance »
   mais n'a lu aucun vrai flux) ;
 - un GIF de Tenor (`gifv`) et un lien direct vers un MP4 : que `video.proxy_url`
   est bien sur `images-ext-N.discordapp.net` et que le fichier s'y télécharge.
+- un GIF de Tenor affiché dans un salon : qu'il joue sans clic, suit « Lire les GIF »
+  et garde sa vignette si le décodeur H.264 manque.
 
 ## Lot R : restes (galerie, invitation dans le MP, images Rich Presence nommées)
 
@@ -2259,6 +2262,31 @@ formulaire, chacun avec sa réponse), « List Guild Join Requests »,
 | `PUT /guilds/{id}/requests/@me` | `{ "version": "<date>", "form_fields": [<champ reçu> + "response"] }` | clic sur « Envoyer », champs obligatoires remplis | non (idem) |
 | `GET /guilds/{id}/requests?status=SUBMITTED&limit=25` | aucun | clic sur « Voir les demandes » ou « Actualiser » (droit d'expulser) | non (idem) |
 | `PATCH /guilds/{id}/requests/id/{demande}` | `{ "action": "APPROVED" }` ou `{ "action": "REJECTED", "rejection_reason"?: "<motif>" }` | clic sur « Accepter » ou « Refuser la demande » | non (idem) |
+| `PATCH /guilds/{id}/member-verification` | `{ "enabled": bool, "description": "<texte>", "bulk_action"?: "APPROVED" ou "REJECTED", "form_fields": [{ "field_type", "label", "required", "description"?, "values"? (règles), "choices"? et "values"? (choix), "placeholder"? }] }` | clic sur « Enregistrer » dans l'éditeur du formulaire (bouton « Modifier le formulaire », droit « Gérer le serveur ») ; une requête à la fois | non (docs.discord.food, Modify Guild Member Verification) |
+
+**Modification du formulaire (lot L45).** L'éditeur de la fenêtre « Règles et
+vérification » prend le formulaire lu, le laisse modifier (activer ou non,
+description, champs : règles à accepter, réponse courte, paragraphe, choix
+multiple, champs ajoutés ou retirés un à un, cinq au plus) et n'envoie
+rien avant « Enregistrer ». Tailles de la source : intitulé et précision 300
+caractères, règle 300, choix 150 (huit au plus, deux au moins), seize règles
+au plus. Un champ d'un type que Ferrocord ne connaît pas repart tel que reçu
+(sans `response`) et n'est pas modifiable. Les réponses possibles d'un choix
+sont envoyées sous `choices` et sous `values` (la source les nomme `choices`,
+son exemple `values`). La réponse n'est pas prise telle quelle : le formulaire
+est relu (`GET`) après chaque enregistrement. Un formulaire désactivé
+(`enabled: false`) n'est plus proposé aux membres. Désactiver la
+vérification règle aussi les demandes en attente : sans `bulk_action`,
+Discord les accepte toutes. L'éditeur le dit au moment où l'on décoche
+« Vérification des membres activée » et demande de choisir entre refuser
+(par défaut) et accepter ; le choix part alors en `bulk_action`, et
+seulement dans ce cas (passage d'actif à inactif). Jeu synthétique :
+`tests/fixtures/nd/rest_member_verification_edit.json` ; tests
+`net::verification::tests::edit_body_is_built_from_the_form_and_the_answer_is_readable`
+(corps, `bulk_action` compris),
+`state::verification::tests::the_form_is_edited_once_and_only_with_manage_guild`.
+Aperçu : `--scene verification-edition`.
+
 
 Les champs sont renvoyés tels que reçus (clés inconnues comprises), sans
 jamais reprendre une réponse venue du serveur ; les réponses sont celles
@@ -2267,7 +2295,8 @@ ou acceptée ne peut pas être renvoyée ; un champ d'un type inconnu rend
 l'envoi impossible ici (« à terminer dans l'application officielle »).
 Captcha ou refus : dit dans la fenêtre, rien n'est retenté. Côté
 modération : une décision par clic, pas d'action groupée (`PATCH
-/guilds/{id}/requests` n'est pas appelé), pas d'entretien. Compte bot :
+/guilds/{id}/requests` n'est pas appelé ; seul le choix explicite de la
+désactivation, ci-dessus, en tient lieu), pas d'entretien. Compte bot :
 aucune requête. Tests : `net::verification`, `state::verification`,
 `tests/e2e/nd.rs` (`member_verification_is_read_then_answered_by_one_request`,
 `join_requests_are_listed_and_decided_one_click_each`). Aperçu :
@@ -2277,6 +2306,51 @@ aucune requête. Tests : `net::verification`, `state::verification`,
 compte est encore « en attente » sur un serveur (l'entrée du menu est
 toujours proposée) ; la réponse de Discord à un envoi par un membre déjà
 vérifié ; les demandes qui passent par un entretien.
+
+## Recherche avancée des membres et tag du serveur (lot L45)
+
+Sources (https://docs.discord.food/resources/guild, « Search Guild Members »,
+structure Member Filter ; https://docs.discord.food/resources/discovery,
+« Modify Guild Profile » ; clés relues sur ces pages, **non éprouvées contre
+le service réel** : les jeux d'essai sont synthétiques) :
+
+| Requête | Corps | Quand | Documentée |
+|---|---|---|---|
+| `POST /guilds/{id}/members-search` | `{ "or_query"?: { "usernames": { "or_query": ["<nom>", …] } }, "and_query"?: { "role_ids": { "and_query": ["<rôle>"] }, "guild_joined_at"?: { "range": { "gte"?, "lte"? } }, "user_id"?: { "range": { "gte"?, "lte"? } } }, "limit": 100 }` (`guild_joined_at` en millisecondes Unix ; la structure n'a pas de clé pour la date de création du compte : elle passe par `user_id`, dont les bornes sont les flocons de ces instants, `(ms - 1_420_070_400_000) << 22`, en chaînes, plancher à 0) | clic sur « Chercher avec ces filtres » (page Membres, « Filtres avancés ») ; une recherche à la fois | non (docs.discord.food) |
+| `PATCH /guilds/{id}/profile` | `{ "tag": "<2 à 4 caractères>" }` ou `{ "tag": null }` | clic sur « Enregistrer le tag » (Vue d'ensemble, section offerte si le serveur a `GUILD_TAGS`, droit « Gérer le serveur ») ; une requête à la fois | non (docs.discord.food, resources/discovery) |
+
+La recherche avancée lit la réponse `{ members: [{ member, … }],
+page_result_count, total_result_count }` : seule la première page (100
+résultats) est lue, les membres sont versés aux tables des membres comme pour
+la recherche par nom, et la liste de la page se limite à ce résultat (avec le
+total annoncé) jusqu'à « Effacer le résultat ». Le rôle filtré est celui du
+menu de rôles de la page ; « Sans rôle » n'est pas un filtre du serveur. Compte
+bot : aucune requête. Un serveur pas encore indexé répond 202
+`{ "retry_after": secondes }` sans liste : Ferrocord attend ce délai (10 s au
+plus) et relance une seule fois ; si la réponse reste sans liste, l'échec est
+annoncé comme une réponse illisible. Jeu synthétique
+`tests/fixtures/rest_guild_members_search_advanced.json` ; tests
+`net::admin::roles::tests::members_search_body_and_answer`,
+`net::admin::roles::tests::unindexed_server_answers_retry_after`,
+`state::admin::roles::tests::advanced_member_search_needs_a_filter_and_keeps_its_result_until_cleared`,
+`ui::guild_settings::members::tests::advanced_query_reads_names_role_and_ages`.
+Aperçu : `--scene membres-filtres`.
+
+Le tag du serveur n'écrit que son texte (2 à 4 caractères) et n'est offert
+qu'aux serveurs qui ont la fonction `GUILD_TAGS` ; le badge et les couleurs ne
+sont pas modifiables ici. La source marque `badge` comme non facultatif : le
+client n'en connaît pas l'identifiant, le corps ne l'envoie pas. La réponse est lue pour son champ `tag` (celui que Discord
+renvoie fait foi ; illisible, c'est celui qui est parti), jeu synthétique
+`tests/fixtures/rest_guild_profile_tag.json`. Tests
+`net::tags::tests::body_names_the_guild_or_clears_the_tag`,
+`state::tags::tests::the_server_tag_needs_manage_guild_and_changes_only_when_different`.
+Aperçu : `--scene parametres-serveur-tag`.
+
+**À vérifier sur un vrai compte** : que `PATCH /guilds/{id}/profile` accepte
+`tag` sans `badge` (la source marque `badge` comme non facultatif) ; que
+`PATCH /guilds/{id}/member-verification` accepte les choix envoyés à la fois
+sous `choices` et sous `values` ; la durée réelle d'indexation d'un serveur
+neuf pour `members-search` (une seule relance est faite).
 
 ## Répertoire d'applications (lot ND)
 

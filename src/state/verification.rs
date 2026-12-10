@@ -11,6 +11,10 @@
 //! « Envoyer » dépose les réponses saisies par l'utilisateur, une fois ;
 //! un modérateur lit les demandes en attente et en accepte ou refuse une
 //! par clic. Aucun envoi automatique, aucune action groupée.
+//!
+//! Édition du formulaire (« Modify Guild Member Verification »,
+//! `PATCH /guilds/{id}/member-verification`, MANAGE_GUILD) : corps
+//! `{ enabled, description, form_fields }`, un envoi à la fois, à « Enregistrer ».
 
 use super::event::Cmd;
 use super::quests::Refused;
@@ -52,6 +56,8 @@ pub struct Field {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
+    /// La vérification est active (absent de la réponse : active).
+    pub enabled: bool,
     /// Date de dernière modification, renvoyée avec les réponses.
     pub version: Option<String>,
     pub description: String,
@@ -74,6 +80,158 @@ pub struct Gate {
     /// `None` : le serveur n'a pas de vérification.
     pub form: Option<Form>,
     pub status: Status,
+}
+
+/// Champs d'un formulaire (la source en accepte cinq).
+pub const FORM_FIELDS_MAX: usize = 5;
+/// Règles par champ de règles, choix par champ à choix.
+pub const RULES_MAX: usize = 16;
+pub const CHOICES_MAX: usize = 8;
+pub const LABEL_MAX: usize = 300;
+
+/// Un champ du formulaire en cours d'édition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldEdit {
+    pub kind: FieldKind,
+    pub label: String,
+    pub description: String,
+    pub required: bool,
+    /// Règles (`Terms`) ou réponses possibles (`Choice`), une par ligne.
+    pub items: String,
+    pub placeholder: String,
+    /// Champ de type inconnu : renvoyé tel que reçu, non modifiable ici.
+    pub raw: Option<String>,
+}
+
+impl FieldEdit {
+    pub fn new(kind: FieldKind) -> FieldEdit {
+        FieldEdit { kind, label: String::new(), description: String::new(), required: kind == FieldKind::Terms, items: String::new(), placeholder: String::new(), raw: None }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.items.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    }
+
+    fn valid(&self) -> bool {
+        if self.raw.is_some() {
+            return true;
+        }
+        let label = self.label.trim().chars().count();
+        let items = self.lines();
+        let sized = |v: &[String], n: usize, max: usize| v.len() <= n && v.iter().all(|l| l.chars().count() <= max);
+        (1..=LABEL_MAX).contains(&label)
+            && self.description.chars().count() <= LABEL_MAX
+            && self.placeholder.chars().count() <= TEXT_MAX
+            && match self.kind {
+                FieldKind::Terms => !items.is_empty() && sized(&items, RULES_MAX, LABEL_MAX),
+                FieldKind::Choice => items.len() >= 2 && sized(&items, CHOICES_MAX, TEXT_MAX),
+                FieldKind::Text | FieldKind::Paragraph => true,
+                FieldKind::Other => false,
+            }
+    }
+
+    fn json(&self) -> Option<serde_json::Value> {
+        use serde_json::{json, Value};
+        if let Some(raw) = &self.raw {
+            let mut o: serde_json::Map<String, Value> = serde_json::from_str(raw).ok()?;
+            o.remove("response");
+            return Some(Value::Object(o));
+        }
+        let ty = match self.kind {
+            FieldKind::Terms => "TERMS",
+            FieldKind::Text => "TEXT_INPUT",
+            FieldKind::Paragraph => "PARAGRAPH",
+            FieldKind::Choice => "MULTIPLE_CHOICE",
+            FieldKind::Other => return None,
+        };
+        let mut o = json!({ "field_type": ty, "label": self.label.trim(), "required": self.required });
+        let text = |s: &str| (!s.trim().is_empty()).then(|| Value::from(s.trim()));
+        if let Some(d) = text(&self.description) {
+            o["description"] = d;
+        }
+        match self.kind {
+            FieldKind::Terms => o["values"] = self.lines().into(),
+            // La source nomme les réponses possibles `choices` ; son exemple les met sous `values` : les deux sont envoyés.
+            FieldKind::Choice => {
+                o["choices"] = self.lines().into();
+                o["values"] = self.lines().into();
+            }
+            _ => {
+                if let Some(p) = text(&self.placeholder) {
+                    o["placeholder"] = p;
+                }
+            }
+        }
+        Some(o)
+    }
+}
+
+/// Sort des demandes en attente quand on désactive la vérification (`bulk_action`) :
+/// c'est une décision groupée, que l'utilisateur prend en connaissance de cause.
+/// Par défaut le refus : personne n'entre sans qu'on l'ait choisi.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pending {
+    Approve,
+    #[default]
+    Reject,
+}
+
+/// Formulaire en cours d'édition (« Modifier le formulaire »).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormEdit {
+    /// État lu avant l'édition : sert à reconnaître le passage d'actif à inactif.
+    pub was_enabled: bool,
+    pub pending: Pending,
+    pub enabled: bool,
+    pub description: String,
+    pub fields: Vec<FieldEdit>,
+}
+
+impl FormEdit {
+    /// Part du formulaire lu (ou d'un formulaire vide, activé, si le serveur n'en a pas).
+    pub fn of(form: Option<&Form>) -> FormEdit {
+        let Some(f) = form else { return FormEdit { was_enabled: false, pending: Pending::default(), enabled: true, description: String::new(), fields: Vec::new() } };
+        let fields = f
+            .fields
+            .iter()
+            .map(|x| FieldEdit {
+                kind: x.kind,
+                label: x.label.clone(),
+                description: x.description.clone(),
+                required: x.required,
+                items: if x.kind == FieldKind::Terms { x.rules.join("\n") } else { x.choices.join("\n") },
+                placeholder: x.placeholder.clone(),
+                raw: (x.kind == FieldKind::Other).then(|| x.raw.clone()),
+            })
+            .collect();
+        FormEdit { was_enabled: f.enabled, pending: Pending::default(), enabled: f.enabled, description: f.description.clone(), fields }
+    }
+
+    /// La désactivation décide du sort des demandes en attente : l'éditeur doit le dire.
+    pub fn turns_off(&self) -> bool {
+        self.was_enabled && !self.enabled
+    }
+
+    /// Le formulaire peut-il partir ? (Tailles de la source ; un formulaire actif a au moins un champ.)
+    pub fn valid(&self) -> bool {
+        self.fields.len() <= FORM_FIELDS_MAX && (self.fields.is_empty() || self.fields.iter().all(FieldEdit::valid)) && self.description.chars().count() <= LABEL_MAX && (!self.enabled || !self.fields.is_empty())
+    }
+
+    /// Corps de « Modify Guild Member Verification ».
+    pub fn body(&self) -> Option<serde_json::Value> {
+        let fields: Option<Vec<serde_json::Value>> = self.fields.iter().map(FieldEdit::json).collect();
+        let mut body = serde_json::json!({ "enabled": self.enabled, "description": self.description.trim(), "form_fields": fields? });
+        // Sans `bulk_action`, Discord accepte seul toutes les demandes : le choix part toujours, mais
+        // seulement quand la vérification passe d'active à inactive.
+        if self.turns_off() {
+            body["bulk_action"] = match self.pending {
+                Pending::Approve => "APPROVED",
+                Pending::Reject => "REJECTED",
+            }
+            .into();
+        }
+        Some(body)
+    }
 }
 
 /// Réponse saisie pour un champ, dans l'ordre du formulaire.
@@ -128,6 +286,8 @@ pub enum VerifyCmd {
     Submit { guild_id: u64, body: String },
     Requests { guild_id: u64 },
     Action { guild_id: u64, request_id: u64, approve: bool, reason: String },
+    /// `PATCH /guilds/{id}/member-verification` ; `body` : le JSON de [`FormEdit::body`].
+    Edit { guild_id: u64, body: String },
 }
 
 #[derive(Debug)]
@@ -136,6 +296,7 @@ pub enum VerifyEvent {
     Submitted { guild_id: u64, result: Result<Status, Refused> },
     Requests { guild_id: u64, result: Result<Vec<JoinRequest>, Problem> },
     Actioned { guild_id: u64, request_id: u64, result: Result<(), Refused> },
+    Edited { guild_id: u64, result: Result<(), Refused> },
 }
 
 #[derive(Default)]
@@ -147,6 +308,10 @@ pub struct Verification {
     /// Une écriture est en cours (envoi des réponses, ou décision sur cette demande).
     pub sending: bool,
     pub deciding: Option<u64>,
+    /// L'édition du formulaire est en cours d'envoi.
+    pub saving: bool,
+    /// Le formulaire vient d'être enregistré (lu une fois par la fenêtre).
+    saved: bool,
     pub refused: Option<Refused>,
 }
 
@@ -195,7 +360,7 @@ impl Store {
 
     /// Peut-on encore envoyer des réponses ? (Pas de demande déposée ni acceptée.)
     pub fn verification_can_submit(&self) -> bool {
-        matches!(&self.verification.gate, Remote::Ready(Gate { form: Some(_), status: Status::Unknown | Status::Started | Status::Rejected(_) }))
+        matches!(&self.verification.gate, Remote::Ready(Gate { form: Some(f), status: Status::Unknown | Status::Started | Status::Rejected(_) }) if f.enabled)
     }
 
     /// « Envoyer » : une fois, si tous les champs obligatoires sont remplis.
@@ -213,6 +378,30 @@ impl Store {
         self.verification.refused = None;
         self.push_command(Cmd::Verification(VerifyCmd::Submit { guild_id, body }));
         true
+    }
+
+    /// Puis-je modifier le formulaire de vérification ? (MANAGE_GUILD, source.)
+    pub fn can_edit_verification(&self, guild_id: u64) -> bool {
+        self.guild_can(guild_id, super::perms::Permissions::MANAGE_GUILD)
+    }
+
+    /// « Enregistrer » le formulaire modifié : un envoi à la fois, formulaire lu, tailles de la source respectées.
+    pub fn verification_edit(&mut self, edit: &FormEdit) -> bool {
+        let Some(guild_id) = self.verification.guild else { return false };
+        if self.verification.saving || !matches!(self.verification.gate, Remote::Ready(_)) || !self.can_edit_verification(guild_id) || !edit.valid() {
+            return false;
+        }
+        let Some(body) = edit.body() else { return false };
+        self.verification.saving = true;
+        self.verification.saved = false;
+        self.verification.refused = None;
+        self.push_command(Cmd::Verification(VerifyCmd::Edit { guild_id, body: body.to_string() }));
+        true
+    }
+
+    /// Le formulaire a-t-il été enregistré depuis le dernier appel ? (Une seule fois par enregistrement.)
+    pub fn verification_take_saved(&mut self) -> bool {
+        std::mem::take(&mut self.verification.saved)
     }
 
     /// Puis-je voir et traiter les demandes d'adhésion ? (KICK_MEMBERS, source.)
@@ -249,7 +438,14 @@ impl Store {
         let v = &mut self.verification;
         match e {
             // Réponse pour une fenêtre fermée ou rouverte ailleurs : ignorée.
-            VerifyEvent::Loaded { guild_id, .. } | VerifyEvent::Submitted { guild_id, .. } | VerifyEvent::Requests { guild_id, .. } | VerifyEvent::Actioned { guild_id, .. } if v.guild != Some(guild_id) => {}
+            VerifyEvent::Loaded { guild_id, .. } | VerifyEvent::Submitted { guild_id, .. } | VerifyEvent::Requests { guild_id, .. } | VerifyEvent::Actioned { guild_id, .. } | VerifyEvent::Edited { guild_id, .. } if v.guild != Some(guild_id) => {}
+            VerifyEvent::Edited { result, .. } => {
+                v.saving = false;
+                match result {
+                    Ok(()) => v.saved = true,
+                    Err(r) => v.refused = Some(r),
+                }
+            }
             VerifyEvent::Loaded { result, .. } => v.gate = result.map_or_else(Remote::Failed, Remote::Ready),
             VerifyEvent::Submitted { result, .. } => {
                 v.sending = false;
@@ -290,6 +486,7 @@ mod tests {
 
     fn form() -> Form {
         Form {
+            enabled: true,
             version: Some("2026-01-01T00:00:00+00:00".into()),
             description: String::new(),
             fields: vec![
@@ -325,6 +522,57 @@ mod tests {
         s.apply(Event::Verification(VerifyEvent::Submitted { guild_id: 9, result: Ok(Status::Unknown) }));
         assert!(matches!(&s.verification.gate, Remote::Ready(g) if g.status == Status::Submitted));
         assert!(!s.verification_submit(&full), "demande déposée : rien ne repart");
+    }
+
+    /// Moi, avec ou sans « Gérer le serveur », dans le serveur 9.
+    fn store_with(perms: crate::state::Permissions) -> Store {
+        use crate::state::model::{Guild, Member, Role, User};
+        let mut s = Store::new();
+        let mut g = Guild::new(9, "g".into(), Vec::new());
+        g.owner_id = Some(999);
+        g.roles = vec![
+            Role { id: 9, name: "@everyone".into(), color: 0, position: 0, permissions: crate::state::Permissions::VIEW_CHANNEL, mentionable: false },
+            Role { id: 50, name: "r".into(), color: 0, position: 1, permissions: perms, mentionable: false },
+        ];
+        g.me = Some(Member { roles: vec![50], ..Default::default() });
+        s.apply(Event::Ready { me: User::new(1, "moi".into()), guilds: vec![g], dms: Vec::new() });
+        s
+    }
+
+    #[test]
+    fn the_form_is_edited_once_and_only_with_manage_guild() {
+        let mut s = store_with(crate::state::Permissions::MANAGE_GUILD);
+        s.verification_open(9);
+        s.take_commands();
+        let edit = FormEdit::of(Some(&form()));
+        assert!(!s.verification_edit(&edit), "formulaire pas encore lu");
+        s.apply(Event::Verification(VerifyEvent::Loaded { guild_id: 9, result: Ok(Gate { form: Some(form()), status: Status::Unknown }) }));
+        let mut invalid = edit.clone();
+        invalid.fields[0].label = "  ".into();
+        assert!(!s.verification_edit(&invalid), "intitulé vide");
+        assert!(s.verification_edit(&edit));
+        assert!(!s.verification_edit(&edit), "un envoi à la fois");
+        let cmds = s.take_commands();
+        let [Cmd::Verification(VerifyCmd::Edit { guild_id: 9, body })] = cmds.as_slice() else { panic!("modification attendue : {cmds:?}") };
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        assert_eq!((v["enabled"].as_bool(), v["form_fields"].as_array().map(Vec::len)), (Some(true), Some(3)));
+        // Refus : le motif est gardé, un nouvel essai est permis ; succès : la fenêtre le sait une fois.
+        s.apply(Event::Verification(VerifyEvent::Edited { guild_id: 9, result: Err(Refused::Captcha) }));
+        assert_eq!((s.verification.saving, s.verification.refused.clone(), s.verification_take_saved()), (false, Some(Refused::Captcha), false));
+        assert!(s.verification_edit(&edit));
+        s.apply(Event::Verification(VerifyEvent::Edited { guild_id: 9, result: Ok(()) }));
+        assert!(s.verification_take_saved() && !s.verification_take_saved());
+        // Un formulaire désactivé ne reçoit plus de réponse.
+        let mut off = form();
+        off.enabled = false;
+        s.apply(Event::Verification(VerifyEvent::Loaded { guild_id: 9, result: Ok(Gate { form: Some(off), status: Status::Unknown }) }));
+        assert!(!s.verification_can_submit());
+        // Sans « Gérer le serveur » : rien ne part.
+        let mut other = store_with(crate::state::Permissions::KICK_MEMBERS);
+        other.verification_open(9);
+        other.apply(Event::Verification(VerifyEvent::Loaded { guild_id: 9, result: Ok(Gate { form: Some(form()), status: Status::Unknown }) }));
+        other.take_commands();
+        assert!(!other.verification_edit(&edit) && other.take_commands().is_empty());
     }
 
     #[test]

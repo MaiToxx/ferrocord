@@ -25,7 +25,7 @@ use crate::state::announce::{AnnounceCmd, AnnounceEvent};
 use crate::state::invites::{invite_codes, Invite, InviteCmd, InviteEvent};
 use crate::state::model::{EmbedKind, ImageHash, ImageRef, Message};
 use crate::state::social::Emoji;
-use crate::state::system_msgs::{Call, Command, Extra, PollResult, Ref, CROSSPOSTED, IS_CROSSPOST, MAX_INVITES};
+use crate::state::system_msgs::{Call, Command, Extra, GameInvite, GameInviteKind, PollResult, Ref, CROSSPOSTED, IS_CROSSPOST, MAX_INVITES};
 use crate::state::{Event, Problem, SystemKind};
 use reqwest::Method;
 use serde::Deserialize;
@@ -53,6 +53,20 @@ pub(super) struct RawCall {
     ended_timestamp: Option<String>,
 }
 
+/// `activity` d'un message (invitation de jeu) : seul le type compte.
+#[derive(Deserialize)]
+pub(super) struct RawGameActivity {
+    #[serde(rename = "type", default, deserialize_with = "de_lenient")]
+    kind: Option<u64>,
+}
+
+/// `application` d'un message : le nom, pour la carte d'invitation de jeu.
+#[derive(Deserialize)]
+pub(super) struct RawGameApp {
+    #[serde(default, deserialize_with = "de_lenient")]
+    name: Option<String>,
+}
+
 /// (type, serveur, salon, message) d'une `message_reference`.
 pub(super) type RefIds = (u8, Option<u64>, Option<u64>, Option<u64>);
 
@@ -66,6 +80,8 @@ pub(super) struct Parts {
     pub metadata: Option<RawInteraction>,
     pub interaction: Option<RawInteraction>,
     pub call: Option<RawCall>,
+    pub activity: Option<RawGameActivity>,
+    pub application: Option<RawGameApp>,
 }
 
 fn iso_ms(s: &str) -> Option<i64> {
@@ -114,6 +130,12 @@ pub(super) fn finish(m: &mut Message, p: Parts) {
     }
     if let Some(c) = p.call {
         x.call = Some(Call { participants: c.participants.iter().flatten().filter_map(|s| s.parse().ok()).collect(), ended_ms: c.ended_timestamp.as_deref().and_then(iso_ms) });
+    }
+    if m.system.is_none()
+        && let Some(kind) = p.activity.and_then(|a| a.kind).and_then(GameInviteKind::from_code)
+    {
+        let app_name = p.application.and_then(|a| a.name).filter(|n| !n.trim().is_empty());
+        x.game = Some(GameInvite { kind, app_name });
     }
     if m.system == Some(SystemKind::PollResult) {
         x.result = poll_result(m);

@@ -37,6 +37,29 @@ pub mod t {
         // Éditeur.
         TAB_DISPLAY = "Affichage", "Display";
         TAB_PERMISSIONS = "Permissions", "Permissions";
+        TAB_VIEW_AS = "Voir en tant que ce rôle", "View as this role";
+        VIEW_AS_NOTE = "Simulation locale\u{a0}: les salons que verrait un membre qui n'aurait que @everyone et ce rôle, d'après les permissions du rôle (brouillon compris) et les dérogations des salons. Rien n'est envoyé ni modifié.", "Local simulation: the channels a member with only @everyone and this role would see, from the role's permissions (including unsaved changes) and the channels' overwrites. Nothing is sent or changed.";
+        VIEW_AS_ADMIN = "Ce rôle donne l'administrateur\u{a0}: il voit et peut tout faire partout.", "This role grants Administrator: it sees and can do everything everywhere.";
+        VIEW_AS_WRITE = "Voit et écrit", "Can view and write";
+        VIEW_AS_READ = "Voit, n'écrit pas", "Can view, can't write";
+        VIEW_AS_HIDDEN = "Masqué", "Hidden";
+        VIEW_AS_UNKNOWN = "Inconnu", "Unknown";
+        VIEW_AS_NONE = "Aucun salon connu.", "No known channels.";
+
+        // Recherche avancée des membres.
+        ADV_FILTERS = "Filtres avancés", "Advanced filters";
+        ADV_FILTERS_TIP = "Cherche sur le serveur avec des filtres (noms d'utilisateur, rôle choisi plus haut, dates d'arrivée et de création du compte). Seuls les 100 premiers résultats sont lus.", "Search the server with filters (usernames, the role chosen above, join and account creation dates). Only the first 100 results are read.";
+        ADV_NAMES_HINT = "Noms d'utilisateur exacts, séparés par des virgules", "Exact usernames, separated by commas";
+        ADV_JOINED = "Arrivé sur le serveur", "Joined the server";
+        ADV_CREATED = "Compte créé", "Account created";
+        ADV_ANY = "À tout moment", "Any time";
+        ADV_DAY = "Dans les dernières 24 heures", "In the last 24 hours";
+        ADV_WEEK = "Dans les 7 derniers jours", "In the last 7 days";
+        ADV_MONTH = "Dans les 30 derniers jours", "In the last 30 days";
+        ADV_OLDER = "Il y a plus de 30 jours", "More than 30 days ago";
+        ADV_SEARCH = "Chercher avec ces filtres", "Search with these filters";
+        ADV_CLEAR = "Effacer le résultat", "Clear the result";
+        ACTION_FILTER = "Recherche avancée de membres", "Advanced member search";
         ROLE_NAME = "Nom du rôle", "Role Name";
         ROLE_COLOR = "Couleur du rôle", "Role Color";
         COLOR_DETAIL = "Les membres prennent la couleur du rôle le plus élevé qu'ils ont.", "Members use the color of the highest role they have.";
@@ -79,6 +102,7 @@ pub mod t {
         // Page Membres.
         MEMBERS_INTRO = "Membres connus de Ferrocord. Cherchez sur le serveur pour en trouver d'autres.", "Members known to Ferrocord. Search the server to find others.";
         FILTER_ROLE = "Filtrer par rôle", "Filter by role";
+        NO_ROLE_FILTER = "Sans rôle", "No role";
         ALL_ROLES = "Tous les rôles", "All roles";
         COL_NAME = "Nom", "Name";
         COL_JOINED = "Membre depuis", "Member since";
@@ -91,6 +115,7 @@ pub mod t {
 
         // Rôles et pseudo d'un membre.
         MENU_ROLES = "Rôles", "Roles";
+        MORE = "Plus d'options", "More options";
         MENU_NICK = "Changer le pseudo", "Change Nickname";
         CARD_ROLES = "Gérer les rôles", "Manage roles";
         MEMBER_ROLES_UNKNOWN = "Les rôles de ce membre ne sont pas encore connus.", "This member's roles aren't known yet.";
@@ -244,6 +269,7 @@ pub mod f {
         nick_of(name) = "Pseudo de {name}", "Nickname of {name}";
         failed(action, reason) = "{action} impossible\u{a0}: {reason}", "{action} failed: {reason}";
         tier(n) = "Niveau de boost actuel\u{a0}: {n}", "Current boost level: {n}";
+        found_of(shown, total) = "{shown} affichés sur {total} résultats au total", "{shown} shown out of {total} results in total";
     }
 }
 
@@ -253,5 +279,6 @@ pub mod p {
 
     plurals! {
         known_members = ["{n} membre connu", "{n} membres connus"], ["{n} known member", "{n} known members"];
+        found_members = ["{n} résultat de la recherche", "{n} résultats de la recherche"], ["{n} search result", "{n} search results"];
     }
 }

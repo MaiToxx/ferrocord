@@ -135,6 +135,8 @@ pub fn recette(kind: Kind) -> Recette {
         Kind::ViewerJoin => Recette { notes: const { &[n(0.0, LA3, 0.08, 0.10), n(0.09, FA4, 0.2, 0.36)] }, duree: 0.6, niveau: -2.0, ..COURT },
         // Appuyer-pour-parler : un tic très bref et feutré, plus haut à l'appui, plus bas au relâchement.
         Kind::PttStart => Recette { notes: const { &[n(0.0, LA4, 0.035, 0.045)] }, timbre: FEUTRE, duree: 0.14, passe_bas: 2800.0, reverb: (0.05, 0.08), fondu: 0.03, niveau: -4.0, ..COURT },
+        // Invitation à parler : trois notes montantes, nettes, qui finissent haut (la parole est à vous).
+        Kind::StageInvite => Recette { notes: const { &[n(0.0, RE4, 0.07, 0.10), n(0.08, FA4, 0.07, 0.10), n(0.16, LA4, 0.22, 0.40)] }, timbre: CLAIR, duree: 0.7, passe_bas: 5000.0, niveau: -2.0, ..COURT },
         Kind::PttStop => Recette { notes: const { &[n(0.0, RE4, 0.035, 0.045)] }, timbre: FEUTRE, duree: 0.14, passe_bas: 2800.0, reverb: (0.05, 0.08), fondu: 0.03, niveau: -4.0, ..COURT },
     }
 }

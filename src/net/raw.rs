@@ -1255,6 +1255,11 @@ pub(super) struct RawMessage {
     interaction: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "de_loose_id")]
     application_id: Option<u64>,
+    /// Invitation de jeu (`activity`, `application` ; carte de `ui/invites.rs`).
+    #[serde(default, deserialize_with = "de_lenient")]
+    activity: Option<super::announce::RawGameActivity>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    application: Option<super::announce::RawGameApp>,
     /// Sondage, appel (lot T13, `net/polls.rs`, `net/announce.rs`).
     #[serde(default, deserialize_with = "de_lenient")]
     poll: Option<super::polls::RawPoll>,
@@ -1321,6 +1326,8 @@ impl RawMessage {
             metadata: typed(self.interaction_metadata.as_ref()),
             interaction: typed(self.interaction.as_ref()),
             call: self.call,
+            activity: self.activity,
+            application: self.application,
         };
         let mut m = Message {
             id: self.id,
@@ -1565,6 +1572,20 @@ mod tests {
     fn dm(json: &str, users: &HashMap<u64, String>) -> Option<Dm> {
         let users: HashMap<u64, (String, Avatar)> = users.iter().map(|(id, n)| (*id, (n.clone(), Avatar::default_for(*id)))).collect();
         serde_json::from_str::<RawChannel>(json).map(|c| c.into_dm(&users)).unwrap_or_else(|e| panic!("JSON de test invalide : {e}"))
+    }
+
+    #[test]
+    fn game_invite_is_read_from_activity() {
+        use crate::state::system_msgs::GameInviteKind;
+        let json = |extra: &str| format!(r#"{{ "id": "1", "channel_id": "2", "author": {{ "id": "3", "username": "a" }}, "content": ""{extra} }}"#);
+        let game = |extra: &str| message(&json(extra)).meta.extra.and_then(|x| x.game.clone());
+        let g = game(r#", "activity": { "type": 1, "party_id": "p" }, "application": { "id": "9", "name": "Jeu fictif" }"#).expect("invitation");
+        assert_eq!((g.kind, g.app_name.as_deref()), (GameInviteKind::Join, Some("Jeu fictif")));
+        assert_eq!(game(r#", "activity": { "type": 5 }"#).map(|g| (g.kind, g.app_name)), Some((GameInviteKind::JoinRequest, None)));
+        assert_eq!(game(r#", "activity": { "type": 3 }"#).map(|g| g.kind), Some(GameInviteKind::Listen));
+        assert!(game(r#", "activity": { "type": 4 }"#).is_none(), "type inconnu");
+        assert!(game(r#", "activity": "bizarre""#).is_none(), "forme inattendue ignorée, le message reste lisible");
+        assert!(game("").is_none());
     }
 
     #[test]

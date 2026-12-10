@@ -322,7 +322,7 @@ impl App {
     pub(super) fn insert_mention(&mut self, user_id: u64, name: &str) {
         let Some(c) = self.store.channel else { return };
         self.input.sync(self.store.me.as_ref().map(|u| u.id), c);
-        let s = complete::Suggestion { kind: Kind::Member, label: name.to_string(), insert: format!("@{name}"), syntax: Some(format!("<@{user_id}>")) };
+        let s = complete::Suggestion { kind: Kind::Member, label: name.to_string(), insert: format!("@{name}"), syntax: Some(format!("<@{user_id}>")), mark: complete::Mark::Member(user_id) };
         let ins = complete::inserts(&self.input.draft.links, std::slice::from_ref(&s)).pop().unwrap_or_else(|| s.insert.clone());
         let text = &mut self.input.draft.text;
         if !text.is_empty() && !text.ends_with(char::is_whitespace) {
@@ -478,6 +478,7 @@ impl App {
         // avant que la barre de réponse ne voie la touche) pour l'annuler.
         let replying = self.actions.reply.as_ref().is_some_and(|r| r.channel_id == cid);
         let store = &self.store;
+        let images = &self.images;
         // Correcteur : réglages et mots du compte, dictionnaire démarré à la première saisie,
         // réponses lues sans attendre (lot L120).
         {
@@ -518,8 +519,8 @@ impl App {
             .min_scrolled_height(max_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let out = egui::CompletionPopup::new(id).show(ui, edit, |q| {
-                    let Some(query) = complete::query_at(q.text, q.word_range.end.0).filter(|x| x.start == q.word_range.start.0) else {
+                let out = super::complete_popup::show(ui, id, t, images, edit, |q| {
+                    let Some(query) = complete::query_at(q.text, q.word_range.end).filter(|x| x.start == q.word_range.start) else {
                         *cache = None;
                         return Vec::new();
                     };
@@ -535,11 +536,7 @@ impl App {
                         .zip(&c.inserts)
                         .map(|(s, ins)| {
                             let (label, detail) = shown(lang, s);
-                            let item = egui::Suggestion::new(format!("{ins} ")).content(label);
-                            match detail {
-                                Some(d) => item.description(d),
-                                None => item,
-                            }
+                            super::complete_popup::Row { label, detail, mark: s.mark, insert: format!("{ins} ") }
                         })
                         .collect()
                 });
@@ -577,10 +574,10 @@ impl App {
         // l'autocomplétion, ouverte, garde la place.
         let word = if out.is_open { None } else { super::sticker_hints::word(&self.input.draft.text).map(str::to_owned) };
         self.sticker_hints(ui, id, out.text_edit.response.response.rect, cid, word, t);
-        if let Some(acc) = &out.accepted
+        if let Some(i) = out.accepted
             && let Some(c) = &self.input.cache
-            && let Some(i) = c.inserts.iter().position(|ins| acc.insert.strip_suffix(' ') == Some(ins.as_str()))
             && let Some(s) = c.items.get(i)
+            && c.inserts.get(i).is_some()
         {
             let (s, ins) = (s.clone(), c.inserts[i].clone());
             self.input.draft.accept(&s, &ins);

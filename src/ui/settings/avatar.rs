@@ -2,6 +2,7 @@
 //! recadrage à la souris et au curseur d'agrandissement, envoi, retrait.
 //! Le décodage et le codage se font dans le fil de `crate::avatar`.
 
+use crate::ui::form;
 use super::{note, section, App};
 use crate::avatar::{Avatar, Done};
 use crate::i18n::table::s::t as st;
@@ -116,8 +117,8 @@ impl App {
         let picking = d.worker.as_ref().is_some_and(Avatar::picking);
         let (mut choose, mut remove) = (false, false);
         ui.horizontal(|ui| {
-            choose = ui.add_enabled(Avatar::CAN_PICK && !picking && !saving, egui::Button::new(s2::CHOOSE_IMAGE.get(lang))).clicked();
-            remove = ui.add_enabled(!saving, egui::Button::new(s2::REMOVE_IMAGE.get(lang))).clicked();
+            choose = ui.add_enabled(Avatar::CAN_PICK && !picking && !saving, form::page(t, s2::CHOOSE_IMAGE.get(lang))).clicked();
+            remove = ui.add_enabled(!saving, form::page(t, s2::REMOVE_IMAGE.get(lang))).clicked();
             if saving {
                 ui.label(RichText::new(st::SAVING.get(lang)).color(t.colors.muted));
             } else if let Some((done_for, outcome)) = self.store.account.extra.image_outcome
@@ -155,8 +156,8 @@ impl App {
         });
         let (mut send, mut cancel) = (false, false);
         ui.horizontal(|ui| {
-            send = ui.add_enabled(!d.encoding && !saving, egui::Button::new(s2::SEND_IMAGE.get(lang))).clicked();
-            cancel = ui.button(s2::CANCEL_IMAGE.get(lang)).clicked();
+            send = ui.add_enabled(!d.encoding && !saving, form::page_primary(t, s2::SEND_IMAGE.get(lang))).clicked();
+            cancel = ui.add(form::page(t, s2::CANCEL_IMAGE.get(lang))).clicked();
             if d.encoding {
                 ui.label(RichText::new(s2::IMAGE_PREPARING.get(lang)).color(t.colors.muted));
             }

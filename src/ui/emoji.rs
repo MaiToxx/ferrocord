@@ -294,15 +294,20 @@ pub(super) fn imaged(ui: &egui::Ui, job: LayoutJob) -> (LayoutJob, Vec<Spot>) {
 
 /// Étiquette d'un nom déjà mis en forme, ses emojis en image.
 pub(super) fn label_job(ui: &mut egui::Ui, job: LayoutJob, truncate: bool) -> egui::Response {
+    label_job_laid(ui, job, truncate).0
+}
+
+/// Comme [`label_job`], et rend aussi la mise en page et sa position (retrouver le rectangle d'un passage).
+pub(super) fn label_job_laid(ui: &mut egui::Ui, job: LayoutJob, truncate: bool) -> (egui::Response, egui::Pos2, std::sync::Arc<egui::Galley>) {
     let (job, spots) = imaged(ui, job);
     let label = egui::Label::new(job).selectable(false);
     let label = if truncate { label.truncate() } else { label };
     let (pos, galley, resp) = label.layout_in_ui(ui);
     if ui.is_rect_visible(resp.rect) {
         paint_spots(ui, pos, &galley, &spots);
-        ui.painter().galley(pos, galley, ui.visuals().text_color());
+        ui.painter().galley(pos, galley.clone(), ui.visuals().text_color());
     }
-    resp
+    (resp, pos, galley)
 }
 
 /// Mise en page sur une ligne d'un nom déjà mis en forme, coupée à `width`,

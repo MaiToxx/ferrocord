@@ -88,7 +88,7 @@ impl App {
                                     ui.label(RichText::new(counts.join(" · ")).small().color(t.colors.muted));
                                 }
                                 if let Some(id) = s.start_id
-                                    && ui.small_button(tx::JUMP.get(lang)).clicked()
+                                    && super::widgets::compact(ui, tx::JUMP.get(lang)).clicked()
                                 {
                                     jump = Some(id);
                                 }
@@ -97,7 +97,7 @@ impl App {
                         }
                     }
                 }
-                refresh = ui.small_button(nt::REFRESH.get(lang)).clicked();
+                refresh = super::widgets::compact(ui, nt::REFRESH.get(lang)).clicked();
             });
         });
         close |= super::a11y::escape(ui.ctx());

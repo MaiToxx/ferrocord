@@ -10,6 +10,13 @@
 //! `{ action, rejection_reason? }`). Jeux d'essai synthétiques :
 //! `tests/fixtures/nd/rest_member_verification.json`,
 //! `tests/fixtures/nd/rest_join_requests.json`.
+//!
+//! Édition du formulaire : « Modify Guild Member Verification »
+//! (`PATCH /guilds/{id}/member-verification`, corps `{ enabled, description,
+//! form_fields }`, MANAGE_GUILD), jeu synthétique
+//! `tests/fixtures/nd/rest_member_verification_edit.json` (la réponse). Le corps est
+//! construit par `state::verification::FormEdit::body` ; la réponse n'est pas
+//! prise telle quelle : le formulaire est relu (`GET`) après chaque enregistrement.
 
 use super::ratelimit::Route;
 use super::raw::RawUser;
@@ -73,7 +80,8 @@ pub fn decode_member_verification(body: &str) -> Option<Option<Form>> {
     // Un champ illisible rendrait l'envoi incomplet : la forme entière est refusée.
     let fields: Vec<Field> = list.iter().map(field).collect::<Option<_>>()?;
     let version = v["version"].as_str().filter(|s| s.len() <= 64).map(str::to_owned);
-    Some((!fields.is_empty()).then(|| Form { version, description: text(&v["description"], 300), fields }))
+    let enabled = v["enabled"].as_bool().unwrap_or(true);
+    Some((!fields.is_empty()).then(|| Form { enabled, version, description: text(&v["description"], 300), fields }))
 }
 
 fn status(v: &Value) -> Status {
@@ -196,6 +204,24 @@ pub(super) async fn run(ctx: Arc<Ctx>, cmd: VerifyCmd) {
                 }
             }
         }
+        VerifyCmd::Edit { guild_id, body } => {
+            let done = |result| Event::Verification(VerifyEvent::Edited { guild_id, result });
+            match serde_json::from_str::<Value>(&body) {
+                _ if bot => done(Err(Refused::Other(Problem::Forbidden))),
+                Err(_) => done(Err(Refused::Other(Problem::Api(String::new())))),
+                Ok(body) => {
+                    let url = format!("{root}/guilds/{guild_id}/member-verification");
+                    match api(&ctx, Route { template: "PATCH /guilds/{}/member-verification", major: guild_id }, Method::PATCH, &url, Some(body), MAX_WAIT, std::future::pending()).await {
+                        Ok(_) => {
+                            // Le formulaire est relu : l'affichage vient de Discord, pas de ce qui a été envoyé.
+                            ctx.out.send(done(Ok(())));
+                            load(&ctx, guild_id).await
+                        }
+                        Err(e) => fatal(e, |r| done(Err(r))),
+                    }
+                }
+            }
+        }
         VerifyCmd::Requests { guild_id } => {
             let done = |result| Event::Verification(VerifyEvent::Requests { guild_id, result });
             if bot {
@@ -252,6 +278,51 @@ mod tests {
         assert_eq!(decode_member_verification(r#"{"form_fields":[3]}"#), None);
         assert_eq!(decode_member_verification("[]"), None);
         assert_eq!(decode_member_verification(r#"{"form_fields":[{"field_type":"VERIFICATION","label":"x","required":true}]}"#).flatten().map(|f| f.fields[0].kind), Some(FieldKind::Other));
+    }
+
+    #[test]
+    fn edit_body_is_built_from_the_form_and_the_answer_is_readable() {
+        use crate::state::verification::{FieldEdit, FormEdit, Pending};
+        // Lecture -> édition -> corps : les champs reconnus sont réécrits, `response` n'est jamais envoyée.
+        let form = decode_member_verification(include_str!("../../tests/fixtures/nd/rest_member_verification.json")).flatten().unwrap_or_else(|| panic!("formulaire attendu"));
+        assert!(form.enabled, "absent de la réponse : actif");
+        let edit = FormEdit::of(Some(&form));
+        assert!(edit.valid());
+        let body = edit.body().unwrap_or_default();
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["description"], "Serveur synthétique : jardinage imaginaire.");
+        assert_eq!(body["form_fields"][0], json!({ "field_type": "TERMS", "label": "Lis et accepte les règles", "required": true, "values": ["Rester courtois.", "Pas de publicité."] }));
+        assert_eq!(body["form_fields"][1], json!({ "field_type": "TEXT_INPUT", "label": "Pourquoi nous rejoindre ?", "required": false, "description": "Une phrase suffit." }));
+        assert_eq!(body["form_fields"][2]["placeholder"], "Quelques lignes");
+        assert_eq!(body["form_fields"][3], json!({ "field_type": "MULTIPLE_CHOICE", "label": "Comment nous as-tu trouvés ?", "required": true, "choices": ["Un ami", "Une recherche"], "values": ["Un ami", "Une recherche"] }));
+        // Un champ de type inconnu repart tel que reçu, sans sa réponse.
+        let other = Field { kind: FieldKind::Other, label: "x".into(), description: String::new(), required: true, rules: vec![], choices: vec![], placeholder: String::new(), raw: r#"{"field_type":"VERIFICATION","label":"x","required":true,"response":1}"#.into() };
+        let kept = FormEdit::of(Some(&Form { enabled: false, version: None, description: String::new(), fields: vec![other] }));
+        assert_eq!(kept.body().unwrap_or_default(), json!({ "enabled": false, "description": "", "form_fields": [{ "field_type": "VERIFICATION", "label": "x", "required": true }] }));
+        // Tailles : un formulaire actif sans champ, un choix unique ou une règle vide ne partent pas.
+        let mut e = FormEdit::of(None);
+        assert!(!e.valid() && e.enabled, "actif sans champ");
+        e.fields.push(FieldEdit::new(FieldKind::Choice));
+        e.fields[0].label = "Q".into();
+        e.fields[0].items = "A".into();
+        assert!(!e.valid(), "un seul choix");
+        e.fields[0].items = "A\n\nB".into();
+        assert!(e.valid());
+        e.fields.extend(std::iter::repeat_n(e.fields[0].clone(), 5));
+        assert!(!e.valid(), "six champs");
+        // `bulk_action` : seulement au passage d'actif à inactif, et toujours explicite.
+        let mut off = FormEdit::of(Some(&form));
+        assert!(off.body().unwrap_or_default().get("bulk_action").is_none(), "pas de désactivation");
+        off.enabled = false;
+        assert!(off.turns_off());
+        assert_eq!(off.body().unwrap_or_default()["bulk_action"], "REJECTED");
+        off.pending = Pending::Approve;
+        assert_eq!(off.body().unwrap_or_default()["bulk_action"], "APPROVED");
+        assert!(kept.body().unwrap_or_default().get("bulk_action").is_none(), "déjà inactif");
+        // Réponse de l'enregistrement : lisible, formulaire désactivé reconnu.
+        let answer = decode_member_verification(include_str!("../../tests/fixtures/nd/rest_member_verification_edit.json")).flatten().unwrap_or_else(|| panic!("réponse lisible"));
+        assert!(!answer.enabled);
+        assert_eq!(answer.fields.iter().map(|f| f.kind).collect::<Vec<_>>(), vec![FieldKind::Terms, FieldKind::Choice]);
     }
 
     #[test]

@@ -22,6 +22,8 @@ use std::collections::HashMap;
 const MAX_GLYPH_CACHE: usize = 256;
 /// Salons proposés au plus par la fenêtre de transfert.
 const MAX_FORWARD_TARGETS: usize = 50;
+/// Destinations cochées au plus pour un même transfert (valeur à relever sur le client).
+const MAX_FORWARD_PICKS: usize = 5;
 
 /// Réponse en préparation (barre au-dessus de la saisie).
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +50,10 @@ pub(super) struct ForwardDraft {
     pub channel_id: u64,
     pub message_id: u64,
     pub query: String,
+    /// Destinations cochées, dans l'ordre des coches.
+    pub picked: Vec<u64>,
+    /// Message d'accompagnement facultatif, envoyé après chaque transfert.
+    pub note: String,
 }
 
 /// Sélecteur de réaction ouvert.
@@ -240,6 +246,10 @@ pub(super) enum Hit {
     Thread(u64),
     /// Sondage, message système, invitation, annonce (lot T13).
     Extra(super::polls::ExtraHit),
+    /// Pied d'un message transféré : le message d'origine, par la navigation d'un lien de message.
+    Origin(crate::state::chat_link::ChatLink),
+    /// Nom de l'auteur dans la phrase d'un message système : sa carte de profil.
+    Author,
 }
 
 impl<'a> Acts<'a> {
@@ -382,7 +392,7 @@ pub(super) fn edit_box(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, a
 /// jointes (images, vidéos, fichiers : même rendu que dans le fil), les
 /// embeds et les autocollants. `images` absent : mesure seule (même place).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn forward_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&crate::images::Images>, m: &'a Message, doc: &crate::state::markdown::Doc, zones: &mut super::markdown::Zones, hot: &mut super::attachments::Hot<'a>) {
+pub(super) fn forward_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&crate::images::Images>, m: &'a Message, doc: &crate::state::markdown::Doc, zones: &mut super::markdown::Zones, hot: &mut super::attachments::Hot<'a>, acts: &mut Acts) {
     let Some(fw) = m.meta.forward.as_deref() else { return };
     let block = egui::Frame::new().inner_margin(t.quote_indent()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -403,12 +413,71 @@ pub(super) fn forward_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: 
         super::attachments::attachments_list(ui, t, lang, images, &fw.attachments, hot);
         super::embeds::embeds_list(ui, t, lang, images, m.id, &fw.embeds, inner.unwrap_or(&empty), zones, hot);
         super::stickers::stickers_list(ui, t, lang, &fw.stickers);
+        forward_footer(ui, t, lang, images, fw, acts);
     });
     let r = block.response.rect;
     let w = t.markdown.quote_width;
-    // Barre plus claire que celle d'une citation, comme dans le client.
-    let bar = super::motion::mix(t.markdown.quote_bar, t.colors.muted, 0.35);
+    // Barre du filet de bordure dans les préréglages calqués (plus discrète que celle d'une citation,
+    // comme dans le client) ; l'ancien éclaircissement ailleurs.
+    let bar = if t.calque() { t.colors.border } else { super::motion::mix(t.markdown.quote_bar, t.colors.muted, 0.35) };
     ui.painter().rect_filled(Rect::from_min_max(r.min, pos2(r.left() + w, r.bottom())), w / 2.0, bar);
+}
+
+/// Ce que le pied d'un message transféré dit : « #salon · date », seulement ce qui est connu ; `None`
+/// s'il n'y a rien à dire.
+pub(super) fn forward_footer_text(store: &Store, lang: Lang, h24: bool, fw: &crate::state::social::Forward) -> Option<String> {
+    let channel = fw.channel_id.and_then(|c| store.channel_name(c).map(|n| format!("#{n}")));
+    let date = fw.message_id.map(|id| crate::i18n::time::message(lang, crate::state::model::snowflake_ms(id), h24));
+    let parts: Vec<String> = [channel, date].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Message d'origine que le pied d'un transfert ouvre : son salon doit être connu de cette session.
+pub(super) fn forward_target(store: &Store, fw: &crate::state::social::Forward) -> Option<crate::state::chat_link::ChatLink> {
+    let channel = fw.channel_id.filter(|c| store.channel_exists(*c))?;
+    Some(crate::state::chat_link::ChatLink { guild: fw.guild_id, channel, message: fw.message_id })
+}
+
+/// Pied d'un message transféré : icône du serveur d'origine (16, rayon 4), « #salon », date tirée de
+/// l'identifiant du message ; fond de survol et clic vers le message d'origine quand son salon est
+/// connu. Zone d'au moins 24 de haut ; la même place à la mesure (`images` absent) et au dessin.
+fn forward_footer(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&crate::images::Images>, fw: &crate::state::social::Forward, acts: &mut Acts) {
+    let h24 = t.layout.clock == crate::theme::Clock::H24;
+    let guild = fw.guild_id.and_then(|g| acts.store.guilds.iter().find(|x| x.id == g));
+    let text = forward_footer_text(acts.store, lang, h24, fw);
+    if text.is_none() && guild.is_none() {
+        return;
+    }
+    const ICON: f32 = 16.0;
+    let gap = t.spacing.item_x / 2.0;
+    let galley = text.map(|s| ui.painter().layout_no_wrap(s, egui::FontId::proportional(t.typography.small), t.colors.muted));
+    let content = guild.map_or(0.0, |_| ICON + gap) + galley.as_ref().map_or(0.0, |g| g.size().x);
+    let height = 24.0_f32.max(galley.as_ref().map_or(0.0, |g| g.size().y));
+    let (rect, _) = ui.allocate_exact_size(vec2((content + t.spacing.item_x).min(ui.available_width()), height), Sense::hover());
+    let target = forward_target(acts.store, fw);
+    if let Some(images) = images
+        && ui.is_rect_visible(rect)
+    {
+        if target.is_some() && ui.rect_contains_pointer(rect) {
+            ui.painter().rect_filled(rect, t.r_row(), t.colors.hover);
+        }
+        let mut x = rect.left() + t.spacing.item_x / 2.0;
+        if let Some(g) = guild {
+            let icon = Rect::from_min_size(pos2(x, rect.center().y - ICON / 2.0), vec2(ICON, ICON));
+            let icon = super::util::pixel_square(ui, icon.min, ICON);
+            if !super::util::paint_image(ui, images, icon, g.icon, egui::CornerRadius::same(4)) {
+                ui.painter().rect_filled(icon, 4.0, t.colors.bg3);
+                ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, super::util::guild_acronym(&g.name).chars().next().map(String::from).unwrap_or_default(), egui::FontId::proportional(10.0), t.colors.muted);
+            }
+            x += ICON + gap;
+        }
+        if let Some(g) = galley {
+            ui.painter().with_clip_rect(rect).galley(pos2(x, rect.center().y - g.size().y / 2.0), g, t.colors.muted);
+        }
+    }
+    if let Some(r) = target {
+        acts.hits.push((rect, Hit::Origin(r)));
+    }
 }
 
 // ====================================================================== après le message
@@ -452,6 +521,18 @@ pub(super) fn after(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts
                 }
             }
             Hit::Extra(hit) => super::polls::interact(lang, m, acts, r, hit),
+            Hit::Origin(link) => {
+                super::a11y::button(&r, crate::i18n::table::a11y::t::FORWARD_GO.get(lang));
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    super::search::open_chat_link(ui.ctx(), &link);
+                }
+            }
+            // Au-dessus de la zone de la phrase (posée avant elle) : le nom ouvre la carte de profil.
+            Hit::Author => {
+                if m.author_id != 0 {
+                    super::profile::hotspot(ui, lang, rect, (m.id, "systeme"), m.author_id, m.channel_id, m.guild_id, &m.author, m.author_avatar);
+                }
+            }
             Hit::Pill { emoji, burst } => reactions::pill_interact(ui, t, lang, m, acts, r, emoji, burst),
             Hit::AddReaction => {
                 super::a11y::button(&r, tx::ADD_REACTION.get(lang));
@@ -754,6 +835,8 @@ fn hover_bar(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut 
     // Un seul identifiant pour la barre, quel que soit le message, et pas de
     // fondu : la barre réapparaît après chaque changement de salon sous la
     // souris, et le fondu d'egui coûtait une dizaine d'images à chaque fois.
+    // Ni fondu ni fantôme non plus du côté de `motion` : la barre est immédiate, comme dans le client.
+    crate::ui::motion::steady(ui.ctx(), bar_layer());
     let area = egui::Area::new(bar_id()).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain(false).fade_in(false);
     let inner = area.show(ui.ctx(), |ui| {
         // Fond de la discussion : la barre s'en détache par son contour et son ombre.
@@ -881,6 +964,17 @@ impl App {
             // Compte déjà connu : la première image ne vide pas ce qui vient d'être posé.
             self.actions.me = self.store.me.as_ref().map(|u| u.id);
             self.actions.reply = Some(ReplyDraft { channel_id: cid, message_id: 0, author: author.to_string(), mention: true });
+        }
+    }
+
+    /// Aperçu hors ligne : fenêtre de transfert ouverte sur le salon affiché, `picked` déjà
+    /// cochés et `note` saisi dans « Ajouter un message ».
+    #[doc(hidden)]
+    pub fn preview_forward(&mut self, picked: &[u64], note: &str) {
+        if let Some(cid) = self.store.channel {
+            self.actions.me = self.store.me.as_ref().map(|u| u.id);
+            let picked = picked.iter().copied().take(MAX_FORWARD_PICKS).collect();
+            self.actions.forward = Some(ForwardDraft { channel_id: cid, message_id: 0, query: String::new(), picked, note: note.to_string() });
         }
     }
 
@@ -1047,7 +1141,7 @@ impl App {
                 self.store.save_message(cid, id, delay);
             }
             Action::Forward(id) => {
-                self.actions.forward = Some(ForwardDraft { channel_id: cid, message_id: id, query: String::new() });
+                self.actions.forward = Some(ForwardDraft { channel_id: cid, message_id: id, query: String::new(), picked: Vec::new(), note: String::new() });
             }
             Action::Jump(id) => self.jump_to_message(cid, id),
             Action::OpenThread(id) => {
@@ -1129,8 +1223,10 @@ impl App {
         let t = &self.theme;
         let lang = self.lang;
         let query = draft.query.to_lowercase();
-        let mut chosen = None;
+        let mut send = false;
         let mut cancel = false;
+        // Nombre de cases cochées, relu par le pied (le corps tient `draft` en écriture).
+        let count = std::cell::Cell::new(draft.picked.len());
         let modal = crate::ui::widgets::modal(
             ui.ctx(),
             t,
@@ -1158,23 +1254,58 @@ impl App {
                             Some(s) => format!("#{name} ({s})"),
                             None => super::words::dm_name(lang, name).to_string(),
                         };
-                        if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                            chosen = Some(*id);
+                        let mut on = draft.picked.contains(id);
+                        // Au plafond, seules les cases déjà cochées restent actives (pour se décocher).
+                        let full = !on && draft.picked.len() >= MAX_FORWARD_PICKS;
+                        if ui.add_enabled_ui(!full, |ui| crate::ui::choice::check_box(ui, t, &mut on, label)).inner.changed() {
+                            toggle_pick(&mut draft.picked, *id, on);
+                            count.set(draft.picked.len());
                         }
                     }
                 });
+                ui.add_space(t.spacing.item_y);
+                ui.add(egui::TextEdit::singleline(&mut draft.note).hint_text(tx::FORWARD_NOTE.get(lang)).desired_width(f32::INFINITY));
             },
-            |ui| cancel = crate::ui::widgets::button(ui, t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked(),
+            |ui| {
+                let label = format!("{} ({})", tx::FORWARD_SEND.get(lang), count.get());
+                ui.add_enabled_ui(count.get() > 0, |ui| send = crate::ui::widgets::button(ui, t, crate::ui::widgets::Kind::Primary, &label).clicked());
+                cancel = crate::ui::widgets::button(ui, t, crate::ui::widgets::Kind::Link, tx::CANCEL.get(lang)).clicked();
+            },
         );
         let (from, id) = (draft.channel_id, draft.message_id);
-        if let Some(to) = chosen {
-            let label = tx::FORWARD_LABEL.get(lang).to_string();
-            self.store.forward(to, from, id, label);
+        if send {
+            let (picked, note) = (std::mem::take(&mut draft.picked), std::mem::take(&mut draft.note));
+            forward_to(&mut self.store, &picked, from, id, tx::FORWARD_LABEL.get(lang), &note);
             self.actions.forward = None;
         } else if cancel || modal.closed {
             self.actions.forward = None;
         }
     }
+}
+
+/// Coche ou décoche une destination, sans dépasser [`MAX_FORWARD_PICKS`].
+fn toggle_pick(picked: &mut Vec<u64>, id: u64, on: bool) {
+    picked.retain(|x| *x != id);
+    if on && picked.len() < MAX_FORWARD_PICKS {
+        picked.push(id);
+    }
+}
+
+/// Transfère le message vers chaque destination cochée, puis envoie dans la
+/// même destination le message d'accompagnement (s'il n'est pas vide), juste
+/// après son transfert. Rend le nombre de transferts partis.
+fn forward_to(store: &mut Store, targets: &[u64], from: u64, message_id: u64, label: &str, note: &str) -> usize {
+    let note = note.trim();
+    let mut sent = 0;
+    for &to in targets.iter().take(MAX_FORWARD_PICKS) {
+        if store.forward(to, from, message_id, label.to_string()) {
+            sent += 1;
+            if !note.is_empty() {
+                store.send_message(to, note.to_string());
+            }
+        }
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -1242,5 +1373,71 @@ mod tests {
         assert_eq!(message_link(&m), "https://discord.com/channels/1/2/5");
         m.guild_id = None;
         assert_eq!(message_link(&m), "https://discord.com/channels/@me/2/5");
+    }
+
+    /// Transfert multiple : cases au plafond du client, puis le message
+    /// d'accompagnement part juste après chaque transfert, dans la même destination.
+    #[test]
+    fn forward_goes_to_each_pick_then_the_note() {
+        use crate::state::model::{Channel, ChannelKind, Guild, Member, Role, User};
+        use crate::state::social::{SendKind, SocialCmd};
+        use crate::state::{Cmd, Event, Permissions};
+        let chan = |id| Channel { id, name: format!("salon{id}"), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(Vec::new()), slowmode: 0 };
+        let mut g = Guild::new(9, "Atelier".into(), vec![chan(20), chan(21), chan(22)]);
+        g.roles = vec![Role { id: 9, name: "@everyone".into(), color: 0, position: 0, permissions: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::READ_MESSAGE_HISTORY, mentionable: false }];
+        g.me = Some(Member::default());
+        g.owner_id = Some(999);
+        let mut s = Store::new();
+        s.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![g], dms: Vec::new() });
+        s.take_commands();
+        assert_eq!(forward_to(&mut s, &[21, 22, 4242], 20, 77, "(transféré)", "  regarde ça  "), 2, "salon inconnu ignoré");
+        let cmds = s.take_commands();
+        let shape: Vec<(u64, bool)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Social(SocialCmd::Send { channel_id, kind: SendKind::Forward { message_id: 77, .. }, .. }) => Some((*channel_id, true)),
+                Cmd::Send { channel_id, content, .. } if content == "regarde ça" => Some((*channel_id, false)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shape, vec![(21, true), (21, false), (22, true), (22, false)]);
+        // Sans accompagnement : les transferts seuls.
+        assert_eq!(forward_to(&mut s, &[21], 20, 77, "c", "   "), 1);
+        assert_eq!(s.take_commands().len(), 1);
+    }
+
+    #[test]
+    fn forward_picks_are_capped_and_toggle() {
+        let mut p = Vec::new();
+        for id in 1..=8 {
+            toggle_pick(&mut p, id, true);
+        }
+        assert_eq!(p, vec![1, 2, 3, 4, 5], "plafond de cinq destinations");
+        toggle_pick(&mut p, 3, false);
+        assert_eq!(p, vec![1, 2, 4, 5]);
+        toggle_pick(&mut p, 9, true);
+        assert_eq!(p, vec![1, 2, 4, 5, 9]);
+    }
+
+    /// Pied d'un message transféré : « #salon · date » quand le salon est connu, la date seule sinon ; le
+    /// clic mène au message d'origine seulement si son salon est connu de cette session.
+    #[test]
+    fn forward_footer_names_the_origin() {
+        use crate::state::model::{Channel, ChannelKind, Guild};
+        let mut s = Store::new();
+        let channel = Channel { id: 20, name: "général".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: None, slowmode: 0 };
+        s.guilds.push(Guild::new(9, "Atelier".into(), vec![channel]));
+        s.refresh_permissions();
+        let id = 5_u64 << 22;
+        let known = crate::state::social::Forward { channel_id: Some(20), guild_id: Some(9), message_id: Some(id), ..Default::default() };
+        let text = forward_footer_text(&s, Lang::Fr, true, &known).unwrap_or_default();
+        assert!(text.starts_with("#général · "), "{text}");
+        assert_eq!(text.split(" · ").nth(1), Some(crate::i18n::time::message(Lang::Fr, crate::state::model::snowflake_ms(id), true).as_str()));
+        assert_eq!(forward_target(&s, &known), Some(crate::state::chat_link::ChatLink { guild: Some(9), channel: 20, message: Some(id) }));
+        // Salon inconnu : la date seule, rien à ouvrir. Rien de connu : pas de pied.
+        let unknown = crate::state::social::Forward { channel_id: Some(77), message_id: Some(id), ..Default::default() };
+        assert!(!forward_footer_text(&s, Lang::Fr, true, &unknown).unwrap_or_default().contains('#'));
+        assert_eq!(forward_target(&s, &unknown), None);
+        assert_eq!(forward_footer_text(&s, Lang::Fr, true, &crate::state::social::Forward::default()), None);
     }
 }

@@ -294,6 +294,8 @@ pub struct Census {
     rtx_n: u32,
     aud_n: u32,
     aud_loss_max: u32,
+    /// Dernière part perdue sur mon son (dixièmes de %), pas encore remontée.
+    aud_loss_last: Option<u16>,
     aud_jitter_max: u32,
     others_n: u32,
     remb_n: u32,
@@ -343,6 +345,11 @@ impl Census {
         }
     }
 
+    /// Dernière part perdue sur mon son (dixièmes de %) d'un rapport reçu depuis le dernier appel.
+    pub fn take_audio_loss(&mut self) -> Option<u16> {
+        self.aud_loss_last.take()
+    }
+
     fn sub(&mut self, p: &[u8], mine: Mine, ntp: u64) {
         let fmt = p[0] & 0x1F;
         let inc = |n: &mut u32| *n = n.saturating_add(1);
@@ -373,6 +380,7 @@ impl Census {
             } else if mine.audio != 0 && blk.ssrc == mine.audio {
                 inc(&mut self.aud_n);
                 self.aud_loss_max = self.aud_loss_max.max(tenths(blk.lost));
+                self.aud_loss_last = Some(tenths(blk.lost) as u16);
                 self.aud_jitter_max = self.aud_jitter_max.max(blk.jitter / 48);
             } else {
                 inc(&mut self.others_n);
@@ -667,6 +675,8 @@ mod releve_tests {
         assert_eq!(cen.vid_loss_max, 250);
         assert_eq!(cen.vid_jitter_max, 20);
         assert_eq!(cen.aud_loss_max, 50);
+        assert_eq!(cen.take_audio_loss(), Some(50));
+        assert_eq!(cen.take_audio_loss(), None, "remontée une seule fois");
         assert_eq!(cen.aud_jitter_max, 10);
         assert_eq!(cen.rtt_n, 1);
         assert!(cen.rtt_min.abs_diff(80) <= 1, "aller-retour {} ms", cen.rtt_min);

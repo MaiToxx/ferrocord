@@ -658,8 +658,8 @@ impl App {
                 let (date_w, time_w) = (t.typography.body * 7.5, t.typography.body * 5.5);
                 ui.horizontal(|ui| {
                     ui.label(tx::START_DATE.get(lang));
-                    ui.add(egui::TextEdit::singleline(&mut ed.date).hint_text(tx::DATE_HINT.get(lang)).desired_width(date_w));
-                    ui.add(egui::TextEdit::singleline(&mut ed.time).hint_text(tx::TIME_HINT.get(lang)).desired_width(time_w));
+                    ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut ed.date).hint_text(tx::DATE_HINT.get(lang)).desired_width(date_w)));
+                    ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut ed.time).hint_text(tx::TIME_HINT.get(lang)).desired_width(time_w)));
                 });
                 ui.horizontal(|ui| {
                     let external = ed.kind == PlaceKind::External;
@@ -669,8 +669,8 @@ impl App {
                         crate::ui::choice::check_box(ui, &t, &mut ed.has_end, tx::HAS_END.get(lang));
                     }
                     if external || ed.has_end {
-                        ui.add(egui::TextEdit::singleline(&mut ed.end_date).hint_text(tx::DATE_HINT.get(lang)).desired_width(date_w));
-                        ui.add(egui::TextEdit::singleline(&mut ed.end_time).hint_text(tx::TIME_HINT.get(lang)).desired_width(time_w));
+                        ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut ed.end_date).hint_text(tx::DATE_HINT.get(lang)).desired_width(date_w)));
+                        ui.add(crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut ed.end_time).hint_text(tx::TIME_HINT.get(lang)).desired_width(time_w)));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -713,7 +713,7 @@ impl App {
                     ui.label(RichText::new(tx::COVER_UNREADABLE.get(lang)).color(t.colors.danger));
                 }
                 ui.label(RichText::new(tx::DESCRIPTION.get(lang)).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
-                ui.add(egui::TextEdit::multiline(&mut ed.description).char_limit(crate::state::admin::events::DESCRIPTION_MAX).desired_rows(4).desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut ed.description).char_limit(crate::state::admin::events::DESCRIPTION_MAX).desired_rows(4).desired_width(f32::INFINITY)));
                 if let Some(e) = ed.error {
                     ui.label(RichText::new(e.get(lang)).color(t.colors.danger));
                 }

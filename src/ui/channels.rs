@@ -37,6 +37,8 @@ pub(super) enum RowIcon {
 
 /// Lignes gardées prêtes au-dessus et au-dessous de la vue (en hauteurs de ligne).
 const ROW_MARGIN: f32 = 6.0;
+/// Lignes fantômes d'une liste de conversations privées vide (thèmes calqués).
+const GHOST_DMS: usize = 6;
 
 /// Options d'une ligne de la liste.
 #[derive(Clone, Copy, Default)]
@@ -51,6 +53,34 @@ pub(super) struct RowOpts {
     /// Ligne de fil dessinée dans l'arborescence (`Tokens::thread_tree_drawn`) : en retrait,
     /// sans icône, son trait vertical est tracé par `threads.rs`.
     pub tree: bool,
+}
+
+/// Opacité de l'avatar et de la marque de non-lu d'un MP muet (valeur relevée sur le client).
+const MUTED_DM_OPACITY: f32 = 0.3;
+
+/// Marque de non-lu d'une ligne, contre le bord de la colonne dans sa marge (hors de la zone de
+/// défilement) ; `dx` : décalage horizontal propre à la ligne (retrait d'un fil, MP).
+pub(super) fn paint_unread_mark(ui: &egui::Ui, t: &Tokens, rect: egui::Rect, dx: f32, color: egui::Color32) {
+    let (mark, r) = t.unread_mark(rect);
+    let mark = mark.translate(egui::vec2(dx - t.spacing.channels_pad, 0.0));
+    let clip = ui.clip_rect();
+    let clip = egui::Rect::from_min_max(egui::pos2(clip.left().min(mark.left()), clip.top()), clip.max);
+    ui.painter().with_clip_rect(clip).rect_filled(mark, r, color);
+}
+
+/// Pastille chiffrée des mentions d'une ligne (16 de haut pour un texte de 12, comme le rail) :
+/// son rectangle, collé à la fin de la ligne, et son texte.
+pub(super) fn mention_pill(p: &egui::Painter, t: &Tokens, rect: egui::Rect, n: u32) -> (egui::Rect, std::sync::Arc<egui::Galley>) {
+    let galley = p.layout_no_wrap(crate::state::notify::mention_text(t.calque(), n), super::fonts::demi_font(t.typography.small), t.colors.on_accent);
+    let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
+    let w = t.mention_width(n, galley.size().x, h);
+    (egui::Rect::from_min_size(egui::pos2(rect.right() - t.spacing.item_x - w, (rect.center().y - h / 2.0).round()), egui::vec2(w, h)), galley)
+}
+
+/// Dessine la pastille placée par `mention_pill` : fond de danger arrondi, nombre par-dessus.
+pub(super) fn paint_mention_pill(p: &egui::Painter, t: &Tokens, pill: egui::Rect, galley: std::sync::Arc<egui::Galley>) {
+    p.rect_filled(pill, egui::CornerRadius::same((pill.height() / 2.0).round() as u8), t.danger_fill());
+    p.galley(pill.center() - galley.size() / 2.0, galley, t.colors.on_accent);
 }
 
 /// Chevron d'une catégorie : vers le bas, ou vers la droite si elle est repliée.
@@ -360,7 +390,18 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.mica_inner(t.colors.bg1)).inner_margin(t.channels_margin())).show(ui, |ui| {
             super::look::backdrop(ui, super::look::Zone::Side);
             crate::sonde!(ui, "salons.colonne", ui.available_rect_before_wrap());
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let bars = super::scroll_look::begin(ui, crate::theme::ScrollKind::Thin);
+            // Barres « mentions » et « non-lus » : où sont les lignes cachées, et la ligne visée par un clic.
+            let jump = super::jump_bar::channels_id();
+            let target = super::jump_bar::begin(ui.ctx(), jump);
+            let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+            // Calqués : piste raccourcie en bas (valeur relevée sur le client), colonne et liste des MP.
+            if let Some(track) = bars.track(ui.available_rect_before_wrap(), super::scroll_look::COLUMN_TRACK_BOTTOM) {
+                area = area.scroll_bar_rect(track);
+            }
+            let list = area.show(ui, |ui| {
+                super::scroll_look::inside(ui, &bars);
+                super::jump_bar::follow(ui, target);
                 let mut clicked = None;
                 // Clic molette sur un salon : ouvert dans un onglet (lot E2).
                 let mut tabbed = None;
@@ -408,7 +449,12 @@ impl App {
                         requests = self.requests_entry(ui);
                         new_dm = self.dm_list_head(ui);
                         if s.dms.is_empty() {
-                            ui.label(RichText::new(t::NO_CONVERSATIONS.get(lang)).color(t.colors.muted));
+                            if t.calque() {
+                                // Calqués : six lignes fantômes fixes ; la phrase reste pour les lecteurs d'écran.
+                                super::motion::ghost_rows(ui, t.colors.row_hover, GHOST_DMS, t.dm_row(), false, t::NO_CONVERSATIONS.get(lang), |r| t.dm_row_parts(r));
+                            } else {
+                                ui.label(RichText::new(t::NO_CONVERSATIONS.get(lang)).color(t.colors.muted));
+                            }
                         }
                         // Catégories de contacts (locales) : les MP à deux d'une personne rangée
                         // passent sous l'en-tête de sa première catégorie, dans l'ordre des
@@ -443,7 +489,7 @@ impl App {
                                 continue;
                             }
                             let icon = if t.avatars_shown() { RowIcon::Avatar(d.avatar) } else { RowIcon::At };
-                            let row = self.channel_row(ui, icon, super::words::dm_name(lang, &d.name), d.id, false);
+                            let row = self.channel_row_opts(ui, icon, super::words::dm_name(lang, &d.name), d.id, RowOpts { muted: s.dm_muted(d.id), ..RowOpts::default() });
                             menus.push((NotifTarget::Channel { guild: None, channel: d.id }, row.clone(), ReadItem::Dm(d.id), None));
                             // Croix de fermeture au survol, comme dans le client.
                             if self.dm_close_cross(ui, &row, d.id) {
@@ -493,7 +539,8 @@ impl App {
                                         let collapsed = rules.collapsed(c.id);
                                         // Nom et chevron passent au texte fort sous le pointeur (lu à l'image d'avant).
                                         let head_id = ui.scope_id().with(("categorie", c.id));
-                                        let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()), false);
+                                        let muted_cat = rules.muted(c);
+                                        let ink = t.category_ink(ui.ctx().read_response(head_id).is_some_and(|r| r.hovered() || r.has_focus()), muted_cat);
                                         // La rangée fait 24, pas la hauteur des contrôles (32) ni celle du texte.
                                         let controls = ui.spacing().interact_size.y;
                                         if row_h > 0.0 {
@@ -519,7 +566,7 @@ impl App {
                                         let head = if manage { head.interact(Sense::drag()) } else { head };
                                         crate::sonde!(ui, "salons.categorie", row, survol = head.hovered(), ouvert = !collapsed);
                                         let label = if collapsed { cx::EXPAND_CATEGORY } else { cx::COLLAPSE_CATEGORY }.get(lang);
-                                        head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} : {}", c.name, label)));
+                                        head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, super::a11y::row_label(lang, &format!("{} : {}", c.name, label), super::a11y::RowState { muted: muted_cat, ..Default::default() })));
                                         super::keys::focus_ring(ui, &t, &head);
                                         // Le « + » n'apparaît qu'au survol de la catégorie (ou au clavier).
                                         if manage && (head.contains_pointer() || head.has_focus()) && self.category_plus(ui, head.rect, c.id) {
@@ -697,6 +744,8 @@ impl App {
                 }
                 self.voice_acts(voice_acts);
             });
+            super::scroll_look::end(ui, bars);
+            super::jump_bar::show(ui, jump, list.inner_rect, &self.theme, self.lang, false);
         });
     }
 
@@ -712,17 +761,18 @@ impl App {
         crate::ui::menu::separator(ui, &self.theme);
     }
 
-    fn channel_row(&self, ui: &mut egui::Ui, icon: RowIcon, name: &str, id: u64, indented: bool) -> egui::Response {
-        self.channel_row_opts(ui, icon, name, id, RowOpts { indented, ..RowOpts::default() })
-    }
-
     pub(super) fn channel_row_opts(&self, ui: &mut egui::Ui, icon: RowIcon, name: &str, id: u64, o: RowOpts) -> egui::Response {
         let RowOpts { indented, emphasized, muted, tools, tree } = o;
         let t = &self.theme;
         let c = &t.colors;
         let selected = self.store.channel == Some(id);
-        // Un salon muet ne se signale pas comme non lu (ses mentions, si).
-        let unread = self.store.unread().contains(&id) && !muted;
+        // Un salon muet ne se signale pas comme non lu (ses mentions, si). Un MP muet garde sa
+        // marque, à 30 %, dans les thèmes calqués.
+        let held = self.store.unread().contains(&id);
+        let unread = held && !muted;
+        // MP muet (thèmes calqués), lu ou non : avatar atténué ; la marque ne vaut que s'il est non lu.
+        let muted_dm = muted && t.calque() && matches!(icon, RowIcon::Avatar(_) | RowIcon::At);
+        let faint_mark = held && muted_dm;
         let ping = self.store.mentioned().contains(&id);
         // Ce que la ligne ne fait que dessiner, dit aux lecteurs d'écran avec son nom.
         let said = super::a11y::RowState { unread, mentions: if ping { self.store.mention_count(id) } else { 0 }, muted };
@@ -741,6 +791,10 @@ impl App {
         } else {
             super::util::keyed_row(ui, size, ("ligne-salon", id), Sense::click())
         };
+        // Hors de la vue (marge exclue) et non lue ou mentionnée : retenue pour la barre de son côté.
+        if (unread || ping) && let Some(side) = super::jump_bar::side(ui.clip_rect(), rect) {
+            super::jump_bar::note(ui, super::jump_bar::channels_id(), side, rect, unread, ping);
+        }
         // Ligne loin de la vue (lot C10) : sa place, son identifiant et son nom
         // restent (clavier, lecteurs d'écran) ; ni texte, ni icône, ni avatar
         // ne sont préparés. La marge garde prêtes les lignes que le défilement amène.
@@ -758,13 +812,10 @@ impl App {
         } else if hover_k > 0.0 {
             p.rect_filled(rect, t.r_row(), c.row_hover.gamma_multiply(hover_k));
         }
-        if unread && !selected {
-            // Contre le bord de la colonne, dans sa marge (hors de la zone de défilement).
-            let (mark, r) = t.unread_mark(rect);
-            let mark = mark.translate(egui::vec2(t.unread_mark_dx() - t.spacing.channels_pad - shift, 0.0));
-            let clip = ui.clip_rect();
-            let clip = egui::Rect::from_min_max(egui::pos2(clip.left().min(mark.left()), clip.top()), clip.max);
-            p.with_clip_rect(clip).rect_filled(mark, r, c.text_strong);
+        if (unread || faint_mark) && !selected {
+            // Les MP sont sans décalage (la marque touche le bord) ; muet : 30 % d'opacité.
+            let dx = if matches!(icon, RowIcon::Avatar(_) | RowIcon::At) { 0.0 } else { t.unread_mark_dx() };
+            paint_unread_mark(ui, t, rect, dx - shift, if unread { c.text_strong } else { c.text_strong.gamma_multiply(MUTED_DM_OPACITY) });
         }
 
         let strong = selected || unread;
@@ -787,11 +838,17 @@ impl App {
                 let ring = if selected { c.selected } else if hovered { c.row_hover } else { c.bg1 };
                 let look = super::cosmetics::dm_look(ui, &self.images, t, rect, id, ring);
                 let rect = pixel_square(ui, slot.min, slot.width());
+                // MP muet (thèmes calqués) : avatar à 30 %, pleine opacité au survol.
+                let before = ui.opacity();
+                if muted_dm && !hovered {
+                    ui.multiply_opacity(MUTED_DM_OPACITY);
+                }
                 paint_avatar(ui, &self.images, t, rect, &avatar, name);
                 if let Some(look) = &look {
                     look.decoration(ui, &self.images, rect);
                 }
                 super::profile::dm_dot(ui, t, rect, id, ring);
+                ui.set_opacity(before);
                 dm_look = look;
                 text_left
             }
@@ -802,13 +859,10 @@ impl App {
             }
         };
 
+        // Le pinceau est repris ici : l'avatar d'un MP muet change l'opacité de l'interface.
+        let p = ui.painter();
         // Pastille chiffrée des mentions, en fin de ligne (16 de haut pour un texte de 12, comme le rail).
-        let pill = ping.then(|| {
-            let galley = p.layout_no_wrap(crate::state::notify::badge_text(self.store.mention_count(id)), super::fonts::demi_font(t.typography.small), c.on_accent);
-            let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
-            let w = t.mention_width(self.store.mention_count(id), galley.size().x, h);
-            (egui::Rect::from_min_size(egui::pos2(rect.right() - t.spacing.item_x - w, (rect.center().y - h / 2.0).round()), egui::vec2(w, h)), galley)
-        });
+        let pill = ping.then(|| mention_pill(ui.painter(), t, rect, self.store.mention_count(id)));
         let mut right = pill.as_ref().map_or(rect.right(), |(r, _)| r.left()) - t.spacing.item_x;
         // Brouillon gardé dans ce salon : petit crayon avant la fin de la ligne.
         if !selected && self.input.has_draft(id) {
@@ -936,8 +990,7 @@ impl App {
         }
 
         if let Some((r, galley)) = pill {
-            ui.painter().rect_filled(r, egui::CornerRadius::same((r.height() / 2.0).round() as u8), t.danger_fill());
-            ui.painter().galley(r.center() - galley.size() / 2.0, galley, c.on_accent);
+            paint_mention_pill(ui.painter(), t, r, galley);
         }
         // Clavier (Tab, flèches) : contour visible ; nom et état (ouvert, non lu, mentions, muet) lus par les lecteurs d'écran.
         super::keys::focus_ring(ui, t, &resp);

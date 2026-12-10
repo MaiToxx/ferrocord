@@ -1,7 +1,10 @@
 //! Côté Windows de [`super`] : WASAPI par `cpal` (aucun `unsafe` ici).
 //!
 //! Un fil « ferrocord-audio » possède les deux flux ; `cpal` crée en plus
-//! un fil temps réel par flux, où tournent les rappels. Quand un flux
+//! un fil par flux, où tournent les rappels : sans sa fonction `realtime`
+//! (écartée, elle remonte ses échecs en pertes), ce fil est à priorité
+//! normale, et chaque rappel s'inscrit lui-même à MMCSS à son premier appel
+//! (`platform::mmcss`). Le fil de contrôle, lui, n'est jamais élevé. Quand un flux
 //! signale une perte (périphérique débranché, défaut de Windows changé,
 //! service audio redémarré), son rappel d'erreur prévient le fil, qui le
 //! rouvre. Les pertes des deux sens sont fusionnées, chacune numérotée par
@@ -702,6 +705,10 @@ impl Side {
 
 fn on_error(input: bool, numero: u64, ctl: mpsc::Sender<Ctl>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |e: cpal::Error| {
+        if input && e.kind() == ErrorKind::Xrun {
+            // Discontinuité de la capture : le flux continue, on la compte (partage.log).
+            crate::voice::sante::Compteurs::incr(&crate::voice::sante::SANTE.xruns_capture);
+        }
         if reopen_on(e.kind()) {
             let _ = ctl.send(Ctl::Lost { input, numero });
         }
@@ -751,10 +758,14 @@ fn build_input(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<C
         f32: FromSample<T>,
     {
         let s = shared.clone();
+        let mut prio = crate::platform::mmcss::UneFois::default();
         device
             .build_input_stream::<T, _, _>(
                 config,
-                move |data: &[T], _| capture_data(&s, data),
+                move |data: &[T], _| {
+                    prio.elever();
+                    capture_data(&s, data);
+                },
                 on_error(true, numero, ctl.clone()),
                 None,
             )
@@ -777,10 +788,12 @@ fn build_output(device: &cpal::Device, shared: &Arc<Shared>, ctl: &mpsc::Sender<
     locked(&shared.playback).configure(usize::from(config.channels), config.sample_rate);
     fn typed<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, shared: &Arc<Shared>, ctl: &mpsc::Sender<Ctl>, numero: u64) -> Result<cpal::Stream, AudioError> {
         let s = shared.clone();
+        let mut prio = crate::platform::mmcss::UneFois::default();
         device
             .build_output_stream::<T, _, _>(
                 config,
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    prio.elever();
                     // Latence annoncée du pilote, pour dater le son d'un direct regardé.
                     let ts = info.timestamp();
                     super::set_output_latency(ts.playback.saturating_duration_since(ts.callback));
@@ -1001,6 +1014,19 @@ mod tests {
         }
         assert!(!reopen_on(Xrun));
         assert!(!reopen_on(RealtimeDenied));
+    }
+
+    /// Une discontinuité de la capture est comptée (partage.log) sans rouvrir le flux ; celle de la sortie, non.
+    #[test]
+    fn a_capture_xrun_is_counted_and_does_not_reopen() {
+        use crate::voice::sante::SANTE;
+        let (tx, rx) = mpsc::channel();
+        let before = SANTE.xruns_capture.load(Relaxed);
+        on_error(true, 1, tx.clone())(cpal::Error::new(ErrorKind::Xrun));
+        assert!(SANTE.xruns_capture.load(Relaxed) > before);
+        assert!(rx.try_recv().is_err(), "le flux continue");
+        on_error(true, 1, tx)(cpal::Error::new(ErrorKind::DeviceNotAvailable));
+        assert!(matches!(rx.try_recv(), Ok(Ctl::Lost { input: true, numero: 1 })));
     }
 
     #[test]

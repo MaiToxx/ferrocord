@@ -62,6 +62,40 @@ pub struct Extra {
     pub command: Option<Command>,
     pub call: Option<Call>,
     pub result: Option<PollResult>,
+    /// Invitation de jeu portée par le message (`activity` et `application`).
+    pub game: Option<GameInvite>,
+}
+
+/// Invitation de jeu d'un message : rejoindre, regarder, écouter ou demande
+/// pour rejoindre. Ferrocord ne sait pas répondre à l'invitation elle-même
+/// (voir `rpc`) : la carte n'est qu'un renvoi vers le client web.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GameInvite {
+    pub kind: GameInviteKind,
+    /// Nom de l'application (`application.name`), s'il est donné.
+    pub app_name: Option<String>,
+}
+
+/// Type de l'`activity` d'un message (documentation : Message Activity Types).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GameInviteKind {
+    Join,
+    Spectate,
+    Listen,
+    JoinRequest,
+}
+
+impl GameInviteKind {
+    /// Code documenté de l'activité ; un code inconnu n'est pas une invitation.
+    pub fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Join,
+            2 => Self::Spectate,
+            3 => Self::Listen,
+            5 => Self::JoinRequest,
+            _ => return None,
+        })
+    }
 }
 
 impl Extra {

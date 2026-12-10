@@ -1,4 +1,5 @@
-//! Images animées (GIF, WebP, APNG ; WebM d'une plaque, voir `webm.rs`) :
+//! Images animées (GIF, WebP, APNG ; WebM d'une plaque, voir `webm.rs` ; MP4
+//! d'un GIF de Tenor, voir `mp4.rs`) :
 //! toutes les images d'une animation,
 //! décodées et ramenées à la taille d'affichage, toujours hors du fil
 //! d'interface (fils de décodage de l'ordonnanceur). Mêmes règles que
@@ -6,9 +7,13 @@
 //! allocation, panique du décodeur changée en erreur.
 //!
 //! Bornes : au plus [`MAX_FRAMES`] images et [`MAX_ANIM_BYTES`] octets de
-//! pixels par animation (au-delà, l'animation s'arrête à la dernière image
-//! qui tient) ; le total est borné par le plafond commun du cache de
-//! textures, où chaque animation compte pour tous ses octets.
+//! pixels par animation ; le total est borné par le plafond commun du cache
+//! de textures, où chaque animation compte pour tous ses octets. Une
+//! animation dont la taille demandée ne tient pas dans ces bornes est
+//! comptée d'avance (une passe de décodage de plus, sans rien garder), puis
+//! réduite (jusqu'à la moitié des pixels, le processeur graphique étire) et
+//! allégée d'une image sur `n` plutôt que coupée : la boucle est jouée
+//! entière, à la même durée (voir [`plan`]).
 
 use super::decode::{self, DecodeError, Fit};
 use eframe::egui::ColorImage;
@@ -25,6 +30,9 @@ pub const MAX_ANIM_BYTES: usize = 12 << 20;
 /// [`MAX_ANIM_BYTES`]. Une boucle plus longue garde cette taille et saute des
 /// images ; une plus courte est plus nette (voir `fill_plan`).
 pub const FILL_FLOOR_PIXELS: u32 = 48_000;
+/// Images comptées d'avance au plus : au-delà, la boucle est coupée (un GIF de
+/// plus de mille images n'a plus rien d'un décor ; le comptage décode tout).
+pub(super) const COUNT_LIMIT: usize = 4 * MAX_FRAMES;
 /// Délai d'une image en dessous duquel les navigateurs (et Discord) jouent
 /// l'image à 100 ms : un GIF à 0 ou 10 ms ne doit pas tourner à toute vitesse.
 const MIN_DELAY: Duration = Duration::from_millis(20);
@@ -36,12 +44,16 @@ pub type Frames = Vec<(ColorImage, Duration)>;
 /// Les octets sont-ils ceux d'une image ou d'une animation lisible ici
 /// (format reconnu au contenu) ?
 pub fn readable(bytes: &[u8]) -> bool {
-    decode::sniff(bytes).is_some() || super::webm::is_webm(bytes) || super::lottie::is_lottie(bytes) || decode::is_svg(bytes)
+    decode::sniff(bytes).is_some() || super::webm::is_webm(bytes) || super::mp4::acceptable(bytes) || super::lottie::is_lottie(bytes) || decode::is_svg(bytes)
 }
 
 /// L'image contient-elle plus d'une image (GIF, WebP ou APNG) ? Lit au plus
 /// deux images ; toute erreur vaut « non ».
 pub fn is_animated(bytes: &[u8]) -> bool {
+    // Un MP4 n'est jamais une image déposée par l'utilisateur : pas de décodage pour le savoir.
+    if super::mp4::is_mp4(bytes) {
+        return false;
+    }
     crate::panics::contain(|| frames_iter(bytes, decode::MAX_SIDE, Fit::Cover(1), 2).map(|f| f.len() > 1).unwrap_or(false)).unwrap_or(false)
 }
 
@@ -80,7 +92,7 @@ fn check(d: &impl ImageDecoder, max_side: u32) -> Result<(), DecodeError> {
 }
 
 /// Côtés d'une image `w` × `h` ajustée à `fit` (comme `decode::fit`).
-fn fitted_size(w: u32, h: u32, fit: Fit) -> (u32, u32) {
+pub(super) fn fitted_size(w: u32, h: u32, fit: Fit) -> (u32, u32) {
     match fit {
         Fit::Cover(s) => {
             let s = s.clamp(1, decode::MAX_SIDE);
@@ -159,14 +171,39 @@ pub(super) fn fill_plan(budget: usize, floor_pixels: u32, count: usize, (w, h): 
     (Fit::Fill(fw, fh), count.div_ceil(kept).max(1))
 }
 
+/// Taille et pas de lecture d'une animation de `count` images dont la
+/// source fait `src` pixels, ajustée à `fit` : la boucle entière tient dans
+/// [`MAX_ANIM_BYTES`] et au plus `max` images sont gardées (une image sur
+/// `pas`, sa durée couvrant celles qui sont sautées). Recadrée (`Fill`, une
+/// bannière), la taille descend jusqu'à [`FILL_FLOOR_PIXELS`] ; entière
+/// (`Contain`) ou carrée (`Cover`), jusqu'à la moitié des pixels demandés
+/// (environ 0,7 par côté) : au-delà, des images sautées valent mieux qu'une
+/// image floue. Les proportions demandées sont gardées.
+pub(super) fn plan(count: usize, fit: Fit, src: (u32, u32), max: usize) -> (Fit, usize) {
+    let cap = count.div_ceil(max.max(1)).max(1);
+    let kept = count.div_ceil(cap);
+    let (fit, step) = match fit {
+        Fit::Fill(w, h) => fill_plan(MAX_ANIM_BYTES, FILL_FLOOR_PIXELS, kept, (w, h), src),
+        Fit::Contain(..) | Fit::Cover(_) => {
+            let (fw, fh) = fitted_size(src.0, src.1, fit);
+            let floor = (u64::from(fw) * u64::from(fh) / 2).min(u64::from(u32::MAX)) as u32;
+            let (planned, step) = fill_plan(MAX_ANIM_BYTES, floor, kept, (fw, fh), src);
+            let Fit::Fill(rw, rh) = planned else { unreachable!() };
+            (if matches!(fit, Fit::Cover(_)) { Fit::Cover(rw.min(rh)) } else { Fit::Contain(rw, rh) }, step)
+        }
+    };
+    (fit, step * cap)
+}
+
 /// Images de l'animation (au plus `max`), en s'arrêtant à la dernière qui
 /// tient dans [`MAX_ANIM_BYTES`]. `count` : nombre d'images de l'animation,
-/// compté d'avance pour une animation recadrée (voir [`fill_plan`]).
+/// compté d'avance quand la taille demandée ne tient pas (voir [`plan`]).
 fn collect<'a>(frames: image::Frames<'a>, fit: Fit, max: usize, count: Option<usize>) -> Result<Frames, DecodeError> {
     let mut out: Frames = Vec::new();
     let mut bytes = 0usize;
     let (mut fit, mut step) = (fit, 1);
-    for (i, f) in frames.take(max).enumerate() {
+    // Comptée d'avance, toute la boucle passe (une image sur `step`) ; sinon les `max` premières.
+    for (i, f) in frames.take(if count.is_some() { COUNT_LIMIT } else { max }).enumerate() {
         let f = match f {
             Ok(f) => f,
             // Fichier tronqué : les images déjà lues sont gardées.
@@ -176,9 +213,9 @@ fn collect<'a>(frames: image::Frames<'a>, fit: Fit, max: usize, count: Option<us
         let d = delay(f.delay());
         let buf = f.into_buffer();
         if i == 0
-            && let (Fit::Fill(w, h), Some(n)) = (fit, count)
+            && let Some(n) = count
         {
-            (fit, step) = fill_plan(MAX_ANIM_BYTES, FILL_FLOOR_PIXELS, n, (w, h), (buf.width(), buf.height()));
+            (fit, step) = plan(n, fit, (buf.width(), buf.height()), max);
         }
         // Image sautée : celle d'avant reste affichée pendant sa durée aussi.
         if i % step != 0
@@ -207,6 +244,10 @@ fn frames_iter(bytes: &[u8], max_side: u32, fit: Fit, max: usize) -> Result<Fram
     if super::webm::is_webm(bytes) {
         return super::webm::frames(bytes, max_side, fit, max);
     }
+    // GIF de Tenor : un MP4 décodé par Windows (voir `mp4.rs`).
+    if super::mp4::is_mp4(bytes) {
+        return super::mp4::frames(bytes, max_side, fit, max);
+    }
     // Autocollant Lottie : dessiné à la taille demandée (voir `lottie`).
     if super::lottie::is_lottie(bytes) {
         return super::lottie::frames(bytes, fit, max);
@@ -215,24 +256,26 @@ fn frames_iter(bytes: &[u8], max_side: u32, fit: Fit, max: usize) -> Result<Fram
         let img = decode::decode(bytes, max_side)?;
         Ok(vec![(fit_frame(img, fit), SLOW_DELAY)])
     };
-    let Some(frames) = open(bytes, max_side)? else { return still() };
-    // Animation recadrée : ses images sont comptées d'abord (une passe de
-    // décodage de plus, sans rien garder), pour choisir la taille qui la fait
-    // tenir entière. Inutile si la taille demandée tient de toute façon.
-    let count = match fit {
-        Fit::Fill(w, h) if fitted_bytes(w, h).saturating_mul(max) > MAX_ANIM_BYTES => open(bytes, max_side)?.map(|f| f.take(max).take_while(Result::is_ok).count()),
-        _ => None,
+    let Some((frames, src)) = open(bytes, max_side)? else { return still() };
+    // Les images sont comptées d'abord (une passe de décodage de plus, sans
+    // rien garder), pour choisir la taille et le pas qui font tenir la boucle
+    // entière. Inutile si `max` images à la taille demandée tiennent de toute
+    // façon : un emoji ou un petit avatar ne paie pas cette seconde passe.
+    let (fw, fh) = fitted_size(src.0, src.1, fit);
+    let count = if (fw as usize * fh as usize * 4).saturating_mul(max) > MAX_ANIM_BYTES {
+        open(bytes, max_side)?.map(|(f, _)| f.take(COUNT_LIMIT).take_while(Result::is_ok).count())
+    } else {
+        None
     };
     collect(frames, fit, max, count)
 }
 
-fn fitted_bytes(w: u32, h: u32) -> usize {
-    w.clamp(1, decode::MAX_SIDE) as usize * h.clamp(1, decode::MAX_SIDE) as usize * 4
-}
+/// Images d'une animation ouverte et dimensions de sa source.
+type Opened<'a> = (image::Frames<'a>, (u32, u32));
 
-/// Images de l'animation, dimensions vérifiées ; `None` : image fixe (ou
-/// format sans animation).
-fn open(bytes: &[u8], max_side: u32) -> Result<Option<image::Frames<'_>>, DecodeError> {
+/// Images de l'animation et dimensions de la source, vérifiées ; `None` :
+/// image fixe (ou format sans animation).
+fn open(bytes: &[u8], max_side: u32) -> Result<Option<Opened<'_>>, DecodeError> {
     // Dessin vectoriel : une image fixe.
     if decode::is_svg(bytes) {
         return Ok(None);
@@ -242,7 +285,8 @@ fn open(bytes: &[u8], max_side: u32) -> Result<Option<image::Frames<'_>>, Decode
             let mut d = codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|e| classify(&e))?;
             d.set_limits(limits(max_side)).map_err(|e| classify(&e))?;
             check(&d, max_side)?;
-            d.into_frames()
+            let dims = d.dimensions();
+            (d.into_frames(), dims)
         }
         ImageFormat::WebP => {
             let mut d = codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| classify(&e))?;
@@ -251,7 +295,8 @@ fn open(bytes: &[u8], max_side: u32) -> Result<Option<image::Frames<'_>>, Decode
             }
             d.set_limits(limits(max_side)).map_err(|e| classify(&e))?;
             check(&d, max_side)?;
-            d.into_frames()
+            let dims = d.dimensions();
+            (d.into_frames(), dims)
         }
         ImageFormat::Png => {
             let mut d = codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(|e| classify(&e))?;
@@ -260,7 +305,8 @@ fn open(bytes: &[u8], max_side: u32) -> Result<Option<image::Frames<'_>>, Decode
             }
             d.set_limits(limits(max_side)).map_err(|e| classify(&e))?;
             check(&d, max_side)?;
-            d.apng().map_err(|e| classify(&e))?.into_frames()
+            let dims = d.dimensions();
+            (d.apng().map_err(|e| classify(&e))?.into_frames(), dims)
         }
         _ => return Ok(None),
     }))
@@ -514,14 +560,48 @@ pub(crate) mod tests {
         assert_eq!(stream_frames(b"rien", 256, (8, 8), |_, _| true), Err(DecodeError::Unsupported));
     }
 
+    /// Mémoire par animation bornée sans couper la boucle : la somme des
+    /// durées est gardée, les octets restent sous le plafond, les proportions
+    /// aussi. Seul un petit GIF qui tient de toute façon garde la coupe des
+    /// 240 images, sans seconde passe de décodage.
     #[test]
     fn memory_per_animation_is_bounded() {
-        // 300 images de 256 × 256 : 256 Kio chacune, 12 Mio en gardent 48.
-        let g = gif(300, 256);
-        let f = decode_frames(&g, 512, Fit::Cover(256)).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(f.len(), MAX_ANIM_BYTES / (256 * 256 * 4));
+        let bytes = |f: &Frames| f.iter().map(|(i, _)| i.size[0] * i.size[1] * 4).sum::<usize>();
+        let total = |f: &Frames| f.iter().map(|(_, d)| *d).sum::<Duration>();
+        // 300 images de 256 × 256 (256 Kio chacune) : réduites, une image sur quatre, 15 s jouées en entier.
+        let f = decode_frames(&gif(300, 256), 512, Fit::Cover(256)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(f.len() < 300 && f.len() >= 50, "{}", f.len());
+        assert!(bytes(&f) <= MAX_ANIM_BYTES, "{}", bytes(&f));
+        assert_eq!(total(&f), Duration::from_millis(300 * 50), "durée de la boucle gardée");
+        assert_eq!(f[0].0.size[0], f[0].0.size[1], "toujours carrée");
         let small = decode_frames(&gif(300, 4), 512, Fit::Cover(4)).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(small.len(), MAX_FRAMES);
+        assert_eq!(small.len(), MAX_FRAMES, "ce qui tient de toute façon n'est pas compté");
+    }
+
+    /// Pièce jointe animée (Contain) : 120 images de 480 × 270 à 40 ms jouent
+    /// leurs 4,8 s en entier (avant : 19 images, 0,96 s), à des proportions
+    /// intactes et sous le plafond ; un GIF court reste à la taille demandée.
+    #[test]
+    fn contained_animations_play_their_whole_loop() {
+        let bytes = |f: &Frames| f.iter().map(|(i, _)| i.size[0] * i.size[1] * 4).sum::<usize>();
+        let total = |f: &Frames| f.iter().map(|(_, d)| *d).sum::<Duration>();
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut out, 30);
+            let frames = (0..120).map(|i| Frame::from_parts(RgbaImage::from_pixel(480, 270, image::Rgba([(i * 2) as u8, 100, 200, 255])), 0, 0, Delay::from_numer_denom_ms(40, 1)));
+            enc.encode_frames(frames).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let f = decode_frames(&out, 1024, Fit::Contain(480, 270)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(total(&f), Duration::from_millis(4800));
+        assert!(bytes(&f) <= MAX_ANIM_BYTES, "{}", bytes(&f));
+        let [w, h] = f[0].0.size;
+        assert!(w < 480 && w * h >= 480 * 270 / 2 * 99 / 100, "{w} × {h} : au plus la moitié des pixels en moins");
+        assert!((w as f32 / h as f32 - 480.0 / 270.0).abs() < 0.03, "{w} × {h}");
+        assert!(f.iter().all(|(i, _)| i.size == f[0].0.size));
+        // 12 images de la même taille : tout tient, rien n'est réduit ni sauté.
+        let short = decode_frames(&gif_sized(12, 480, 270), 1024, Fit::Contain(480, 270)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(short.len(), 12);
+        assert!(short.iter().all(|(i, _)| i.size == [480, 270]));
     }
 
     #[test]

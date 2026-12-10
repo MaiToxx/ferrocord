@@ -352,7 +352,7 @@ impl App {
         // Hauteur minimale dès qu'il y a de quoi défiler : sans elle, la liste
         // resterait à la hauteur de l'image précédente (page reçue après l'ouverture).
         let max = ui.ctx().content_rect().height() * 0.5;
-        let wanted = (ids.len() as f32 * (t.spacing.member_row + ui.spacing().item_spacing.y)).min(max);
+        let wanted = (ids.len() as f32 * (panel_card_height(t) + ui.spacing().item_spacing.y.max(if t.calque() { PANEL_CARD_GAP } else { 0.0 }))).min(max);
         egui::ScrollArea::vertical().max_height(max).min_scrolled_height(wanted).show(ui, |ui| {
             if ids.is_empty() && !loading {
                 let text = if archived { tx::NO_ARCHIVED } else { tx::NO_ACTIVE };
@@ -362,7 +362,7 @@ impl App {
             }
             for id in ids {
                 let Some(th) = s.threads.get(id) else { continue };
-                if thread_card(ui, t, lang, th, s.unread().contains(&id), s.channel == Some(id)).clicked() {
+                if thread_card(ui, t, lang, th, s.unread().contains(&id), s.channel == Some(id), s).clicked() {
                     act = Some(PanelAct::Open(id));
                 }
             }
@@ -416,7 +416,7 @@ impl App {
             members = count.on_hover_text(ft::THREAD_MEMBERS.get(lang)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             let busy = |a| self.store.threads.pending(a, cid);
             let (text, a) = if th.joined { (tx::LEAVE, ThreadAction::Leave) } else { (tx::JOIN, ThreadAction::Join) };
-            if ui.add_enabled(!busy(a), egui::Button::new(RichText::new(text.get(lang)).small())).clicked() {
+            if ui.add_enabled(!busy(a), egui::Button::new(text.get(lang))).clicked() {
                 join = Some(!th.joined);
             }
             // Réglage de notification du fil (lot N) : réservé à ses membres.
@@ -425,7 +425,7 @@ impl App {
                 use crate::i18n::table::s::t as st;
                 use crate::state::usersettings::notif::Level;
                 let now = self.store.threads.notif(cid);
-                let resp = ui.add_enabled(!busy(ThreadAction::Notify), egui::Button::new(RichText::new(xt::THREAD_NOTIFY.get(lang)).small())).on_hover_text(xt::THREAD_NOTIFY_TIP.get(lang));
+                let resp = ui.add_enabled(!busy(ThreadAction::Notify), egui::Button::new(xt::THREAD_NOTIFY.get(lang))).on_hover_text(xt::THREAD_NOTIFY_TIP.get(lang));
                 egui::Popup::menu(&resp).id(thread_notif_popup_id()).show(|ui| {
                     for (l, text) in [(Level::All, st::LEVEL_ALL), (Level::Mentions, st::LEVEL_MENTIONS), (Level::Nothing, st::LEVEL_NOTHING)] {
                         if crate::ui::menu::radio(ui, &t, text.get(lang), now == Some(l)).clicked() {
@@ -441,13 +441,13 @@ impl App {
             }
             if self.store.can_archive_thread(cid) {
                 let text = if th.archived { tx::UNARCHIVE } else { tx::ARCHIVE };
-                if ui.add_enabled(!busy(ThreadAction::Archive), egui::Button::new(RichText::new(text.get(lang)).small())).clicked() {
+                if ui.add_enabled(!busy(ThreadAction::Archive), egui::Button::new(text.get(lang))).clicked() {
                     archive = Some(!th.archived);
                 }
             }
             if self.store.can_lock_thread(cid) {
                 let text = if th.locked { ft::THREAD_UNLOCK } else { ft::THREAD_LOCK };
-                if ui.add_enabled(!busy(ThreadAction::Lock), egui::Button::new(RichText::new(text.get(lang)).small())).clicked() {
+                if ui.add_enabled(!busy(ThreadAction::Lock), egui::Button::new(text.get(lang))).clicked() {
                     lock = Some(!th.locked);
                 }
             }
@@ -510,7 +510,7 @@ impl App {
             crate::i18n::t::CLOSE_TIP.get(lang),
             |ui| {
                 crate::ui::settings::shell::page_style(ui, t);
-                let field = ui.add(egui::TextEdit::singleline(name).char_limit(MAX_NAME).hint_text(tx::THREAD_NAME_HINT.get(lang)).desired_width(f32::INFINITY));
+                let field = ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(name).char_limit(MAX_NAME).hint_text(tx::THREAD_NAME_HINT.get(lang)).desired_width(f32::INFINITY)));
                 if !field.has_focus() && name.is_empty() {
                     field.request_focus();
                 }
@@ -542,20 +542,29 @@ impl App {
 
 /// Ligne d'un fil dans le panneau de l'en-tête : nom, puis nombre de
 /// messages et état (rejoint, verrouillé) en petit.
-fn thread_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, th: &crate::state::threads::Thread, unread: bool, open: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.spacing.member_row), egui::Sense::click());
+fn thread_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, th: &crate::state::threads::Thread, unread: bool, open: bool, store: &crate::state::Store) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), panel_card_height(t)), egui::Sense::click());
     let hot = resp.hovered() || resp.has_focus();
-    if open {
+    // Préréglages calqués : une carte à fond et contour (surface relevée au survol), 15 de marge.
+    let card = t.calque();
+    if card {
+        let look = panel_card_look(t, hot, open);
+        ui.painter().rect(rect, egui::CornerRadius::same(PANEL_CARD_RADIUS), look.0, look.1, egui::StrokeKind::Inside);
+    } else if open {
         ui.painter().rect_filled(rect, t.r_row(), t.colors.selected);
     } else if hot {
         ui.painter().rect_filled(rect, t.r_row(), t.colors.row_hover);
     }
-    let inner = rect.shrink2(egui::vec2(t.spacing.item_x, 0.0));
+    let inner = rect.shrink2(egui::vec2(if card { PANEL_CARD_PAD } else { t.spacing.item_x }, 0.0));
     let name_color = if unread || open || hot { t.colors.text_strong } else { t.colors.text };
     let mut name_font = egui::TextStyle::Body.resolve(ui.style());
     name_font.family = crate::ui::fonts::demi();
     let (name, spots) = crate::ui::emoji::truncated(ui, &th.name, &name_font, name_color, inner.width());
     let mut sub = p::messages(lang, u64::from(th.message_count));
+    // Carte : l'heure de la dernière activité ouvre la seconde ligne.
+    if card && let Some(when) = thread_activity(store, lang, t.layout.clock == crate::theme::Clock::H24, th.id) {
+        sub = format!("{when} · {sub}");
+    }
     for (on, text) in [(th.joined, tx::JOINED), (th.kind == ThreadKind::Private, tx::PRIVATE), (th.locked, tx::LOCKED)] {
         if on {
             sub.push_str(" · ");
@@ -563,17 +572,70 @@ fn thread_card(ui: &mut egui::Ui, t: &Tokens, lang: Lang, th: &crate::state::thr
         }
     }
     let sub = ui.painter().layout_no_wrap(sub, egui::FontId::proportional(t.typography.small), t.colors.muted);
-    // Les deux lignes, centrées ensemble dans la hauteur de la ligne.
-    let top = Tokens::centered_top(rect.height(), name.size().y + sub.size().y);
+    // Carte : « auteur : début du message » en troisième ligne quand le dernier message est déjà en mémoire.
+    let preview = if card { thread_preview(ui, store, lang, th) } else { None };
+    let preview = preview.map(|text| crate::ui::emoji::truncated(ui, &text, &egui::FontId::proportional(t.typography.small), t.colors.muted, inner.width()));
+    let preview_h = preview.as_ref().map_or(0.0, |(g, _)| g.size().y);
+    // Les lignes, centrées ensemble dans la hauteur de la carte.
+    let top = Tokens::centered_top(rect.height(), name.size().y + sub.size().y + preview_h);
     let pos = egui::pos2(inner.left(), rect.top() + top);
     crate::ui::emoji::paint_spots(ui, pos, &name, &spots);
     let sub_pos = egui::pos2(inner.left(), pos.y + name.size().y);
     ui.painter().galley(pos, name, name_color);
+    let below = sub_pos.y + sub.size().y;
     ui.painter().with_clip_rect(inner).galley(sub_pos, sub, t.colors.muted);
+    if let Some((line, spots)) = preview {
+        let at = egui::pos2(inner.left(), below);
+        crate::ui::emoji::paint_spots(ui, at, &line, &spots);
+        ui.painter().galley(at, line, t.colors.muted);
+    }
     crate::ui::keys::focus_ring(ui, t, &resp);
     let label = th.name.clone();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    // 8 entre deux cartes (l'écart ordinaire en est déjà une part).
+    if card {
+        ui.add_space((PANEL_CARD_GAP - ui.spacing().item_spacing.y).max(0.0));
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Aperçu « auteur : début » du dernier message du fil, s'il est déjà en mémoire (aucune requête).
+/// Le texte est gardé dans la mémoire temporaire d'egui (clé : fil, message, longueur, langue)
+/// pour ne pas refaire l'analyse du message à chaque image.
+fn thread_preview(ui: &egui::Ui, store: &crate::state::Store, lang: Lang, th: &crate::state::threads::Thread) -> Option<String> {
+    let last = th.last_message_id?;
+    let len = store.find_message(th.id, last)?.content.len();
+    let key = egui::Id::NULL.with(("fil_apercu", th.id, last, len, lang as u8));
+    if let Some(hit) = ui.ctx().data(|d| d.get_temp::<String>(key)) {
+        return Some(hit);
+    }
+    let (author, text) = store.message_preview(th.id, last)?;
+    let text = if text.is_empty() { author } else { format!("{author}{} {text}", if lang == Lang::Fr { "\u{a0}:" } else { ":" }) };
+    ui.ctx().data_mut(|d| d.insert_temp(key, text.clone()));
+    Some(text)
+}
+
+/// Hauteur d'une carte du panneau : 72 dans le client, celle d'une ligne de membre ailleurs.
+const PANEL_CARD_HEIGHT: f32 = 72.0;
+/// Rayon, marge latérale et écart entre deux cartes du panneau (valeurs relevées sur le client).
+const PANEL_CARD_RADIUS: u8 = 8;
+const PANEL_CARD_PAD: f32 = 15.0;
+const PANEL_CARD_GAP: f32 = 8.0;
+
+fn panel_card_height(t: &Tokens) -> f32 {
+    if t.calque() { PANEL_CARD_HEIGHT } else { t.spacing.member_row }
+}
+
+/// Fond et contour d'une carte du panneau : surface du menu, relevée avec un contour plus net au survol.
+fn panel_card_look(t: &Tokens, hot: bool, open: bool) -> (egui::Color32, egui::Stroke) {
+    let fill = if open {
+        t.colors.selected
+    } else if hot {
+        t.highest_fill(t.colors.menu_bg)
+    } else {
+        t.colors.menu_bg
+    };
+    (fill, egui::Stroke::new(t.border().width, if hot { t.edge_normal() } else { t.edge_subtle() }))
 }
 
 /// Menu « Notifications » de l'en-tête d'un fil (aperçu, tests).
@@ -581,9 +643,15 @@ pub(super) fn thread_notif_popup_id() -> egui::Id {
     egui::Id::unique("fil_notifications")
 }
 
-/// Résumé du fil né de ce message : « Nom · N messages », cliquable.
-pub(super) fn thread_link(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut Acts) {
+/// Résumé du fil né de ce message : « Nom · N messages », cliquable. Dans les préréglages calqués, la
+/// carte du client : surface des embeds, rayon 4, marge 8, 8 au-dessus, 480 de large au plus, nom en
+/// lien, heure de la dernière activité (si le fil est connu), et le trait coudé qui part du centre de
+/// l'avatar (`grouped` : pas d'avatar sur ce message, donc pas de trait).
+pub(super) fn thread_link(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut Acts, grouped: bool) {
     let Some(th) = &m.meta.thread else { return };
+    if t.calque() {
+        return thread_card_link(ui, t, lang, th, acts, grouped);
+    }
     let row = egui::Frame::new()
         .fill(t.colors.bg1)
         .stroke(t.border())
@@ -602,4 +670,133 @@ pub(super) fn thread_link(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message
         .response
         .rect;
     acts.hits.push((row, Hit::Thread(th.id)));
+}
+
+/// Largeur de la carte d'un fil sous un message dans le client.
+const THREAD_CARD_WIDTH: f32 = 480.0;
+/// Marge intérieure de la carte (valeur relevée sur le client).
+const THREAD_CARD_PAD: f32 = 8.0;
+/// Rayon du coin du trait coudé qui mène à la carte.
+const THREAD_SPINE_RADIUS: f32 = 8.0;
+
+/// Heure de la dernière activité d'un fil connu du magasin (« 16:28 », « Hier à 00:04 »).
+pub(super) fn thread_activity(store: &crate::state::Store, lang: Lang, h24: bool, id: u64) -> Option<String> {
+    let thread = store.threads.get(id)?;
+    Some(crate::i18n::time::message(lang, crate::state::model::snowflake_ms(thread.activity()), h24))
+}
+
+fn thread_card_link(ui: &mut egui::Ui, t: &Tokens, lang: Lang, th: &crate::state::threads::ThreadStub, acts: &mut Acts, grouped: bool) {
+    let h24 = t.layout.clock == crate::theme::Clock::H24;
+    // L'écart ordinaire entre blocs est de 4 : il en manque 4 pour les 8 du client.
+    ui.add_space((8.0 - ui.spacing().item_spacing.y).max(0.0));
+    let top = ui.min_rect().top();
+    let card = ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(THREAD_CARD_WIDTH));
+        egui::Frame::new()
+            .fill(t.embed_fill())
+            .stroke(egui::Stroke::new(t.border().width, t.edge_subtle()))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(THREAD_CARD_PAD as i8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    inline_icon(ui, Icon::Thread, t.typography.body, t.colors.faint);
+                    ui.add(egui::Label::new(RichText::new(&th.name).family(crate::ui::fonts::weighted(t.author_weight())).color(t.colors.link)).truncate());
+                    ui.label(RichText::new(p::messages(lang, u64::from(th.messages))).color(t.colors.muted));
+                    if th.archived {
+                        ui.label(RichText::new(tx::ARCHIVED.get(lang)).small().color(t.colors.faint));
+                    }
+                    if let Some(when) = thread_activity(acts.store, lang, h24, th.id) {
+                        ui.label(RichText::new(when).size(t.typography.small).color(t.colors.muted));
+                    }
+                });
+            })
+            .response
+            .rect
+    });
+    let row = card.inner;
+    // Trait coudé : du bas de l'avatar à la carte, qu'il rejoint par un coin arrondi (seulement si visible).
+    if !grouped && t.message_avatars() && ui.is_rect_visible(row) {
+        let s = egui::Stroke::new(2.0, t.markdown.quote_bar);
+        let x = row.left() - t.message_indent() + t.layout.avatar_size / 2.0;
+        let (start, y) = (top + t.layout.avatar_size, row.center().y);
+        let r = THREAD_SPINE_RADIUS.min((y - start).max(0.0)).min((row.left() - x).max(0.0));
+        let p = ui.painter();
+        p.line_segment([egui::pos2(x, start), egui::pos2(x, y - r)], s);
+        p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([egui::pos2(x, y - r), egui::pos2(x, y), egui::pos2(x + r, y)], false, egui::Color32::TRANSPARENT, s));
+        p.line_segment([egui::pos2(x + r, y), egui::pos2(row.left(), y)], s);
+    }
+    acts.hits.push((row, Hit::Thread(th.id)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::threads::tests::thread;
+
+    /// Carte du panneau des fils : 72 de haut, fond `menu_bg`, rayon 8, 8 entre deux cartes, heure de
+    /// la dernière activité sur la seconde ligne ; hors calque, l'ancienne ligne sans fond.
+    #[test]
+    fn panel_card_follows_the_client() {
+        let mut store = crate::state::Store::new();
+        let mut th = thread(5 << 22, 9);
+        th.last_message_id = Some(6 << 22);
+        th.message_count = 4;
+        store.threads.upsert(th.clone(), None, None);
+        let run = |t: &Tokens, store: &crate::state::Store| {
+            let ctx = egui::Context::default();
+            t.apply(&ctx);
+            let mut out = None;
+            let mut shapes = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
+                let mut full = ctx.run_ui(input, |ui| {
+                    let top = ui.cursor().top();
+                    thread_card(ui, t, Lang::Fr, &th, false, false, store);
+                    let first = ui.cursor().top() - top;
+                    thread_card(ui, t, Lang::Fr, &th, false, false, store);
+                    out = Some((first, ui.cursor().top() - top));
+                });
+                full.textures_delta.clear();
+                shapes = std::mem::take(&mut full.shapes);
+            }
+            (out.unwrap_or_default(), shapes)
+        };
+        let t = Tokens::default();
+        let ((first, both), shapes) = run(&t, &store);
+        let texts = |shapes: &[egui::epaint::ClippedShape]| -> String { shapes.iter().filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.job.text.clone()) } else { None }).collect::<Vec<_>>().join("|") };
+        // Dernier message absent du magasin : la seconde ligne d'avant, sans aperçu.
+        assert!(!texts(&shapes).contains("Alice"), "{}", texts(&shapes));
+        assert_eq!(first, 72.0 + 8.0, "carte de 72 et 8 d'écart");
+        assert_eq!(both, 2.0 * first);
+        let card = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == t.colors.menu_bg => Some((r.rect, r.corner_radius)),
+            _ => None,
+        });
+        let (rect, radius) = card.unwrap_or_else(|| panic!("carte"));
+        assert_eq!((rect.height(), radius), (72.0, egui::CornerRadius::same(8)));
+        let text: String = shapes.iter().filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.job.text.clone()) } else { None }).collect::<Vec<_>>().join("|");
+        assert!(text.contains(&crate::i18n::time::message(Lang::Fr, crate::state::model::snowflake_ms(th.activity()), t.layout.clock == crate::theme::Clock::H24)), "{text}");
+        // Dernier message en mémoire : « auteur : début » sur une ligne de plus, en muted.
+        let mut cached = crate::state::journal::tests_support::message(6 << 22, th.id, "salut   le\nmonde");
+        cached.guild_id = None;
+        store.apply(crate::state::Event::History { channel_id: th.id, before: None, messages: vec![cached] });
+        assert!(store.find_message(th.id, 6 << 22).is_some(), "message en mémoire");
+        let ((first, _), shapes) = run(&t, &store);
+        assert_eq!(first, 72.0 + 8.0, "la hauteur ne change pas avec l'aperçu");
+        let line = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(x) if x.galley.job.text.starts_with("Alice") => Some((x.galley.job.text.clone(), x.galley.rect.width())),
+            _ => None,
+        });
+        let (line, width) = line.unwrap_or_else(|| panic!("aperçu absent : {}", texts(&shapes)));
+        assert_eq!(line, "Alice\u{a0}: salut le monde");
+        assert!(width <= 400.0 - 2.0 * PANEL_CARD_PAD, "coupé à la largeur : {width}");
+        // Survol : surface relevée et contour plus net.
+        let (fill, stroke) = panel_card_look(&t, true, false);
+        assert_eq!((fill, stroke.color), (t.highest_fill(t.colors.menu_bg), t.edge_normal()));
+        assert_eq!(panel_card_look(&t, false, false).1.color, t.edge_subtle());
+        // Hors calque : la ligne de membre d'avant, sans fond.
+        let old = crate::theme::Preset::Rouille.tokens();
+        let ((first, _), shapes) = run(&old, &store);
+        assert!(first < 72.0 && !shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == old.colors.menu_bg)));
+    }
 }

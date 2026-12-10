@@ -653,6 +653,8 @@ mod tests {
     fn app(net: Net, first: u64, n: u64) -> App {
         let mut s = crate::state::Store::new();
         s.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: Vec::new(), dms: vec![Dm::new(C, "Alice".into(), 0)] });
+        // La lecture des rappels qui suit READY (`saved_prime`) est faite : l'essai juge ce qu'il envoie ensuite.
+        s.saved_prime();
         s.select_dms();
         s.select_channel(C);
         s.take_commands();

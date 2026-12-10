@@ -309,8 +309,8 @@ pub(super) mod tests {
         let said = |name: &str| rows.iter().filter(|(l, _)| l == name || l.starts_with(&format!("{name},"))).cloned().collect::<Vec<_>>();
         assert_eq!(said("général"), vec![("général".to_string(), Some(Toggled::True))], "salon ouvert : dit ouvert, sans rien d'autre");
         assert_eq!(said("hors-sujet"), vec![("hors-sujet, non lu, 2 mentions".to_string(), Some(Toggled::False))]);
-        // Un serveur dit le chiffre de sa pastille : ses salons mentionnés.
-        assert_eq!(said("Alpha"), vec![("Alpha, non lu, 1 mention".to_string(), Some(Toggled::True))], "serveur ouvert : {rows:?}");
+        // Un serveur dit le chiffre de sa pastille : la somme des mentions de ses salons.
+        assert_eq!(said("Alpha"), vec![("Alpha, non lu, 2 mentions".to_string(), Some(Toggled::True))], "serveur ouvert : {rows:?}");
         assert_eq!(said("Beta"), vec![("Beta, non lu, 1 mention".to_string(), Some(Toggled::False))]);
     }
 

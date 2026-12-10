@@ -150,7 +150,7 @@ pub fn launch(app_name: &str, options: eframe::NativeOptions, window: settings::
     }
     let event_loop = builder.build()?;
     let inner = eframe::create_native(app_name, options, app, &event_loop);
-    event_loop.run_app(&mut WithMonitors { inner, monitors })?;
+    event_loop.run_app(&mut WithMonitors { inner, monitors, bridle: Bridle::default() })?;
     // Fermeture : témoin de démarrage rendu ; rendu perdu (périphérique Direct3D retiré…) : relance.
     if rendu::finish() == rendu::End::Relaunch {
         install::request_restart();
@@ -162,6 +162,80 @@ pub fn launch(app_name: &str, options: eframe::NativeOptions, window: settings::
 struct WithMonitors<'a> {
     inner: eframe::EframeWinitApplication<'a>,
     monitors: Rc<RefCell<Option<Vec<settings::Monitor>>>>,
+    bridle: Bridle,
+}
+
+/// Bridage des déplacements du pointeur à 60 par seconde (audit 2, lot L12) : chaque
+/// déplacement redessine toute la fenêtre, et une souris à 1 000 Hz la ferait redessiner à la
+/// cadence maximale alors que rien ne change sous elle entre deux images. Par fenêtre :
+/// seulement sans bouton enfoncé (glisser, sélection : jamais bridés) ; le dernier déplacement
+/// retenu part avant tout autre événement de la fenêtre (clic, molette, touche, sortie du
+/// pointeur, demande de dessin) et à son échéance, jamais perdu.
+#[derive(Default)]
+struct Bridle {
+    held: std::collections::HashMap<winit::window::WindowId, rendu::cadence::Throttle<winit::event::WindowEvent>>,
+    down: std::collections::HashSet<(winit::window::WindowId, winit::event::MouseButton)>,
+}
+
+impl Bridle {
+    /// Événements à transmettre, dans l'ordre, quand `event` arrive à `now` sur la fenêtre `id`.
+    /// `on` : le bridage est en service (limite de 120 images par seconde ou de l'écran).
+    fn route(&mut self, now: std::time::Instant, id: winit::window::WindowId, event: winit::event::WindowEvent, on: bool) -> Vec<winit::event::WindowEvent> {
+        use winit::event::{ElementState, WindowEvent};
+        if let WindowEvent::MouseInput { state, button, .. } = &event {
+            match state {
+                ElementState::Pressed => {
+                    self.down.insert((id, *button));
+                }
+                ElementState::Released => {
+                    self.down.remove(&(id, *button));
+                }
+            }
+        }
+        // Un relâchement peut se perdre (focus perdu en plein glisser) : sans ceci le bridage
+        // resterait coupé pour la fenêtre jusqu'au prochain clic. La sortie du pointeur n'en
+        // fait pas partie : pendant un glisser capturé, elle arrive bouton enfoncé, et le reste
+        // du glisser doit rester libre.
+        let forget = matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed);
+        let held = self.held.get(&id).is_some_and(|t| t.due().is_some());
+        let mut out = Vec::new();
+        if matches!(event, WindowEvent::CursorMoved { .. }) {
+            if on && !self.down.iter().any(|(w, _)| *w == id) {
+                out.extend(self.held.entry(id).or_default().offer(now, event));
+            } else {
+                // Bridage coupé ou bouton enfoncé : rien ne reste en retard sur ce déplacement.
+                out.extend(self.release(now, id));
+                out.push(event);
+            }
+            return out;
+        }
+        if held {
+            out.extend(self.release(now, id));
+        }
+        if forget {
+            self.down.retain(|(w, _)| *w != id);
+            if matches!(event, WindowEvent::Destroyed) {
+                self.held.remove(&id);
+            }
+        }
+        out.push(event);
+        out
+    }
+
+    fn release(&mut self, now: std::time::Instant, id: winit::window::WindowId) -> Option<winit::event::WindowEvent> {
+        self.held.get_mut(&id)?.release(now)
+    }
+
+    /// Déplacements retenus dont l'échéance est venue à `now`.
+    fn due(&mut self, now: std::time::Instant) -> Vec<(winit::window::WindowId, winit::event::WindowEvent)> {
+        let ids: Vec<_> = self.held.iter().filter(|(_, t)| t.due().is_some_and(|d| d <= now)).map(|(id, _)| *id).collect();
+        ids.into_iter().filter_map(|id| self.release(now, id).map(|e| (id, e))).collect()
+    }
+
+    /// Prochaine échéance d'un déplacement retenu.
+    fn next_due(&self) -> Option<std::time::Instant> {
+        self.held.values().filter_map(rendu::cadence::Throttle::due).min()
+    }
 }
 
 impl ApplicationHandler<eframe::UserEvent> for WithMonitors<'_> {
@@ -182,11 +256,18 @@ impl ApplicationHandler<eframe::UserEvent> for WithMonitors<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: winit::window::WindowId, event: winit::event::WindowEvent) {
-        self.inner.window_event(event_loop, id, event);
+        for event in self.bridle.route(std::time::Instant::now(), id, event, rendu::cadence::pointer_limited()) {
+            self.inner.window_event(event_loop, id, event);
+        }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         self.inner.new_events(event_loop, cause);
+        // Déplacement retenu dont l'échéance est venue (quelle que soit la cause du réveil) :
+        // il est transmis maintenant.
+        for (id, event) in self.bridle.due(std::time::Instant::now()) {
+            self.inner.window_event(event_loop, id, event);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
@@ -199,6 +280,15 @@ impl ApplicationHandler<eframe::UserEvent> for WithMonitors<'_> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.inner.about_to_wait(event_loop);
+        // Un déplacement retenu doit partir à son échéance : au plus tôt de celle d'eframe et de la nôtre.
+        if let Some(due) = self.bridle.next_due() {
+            use winit::event_loop::ControlFlow;
+            match event_loop.control_flow() {
+                ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+                ControlFlow::WaitUntil(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at.min(due))),
+                ControlFlow::Poll => {}
+            }
+        }
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -456,4 +546,104 @@ fn relaunch(exe: &std::path::Path, args: &install::single::Args, takeover: bool)
     }
     // Relance impossible : l'utilisateur relancera lui-même, rien n'est perdu.
     let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod bridle_tests {
+    use super::Bridle;
+    use std::time::{Duration, Instant};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::window::WindowId;
+
+    fn moved(x: f64) -> WindowEvent {
+        WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(x, 0.0) }
+    }
+
+    fn button(state: ElementState) -> WindowEvent {
+        WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button: MouseButton::Left }
+    }
+
+    fn x(e: &WindowEvent) -> Option<f64> {
+        if let WindowEvent::CursorMoved { position, .. } = e { Some(position.x) } else { None }
+    }
+
+    /// 1 000 déplacements par seconde : environ 60 transmis ; le dernier retenu part à son échéance.
+    #[test]
+    fn a_burst_of_moves_is_sent_at_sixty_per_second_and_the_last_is_delivered() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        let mut sent = Vec::new();
+        for n in 0..1000u64 {
+            let now = t0 + Duration::from_millis(n);
+            for (_, e) in b.due(now) {
+                sent.push(x(&e).unwrap());
+            }
+            sent.extend(b.route(now, id, moved(n as f64), true).iter().filter_map(x));
+        }
+        assert!((55..=61).contains(&sent.len()), "{} déplacements transmis", sent.len());
+        let due = b.next_due().expect("le dernier est retenu");
+        sent.extend(b.due(due).iter().filter_map(|(_, e)| x(e)));
+        assert_eq!(sent.last(), Some(&999.0), "dernier déplacement livré");
+        assert!(b.next_due().is_none());
+    }
+
+    /// Un clic, une molette ou la sortie du pointeur reçoivent d'abord le dernier déplacement retenu.
+    #[test]
+    fn the_held_move_goes_before_any_other_event() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        assert_eq!(b.route(t0, id, moved(1.0), true).len(), 1);
+        assert!(b.route(t0 + Duration::from_millis(2), id, moved(2.0), true).is_empty(), "retenu");
+        let out = b.route(t0 + Duration::from_millis(3), id, button(ElementState::Pressed), true);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(x(&out[0]), Some(2.0), "le déplacement d'abord");
+        assert!(matches!(out[1], WindowEvent::MouseInput { .. }));
+        assert!(b.next_due().is_none());
+        let out = b.route(t0 + Duration::from_millis(4), id, WindowEvent::CursorLeft { device_id: DeviceId::dummy() }, true);
+        assert_eq!(out.len(), 1, "rien de retenu : l'événement seul");
+    }
+
+    /// Le pointeur sort de la fenêtre bouton enfoncé (glisser capturé) : le glisser reste libre.
+    #[test]
+    fn leaving_the_window_during_a_drag_keeps_the_throttle_off() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        b.route(t0, id, button(ElementState::Pressed), true);
+        b.route(t0 + Duration::from_millis(1), id, WindowEvent::CursorLeft { device_id: DeviceId::dummy() }, true);
+        assert_eq!(b.route(t0 + Duration::from_millis(2), id, moved(1.0), true).len(), 1);
+        assert_eq!(b.route(t0 + Duration::from_millis(3), id, moved(2.0), true).len(), 1, "aucun retenu");
+        assert!(b.next_due().is_none());
+    }
+
+    /// Bouton enfoncé (glisser, sélection) ou bridage coupé : aucun déplacement n'est retenu.
+    #[test]
+    fn drags_and_unlimited_rates_are_not_throttled() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        b.route(t0, id, button(ElementState::Pressed), true);
+        for n in 0..10u64 {
+            let out = b.route(t0 + Duration::from_millis(n), id, moved(n as f64), true);
+            assert_eq!(out.iter().filter_map(x).collect::<Vec<_>>(), [n as f64], "glisser : tout passe");
+        }
+        b.route(t0 + Duration::from_millis(20), id, button(ElementState::Released), true);
+        assert_eq!(b.route(t0 + Duration::from_millis(21), id, moved(50.0), true).len(), 1);
+        assert!(b.route(t0 + Duration::from_millis(22), id, moved(51.0), true).is_empty(), "bouton relâché : bridé");
+        // Bridage coupé (60 images par seconde au plus) : le retenu part avec le déplacement suivant, dans l'ordre.
+        let out = b.route(t0 + Duration::from_millis(23), id, moved(52.0), false);
+        assert_eq!(out.iter().filter_map(x).collect::<Vec<_>>(), [51.0, 52.0]);
+    }
+
+    /// Focus perdu en plein glisser : le relâchement manque, le bridage reprend quand même.
+    #[test]
+    fn a_lost_release_does_not_leave_the_throttle_off() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        b.route(t0, id, button(ElementState::Pressed), true);
+        b.route(t0 + Duration::from_millis(1), id, WindowEvent::Focused(false), true);
+        assert_eq!(b.route(t0 + Duration::from_millis(2), id, moved(1.0), true).len(), 1);
+        assert!(b.route(t0 + Duration::from_millis(3), id, moved(2.0), true).is_empty(), "bridé de nouveau");
+        b.route(t0 + Duration::from_millis(4), id, WindowEvent::Destroyed, true);
+        assert!(b.next_due().is_none() && b.down.is_empty() && b.held.is_empty());
+    }
 }

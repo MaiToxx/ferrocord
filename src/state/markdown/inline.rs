@@ -12,7 +12,7 @@
 //! caractère (`bottom`) évite de reparcourir une pile où la recherche a déjà
 //! échoué : le tout reste linéaire.
 
-use super::{Doc, Mention, Resolve, Span, SpanKind, Style, TimeStyle};
+use super::{Doc, Guide, Mention, Resolve, Span, SpanKind, Style, TimeStyle};
 use crate::state::chat_link::{self, ChatLink};
 
 /// Longueur maximale d'une balise `<…>` (mention, horodatage, adresse).
@@ -216,7 +216,15 @@ impl Inline<'_, '_> {
         } else if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')).and_then(id) {
             Node::Mention(Mention::User(id), format!("@{}", self.r.user(id)))
         } else if let Some(id) = inner.strip_prefix('#').and_then(id) {
-            Node::Mention(Mention::Channel(id), format!("#{}", self.r.channel(id)))
+            let text = format!("#{}", self.r.channel(id));
+            match self.r.channel_mark(id) {
+                Some(mark) => Node::Mention(Mention::Typed { id, mark }, text),
+                None => Node::Mention(Mention::Channel(id), text),
+            }
+        } else if let Some(guide) = inner.strip_prefix("id:").and_then(Guide::from_name) {
+            // `<id:…>` : texte traduit, sans action ; hors de ces trois noms la balise reste du texte.
+            let text = self.r.guide(guide)?;
+            Node::Mention(Mention::Guide(guide), text)
         } else if let Some(rest) = inner.strip_prefix("t:") {
             let (secs, style) = match rest.split_once(':') {
                 Some((s, st)) => (s, TimeStyle::from_letter(st)?),

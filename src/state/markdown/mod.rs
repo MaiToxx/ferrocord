@@ -34,6 +34,14 @@ pub trait Resolve {
     fn role(&self, id: u64) -> (String, u32);
     /// Nom d'un salon (sans `#`).
     fn channel(&self, id: u64) -> String;
+    /// Type d'un salon cité autre que textuel (icône de la pastille) ; `None` : salon textuel ou inconnu.
+    fn channel_mark(&self, _id: u64) -> Option<ChannelMark> {
+        None
+    }
+    /// Texte d'une pastille `<id:customize|browse|guide>` ; `None` : balise laissée telle quelle.
+    fn guide(&self, _which: Guide) -> Option<String> {
+        None
+    }
     /// Texte de la pastille d'une adresse de salon ou de message (lot L117) ; `None` : l'adresse
     /// reste un lien ordinaire.
     fn chat_link(&self, _link: &ChatLink) -> Option<String> {
@@ -262,6 +270,10 @@ pub enum Mention {
     /// `color` : 0xRRGGBB, 0 si le rôle n'a pas de couleur.
     Role { id: u64, color: u32 },
     Channel(u64),
+    /// Salon cité qui n'est pas textuel : sa pastille porte l'icône de son type à la place du « # ».
+    Typed { id: u64, mark: ChannelMark },
+    /// Écran du serveur cité par `<id:…>` : pastille de texte, sans action.
+    Guide(Guide),
     Everyone,
     Here,
     /// Commande `</nom:id>`.
@@ -269,6 +281,37 @@ pub enum Mention {
     /// Adresse de salon ou de message du client web, en pastille (lot L117) ; `link` : indice de
     /// l'adresse d'origine dans `Doc::links` (copie, infobulle).
     ChatLink { target: ChatLink, link: u32 },
+}
+
+/// Type d'un salon cité, pour l'icône de sa pastille (le salon textuel garde le « # »).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelMark {
+    Voice,
+    Stage,
+    Announcement,
+    Forum,
+    Media,
+    Thread,
+}
+
+/// Écran visé par une balise `<id:…>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guide {
+    Customize,
+    Browse,
+    Guide,
+}
+
+impl Guide {
+    /// Lit le nom de la balise (`customize`, `browse`, `guide`).
+    pub fn from_name(name: &str) -> Option<Guide> {
+        match name {
+            "customize" => Some(Guide::Customize),
+            "browse" => Some(Guide::Browse),
+            "guide" => Some(Guide::Guide),
+            _ => None,
+        }
+    }
 }
 
 /// Profondeur maximale des listes imbriquées (au-delà : même niveau).

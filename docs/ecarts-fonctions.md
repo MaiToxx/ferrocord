@@ -53,7 +53,8 @@ lancé pour cet audit.
 | Clic sur une mention : profil, salon, rôle | partiel | mention d'utilisateur : clic gauche carte, clic droit menu ; mentions de salon et de rôle sans action (`ui/markdown.rs`) |
 | Réponses, avec choix de mentionner l'auteur | fait | `MENTION_AUTHOR`, `ui/msg_actions.rs` |
 | Flèche haut : modifier son dernier message | fait | `ui/msg_actions.rs:633` |
-| Transfert de message | fait | `Action::Forward` |
+| Transfert de message | fait | `Action::Forward` ; fenêtre à cases (cinq destinations au plus, valeur à relever sur le client) et champ « Ajouter un message », envoyé juste après chaque transfert (`ui/msg_actions.rs`) |
+| Fichiers texte et de code joints | fait | les six premières lignes sous la carte, avec le rendu des blocs de code, « Déplier » (quarante lignes) et « Voir le fichier entier » (un échec réseau est retenté au bout d'une minute, à la prochaine image dessinée ; 256 Kio au plus, quarante lignes dépliées, 240 caractères par ligne : valeurs à relever sur le client ; `ui/text_preview.rs`) ; le fichier n'est demandé que quand sa carte est dessinée |
 | Épingles (épingler, fenêtre flottante sous le bouton, saut) | fait | `ui/pins.rs` |
 | Copier le texte, le lien, l'identifiant | fait | menu du message |
 | **Marquer comme non lu** | **fait** | entrée « Marquer comme non lu » du menu du message (`Action::MarkUnread`, `RelationsCmd::Unack`, lot M) |
@@ -68,7 +69,8 @@ lancé pour cet audit.
 | Fichiers copiés dans l'Explorateur, collés par Ctrl+V ou « Coller » du clic droit | fait | `platform/clipboard_files.rs` (dix fichiers au plus, dossiers ignorés avec une note) ; Ctrl+V est vu aussi à son relâchement, Ctrl relâché avant V ne déclenche rien : refaire Ctrl+V |
 | Double-clic sur « + » : choix de fichiers direct | fait | `ui/composer_plus.rs` |
 | Réglage « Convertir les émoticônes » (`:)` → 🙂, `<3` → ❤️…) | fait | `state/emoticons.rs`, appliqué à l'envoi et à la modification (le brouillon n'est pas réécrit pendant la frappe) |
-| Images, GIF, WebP, APNG animés, visionneuse | fait | `ui/attachments.rs`, `ui/viewer.rs` |
+| Images, GIF, WebP, APNG animés, visionneuse | fait | `ui/attachments.rs`, `ui/viewer.rs` ; un GIF joint joue toute sa boucle (taille réduite d'au plus la moitié des pixels, puis une image sur `n` avec les durées cumulées, `images/anim.rs`) ; la visionneuse anime un GIF comme le fil (toujours, ou au survol selon le réglage ; fenêtre inactive, seulement sous le pointeur), l'image fixe tenant la place pendant le décodage (audit 2, lot L11) |
+| Effets de profil : couches mises en cache | fait | mémoire (16 Mio, cinq minutes) puis disque commun (`Images::fetch_cached`) : rouvrir la carte ne retélécharge rien (audit 2, lot L11) |
 | Visionneuse : zoom, copier l'image, enregistrer l'image, ouvrir dans le navigateur | fait | `ui/viewer.rs`, `ui/image_ops.rs` (lot VID) |
 | Fichier joint (pas une image) : « Télécharger » ouvre la boîte « Enregistrer sous » (nom sûr pour Windows, `CON.png` devient `_CON.png`), télécharge en flux dans un fichier voisin renommé à la fin ; clic droit : enregistrer, copier le lien, ouvrir le lien | fait | `ui/attachments.rs`, `ui/image_ops.rs`, `platform/save.rs`, `net/cdn.rs` (`fetch_to`) (audit 2, lot L122) |
 | Menu contextuel d'une image (copier l'image, enregistrer, copier le lien, ouvrir le lien) | fait | clic droit sur une image du fil, et menu du message (`ui/image_ops.rs`, lot VID) |
@@ -115,7 +117,7 @@ lancé pour cet audit.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même, et les raccourcis posés par une version antérieure (menu Démarrer, bureau, barre des tâches) la reçoivent au premier lancement de chaque version installée |
+| Notifications Windows, sons, pastille de la barre des tâches, zone de notification, fermer vers la zone | fait | `src/desk/`, `ui/desk.rs` ; le compte (titre, zone de notification, pastille du bouton) est celui du magasin, juste après un redémarrage aussi ; « Pastille » et « Clignotement » sont deux réglages séparés ; une notification quitte le centre de notifications de Windows quand le salon est lu ; la page Notifications dit quand Windows bloque les notifications de Ferrocord ; l'identité d'application (processus, raccourci, notifications) est la même, et les raccourcis posés par une version antérieure (menu Démarrer, bureau, barre des tâches) la reçoivent au premier lancement de chaque version installée |
 | Muet avec durée, niveau (tout, mentions, rien), par serveur et par salon, @everyone et rôles | fait | `ui/settings/menu.rs` (clic droit) ; sans niveau choisi, le réglage par défaut du serveur s'applique (`default_message_notifications`, `notify::level`, 0.1.57) et il est montré coché |
 | Muet et niveau **par catégorie** | **fait** | menu de la ligne de catégorie et fenêtre des notifications du serveur (`ui/notif_settings.rs`, lot N) |
 | Fenêtre « Paramètres de notification » du serveur (tableau des exceptions par salon, mentions surlignées, événements muets, notifications mobiles) | partiel | fenêtre et exceptions par salon faites (lot N) ; mentions surlignées, événements muets et notifications mobiles absents |
@@ -195,8 +197,8 @@ lancé pour cet audit.
 | Fonction | État | Détail |
 |---|---|---|
 | Rejoindre, quitter, muet, sourdine, volume par personne, muet local, modération vocale, déplacer, déconnecter | fait | `ui/voice/` |
-| Détection de voix, appui-pour-parler (global : touche, ponctuation par son code réel (² en AZERTY), modificateur seul, pavé numérique ou bouton de souris, deux raccourcis, choisis de la même façon depuis « Voix et vidéo » et « Raccourcis clavier » ; les modificateurs tenus en plus ne gênent pas), suppression de bruit (plugin RNNoise seulement depuis la 0.1.13), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
-| Parole en appel : appui-pour-parler exigé dans un salon sans « Utiliser la détection de la voix » (mention dans le panneau, lien vers les raccourcis si aucune touche), écoute seule sans droit de parler ou en auditeur de conférence (le micro n'est ni choisi ni ouvert), appui-pour-couper (raccourci « Appui pour couper le micro », sans combinaison par défaut, global comme l'appui-pour-parler : le crochet clavier n'avale aucune touche et reste posé pendant tout appel, sans regarder « touches globales »), débit de la voix réglé sur celui du salon (8 à 510 kb/s, 64 kb/s en appel privé) | fait | `src/state/voice.rs`, `src/voice/`, `src/audio/engine/codec.rs` |
+| Détection de voix, appui-pour-parler (global : touche, ponctuation par son code réel (² en AZERTY), modificateur seul, pavé numérique ou bouton de souris, deux raccourcis, choisis de la même façon depuis « Voix et vidéo » et « Raccourcis clavier » ; les modificateurs tenus en plus ne gênent pas), suppression de bruit (celle de WebRTC ; en repli de WebRTC, le plugin RNNoise ou DeepFilterNet seulement : sans lui, le profil « Isolation de la voix » n'est pas présenté comme actif et le menu du panneau dit qu'il faut le plugin), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
+| Parole en appel : appui-pour-parler exigé dans un salon sans « Utiliser la détection de la voix » (mention dans le panneau, lien vers les raccourcis si aucune touche), écoute seule sans droit de parler ou en auditeur de conférence (le micro n'est ni choisi ni ouvert), appui-pour-couper (raccourci « Appui pour couper le micro », sans combinaison par défaut, global comme l'appui-pour-parler : le crochet clavier n'avale aucune touche et reste posé pendant tout appel, sans regarder « touches globales »), débit de la voix réglé sur celui du salon (8 à 510 kb/s, 64 kb/s en appel privé), avertissement « le micro n'envoie aucun son » (niveau brut sous −90 dBFS pendant 5 s, micro ouvert ; jamais micro coupé, casque coupé ni volume d'entrée à zéro ; une fois par appel, bandeau du panneau vocal avec un lien vers Voix et vidéo ; réglage « Avertir quand le micro n'envoie aucun son », actif par défaut, `audio::engine::SilentMic`), bulle de détails de la connexion au clic sur la latence (graphique des 60 dernières mesures, moyenne, dernière, hôte du serveur vocal, part de paquets de son perdue d'après le dernier rapport de réception du serveur (RTCP, une fois un rapport arrivé), état du chiffrement de bout en bout), son d'invitation à parler dans une conférence | fait | `src/state/voice.rs`, `src/voice/`, `src/audio/engine/codec.rs` |
 | Atténuation des autres applications, priorité de parole | absent | — |
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
@@ -337,12 +339,12 @@ modification renvoyée vers Discord.
 | Page de Discord | État | Détail |
 |---|---|---|
 | Profil du serveur (ex-Vue d'ensemble) | fait | nom, icône, bannière, splash, description, salon système, AFK, notifications par défaut, langue, lien personnalisé |
-| Tag du serveur | absent | — |
-| Rôles, permissions, membres d'un rôle | fait | `ui/guild_settings/roles.rs`, `role_perms.rs` ; « voir le serveur en tant que rôle » absent |
+| Tag du serveur | fait (texte) | section « Tag du serveur » de la Vue d'ensemble (`PATCH /guilds/{id}/profile`, MANAGE_GUILD) ; badge et couleurs non modifiables ici |
+| Rôles, permissions, membres d'un rôle | fait | `ui/guild_settings/roles.rs`, `role_perms.rs`, onglet « Voir en tant que ce rôle » (`role_view.rs`, simulation locale) |
 | Emojis, Autocollants, Tableau de sons | fait | — |
-| Membres | **fait** | recherche, rôles, expulser, bannir, exclure, tri par ancienneté ; élagage fait (page à part) ; filtres avancés absents |
+| Membres | **fait** | recherche, rôles, expulser, bannir, exclure, tri par ancienneté, filtre « Sans rôle », filtres avancés (`members-search` : noms d'utilisateur, rôle, arrivée sur le serveur, création du compte) ; élagage fait (page à part) |
 | Invitations | fait | liste, révoquer, suspendre |
-| Accès (règles, vérification des membres) | absent | — |
+| Accès (règles, vérification des membres) | partiel | formulaire de vérification modifiable (fenêtre « Règles et vérification », `PATCH /guilds/{id}/member-verification`) ; guide du serveur absent |
 | Intégrations, webhooks, permissions des commandes | partiel | webhooks complets ; permissions des commandes en lecture seule |
 | Répertoire d'applications | fait (consultation) | onglet « Applications » de la page « Découvrir » (lot ND) ; l'ajout ouvre le navigateur |
 | Configuration de sécurité, AutoMod, Journal d'audit, Bannissements | fait | — |

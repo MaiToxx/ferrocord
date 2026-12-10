@@ -68,6 +68,21 @@ pub struct SavedMessages {
     reminders: Vec<Reminder>,
     /// Rappel de l'écriture en cours, retenu si Discord l'accepte.
     pending: Option<Reminder>,
+    /// Lecture de début de session (rappels posés ailleurs ou avant un redémarrage).
+    pub(super) prime: Prime,
+}
+
+/// Où en est la lecture de début de session : armée par READY seulement, jamais par
+/// l'affichage hors ligne.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prime {
+    /// Pas de READY depuis le début de la session : rien à lire.
+    #[default]
+    Idle,
+    /// READY est arrivé : la lecture reste à faire.
+    Due,
+    /// Lecture lancée pour cette session.
+    Done,
 }
 
 /// Un rappel à notifier à son échéance (lot FF2).
@@ -112,6 +127,18 @@ impl SavedMessages {
 }
 
 impl Store {
+    /// Une fois par READY : relit la liste (liste connue, inconnue ou échouée), ce qui arme les
+    /// rappels posés ailleurs ou avant un redémarrage (même requête que l'onglet). Rien ne part
+    /// avant READY, pas même pendant l'affichage hors ligne. Appelé à chaque image par
+    /// l'interface : un simple drapeau tant que rien ne change.
+    pub fn saved_prime(&mut self) {
+        if self.saved.prime != Prime::Due {
+            return;
+        }
+        self.saved.prime = Prime::Done;
+        self.saved_refresh();
+    }
+
     /// L'onglet « Enregistrés » s'ouvre : la liste est lue si elle n'est pas connue.
     pub fn saved_open(&mut self) {
         if matches!(self.saved.list, Remote::Idle) {
@@ -233,6 +260,31 @@ mod tests {
         s.apply(Event::Saved(SavedEvent::Saved { reminder: false, result: Err(Refused::Captcha) }));
         assert_eq!(s.saved.take_notice(), Some(SavedNotice::Refused(Refused::Captcha)));
         assert_eq!(s.saved.list, Remote::Ready(vec![saved(7)]), "un refus garde la liste");
+    }
+
+    #[test]
+    fn the_list_is_read_once_after_ready() {
+        use crate::state::model::User;
+        let mut s = Store::new();
+        let ready = |s: &mut Store| {
+            s.apply(Event::Ready { me: User::new(7, "moi".into()), guilds: Vec::new(), dms: Vec::new() });
+        };
+        ready(&mut s);
+        assert!(s.take_commands().iter().all(|c| *c != Cmd::Saved(SavedCmd::List)), "READY seul ne lit rien");
+        s.saved_prime();
+        let lists = |s: &mut Store| s.take_commands().into_iter().filter(|c| *c == Cmd::Saved(SavedCmd::List)).count();
+        assert_eq!(lists(&mut s), 1, "une lecture après READY");
+        s.apply(Event::Saved(SavedEvent::List(Ok(vec![saved(6)]))));
+        s.saved_prime();
+        assert_eq!(lists(&mut s), 0, "une fois par READY : l'image suivante ne relit pas");
+        ready(&mut s);
+        s.saved_prime();
+        assert_eq!(lists(&mut s), 1, "nouveau READY : relue même si la liste est connue");
+        s.apply(Event::Saved(SavedEvent::List(Err(Problem::Api("réseau".into())))));
+        assert!(matches!(s.saved.list, Remote::Failed(_)));
+        ready(&mut s);
+        s.saved_prime();
+        assert_eq!(lists(&mut s), 1, "nouveau READY : relue même si elle avait échoué");
     }
 
     #[test]

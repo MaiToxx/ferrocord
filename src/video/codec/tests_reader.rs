@@ -61,6 +61,29 @@ fn garbage_is_refused_without_panic() {
     assert!(FileReader::open(&[], None).is_err());
 }
 
+/// MP4 H.264 de `n` images `w` × `h` à 30 i/s, en mémoire (fichier temporaire
+/// lu puis effacé) ; `None` sans encodeur H.264 dans ce Windows. Sert aussi
+/// aux essais des images (GIF de Tenor).
+pub(crate) fn write_test_mp4(w: u32, h: u32, n: u32) -> Option<Vec<u8>> {
+    // Prépare COM et Media Foundation sur ce fil d'essai (sinon l'écrivain échoue selon l'ordre des essais).
+    if !FileReader::available() {
+        return None;
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ferrocord-essai-mp4-{}-{id}.mp4", std::process::id()));
+    let done = mp4(&path, w, h, n);
+    let data = match done {
+        Ok(()) => std::fs::read(&path).ok(),
+        Err(e) => {
+            eprintln!("MP4 d'essai non écrit : {e}");
+            None
+        }
+    };
+    let _ = std::fs::remove_file(&path);
+    data
+}
+
 /// MP4 H.264 de `n` images `w` × `h` à 30 i/s ; l'image `i` est d'un gris `16 + 4 i`.
 fn mp4(path: &std::path::Path, w: u32, h: u32, n: u32) -> windows::core::Result<()> {
     let describe = |t: &IMFMediaType| -> windows::core::Result<()> {

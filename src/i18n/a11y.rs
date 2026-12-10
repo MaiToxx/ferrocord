@@ -23,8 +23,13 @@ pub mod t {
         ROW_MENTION = "1 mention", "1 mention";
         ROW_MUTED = "muet", "muted";
         CHANNEL_LIST = "Liste des salons", "Channel list";
+        JUMP_MENTIONS = "Mentions non lues", "Unread mentions";
+        JUMP_UNREAD = "Messages non lus", "Unread messages";
+        JUMP_MENTIONS_SHORT = "Mentions", "Mentions";
+        JUMP_UNREAD_SHORT = "Non lus", "Unread";
         QUOTED = "Message cité", "Quoted message";
         QUOTED_GO = "Aller au message cité", "Go to the quoted message";
+        FORWARD_GO = "Aller au message d'origine", "Go to the original message";
         SELECT_MESSAGE = "Sélectionner ce message", "Select this message";
         ZONE_GUILDS = "Serveurs", "Servers";
         ZONE_CHANNELS = "Salons et conversations", "Channels and conversations";

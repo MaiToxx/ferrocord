@@ -14,6 +14,9 @@ pub mod t {
         LOADING = "Chargement…", "Loading…";
         SERVER_TAG = "Tag de serveur", "Server tag";
         PILL_UNKNOWN_CHANNEL = "salon inconnu", "unknown channel";
+        GUIDE_CUSTOMIZE = "Personnaliser", "Customize";
+        GUIDE_BROWSE = "Parcourir les salons", "Browse channels";
+        GUIDE_GUIDE = "Guide du serveur", "Server guide";
         PILL_UNKNOWN_DM = "Conversation inconnue", "Unknown conversation";
     }
 }

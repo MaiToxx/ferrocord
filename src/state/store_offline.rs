@@ -392,6 +392,21 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_list_is_not_read_while_the_snapshot_is_shown() {
+        use crate::state::saved::SavedCmd;
+        let snap = Snapshot::capture(&online()).unwrap();
+        let mut s = Store::new();
+        assert!(s.apply_offline(snap));
+        s.saved_prime();
+        assert!(s.take_commands().iter().all(|c| *c != Cmd::Saved(SavedCmd::List)), "rien au réseau avant READY");
+        s.apply(Event::Ready { me: User::new(ME, "Moi".into()), guilds: vec![guild()], dms: Vec::new() });
+        s.take_commands();
+        s.saved.list = crate::state::usersettings::Remote::Failed(crate::state::Problem::Api("réseau".into()));
+        s.saved_prime();
+        assert_eq!(s.take_commands().iter().filter(|c| **c == Cmd::Saved(SavedCmd::List)).count(), 1, "READY arme la lecture, même après un échec");
+    }
+
+    #[test]
     fn cache_is_shown_before_ready_then_replaced_without_blank() {
         let snap = Snapshot::capture(&online()).unwrap();
         let mut s = Store::new();

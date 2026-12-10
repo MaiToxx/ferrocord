@@ -25,7 +25,7 @@ use crate::state::people::{Activity, ActivityKind, Presence};
 use crate::state::profiles::ProfileState;
 use crate::theme::icons::{self, Icon};
 use crate::theme::Tokens;
-use eframe::egui::{self, Color32, Id, Rect, RichText, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, Id, Rect, RichText, Sense, Stroke, StrokeKind};
 
 /// Contour discret d'un champ posé dans la carte, au survol et à la saisie :
 /// il dit qu'on peut écrire là sans encadrer tout le profil.
@@ -71,7 +71,7 @@ impl App {
             let left = top.x + pad + side + ring + 2.0 * t.spacing.item_x;
             let at = egui::pos2(left, ui.cursor().top() - side / 2.0 - ring + t.spacing.item_y);
             let under = themed.as_ref().map_or(t.colors.bg1, |th| th.at(top.y, at.y));
-            let (clicked, bubble) = self.editor_bubble(ui, t, s, at, top.x + width - pad - left, under);
+            let (clicked, bubble) = self.editor_bubble(ui, t, s, profile_parts::BubbleSpot { at, max_width: top.x + width - pad - left, base: under, themed: themed.is_some(), hint: false });
             asked.status |= clicked;
             // Une bulle de plusieurs lignes pousse le corps, elle ne le recouvre pas.
             let over = bubble.bottom() + t.spacing.item_y - ui.cursor().top();
@@ -95,12 +95,13 @@ impl App {
     /// Bulle du statut personnalisé, celle de la carte (`profile_parts`), ou
     /// la même avec l'invitation à en définir un ; cliquable. Rend le clic
     /// et le rectangle de la bulle.
-    fn editor_bubble(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown, at: egui::Pos2, max_width: f32, under: Color32) -> (bool, Rect) {
+    fn editor_bubble(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown, spot: profile_parts::BubbleSpot) -> (bool, Rect) {
+        let at = spot.at;
         let lang = self.lang;
-        let set = s.presence.as_ref().and_then(Presence::custom).and_then(|a| profile_parts::status_bubble(ui, t, a, at, max_width, under));
+        let set = s.presence.as_ref().and_then(Presence::custom).and_then(|a| profile_parts::status_bubble(ui, t, a, profile_parts::BubbleSpot { hint: false, ..spot }));
         let rect = set.or_else(|| {
             let hint = Activity { kind: ActivityKind::Custom, name: String::new(), details: None, state: Some(qt::ED_STATUS_HINT.get(lang).to_string()), emoji: None, start_ms: None, rich: None };
-            profile_parts::status_bubble(ui, t, &hint, at, max_width, under)
+            profile_parts::status_bubble(ui, t, &hint, profile_parts::BubbleSpot { hint: true, ..spot })
         });
         let Some(rect) = rect else { return (false, Rect::from_min_size(at, egui::Vec2::ZERO)) };
         let tip = qt::ED_STATUS_TIP.get(lang);

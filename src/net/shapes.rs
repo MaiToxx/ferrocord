@@ -39,7 +39,7 @@ const KNOWN_FIELDS: &[&str] = &[
     // emojis, autocollants et sons d'un serveur (lot A6)
     "sound_id", "volume",
     // invitations et modèles de serveur (lot A1)
-    "channel", "code", "creator", "creator_id", "guild", "inviter", "is_dirty", "max_age", "max_uses", "new_member",
+    "channel", "code", "creator", "creator_id", "guild", "inviter", "inviter_id", "is_dirty", "join_source_type", "page_result_count", "source_invite_code", "total_result_count", "max_age", "max_uses", "new_member",
     "serialized_source_guild", "show_verification_form", "source_guild_id", "temporary", "updated_at", "usage_count", "uses",
     // recherche de messages (lot T12)
     "analytics_id", "doing_deep_historical_index", "documents_indexed", "hit", "messages", "retry_after", "total_results",
@@ -134,7 +134,7 @@ const KNOWN_FIELDS: &[&str] = &[
     // directs (phase 5, lot M4)
     "paused", "rtc_channel_id", "rtc_server_id", "stream_key", "viewer_ids",
     // parures des profils (lot P)
-    "badge", "effect_id", "font_id", "identity_enabled", "identity_guild_id", "nameplate", "palette", "tag",
+    "badge", "badge_color_primary", "badge_color_secondary", "badge_hash", "effect_id", "font_id", "identity_enabled", "identity_guild_id", "nameplate", "palette", "tag",
     // régions vocales (phase 10, lot S ; Voice Region Object, officiel)
     "custom", "deprecated", "optimal",
     // sélecteur de GIF (lot G)

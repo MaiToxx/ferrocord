@@ -2,6 +2,7 @@
 //! A1 (« Inviter des personnes » sur ce salon, liste des invitations du
 //! serveur avec « Révoquer »).
 
+use crate::ui::form;
 use super::App;
 use crate::i18n::table::chadmin::t as tx;
 use crate::theme::Tokens;
@@ -18,10 +19,10 @@ impl App {
         let (mut invite, mut list) = (false, false);
         ui.horizontal_wrapped(|ui| {
             if can_invite {
-                invite = ui.add(super::primary(t, tx::INVITE_PEOPLE.get(lang))).clicked();
+                invite = ui.add(super::form::page_accent(t, tx::INVITE_PEOPLE.get(lang))).clicked();
             }
             if can_list {
-                list = ui.button(tx::SERVER_INVITES.get(lang)).clicked();
+                list = ui.add(form::page(t, tx::SERVER_INVITES.get(lang))).clicked();
             }
         });
         if invite {

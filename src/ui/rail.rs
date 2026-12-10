@@ -68,11 +68,15 @@ impl App {
         let list = self.theme.layout.rail_style == RailStyle::List;
         self.servers.cache.refresh(&self.store.account.snapshot().folders, &self.store.guilds);
         // Amis en vocal par serveur (pastilles et infobulles), refaits quand quelque chose change.
-        self.servers.voice.refresh(&self.store);
+        self.servers.voice.refresh(&self.store, self.theme.calque());
         // Le bas du rail reste libre : la carte du panneau utilisateur y passe (`channels.rs`).
         let foot = if self.mobile_active() { 0.0 } else { (self.place.foot - self.theme.spacing.rail_y).max(0.0) };
         let room = (ui.available_height() - foot).max(0.0);
-        egui::ScrollArea::vertical().max_height(room).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // Barres « mentions » et « non-lus » : où sont les entrées cachées, et l'entrée visée par un clic.
+        let jump = super::jump_bar::rail_id();
+        let target = super::jump_bar::begin(ui.ctx(), jump);
+        let rail = egui::ScrollArea::vertical().max_height(room).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            super::jump_bar::follow(ui, target);
             let body = |ui: &mut egui::Ui| {
                 // Pastilles : même écart entre toutes les entrées (8 dans le client) ; les espaces que le
                 // rail ajoutait en plus d'un écart de `item_y` en tiennent compte.
@@ -109,7 +113,7 @@ impl App {
                 for item in &items {
                     match item {
                         Item::Guild { guild, entry } => {
-                            let Some((resp, shown)) = self.guild_entry(ui, *guild, None) else { continue };
+                            let Some((resp, shown)) = self.guild_entry(ui, *guild, None, true) else { continue };
                             hits.push((resp.rect, Spot::Top { entry: *entry, guild: Some(*guild), open: false }));
                             if resp.drag_started() {
                                 drag = Some(Dragged::Guild(*guild));
@@ -160,7 +164,7 @@ impl App {
                             let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(whole).layout(*ui.layout()));
                             inner.set_clip_rect(Rect::from_min_max(egui::pos2(ui.clip_rect().left(), region.top()), egui::pos2(ui.clip_rect().right(), region.bottom())).intersect(ui.clip_rect()));
                             for (g, at) in guilds {
-                                let Some((resp, drawn)) = self.guild_entry(&mut inner, *g, Some(key)) else { continue };
+                                let Some((resp, drawn)) = self.guild_entry(&mut inner, *g, Some(key), k >= 1.0) else { continue };
                                 // En mouvement, rien ne se dépose ni ne s'ouvre sur une ligne à moitié sortie.
                                 if k < 1.0 {
                                     continue;
@@ -310,6 +314,7 @@ impl App {
                 ui.vertical_centered(body);
             }
         });
+        super::jump_bar::show(ui, jump, rail.inner_rect, &self.theme, self.lang, true);
     }
 
     /// MP non lus, entre le bouton d'accueil et le filet : l'avatar de chacun (rond, 40),
@@ -362,6 +367,9 @@ impl App {
                 paint_avatar(ui, &self.images, t, face, &e.avatar, &e.title);
                 // Posée sur le rail : son anneau est de la couleur du fond peint derrière elle.
                 self.mention_badge_for(ui, face, e.count, id, self.mica_fill(t.colors.bg0));
+                if e.call {
+                    self.rail_call_badge(ui, face);
+                }
             }
             let full = super::motion::level(&ctx) == super::motion::Level::Full;
             let scale = if full && k < 1.0 { super::motion::scale_about(slot.center(), SCALE0 + (1.0 - SCALE0) * k) } else { egui::emath::TSTransform::IDENTITY };
@@ -369,14 +377,24 @@ impl App {
             if leaving {
                 continue;
             }
-            // Pas de marque pendant l'apparition (client) ; « non lu » est toujours vrai ici.
+            // Pas de marque pendant l'apparition (client) ; le MP d'un appel sans non-lu n'en a pas.
             if !list && k >= 1.0 {
-                self.rail_mark(ui, id, tile, open_here, hot, true);
+                self.rail_mark(ui, id, tile, open_here, hot, e.count > 0);
             }
             super::keys::focus_ring(ui, &self.theme, &resp);
             self.rail_tip(&resp, &e.title, None);
             let (lang, title, count) = (self.lang, &e.title, e.count);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open_here, super::a11y::dm_rail_label(lang, title, count)));
+            let call = e.call;
+            resp.widget_info(|| {
+                let mut label = if count == 0 { title.clone() } else { super::a11y::dm_rail_label(lang, title, count) };
+                if call {
+                    // Après la virgule, le texte de l'infobulle prend une minuscule : « Alice, appel en cours ».
+                    let mut chars = crate::i18n::table::calls::t::IN_CALL.get(lang).chars();
+                    let in_call: String = chars.next().into_iter().flat_map(char::to_lowercase).chain(chars).collect();
+                    label = format!("{label}, {in_call}");
+                }
+                egui::WidgetInfo::selected(egui::Role::Button, true, open_here, label)
+            });
             if resp.clicked() {
                 opened = Some((e.channel, self.tab_gesture(ui)));
             } else if resp.middle_clicked() {
@@ -494,7 +512,7 @@ impl App {
     /// glisser-déposer), mais rien n'est calculé ni dessiné pour elle (non-lus,
     /// icône, marque, infobulle, menu) : avec cent serveurs, le rail coûtait
     /// autant que toute la liste des messages à chaque image.
-    fn guild_entry(&self, ui: &mut egui::Ui, id: u64, folder: Option<u64>) -> Option<(egui::Response, bool)> {
+    fn guild_entry(&self, ui: &mut egui::Ui, id: u64, folder: Option<u64>, scan: bool) -> Option<(egui::Response, bool)> {
         let g = self.store.guilds.iter().find(|g| g.id == id)?;
         let name = super::words::guild_name(self.lang, &g.name);
         let selected = self.store.guild == Some(g.id);
@@ -503,6 +521,15 @@ impl App {
         // dossier déplié, les icônes sont un peu plus petites et se suivent de plus près.
         let side = self.theme.layout.rail_button;
         let slot = pills.then(|| ui.allocate_exact_size(egui::vec2(side, if folder.is_some() { self.folder_slot() } else { side }), egui::Sense::click()));
+        // Hors de la vue (marge exclue) : retenue pour la barre « mentions » ou « non-lus » de son côté.
+        // `scan` faux : dossier en mouvement, sa zone découpée ne dit rien de la vue.
+        if scan
+            && let Some((rect, _)) = &slot
+            && let Some(side) = super::jump_bar::side(ui.clip_rect(), *rect)
+        {
+            let (unread, ping) = self.store.guild_has_unread(g);
+            super::jump_bar::note(ui, super::jump_bar::rail_id(), side, *rect, unread, ping);
+        }
         if let Some((rect, resp)) = &slot
             && !ui.is_rect_visible(rect.expand2(egui::vec2(0.0, RAIL_MARGIN * rect.height())))
             && !resp.has_focus()
@@ -575,6 +602,9 @@ impl App {
                 // Case du dossier : 48 dans une capsule de 48 dans le client, la pastille ailleurs.
                 let side = t.folder_side(t.layout.rail_button);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click_and_drag());
+                if !open && let Some(from) = super::jump_bar::side(ui.clip_rect(), rect) {
+                    super::jump_bar::note(ui, super::jump_bar::rail_id(), from, rect, unread, ping);
+                }
                 let hot = resp.hovered() || resp.has_focus();
                 crate::sonde!(ui, "rail.dossier", rect, survol = hot, ouvert = open, non_lu = unread);
                 let r = t.folder_radius();
@@ -659,7 +689,7 @@ impl App {
         }
     }
 
-    /// Nombre de salons mentionnés, en pastille au coin bas droit de `rect`.
+    /// Nombre de mentions non lues, en pastille au coin bas droit de `rect`.
     fn mention_badge(&self, ui: &egui::Ui, rect: Rect, n: u32) {
         self.mention_badge_for(ui, rect, n, egui::Id::unique(rect.top().to_bits()), self.theme.colors.bg0);
     }
@@ -680,7 +710,7 @@ impl App {
             return;
         }
         let t = &self.theme;
-        let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+        let text = crate::state::notify::mention_text(t.calque(), n);
         let galley = ui.painter().layout_no_wrap(text, super::fonts::demi_font(t.typography.small), t.colors.on_accent);
         // 16 de haut pour un texte de 12, large d'autant au moins.
         let h = (t.typography.small * 4.0 / 3.0).round().max(t.shapes.mention_dot * 2.0);
@@ -1138,6 +1168,25 @@ mod tests {
         assert!(find(&out, "Messages privés, non lu").is_some(), "MP au-delà de 20 : accueil marqué");
     }
 
+    /// MP muet non lu : sans compte, il n'est pas dans le rail et l'accueil n'est pas marqué ;
+    /// sa ligne le dit « muet ».
+    #[test]
+    fn a_muted_dm_unread_marks_neither_the_rail_nor_home() {
+        use crate::state::usersettings::notif::{ChannelNotif, GuildNotif, Level, Mute};
+        let mut app = dm_app(0, &[]);
+        let mut g = GuildNotif::new(None);
+        g.channels.insert(ALICE, ChannelNotif { mute: Mute { on: true, until_ms: None }, level: Level::Inherit, flags: 0 });
+        app.store.account.notifs.by_guild.insert(None, g);
+        receive(&mut app, ALICE, 6000, 2);
+        assert!(app.store.unread().contains(&ALICE));
+        assert_eq!(app.store.mention_count(ALICE), 0);
+        assert!(app.store.rail_dms().is_empty());
+        let out = settle(&mut app);
+        assert!(find(&out, "Messages privés, non lu").is_none(), "MP muet : accueil sans marque");
+        assert!(find(&out, "Alice, 2 messages non lus").is_none(), "MP muet : pas d'entrée");
+        assert!(find(&out, "Alice, muet").is_some(), "la ligne du MP le dit muet");
+    }
+
     /// Une entrée de MP ne se glisse pas et n'est pas une cible de dépôt : un dossier lâché dessus ne change rien.
     #[test]
     fn a_dm_entry_is_not_a_drop_target() {
@@ -1248,5 +1297,100 @@ mod tests {
         assert_eq!((app.store.guild, app.store.channel), (None, Some(GROUP)));
         settle(&mut app);
         assert!(app.servers.dms.entries.is_empty(), "lu : l'entrée est partie");
+    }
+
+    /// Le MP de mon appel est en tête du rail, sans non-lu, avec sa pastille d'appel (son nom lu le dit) ;
+    /// quitter l'appel le retire.
+    #[test]
+    fn my_call_dm_leads_the_rail() {
+        use crate::state::voice::MyVoice;
+        let mut app = dm_app(0, &[]);
+        let out = settle(&mut app);
+        assert!(find(&out, "Alice, ").is_none(), "pas d'appel : pas d'entrée");
+        app.store.voice.me = Some(MyVoice { guild_id: None, channel_id: ALICE });
+        let out = settle(&mut app);
+        let entry = find(&out, "Alice, appel en cours").unwrap_or_else(|| panic!("entrée de l'appel introuvable"));
+        let home = find(&out, "Messages privés").expect("bouton d'accueil");
+        assert!(entry.top() >= home.bottom(), "sous le bouton d'accueil");
+        app.store.voice.me = None;
+        let out = settle(&mut app);
+        assert!(find(&out, "Alice, ").is_none(), "appel fini : l'entrée part");
+    }
+
+    /// Mention sur le dernier de 60 serveurs, vue en haut : une barre en bas ; un clic amène l'entrée
+    /// dans la vue, et la barre part.
+    #[test]
+    fn a_mention_below_the_view_has_a_bar_that_scrolls_to_it() {
+        use crate::state::model::{Channel, ChannelKind};
+        let ctx = egui::Context::default();
+        let mut store = Store::new();
+        let servers = (0..60u64).map(|i| Guild::new(100 + i, format!("Serveur {i}"), vec![Channel { id: 1000 + i, name: "général".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: None, slowmode: 0 }])).collect();
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: servers, dms: vec![] });
+        store.select_dms();
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Quiet), store, images));
+        let out = settle(&mut app);
+        assert!(find(&out, "Mentions non lues").is_none(), "rien de non lu : pas de barre");
+        let mut ping = message(7000, 1059, 2);
+        (ping.guild_id, ping.mentions) = (Some(159), vec![(1, "Moi".into())]);
+        app.store.apply(Event::MessageCreate(ping));
+        let out = settle(&mut app);
+        let bar = find(&out, "Mentions non lues").unwrap_or_else(|| panic!("barre introuvable"));
+        let view_bottom = 720.0;
+        assert!(bar.bottom() <= view_bottom && bar.center().y > view_bottom / 2.0, "barre en bas du rail : {bar:?}");
+        assert!(find(&out, "Serveur 59").is_none_or(|r| r.top() >= view_bottom), "l'entrée est sous la vue");
+        click(&mut app, "Mentions non lues");
+        let out = settle(&mut app);
+        let entry = find(&out, "Serveur 59").unwrap_or_else(|| panic!("entrée introuvable"));
+        assert!(entry.top() >= 0.0 && entry.bottom() <= view_bottom, "entrée dans la vue : {entry:?}");
+        assert!(find(&out, "Mentions non lues").is_none(), "plus de barre une fois l'entrée visible");
+    }
+
+    /// Une catégorie muette est dite « muette » aux lecteurs d'écran ; une catégorie qui ne l'est pas, non.
+    #[test]
+    fn a_muted_category_is_read_as_muted() {
+        use crate::state::model::{Channel, ChannelKind};
+        use crate::state::usersettings::notif::{ChannelNotif, GuildNotif, Level, Mute};
+        let chan = |id: u64, name: &str, kind: ChannelKind, parent: Option<u64>| Channel { id, name: name.into(), kind, position: 0, parent, overwrites: None, slowmode: 0 };
+        let ctx = egui::Context::default();
+        let mut store = Store::new();
+        let channels = vec![chan(500, "Jeux", ChannelKind::Category, None), chan(501, "Quiz", ChannelKind::Text, Some(500)), chan(502, "Cuisine", ChannelKind::Category, None), chan(503, "Recettes", ChannelKind::Text, Some(502))];
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![Guild::new(10, "Forge".into(), channels)], dms: vec![] });
+        let mut notif = GuildNotif::new(Some(10));
+        notif.channels.insert(500, ChannelNotif { mute: Mute { on: true, until_ms: None }, level: Level::Inherit, flags: 0 });
+        store.account.notifs.by_guild.insert(Some(10), notif);
+        store.select_guild(10);
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Quiet), store, images));
+        let out = settle(&mut app);
+        assert!(find(&out, "Jeux : Replier la catégorie, muet").is_some(), "catégorie muette");
+        assert!(find(&out, "Cuisine : Replier la catégorie").is_some(), "l'autre catégorie");
+        assert!(find(&out, "Cuisine : Replier la catégorie, muet").is_none(), "l'autre n'est pas muette");
+    }
+
+    /// Colonne des salons : mention sur le 60e salon, vue en haut → une barre en bas ; le clic amène la ligne.
+    #[test]
+    fn a_mention_below_the_channel_list_has_a_bar() {
+        use crate::state::model::{Channel, ChannelKind};
+        let ctx = egui::Context::default();
+        let mut store = Store::new();
+        let channels = (0..60u64).map(|i| Channel { id: 2000 + i, name: format!("salon{i:02}"), kind: ChannelKind::Text, position: i as i32, parent: None, overwrites: None, slowmode: 0 }).collect();
+        store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![Guild::new(10, "Forge".into(), channels)], dms: vec![] });
+        store.select_guild(10);
+        let images = crate::images::Images::disabled(ctx.clone());
+        let mut app = super::super::App::with_context(ctx, offline_boot(Box::new(Quiet), store, images));
+        let out = settle(&mut app);
+        assert!(find(&out, "Mentions non lues").is_none(), "rien de non lu : pas de barre");
+        let mut ping = message(7000, 2059, 2);
+        (ping.guild_id, ping.mentions) = (Some(10), vec![(1, "Moi".into())]);
+        app.store.apply(Event::MessageCreate(ping));
+        let out = settle(&mut app);
+        let bar = find(&out, "Mentions non lues").unwrap_or_else(|| panic!("barre introuvable"));
+        assert!(bar.center().y > 360.0, "barre en bas de la colonne : {bar:?}");
+        click(&mut app, "Mentions non lues");
+        let out = settle(&mut app);
+        let row = find(&out, "salon59").unwrap_or_else(|| panic!("ligne introuvable"));
+        assert!(row.top() >= 0.0 && row.bottom() <= 720.0, "ligne dans la vue : {row:?}");
+        assert!(find(&out, "Mentions non lues").is_none(), "plus de barre une fois la ligne visible");
     }
 }

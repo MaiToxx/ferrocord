@@ -25,8 +25,6 @@ pub(crate) enum Mark {
     Radio(bool),
     /// Ouvre un sous-menu.
     Submenu,
-    /// Place gardée à droite : l'appelant y pose son propre bouton.
-    Slot,
 }
 
 /// Ce qu'une ligne de carte porte à gauche de son texte.
@@ -53,19 +51,26 @@ pub(crate) struct Line<'a> {
     /// Posée sur le fond d'une carte (aplat de survol discret, texte de la
     /// carte) et non dans un menu (aplat d'accent).
     pub on_card: bool,
+    /// Posée sur la carte d'un profil à thème : les couleurs de la carte d'avant (le fond est un
+    /// dégradé choisi, que le gris du client ne suit pas).
+    pub themed: bool,
 }
 
 impl<'a> Line<'a> {
     pub(crate) fn new(lead: Lead, text: &'a str) -> Self {
-        Line { lead, text, hint: None, mark: Mark::None, open: false, on_card: false }
+        Line { lead, text, hint: None, mark: Mark::None, open: false, on_card: false, themed: false }
     }
 }
 
-/// Couleurs d'une ligne de carte : fond (survolée), texte, description.
-pub(crate) fn line_colors(t: &Tokens, hot: bool, on_card: bool) -> (Color32, Color32, Color32) {
+/// Couleurs d'une ligne de carte : fond (survolée), texte, description. Dans les préréglages calqués,
+/// une ligne posée sur une carte est au repos en texte atténué et, survolée, sur le gris du client à
+/// 12 % en texte fort (valeurs relevées sur le client) ; `themed` : carte d'un profil à thème, qui
+/// garde les couleurs d'avant.
+pub(crate) fn line_colors(t: &Tokens, hot: bool, on_card: bool, themed: bool) -> (Color32, Color32, Color32) {
+    let client = t.calque() && !themed;
     match (on_card, hot) {
-        (true, false) => (Color32::TRANSPARENT, t.colors.text, t.colors.muted),
-        (true, true) => (t.colors.row_hover, t.colors.text_strong, t.colors.text),
+        (true, false) => (Color32::TRANSPARENT, if client { t.colors.muted } else { t.colors.text }, t.colors.muted),
+        (true, true) => (if client { t.tint_subtle() } else { t.colors.row_hover }, t.colors.text_strong, t.colors.text),
         // Hors carte : texte fort et description à la teinte discrète du client dans les calqués (valeurs relevées).
         (false, false) => (Color32::TRANSPARENT, if t.menu_client_ink() { t.colors.text_strong } else { t.colors.text }, t.client_faint(t.colors.muted)),
         (false, true) => {
@@ -122,7 +127,9 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     // Ligne de statut des préréglages calqués : case de 20 (texte à 36 du bord), hauteur du client.
     let status = t.calque() && !l.on_card && matches!(l.lead, Lead::Dot(_));
-    let lead_side = if status { t.menu_icon_side(MARK) } else { MARK };
+    // Sur une carte, calqués : icône de 16 (texte à 32 du bord) et pastille de 12.
+    let card16 = t.calque() && l.on_card;
+    let lead_side = if status { t.menu_icon_side(MARK) } else if card16 { 16.0 } else { MARK };
     let lead_w = if l.lead == Lead::None { 0.0 } else { lead_side + pad };
     let mark_w = if l.mark == Mark::None { 0.0 } else { MARK + pad };
     let width = offered(ui).max(MIN_WIDTH);
@@ -143,12 +150,12 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus() || l.open);
     crate::sonde!(ui, "menu.carte", crate::ui::releve::sonde::carte(ui));
     crate::sonde!(ui, "menu.ligne", rect, survol = hot, ouvert = l.open);
-    let (fill, ink, soft) = line_colors(t, hot, l.on_card);
+    let (fill, ink, soft) = line_colors(t, hot, l.on_card, l.themed);
     let (ink, soft) = (ink.gamma_multiply(fade), soft.gamma_multiply(fade));
     let p = ui.painter();
     if hot {
         let k = super::motion::hover(ui.ctx(), resp.id, true);
-        p.rect_filled(rect, t.menu_row_radius(), fill.gamma_multiply(k.max(0.35)));
+        p.rect_filled(rect, if l.on_card { t.card_row_radius() } else { t.menu_row_radius() }, fill.gamma_multiply(k.max(0.35)));
     } else {
         super::motion::hover(ui.ctx(), resp.id, false);
     }
@@ -162,7 +169,7 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
         Lead::None => {}
         Lead::Icon(icon) => icons::paint(icon, p, slot, ink),
         Lead::Dot(color) => {
-            p.circle_filled(slot.center(), if status { status_dot_radius(t) } else { t.shapes.mention_dot }, color.gamma_multiply(fade));
+            p.circle_filled(slot.center(), if status { status_dot_radius(t) } else if card16 { 6.0 } else { t.shapes.mention_dot }, color.gamma_multiply(fade));
         }
     }
     let x = rect.left() + pad + lead_w;
@@ -178,12 +185,6 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
         _ => {}
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Emplacement de la marque de droite d'une ligne `rect` posée par [`line`]
-/// sans description ([`Mark::Slot`]).
-pub(crate) fn mark_slot(t: &Tokens, rect: Rect) -> Rect {
-    Rect::from_center_size(pos2(rect.right() - t.spacing.item_x - MARK / 2.0, rect.center().y), Vec2::splat(MARK))
 }
 
 /// Hauteur d'une ligne : celle des contrôles du thème (32).
@@ -207,6 +208,20 @@ pub(crate) fn item(ui: &mut Ui, t: &Tokens, text: &str, icon: Option<Icon>, dang
 #[allow(dead_code)]
 pub(crate) fn plain(ui: &mut Ui, t: &Tokens, text: &str, icon: Option<Icon>, danger: bool) -> Response {
     row(ui, t, text, icon.map_or(Mark::None, Mark::Icon), danger)
+}
+
+/// Ligne d'information non cliquable, en teinte atténuée du thème : l'atténuation d'une ligne
+/// désactivée (`fade`) tombe sous 3:1 sur le fond du menu, celle-ci garde la lisibilité de `muted`.
+pub(crate) fn note(ui: &mut Ui, t: &Tokens, text: &str) -> Response {
+    let pad = t.spacing.item_x;
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), fonts::medium_font(t.typography.button), t.colors.muted);
+    let width = offered(ui).max(MIN_WIDTH).max(galley.size().x + 2.0 * pad);
+    let (rect, resp) = allocate_tight(ui, t, vec2(width, t.menu_row_height(0.0, row_height(t))), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, text));
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, t.colors.muted);
+    }
+    resp
 }
 
 /// Case à cocher dans un menu (à droite du texte) ; `true` si elle vient de changer.
@@ -272,7 +287,7 @@ pub(crate) fn separator(ui: &mut Ui, t: &Tokens) {
     let y = rect.center().y.round();
     let side = t.menu_separator_side(separator_inset(t));
     crate::sonde!(ui, "menu.filet", Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 2.0 * side, 1.0)));
-    ui.painter().line_segment([pos2(rect.left() + side, y), pos2(rect.right() - side, y)], Stroke::new(1.0, t.colors.separator));
+    ui.painter().line_segment([pos2(rect.left() + side, y), pos2(rect.right() - side, y)], Stroke::new(1.0, t.menu_rule()));
 }
 
 /// Marge d'un séparateur, au-dessus et au-dessous : 8 dans les préréglages calqués, le pas
@@ -354,7 +369,7 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     let slot_x = if leads { rect.left() + pad + mark_side / 2.0 } else { rect.right() - pad - mark_side / 2.0 };
     let slot = Rect::from_center_size(pos2(slot_x, rect.center().y), Vec2::splat(mark_side));
     match mark {
-        Mark::None | Mark::Slot => {}
+        Mark::None => {}
         Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
         Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), icon_ink),
         // Préréglages calqués : le dessin des cases et des radios des réglages, sur le fond du menu.
@@ -497,15 +512,20 @@ mod tests {
     #[test]
     fn menu_lines_use_the_client_ink_and_faint_hint() {
         let onyx = Preset::Onyx.tokens();
-        let (_, ink, soft) = line_colors(&onyx, false, false);
+        let (_, ink, soft) = line_colors(&onyx, false, false, false);
         assert_eq!((ink, soft), (onyx.colors.text_strong, Color32::from_rgb(0x81, 0x82, 0x8a)));
         let sombre = Preset::Sombre.tokens();
-        let (_, ink, soft) = line_colors(&sombre, false, false);
+        let (_, ink, soft) = line_colors(&sombre, false, false, false);
         assert_eq!((ink, soft), (sombre.colors.text_strong, sombre.colors.muted));
         let rouille = Preset::Rouille.tokens();
-        assert_eq!(line_colors(&rouille, false, false), (Color32::TRANSPARENT, rouille.colors.text, rouille.colors.muted));
-        // Sur une carte, rien ne change.
-        assert_eq!(line_colors(&onyx, false, true), (Color32::TRANSPARENT, onyx.colors.text, onyx.colors.muted));
+        assert_eq!(line_colors(&rouille, false, false, false), (Color32::TRANSPARENT, rouille.colors.text, rouille.colors.muted));
+        // Sur une carte, calqués : texte atténué au repos, gris du client à 12 % au survol ; sur un profil
+        // à thème et hors calque, rien ne change.
+        assert_eq!(line_colors(&onyx, false, true, false), (Color32::TRANSPARENT, onyx.colors.muted, onyx.colors.muted));
+        assert_eq!(line_colors(&onyx, true, true, false), (onyx.tint_subtle(), onyx.colors.text_strong, onyx.colors.text));
+        assert_eq!(line_colors(&onyx, false, true, true), (Color32::TRANSPARENT, onyx.colors.text, onyx.colors.muted));
+        assert_eq!(line_colors(&onyx, true, true, true), (onyx.colors.row_hover, onyx.colors.text_strong, onyx.colors.text));
+        assert_eq!(line_colors(&rouille, false, true, false), (Color32::TRANSPARENT, rouille.colors.text, rouille.colors.muted));
     }
 
     /// Séparateur : 8 de marge au-dessus et au-dessous dans les calqués (le pas vertical de chaque
@@ -531,17 +551,45 @@ mod tests {
         assert_eq!(title_color(&rouille), rouille.colors.text);
     }
 
-    /// Ligne de carte : lisible au repos et survolée, sur le fond de la carte
-    /// (`bg1`) comme dans un sous-menu (`menu_bg`), description comprise.
+    /// Le filet d'un menu est peint avec `menu_rule` : le filet des zones dans Sombre et Onyx
+    /// (valeur relevée sur le client), le séparateur ailleurs.
+    #[test]
+    fn separator_is_painted_with_the_menu_rule() {
+        let ctx = egui::Context::default();
+        fonts::install_quiet(&ctx);
+        for p in Preset::ALL {
+            let t = p.tokens().scaled();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| separator(ui, &t));
+            out.textures_delta.clear();
+            let ink = out.shapes.iter().find_map(|s| if let egui::Shape::LineSegment { stroke, .. } = &s.shape { Some(stroke.color) } else { None });
+            assert_eq!(ink, Some(t.menu_rule()), "{}", p.key());
+            let want = if matches!(p, Preset::Sombre | Preset::Onyx) { t.colors.panel_border } else { t.colors.separator };
+            assert_eq!(t.menu_rule(), want, "{}", p.key());
+        }
+    }
+
+    /// Pose `top` (translucide) sur `bg`.
+    fn composed(bg: Color32, top: Color32) -> Color32 {
+        let a = f32::from(top.a()) / 255.0;
+        let f = |b: u8, t: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(f(bg.r(), top.r()), f(bg.g(), top.g()), f(bg.b(), top.b()))
+    }
+
+    /// Ligne de carte : lisible au repos et survolée, sur l'encart que la carte pose vraiment (la surface
+    /// la plus haute du client sur la carte, ou la teinte translucide) comme dans un sous-menu (`menu_bg`),
+    /// description comprise ; le fond de survol, translucide, est composé sur l'encart avant le calcul.
     #[test]
     fn card_lines_are_readable_in_every_preset() {
         for p in Preset::ALL {
             let t = p.tokens();
-            for (on_card, bg) in [(true, t.colors.bg1), (false, t.colors.menu_bg)] {
-                let (_, ink, soft) = line_colors(&t, false, on_card);
-                assert!(contrast_ratio(ink, bg) >= MIN_TEXT, "{} carte={on_card} : {:.2}", p.key(), contrast_ratio(ink, bg));
-                assert!(contrast_ratio(soft, bg) >= MIN_MUTED, "{} carte={on_card} description : {:.2}", p.key(), contrast_ratio(soft, bg));
-                let (fill, ink, soft) = line_colors(&t, true, on_card);
+            let tint = t.colors.text_strong.gamma_multiply(0.06);
+            let block = composed(t.profile_fill(), if t.calque() { t.highest_fill(tint) } else { tint });
+            for (on_card, ground) in [(true, block), (false, t.colors.menu_bg)] {
+                let (_, ink, soft) = line_colors(&t, false, on_card, false);
+                assert!(contrast_ratio(ink, ground) >= MIN_TEXT, "{} carte={on_card} : {:.2}", p.key(), contrast_ratio(ink, ground));
+                assert!(contrast_ratio(soft, ground) >= MIN_MUTED, "{} carte={on_card} description : {:.2}", p.key(), contrast_ratio(soft, ground));
+                let (fill, ink, soft) = line_colors(&t, true, on_card, false);
+                let fill = composed(ground, fill);
                 assert!(contrast_ratio(ink, fill) >= MIN_TEXT, "{} carte={on_card} survol : {:.2}", p.key(), contrast_ratio(ink, fill));
                 assert!(contrast_ratio(soft, fill) >= MIN_TEXT, "{} carte={on_card} survol, description : {:.2}", p.key(), contrast_ratio(soft, fill));
             }

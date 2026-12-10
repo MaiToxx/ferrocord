@@ -46,6 +46,8 @@ use super::{Codec, EncodedFrame, Frame};
 
 #[cfg(windows)]
 pub use mf::reader::FileReader;
+#[cfg(all(test, windows))]
+pub(crate) use mf::reader::tests::write_test_mp4;
 
 /// Erreur d'un codec. Après [`CodecError::Corrupt`], le décodeur reste
 /// utilisable mais il faut une image clé pour repartir proprement : c'est

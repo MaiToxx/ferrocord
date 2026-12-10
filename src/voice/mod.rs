@@ -103,9 +103,9 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub(crate) const STREAM_AUDIO: u64 = 1 << 63;
 
 /// Fil de lecture de l'appel en cours, s'il y en a un.
-type Player = Arc<Mutex<Option<mpsc::Sender<media::PlayMsg>>>>;
+type Player = Arc<Mutex<Option<media::PlayTx>>>;
 
-fn lock_player(p: &Player) -> std::sync::MutexGuard<'_, Option<mpsc::Sender<media::PlayMsg>>> {
+fn lock_player(p: &Player) -> std::sync::MutexGuard<'_, Option<media::PlayTx>> {
     p.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -808,7 +808,7 @@ mod mixer_tests {
         let m = CallMixer { player: Arc::new(Mutex::new(None)), in_call: Arc::default() };
         let pcm = Pcm { channels: 2, data: vec![1i16; 8].into() };
         assert!(!m.play(7, pcm.clone(), 0.5), "hors appel");
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = media::play_channel();
         *lock_player(&m.player) = Some(tx);
         // Sortie ouverte pour un message vocal, hors appel : toujours non.
         assert!(!m.play(7, pcm.clone(), 0.5));

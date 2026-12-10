@@ -7,7 +7,8 @@
 //!
 //! Règle retenue (déduite des captures du client, faute de source publique
 //! qui la précise) : seuls mes AMIS comptent. Un serveur où des inconnus sont
-//! en vocal ne porte pas de pastille.
+//! en vocal ne porte pas de pastille. Dans les thèmes calqués, le serveur où je suis moi-même
+//! connecté en porte une, verte, même sans ami.
 //!
 //! Données : les états vocaux déjà reçus (READY, GUILD_CREATE,
 //! VOICE_STATE_UPDATE) et la liste d'amis. Rien n'est demandé au réseau.
@@ -18,6 +19,7 @@ use super::{
     App,
 };
 use crate::state::model::Avatar;
+use crate::state::voice::MyVoice;
 use crate::state::Store;
 use crate::theme::{icons, icons::Icon, Elevation, Tokens};
 use eframe::egui::{self, pos2, vec2, CornerRadius, Id, Rect, Shape, Stroke};
@@ -38,18 +40,21 @@ pub(super) struct Live {
     pub voice: Vec<u64>,
     /// Qui partagent leur écran (`self_stream`).
     pub sharing: Vec<u64>,
+    /// Je suis moi-même en vocal sur ce serveur (compté seulement dans les thèmes calqués).
+    pub me: bool,
 }
 
 /// Présence vocale de mes amis, par serveur ; refaite seulement quand les
 /// relations ou les états vocaux changent.
 #[derive(Default)]
 pub(super) struct RailVoice {
-    rev: Option<(u64, u64)>,
+    rev: Option<(u64, u64, bool, Option<MyVoice>)>,
     by_guild: HashMap<u64, Live>,
 }
 
 /// Amis en vocal par serveur, rangés par nom. Un salon que je ne vois pas ne compte pas.
-pub(super) fn live(store: &Store) -> HashMap<u64, Live> {
+/// `with_me` : le serveur où je suis connecté y figure aussi, marqué `me`.
+pub(super) fn live(store: &Store, with_me: bool) -> HashMap<u64, Live> {
     let mut friends: Vec<u64> = store.relations.friends().map(|r| r.id).collect();
     friends.sort_by_cached_key(|id| (store.relations.display_name(*id).to_lowercase(), *id));
     let mut out: HashMap<u64, Live> = HashMap::new();
@@ -63,15 +68,19 @@ pub(super) fn live(store: &Store) -> HashMap<u64, Live> {
         let entry = out.entry(guild).or_default();
         if s.self_stream { entry.sharing.push(id) } else { entry.voice.push(id) }
     }
+    if with_me && let Some(MyVoice { guild_id: Some(guild), channel_id }) = store.voice.me && store.voice.channel(channel_id).is_some() {
+        out.entry(guild).or_default().me = true;
+    }
     out
 }
 
 impl RailVoice {
-    pub(super) fn refresh(&mut self, store: &Store) {
-        let rev = (store.relations.rev(), store.voice.rev());
+    /// `with_me` : thèmes calqués, où ma propre présence allume la pastille du serveur.
+    pub(super) fn refresh(&mut self, store: &Store, with_me: bool) {
+        let rev = (store.relations.rev(), store.voice.rev(), with_me, store.voice.me);
         if self.rev != Some(rev) {
             self.rev = Some(rev);
-            self.by_guild = live(store);
+            self.by_guild = live(store, with_me);
         }
     }
 
@@ -84,6 +93,17 @@ impl App {
     /// Pastille de présence vocale au coin haut droit de la pastille `tile` :
     /// écran si quelqu'un partage, sinon haut-parleur ; détourée du fond du rail.
     pub(super) fn rail_live_badge(&self, ui: &egui::Ui, tile: Rect, live: &Live) {
+        self.rail_voice_badge(ui, tile, !live.sharing.is_empty(), live.me);
+    }
+
+    /// Pastille de l'appel privé où je suis, sur l'avatar de son MP.
+    pub(super) fn rail_call_badge(&self, ui: &egui::Ui, tile: Rect) {
+        self.rail_voice_badge(ui, tile, false, true);
+    }
+
+    /// `connected` : j'y suis. Calqués : disque vert (j'y suis) ou noir, icône blanche, comme le
+    /// client ; sinon, et pour le partage d'écran d'un autre, disque clair (partage) ou `bg3`.
+    fn rail_voice_badge(&self, ui: &egui::Ui, tile: Rect, sharing: bool, connected: bool) {
         if !ui.is_rect_visible(tile) {
             return;
         }
@@ -92,9 +112,13 @@ impl App {
         // À cheval sur le coin, comme la pastille des mentions en bas.
         let out = (d / 4.0).round();
         let at = Rect::from_min_size(pos2(tile.right() - d + out, tile.top() - out), egui::Vec2::splat(d));
-        let sharing = !live.sharing.is_empty();
-        // Partage : pastille claire, icône sombre ; vocal : pastille sombre, icône claire.
-        let (fill, ink, icon) = if sharing { (t.colors.text_strong, t.colors.bg0, Icon::Screen) } else { (t.colors.bg3, t.colors.text_strong, Icon::Speaker) };
+        let icon = if sharing { Icon::Screen } else { Icon::Speaker };
+        let (fill, ink) = match t.rail_voice_disc(connected) {
+            Some(disc) if connected || !sharing => disc,
+            // Partage d'un autre : disque clair, icône sombre ; vocal : disque sombre, icône claire.
+            _ if sharing => (t.colors.text_strong, t.colors.bg0),
+            _ => (t.colors.bg3, t.colors.text_strong),
+        };
         let p = ui.painter();
         p.circle(at.center(), d / 2.0, fill, Stroke::new((d / 7.0).round().max(2.0), t.colors.bg0));
         icons::paint(icon, p, pixel_square(ui, at.min + egui::Vec2::splat(d * 0.2), d * 0.6), ink);
@@ -197,13 +221,36 @@ mod tests {
         s.apply(Event::Voice(VoiceEvent::Guild { guild_id: 11, channels: vec![chan(11, 21)], states: vec![st(8, Some(11), 21, true)] }));
         s.apply(Event::Voice(VoiceEvent::States(vec![st(4, None, 99, false)])));
         let mut rail = RailVoice::default();
-        rail.refresh(&s);
-        assert_eq!(rail.get(10), Some(&Live { voice: vec![3], sharing: vec![2] }));
+        rail.refresh(&s, false);
+        assert_eq!(rail.get(10), Some(&Live { voice: vec![3], sharing: vec![2], me: false }));
         assert_eq!(rail.get(11), None, "des inconnus en vocal : pas de pastille");
         // Départ : la révision des états vocaux refait la table.
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(10), user_id: 2, state: None, session_id: None }));
         s.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(10), user_id: 3, state: None, session_id: None }));
-        rail.refresh(&s);
+        rail.refresh(&s, false);
         assert_eq!(rail.get(10), None);
+    }
+
+    /// Moi seul en vocal dans un serveur : entrée « connecté » pour lui (calqués) ; hors calque, rien.
+    #[test]
+    fn my_own_presence_lights_my_guild_in_shell_themes() {
+        use crate::state::model::User;
+        let mut s = Store::new();
+        s.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![] });
+        let chan = VoiceChannel { id: 20, guild_id: 10, name: "Vocal".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0, bitrate: 0 };
+        s.apply(Event::Voice(VoiceEvent::Guild { guild_id: 10, channels: vec![chan], states: vec![] }));
+        s.voice.me = Some(MyVoice { guild_id: Some(10), channel_id: 20 });
+        let mut rail = RailVoice::default();
+        rail.refresh(&s, true);
+        assert_eq!(rail.get(10), Some(&Live { me: true, ..Default::default() }));
+        rail.refresh(&s, false);
+        assert_eq!(rail.get(10), None, "non calqué : seuls les amis comptent");
+        // Appel privé ou salon inconnu : aucun serveur.
+        s.voice.me = Some(MyVoice { guild_id: None, channel_id: 20 });
+        rail.refresh(&s, true);
+        assert_eq!(rail.get(10), None);
+        s.voice.me = Some(MyVoice { guild_id: Some(11), channel_id: 99 });
+        rail.refresh(&s, true);
+        assert_eq!(rail.get(11), None);
     }
 }

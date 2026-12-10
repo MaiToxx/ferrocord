@@ -520,7 +520,7 @@ impl App {
         let lay = |ui: &egui::Ui, text: &str, width: f32| WidgetText::from(RichText::new(text).size(t.dm_text()).family(crate::ui::fonts::weighted(t.dm_entry_weight(selected))).color(color)).into_galley(ui, Some(TextWrapMode::Truncate), width, TextStyle::Body);
         let mut galley = lay(ui, label, text_rect.width());
         if count > 0 && galley.elided {
-            let n = ui.painter().layout_no_wrap(if count > 99 { "99+".to_owned() } else { count.to_string() }, crate::ui::fonts::demi_font(t.typography.small), t.colors.on_accent);
+            let n = ui.painter().layout_no_wrap(crate::state::notify::mention_text(t.calque(), u32::try_from(count).unwrap_or(u32::MAX)), crate::ui::fonts::demi_font(t.typography.small), t.colors.on_accent);
             let h = (t.typography.small * 4.0 / 3.0).round();
             let pill = egui::Rect::from_min_size(egui::pos2(text_rect.right() - (n.size().x + h * 0.5).max(h), rect.center().y - h / 2.0), egui::vec2((n.size().x + h * 0.5).max(h), h));
             ui.painter().rect_filled(pill, h / 2.0, t.danger_fill());
@@ -1425,6 +1425,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut store = Store::new();
         store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![], dms: vec![] });
+        // La lecture des rappels qui suit READY (`saved_prime`) est faite : l'essai juge ce qu'il envoie ensuite.
+        store.saved_prime();
+        store.take_commands();
         store.apply(Event::Relations(RelationsEvent::Ready { relations, people: vec![], dms: vec![], reads: Some(vec![]), heads: vec![] }));
         store.select_dms();
         let sent = Arc::new(Mutex::new(Vec::new()));

@@ -12,6 +12,10 @@ pub mod t {
         SHRINK = "Réduire l'appel", "Minimize call";
         SHRINK_TIP = "Revenir à la conversation, l'appel en bandeau au-dessus", "Back to the conversation, with the call in a strip above";
         EXPAND = "Agrandir l'appel", "Expand call";
+        HIDE_IDLE = "Masquer les participants sans vidéo", "Hide non-video participants";
+        NO_VIDEO_HERE = "Personne n'a de vidéo pour l'instant.", "Nobody has video right now.";
+        STOP_VIDEO = "Ne plus recevoir sa vidéo", "Stop receiving their video";
+        RECEIVE_VIDEO = "Recevoir sa vidéo", "Receive their video";
         CAMERA_ON = "Allumer la caméra", "Turn on camera";
         CAMERA_OFF = "Éteindre la caméra", "Turn off camera";
         SHARE = "Partager l'écran", "Share your screen";

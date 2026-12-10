@@ -63,8 +63,11 @@ pub(crate) mod dur {
     pub(crate) const FLASH_FADE: f64 = 0.5;
     /// Vague des trois points d'écriture.
     pub(crate) const DOTS_PERIOD: f64 = 1.2;
-    /// Cadence des animations continues (points, squelettes) : 30 images par seconde.
-    pub(crate) const FRAME_MS: u64 = 33;
+    /// Cadence des animations continues (points, squelettes) : 25 images par seconde, calées
+    /// sur la grille commune des animations (`rendu::cadence::wake_after`).
+    pub(crate) const FRAME_MS: u64 = 40;
+    /// La même, fenêtre inactive : 12 images par seconde.
+    pub(crate) const IDLE_FRAME_MS: u64 = 80;
 }
 
 /// Échelle de départ d'un élément qui apparaît (menu, fenêtre, pastille).
@@ -154,6 +157,18 @@ struct Seen {
     fresh: bool,
 }
 
+/// Aucune fenêtre de Ferrocord n'est active : les animations continues battent plus lentement.
+pub(crate) fn idle(ctx: &egui::Context) -> bool {
+    get(ctx).idle
+}
+
+/// Réveil d'une animation continue (points d'écriture, squelettes) : une image par pas, sur la
+/// grille commune ; la moitié moins vite quand aucune fenêtre de Ferrocord n'est active.
+fn beat(ctx: &egui::Context) {
+    let ms = if idle(ctx) { dur::IDLE_FRAME_MS } else { dur::FRAME_MS };
+    ctx.request_repaint_after(crate::rendu::cadence::wake_after(Duration::from_millis(ms)));
+}
+
 /// Dernier dessin d'une zone flottante ouverte (menu, fenêtre, infobulle),
 /// rejoué en fondu quand elle se ferme.
 #[derive(Clone)]
@@ -169,6 +184,8 @@ struct Ghost {
     pass: u64,
     /// Instant de la fermeture.
     closed: Option<f64>,
+    /// Passes écoulées depuis la dernière recopie des formes.
+    age: u8,
 }
 
 /// Survol d'une liste : la ligne survolée (clé, départ) et celles qu'on
@@ -214,7 +231,16 @@ struct Clock {
     /// Couches de pages plein écran : elles arrivent à l'échelle 1,1, en 0,15 s.
     pages: std::collections::HashSet<LayerId>,
     trails: HashMap<Id, Trail>,
+    /// Couches qui apparaissent et disparaissent sans animation (barre d'actions d'un message).
+    steady: std::collections::HashSet<LayerId>,
+    /// Recopies de formes faites pour les fantômes (pour les essais).
+    #[cfg(test)]
+    copies: u32,
 }
+
+/// Passes entre deux recopies des formes d'une zone ouverte : un fantôme de quelques images
+/// d'âge ne se voit pas dans un fondu de 140 ms.
+const GHOST_EVERY: u8 = 4;
 
 const MAX_SHOTS: usize = 32;
 /// Avance donnée à une apparition à sa deuxième image (une image à 60 Hz).
@@ -494,6 +520,14 @@ pub(crate) fn pop_window(ui: &Ui) {
     pop_from(ui.ctx(), layer, layer_key(layer), ui.ctx().content_rect().center(), 0, dur::PAGE, PAGE_SCALE);
 }
 
+/// La couche `layer` apparaît et disparaît sans fondu ni échelle ni fantôme, comme dans le
+/// client (barre d'actions d'un message). À appeler à chaque image où elle est dessinée.
+pub(crate) fn steady(ctx: &egui::Context, layer: LayerId) {
+    with_clock(ctx, |c| {
+        c.steady.insert(layer);
+    });
+}
+
 fn layer_key(layer: LayerId) -> Id {
     Id::unique(("ferrocord.motion.couche", layer))
 }
@@ -515,6 +549,9 @@ fn pop_new_layers(ctx: &egui::Context) {
         });
         // Rien de dessiné à cette passe : la zone est fermée.
         let Some(veil) = veil else { continue };
+        if with_clock(ctx, |c| c.steady.contains(&layer)) {
+            continue;
+        }
         let origin = if veil { screen.center() } else { rect.map_or(screen.center(), |r| r.center()) };
         remember(ctx, layer, origin, usize::from(veil));
         if with_clock(ctx, |c| c.pages.contains(&layer)) {
@@ -525,19 +562,44 @@ fn pop_new_layers(ctx: &egui::Context) {
 }
 
 /// Garde le dessin de la zone `layer` de cette passe, pour sa fermeture.
+///
+/// Les formes ne sont recopiées qu'une passe sur [`GHOST_EVERY`], et à toute passe qui porte un
+/// clic, une touche ou du texte (celle qui peut fermer la zone) ; le vecteur du fantôme précédent
+/// est réutilisé.
 fn remember(ctx: &egui::Context, layer: LayerId, origin: Pos2, skip: usize) {
-    let shapes = ctx.graphics(|g| {
-        let list = g.get(layer)?;
-        let all = list.all_entries();
-        (all.len() <= MAX_GHOST_SHAPES).then(|| all.map(|s| (s.clip_rect, s.shape.clone())).collect::<Vec<_>>())
-    });
     let pass = ctx.cumulative_pass_nr();
-    with_clock(ctx, |c| match shapes {
-        Some(shapes) => {
-            let (scale, secs) = if c.pages.contains(&layer) { (PAGE_SCALE, dur::PAGE) } else { (POP_SCALE, if skip > 0 { dur::WINDOW } else { dur::POP }) };
-            c.ghosts.insert(layer, Ghost { shapes, origin, scale, secs, skip, pass, closed: None });
+    let event = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::PointerButton { .. } | egui::Event::Text(_))));
+    // Passe sans recopie : le fantôme garde ses formes, seule sa date change.
+    let kept = with_clock(ctx, |c| match c.ghosts.get_mut(&layer) {
+        Some(g) if g.closed.is_none() && g.age + 1 < GHOST_EVERY && !event => {
+            (g.age, g.pass, g.origin, g.skip) = (g.age + 1, pass, origin, skip);
+            true
         }
-        None => {
+        _ => false,
+    });
+    if kept {
+        return;
+    }
+    let mut buf = with_clock(ctx, |c| c.ghosts.get_mut(&layer).map(|g| std::mem::take(&mut g.shapes))).unwrap_or_default();
+    buf.clear();
+    let fits = ctx.graphics(|g| {
+        let Some(list) = g.get(layer) else { return false };
+        let all = list.all_entries();
+        if all.len() > MAX_GHOST_SHAPES {
+            return false;
+        }
+        buf.extend(all.map(|s| (s.clip_rect, s.shape.clone())));
+        true
+    });
+    with_clock(ctx, |c| {
+        if fits {
+            #[cfg(test)]
+            {
+                c.copies += 1;
+            }
+            let (scale, secs) = if c.pages.contains(&layer) { (PAGE_SCALE, dur::PAGE) } else { (POP_SCALE, if skip > 0 { dur::WINDOW } else { dur::POP }) };
+            c.ghosts.insert(layer, Ghost { shapes: buf, origin, scale, secs, skip, pass, closed: None, age: 0 });
+        } else {
             c.ghosts.remove(&layer);
         }
     });
@@ -600,7 +662,7 @@ fn finish(ctx: &egui::Context) {
 }
 
 /// Trois points qui rebondissent en vague dans `rect` (indicateur
-/// d'écriture). Ne bat que tant qu'il est dessiné, à 30 images par seconde.
+/// d'écriture). Ne bat que tant qu'il est dessiné, à 25 images par seconde (12 fenêtre inactive).
 pub(crate) fn dots(ui: &Ui, rect: Rect, color: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
@@ -619,8 +681,36 @@ pub(crate) fn dots(ui: &Ui, rect: Rect, color: Color32) {
         p.circle_filled(c, d / 2.0 * grow, color.gamma_multiply(0.45 + 0.55 * wave));
     }
     if lv != Level::None {
+        beat(ui.ctx());
+    }
+}
+
+/// Anneau qui pulse autour d'un avatar (sonnerie : personne qui n'a pas décroché), à la cadence
+/// des points d'attente. `rect` est l'avatar ; `round` : avatar rond. Ne bat que tant qu'il est
+/// dessiné, à 30 images par seconde ; sous le voile ou au cran « aucune » : anneau fixe.
+pub(crate) fn ring_pulse(ui: &Ui, rect: Rect, round: bool, radius: f32, width: f32, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let lv = if still(ui) { Level::None } else { level(ui.ctx()) };
+    let wave = if lv == Level::None { 0.6 } else { pulse_wave(ui.input(|i| i.time)) };
+    let (grow, c) = (1.0 + 2.0 * wave, color.gamma_multiply(0.4 + 0.6 * wave));
+    let out = rect.expand(width / 2.0 + 1.0 + if lv == Level::Full { grow } else { 0.0 });
+    let p = ui.painter();
+    if round {
+        p.circle_stroke(out.center(), out.width() / 2.0, egui::Stroke::new(width, c));
+    } else {
+        p.rect_stroke(out, radius + (out.width() - rect.width()) / 2.0, egui::Stroke::new(width, c), egui::StrokeKind::Middle);
+    }
+    if lv != Level::None {
         ui.ctx().request_repaint_after(Duration::from_millis(dur::FRAME_MS));
     }
+}
+
+/// Intensité (de 0 à 1) de l'anneau de sonnerie à l'instant `now` : une bosse par période de points.
+fn pulse_wave(now: f64) -> f32 {
+    let phase = (now / dur::DOTS_PERIOD).rem_euclid(1.0) as f32;
+    (std::f32::consts::PI * phase).sin()
 }
 
 /// Hauteur (de 0 à 1) du point `i` à l'instant `now` : une bosse par période, décalée d'un point à l'autre.
@@ -734,7 +824,7 @@ pub(crate) fn skeleton(ui: &mut Ui, block: Color32, avatar: f32, rows: usize) {
         return;
     }
     let breath = if level(ui.ctx()) == Level::Full && !still(ui) {
-        ui.ctx().request_repaint_after(Duration::from_millis(dur::FRAME_MS));
+        beat(ui.ctx());
         let t = (ui.input(|i| i.time) / 1.6).rem_euclid(1.0) as f32;
         0.7 + 0.3 * (std::f32::consts::TAU * t).sin().abs()
     } else {
@@ -752,6 +842,36 @@ pub(crate) fn skeleton(ui: &mut Ui, block: Color32, avatar: f32, rows: usize) {
         let (name, text) = ([0.22, 0.3, 0.18][i % 3], [0.7, 0.45, 0.85][i % 3]);
         p.rect_filled(Rect::from_min_size(egui::pos2(x, top + line * 0.3), egui::vec2(room * name, line)), line / 2.0, color);
         p.rect_filled(Rect::from_min_size(egui::pos2(x, top + line * 1.9), egui::vec2(room * text, line)), line / 2.0, color);
+    }
+}
+
+/// Lignes fantômes d'une liste qui charge (membres) ou qui est vide (conversations privées) : un disque
+/// et une barre arrondie par ligne, de la couleur `block`. `parts` donne, pour le rectangle d'une ligne
+/// de `pitch` de haut, le disque et le début de la barre. `pulse` : elles battent de 50 % à 100 % en
+/// 3 s (cran complet, interface visible) ; sinon, ou en mouvement réduit, elles restent fixes et ne
+/// demandent aucune image. `name` est le texte que lisent les lecteurs d'écran à leur place.
+pub(crate) fn ghost_rows(ui: &mut Ui, block: Color32, rows: usize, pitch: f32, pulse: bool, name: &str, parts: impl Fn(Rect) -> (Rect, f32)) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), rows as f32 * pitch), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let alpha = if pulse && level(ui.ctx()) == Level::Full && !still(ui) {
+        beat(ui.ctx());
+        let t = (ui.input(|i| i.time) / 3.0).rem_euclid(1.0) as f32;
+        0.75 + 0.25 * (std::f32::consts::TAU * t).sin()
+    } else {
+        1.0
+    };
+    let color = block.gamma_multiply(alpha);
+    let p = ui.painter();
+    for i in 0..rows {
+        let row = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + i as f32 * pitch), egui::vec2(rect.width(), pitch));
+        let (disc, text_left) = parts(row);
+        p.circle_filled(disc.center(), disc.width() / 2.0, color);
+        // Barre de 12 de haut à 40 % de la largeur restante, rayon 8 (valeurs relevées sur le client).
+        let room = (row.right() - text_left).max(0.0);
+        p.rect_filled(Rect::from_center_size(egui::pos2(text_left + room * 0.2, row.center().y), egui::vec2(room * 0.4, 12.0)), 8.0, color);
     }
 }
 
@@ -793,6 +913,8 @@ pub(super) struct Motion {
     /// Les paramètres flottent sur un voile : l'interface principale (couche de fond) est figée.
     /// La fenêtre des paramètres elle-même continue de jouer.
     covered: bool,
+    /// Aucune fenêtre de Ferrocord n'est active : les animations continues battent plus lentement.
+    idle: bool,
 }
 
 impl Motion {
@@ -813,6 +935,7 @@ impl Motion {
             avatars: Play::Hover,
             level: Level::None,
             covered: false,
+            idle: false,
         }
     }
 }
@@ -854,6 +977,7 @@ impl Motion {
     /// redessine à la cadence du GIF le plus rapide tant qu'elle reste ouverte.
     pub(super) fn in_window(mut self, active: bool) -> Motion {
         let idle = !active;
+        self.idle = idle;
         self.emoji = self.emoji.reduced(idle);
         self.stickers = self.stickers.reduced(idle);
         self.gifs = self.gifs.reduced(idle);
@@ -993,13 +1117,49 @@ mod tests {
         }
     }
 
-    /// Les points battent à 30 images par seconde tant qu'ils sont dessinés, et plus du tout ensuite.
+    /// Réveil demandé : au moins `ms`, calé sur la grille commune (moins de 20 ms de plus).
+    fn assert_on_beat(d: Duration, ms: u64) {
+        assert!(d >= Duration::from_millis(ms) && d < Duration::from_millis(ms) + crate::rendu::cadence::GRID, "{d:?} pour {ms} ms");
+    }
+
+    /// Fenêtre inactive : les points battent au plus à 12 images par seconde ; active, comme avant.
+    #[test]
+    fn dots_tick_slower_when_no_window_is_active() {
+        let ctx = ctx_at(Level::Full);
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(24.0, 12.0));
+        set(&ctx, Motion::default().with_level(Level::Full).in_window(false));
+        let d = frame(&ctx, 0.0, |ui| dots(ui, rect, Color32::WHITE));
+        assert!(d >= Duration::from_millis(66), "inactive : 66 ms au moins, {d:?}");
+        assert_on_beat(d, dur::IDLE_FRAME_MS);
+        let d = frame(&ctx, 0.1, |ui| skeleton(ui, Color32::GRAY, 24.0, 2));
+        assert_on_beat(d, dur::IDLE_FRAME_MS);
+        set(&ctx, Motion::default().with_level(Level::Full).in_window(true));
+        let d = frame(&ctx, 0.2, |ui| dots(ui, rect, Color32::WHITE));
+        assert_on_beat(d, dur::FRAME_MS);
+    }
+
+    /// Lignes fantômes : elles battent en cran complet, restent fixes en mouvement réduit, sous le voile
+    /// et quand on les veut fixes ; le texte pour les lecteurs d'écran est toujours là.
+    #[test]
+    fn ghost_rows_pulse_only_when_motion_is_full() {
+        let parts = |r: Rect| (Rect::from_center_size(egui::pos2(r.left() + 20.0, r.center().y), egui::Vec2::splat(32.0)), r.left() + 48.0);
+        let ctx = ctx_at(Level::Full);
+        let d = frame(&ctx, 0.1, |ui| ghost_rows(ui, Color32::GRAY, 3, 42.0, true, "Chargement", parts));
+        assert!(d < REST, "cran complet : une image est demandée, {d:?}");
+        assert!(frame(&ctx, 0.2, |ui| ghost_rows(ui, Color32::GRAY, 3, 42.0, false, "Chargement", parts)) >= REST, "fixes : aucune image");
+        let calm = ctx_at(Level::None);
+        assert!(frame(&calm, 0.1, |ui| ghost_rows(ui, Color32::GRAY, 3, 42.0, true, "Chargement", parts)) >= REST, "mouvement réduit : aucune image");
+        set(&ctx, Motion::default().with_level(Level::Full).covered(true));
+        assert!(frame(&ctx, 0.3, |ui| ghost_rows(ui, Color32::GRAY, 3, 42.0, true, "Chargement", parts)) >= REST, "sous le voile : aucune image");
+    }
+
+    /// Les points battent à 25 images par seconde tant qu'ils sont dessinés, et plus du tout ensuite.
     #[test]
     fn dots_tick_only_while_drawn() {
         let ctx = ctx_at(Level::Full);
         let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(24.0, 12.0));
         let d = frame(&ctx, 0.0, |ui| dots(ui, rect, Color32::WHITE));
-        assert_eq!(d, Duration::from_millis(dur::FRAME_MS));
+        assert_on_beat(d, dur::FRAME_MS);
         assert!(frame(&ctx, 0.1, |_| {}) >= REST, "personne n'écrit : aucune image");
         // Hors de la vue : rien non plus.
         let away = rect.translate(egui::vec2(0.0, 1.0e6));
@@ -1007,6 +1167,25 @@ mod tests {
         // La vague passe d'un point à l'autre.
         assert!(dot_wave(0.3, 0) > dot_wave(0.3, 2));
         assert_eq!(dot_wave(1.1, 0), 0.0);
+    }
+
+    /// L'anneau de sonnerie bat à la cadence des points tant qu'il est dessiné, et plus du tout ensuite ;
+    /// au cran « aucune », il est fixe et ne demande aucune image.
+    #[test]
+    fn ring_pulse_ticks_only_while_drawn() {
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(48.0, 48.0));
+        let ctx = ctx_at(Level::Full);
+        let d = frame(&ctx, 0.0, |ui| ring_pulse(ui, rect, true, 24.0, 3.0, Color32::WHITE));
+        assert_eq!(d, Duration::from_millis(dur::FRAME_MS));
+        assert!(frame(&ctx, 0.1, |_| {}) >= REST, "personne ne sonne : aucune image");
+        let away = rect.translate(egui::vec2(0.0, 1.0e6));
+        assert!(frame(&ctx, 0.2, |ui| ring_pulse(ui, away, true, 24.0, 3.0, Color32::WHITE)) >= REST, "hors de la vue : rien");
+        let ctx = ctx_at(Level::None);
+        assert!(frame(&ctx, 0.0, |ui| ring_pulse(ui, rect, false, 8.0, 3.0, Color32::WHITE)) >= REST, "cran « aucune » : anneau fixe");
+        // Une bosse par période, entre 0 et 1.
+        assert_eq!(pulse_wave(0.0), 0.0);
+        assert!((pulse_wave(dur::DOTS_PERIOD / 2.0) - 1.0).abs() < 1e-6);
+        assert!((0.0..=1.0).contains(&pulse_wave(3.3)));
     }
 
     /// La pilule s'ouvre quand la personne écrit, bat, se referme, puis ne demande plus rien.
@@ -1020,7 +1199,7 @@ mod tests {
         assert!(run(1.0, true) < REST, "s'ouvre");
         let _ = run(1.1, true);
         let _ = run(1.5, true);
-        assert_eq!(run(1.6, true), Duration::from_millis(dur::FRAME_MS), "ouverte : seuls les points battent");
+        assert_on_beat(run(1.6, true), dur::FRAME_MS);
         assert!(run(2.0, false) < REST, "se referme");
         let _ = run(2.1, false);
         let _ = run(2.6, false);
@@ -1076,6 +1255,69 @@ mod tests {
         let _ = show(&ctx, 0.6);
         assert!(show(&ctx, 0.7) >= REST, "apparue : repos");
         assert!(with_clock(&ctx, |c| c.seen.len() == 1 && c.pops.is_empty()), "une seule zone suivie");
+    }
+
+    /// Zone « steady » (barre d'actions d'un message) : ni fondu à l'apparition, ni fantôme au départ ;
+    /// les autres zones flottantes gardent les leurs.
+    #[test]
+    fn steady_layers_skip_the_fade_and_the_ghost() {
+        let ctx = ctx_at(Level::Full);
+        let (bar, card) = (Id::unique("barre-essai"), Id::unique("carte-essai"));
+        let show = |time: f64, with: bool| {
+            frame(&ctx, time, |ui| {
+                if !with {
+                    return;
+                }
+                for (id, y) in [(bar, 20.0), (card, 120.0)] {
+                    if id == bar {
+                        steady(ui.ctx(), LayerId::new(egui::Order::Foreground, id));
+                    }
+                    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(egui::pos2(20.0, y)).show(ui.ctx(), |ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 40.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                    });
+                }
+            })
+        };
+        for (i, t) in [0.0, 0.05, 0.1].into_iter().enumerate() {
+            show(t, true);
+            let (bar_layer, card_layer) = (LayerId::new(egui::Order::Foreground, bar), LayerId::new(egui::Order::Foreground, card));
+            assert!(with_clock(&ctx, |c| !c.seen.contains_key(&layer_key(bar_layer))), "barre : aucun fondu suivi (image {i})");
+            assert!(with_clock(&ctx, |c| c.seen.contains_key(&layer_key(card_layer))), "carte : fondu suivi");
+            assert!(with_clock(&ctx, |c| !c.ghosts.contains_key(&bar_layer)), "barre : aucun fantôme");
+        }
+        // Départ : la carte laisse un fantôme, la barre aucun.
+        show(0.2, false);
+        let (bar_layer, card_layer) = (LayerId::new(egui::Order::Foreground, bar), LayerId::new(egui::Order::Foreground, card));
+        assert!(with_clock(&ctx, |c| c.ghosts.contains_key(&card_layer) && !c.ghosts.contains_key(&bar_layer)));
+    }
+
+    /// Les formes d'une zone ouverte ne sont recopiées qu'une passe sur quatre ; fermée après
+    /// plusieurs images, elle laisse un fantôme complet.
+    #[test]
+    fn ghost_shapes_are_copied_every_few_passes() {
+        let ctx = ctx_at(Level::Full);
+        let id = Id::unique("menu-essai");
+        let layer = LayerId::new(egui::Order::Foreground, id);
+        let show = |time: f64, open: bool| {
+            frame(&ctx, time, |ui| {
+                if open {
+                    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(egui::pos2(20.0, 20.0)).show(ui.ctx(), |ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 40.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                    });
+                }
+            })
+        };
+        let before = with_clock(&ctx, |c| c.copies);
+        for i in 0..12 {
+            show(f64::from(i) * 0.01, true);
+        }
+        let copies = with_clock(&ctx, |c| c.copies) - before;
+        assert!((3..=4).contains(&copies), "12 images : {copies} recopies (une sur quatre)");
+        show(0.2, false);
+        let ghost = with_clock(&ctx, |c| c.ghosts.get(&layer).map(|g| (g.shapes.len(), g.closed.is_some())));
+        assert!(matches!(ghost, Some((n, true)) if n > 0), "fantôme présent après la fermeture : {ghost:?}");
     }
 
     /// Survol d'une liste : la ligne quittée s'éteint pendant que la nouvelle
@@ -1358,6 +1600,6 @@ mod tests {
             let _ = frame(&ctx, t, window);
         }
         let d = frame(&ctx, 0.5, window);
-        assert_eq!(d, Duration::from_millis(dur::FRAME_MS), "hors de l'interface principale : les points battent");
+        assert_on_beat(d, dur::FRAME_MS);
     }
 }

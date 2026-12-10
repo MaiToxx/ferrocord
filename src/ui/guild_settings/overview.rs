@@ -43,7 +43,13 @@ impl Img {
 pub(super) struct Draft {
     /// Valeurs de Discord dont le brouillon est parti.
     base: Option<GuildProfile>,
+    /// Aperçu : nom à taper dès que le profil est chargé (la barre des modifications s'affiche).
+    preview_name: Option<String>,
     name: String,
+    /// Aperçu : faire défiler la page jusqu'au tag du serveur.
+    reveal_tag: bool,
+    /// Tag du serveur en cours de saisie (`None` : celui du serveur, tant qu'on n'a rien tapé).
+    tag: Option<String>,
     description: String,
     system_channel: Option<u64>,
     flags: u64,
@@ -227,6 +233,9 @@ impl App {
         let Some(Load::Ready(p)) = profile else { return };
         let saving = self.store.guild_admin.saving;
         self.guild_settings.overview.follow(&p, saving);
+        if let Some(name) = self.guild_settings.overview.preview_name.take() {
+            self.guild_settings.overview.name = name;
+        }
         self.store.load_vanity(guild);
         let channels: Vec<(u64, String)> = self.store.guilds.iter().find(|g| g.id == guild).map(|g| g.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| (c.id, c.name.clone())).collect()).unwrap_or_default();
         let voice_channels: Vec<(u64, String)> = self.store.voice.channels(guild).iter().filter(|c| !c.stage).map(|c| (c.id, c.name.clone())).collect();
@@ -317,7 +326,41 @@ impl App {
         });
 
         self.vanity_section(ui, t, &p);
-        self.save_bar(ui, t, guild, &p, name_ok);
+        self.server_tag_section(ui, t, guild, &p);
+        // Calqués : la barre flotte au bas de la page. Ailleurs, un panneau du bas la porte (`guild_settings_page`).
+        if t.calque() {
+            self.save_bar(ui, t, guild);
+        }
+    }
+
+    /// Remet le brouillon sur le profil chargé (et prend le nom d'aperçu) avant que la page, ou le
+    /// panneau du bas qui porte la barre hors calqués, soit décidé : sans cela, à la première image
+    /// (ou après un enregistrement), le brouillon encore vide passerait pour une modification.
+    pub(super) fn overview_follow(&mut self) {
+        let Some(Load::Ready(p)) = self.store.guild_admin.profile.as_ref() else { return };
+        let d = &mut self.guild_settings.overview;
+        d.follow(p, self.store.guild_admin.saving);
+        if let Some(name) = d.preview_name.take() {
+            d.name = name;
+        }
+    }
+
+    /// Aperçu : un nom tapé dans la vue d'ensemble dès que le profil du serveur est chargé.
+    pub fn preview_guild_overview_draft(&mut self, name: &str) {
+        self.guild_settings.overview.preview_name = Some(name.to_string());
+    }
+
+    /// Des modifications attendent « Enregistrer » sur la vue d'ensemble (champ changé, enregistrement
+    /// en vol, image en recadrage ou en encodage) : la barre est montrée.
+    pub(super) fn overview_bar_shown(&self) -> bool {
+        let Some(Load::Ready(p)) = self.store.guild_admin.profile.as_ref() else { return false };
+        let saving = self.store.guild_admin.saving;
+        // Tant que le brouillon n'est pas parti de `p` (première image, enregistrement fini, profil
+        // mis à jour), ses champs ne disent rien : pas de barre.
+        if self.guild_settings.overview.base.as_ref() != Some(p) {
+            return false;
+        }
+        !self.guild_settings.overview.edit(p).is_empty() || saving || self.guild_settings.overview.dirty(p, saving)
     }
 
     /// Ligne d'une image du serveur : état, « Changer… », « Retirer ».
@@ -398,6 +441,60 @@ impl App {
         }
     }
 
+    /// Aperçu : la Vue d'ensemble, défilée jusqu'au tag du serveur.
+    pub fn show_guild_tag(&mut self, guild: u64) {
+        self.show_guild_settings(guild, super::Page::Overview);
+        self.guild_settings.overview.reveal_tag = true;
+    }
+
+    /// Tag du serveur : propre requête (`PATCH /guilds/{id}/profile`), hors du brouillon de la page.
+    /// Offert aux seuls serveurs qui ont la fonction `GUILD_TAGS` (sans elle, la requête échoue toujours).
+    fn server_tag_section(&mut self, ui: &mut egui::Ui, t: &Tokens, guild: u64, p: &GuildProfile) {
+        if !p.has_feature("GUILD_TAGS") {
+            return;
+        }
+        let lang = self.lang;
+        section(ui, t, tx::SERVER_TAG.get(lang));
+        if std::mem::take(&mut self.guild_settings.overview.reveal_tag) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        note(ui, t, tx::SERVER_TAG_TIP.get(lang));
+        let current = self.store.guilds.iter().find(|g| g.id == guild).and_then(|g| g.tag).map(|g| g.text().to_owned()).unwrap_or_default();
+        // Le brouillon n'existe qu'une fois qu'on a tapé : tant que non, le champ suit le tag du serveur
+        // (qui peut changer par la passerelle).
+        let mut input = self.guild_settings.overview.tag.clone().unwrap_or_else(|| current.clone());
+        let valid = input.trim().is_empty() || crate::state::tags::server_tag_valid(guild, &input);
+        let changed = input.trim() != current;
+        let before = input.clone();
+        row(ui, tx::SERVER_TAG.get(lang), "", |ui| {
+            crate::ui::form::field(ui, t, &mut input, "ABCD", 4);
+        });
+        if input != before {
+            self.guild_settings.overview.tag = Some(input.clone());
+        }
+        if !valid {
+            ui.label(RichText::new(tx::SERVER_TAG_INVALID.get(lang)).small().color(t.colors.danger));
+        }
+        let (busy, refused) = (self.store.tags.busy(), self.store.tags.refused().cloned());
+        let mut save = false;
+        ui.horizontal(|ui| {
+            save = ui.add_enabled(valid && changed && !busy, crate::ui::form::btn(t, tx::SERVER_TAG_SAVE.get(lang))).clicked();
+            if busy {
+                crate::ui::spinner::spinner(ui);
+            }
+        });
+        if let Some(r) = refused {
+            let text = match r {
+                crate::state::quests::Refused::Captcha => crate::i18n::table::nd::t::CAPTCHA.get(lang).to_owned(),
+                crate::state::quests::Refused::Other(p) => super::super::words::problem(lang, &p, self.h24()),
+            };
+            ui.label(RichText::new(text).small().color(t.colors.danger));
+        }
+        if save {
+            self.store.set_server_tag(guild, &input);
+        }
+    }
+
     fn vanity_section(&mut self, ui: &mut egui::Ui, t: &Tokens, p: &GuildProfile) {
         let lang = self.lang;
         section(ui, t, tx::VANITY.get(lang));
@@ -423,36 +520,54 @@ impl App {
             }
             None => note(ui, t, tx::VANITY_NONE.get(lang)),
         }
-        in_discord(ui, lang, tx::VANITY.get(lang), tx::VANITY_TIP.get(lang));
+        in_discord(ui, t, lang, tx::VANITY.get(lang), tx::VANITY_TIP.get(lang));
         if let Some(url) = copy {
             ui.ctx().copy_text(url);
             self.notify(tx::COPIED);
         }
     }
 
-    fn save_bar(&mut self, ui: &mut egui::Ui, t: &Tokens, guild: u64, p: &GuildProfile, name_ok: bool) {
+    /// Barre « modifications non enregistrées » de la vue d'ensemble. Calqués : la barre commune,
+    /// flottante au bas de la zone visible de la page ; ailleurs, le bandeau d'avant, dans le panneau du bas.
+    pub(super) fn save_bar(&mut self, ui: &mut egui::Ui, t: &Tokens, guild: u64) {
         let lang = self.lang;
+        let Some(Load::Ready(p)) = self.store.guild_admin.profile.clone() else { return };
         let saving = self.store.guild_admin.saving;
+        let name_ok = (crate::state::servers::NAME_MIN..=crate::state::servers::NAME_MAX).contains(&self.guild_settings.overview.name.trim().chars().count());
+        let p = &p;
         let edit = self.guild_settings.overview.edit(p);
         // Une image en recadrage ou en encodage retient aussi la fenêtre : la barre (et son « Réinitialiser ») s'affiche.
         if edit.is_empty() && !saving && !self.guild_settings.overview.dirty(p, saving) {
             return;
         }
-        ui.add_space(t.spacing.category_gap);
         let (mut reset, mut save) = (false, false);
         let guard = self.guild_settings.guard;
-        let shift = guard.offset(ui.ctx());
-        let bar = egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
-                reset = ui.add_enabled(!saving, crate::ui::form::btn(t, tx::RESET.get(lang))).clicked();
-                let b = crate::ui::form::primary(t, if saving { tx::SAVING } else { tx::SAVE }.get(lang));
-                save = ui.add_enabled(!saving && name_ok && !edit.is_empty(), b).clicked();
+        if t.calque() {
+            let notice = shell::Notice {
+                text: shell::notice_text(lang),
+                ink: None,
+                reset: shell::notice_reset(lang),
+                save: shell::notice_save(lang, saving),
+                busy: saving,
+                can_save: name_ok && !edit.is_empty(),
+                guard,
+            };
+            (reset, save) = shell::unsaved_notice(ui, t, shell::notice_view(ui), &notice);
+            // Dessinée dans la zone visible : rien à amener en vue.
+            self.guild_settings.guard.reveal = false;
+        } else {
+            ui.add_space(t.spacing.category_gap);
+            let shift = guard.offset(ui.ctx());
+            egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
+                    reset = ui.add_enabled(!saving, crate::ui::form::btn(t, tx::RESET.get(lang))).clicked();
+                    let b = crate::ui::form::primary(t, if saving { tx::SAVING } else { tx::SAVE }.get(lang));
+                    save = ui.add_enabled(!saving && name_ok && !edit.is_empty(), b).clicked();
+                });
             });
-        });
-        // Fermeture refusée : la barre, au bas d'une longue page, est amenée en vue.
-        if std::mem::take(&mut self.guild_settings.guard.reveal) {
-            ui.scroll_to_rect(bar.response.rect, Some(egui::Align::BOTTOM));
+            // Panneau du bas, toujours visible : rien à amener en vue.
+            self.guild_settings.guard.reveal = false;
         }
         if reset {
             let d = &mut self.guild_settings.overview;

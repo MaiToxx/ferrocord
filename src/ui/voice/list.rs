@@ -87,10 +87,17 @@ impl App {
         let hovered = resp.contains_pointer();
         let open = self.store.channel == Some(c.id);
         let occupied = self.store.voice.count(c.id) > 0;
-        let look = t.voice_row_look(mine, open, hovered, occupied, false);
+        // Discussion du salon : non-lus et mentions comme une ligne de salon (muet : aucun non-lu, ses mentions restent).
+        let muted = self.store.account.notifs.muted(Some(c.guild_id), c.id, c.parent, self.store.now());
+        let unread = self.store.unread().contains(&c.id) && !muted;
+        let mentions = if self.store.mentioned().contains(&c.id) { self.store.mention_count(c.id) } else { 0 };
+        let look = t.voice_row_look(mine, open, hovered, occupied, unread);
         let p = ui.painter();
         if let Some(fill) = look.fill {
             p.rect_filled(rect, t.r_row(), fill);
+        }
+        if unread && !open {
+            crate::ui::channels::paint_unread_mark(ui, t, rect, t.unread_mark_dx(), col.text_strong);
         }
         let indent = if indented { t.spacing.channel_indent } else { 0.0 };
         let (icon_rect, text_left) = t.channel_row_parts(rect, indent);
@@ -103,6 +110,13 @@ impl App {
         }
         // Fin de ligne : cadenas (pas de CONNECT) ou remplissage d'un salon limité.
         let mut right = rect.right() - t.spacing.item_x;
+        // Pastille chiffrée des mentions, à la fin de la ligne, avant la limite ou le cadenas.
+        if mentions > 0 {
+            let (pill, galley) = crate::ui::channels::mention_pill(ui.painter(), t, rect, mentions);
+            crate::ui::channels::paint_mention_pill(ui.painter(), t, pill, galley);
+            right = pill.left() - t.spacing.item_x;
+        }
+        let p = ui.painter();
         let side = Tokens::icon_side(t.typography.small);
         if block == Some(JoinBlock::NoConnect) {
             let r = Rect::from_center_size(egui::pos2(right - side / 2.0, rect.center().y), egui::Vec2::splat(side));
@@ -151,7 +165,8 @@ impl App {
         ui.painter().galley(pos, galley, text_color);
         crate::ui::keys::focus_ring(ui, t, &resp);
         let name = c.name.clone();
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, block.is_none(), &name));
+        let state = crate::ui::a11y::RowState { unread, mentions, muted };
+        resp.widget_info(|| egui::WidgetInfo { enabled: block.is_none(), ..crate::ui::a11y::row_info(lang, &name, state, open) });
         let tip = match block {
             Some(JoinBlock::NoConnect) => vt::LOCKED_TIP,
             Some(JoinBlock::Full) => vt::FULL_TIP,
@@ -514,6 +529,39 @@ mod tests {
         let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(app, vec![egui::Event::PointerMoved(at), b(true)]);
         frame(app, vec![b(false)]);
+    }
+
+    /// Mention dans la discussion d'un salon vocal : la ligne la dit « 1 mention » aux lecteurs d'écran ;
+    /// lue, elle redevient un simple bouton nommé.
+    #[test]
+    fn a_voice_row_says_its_mention() {
+        use crate::state::voice::VoiceEvent;
+        use crate::state::Event;
+        let mut app = crate::ui::keys::tests::app();
+        let room = VoiceChannel { id: 30, guild_id: 9, name: "Vocal".into(), stage: false, position: 0, parent: None, overwrites: None, user_limit: 0, bitrate: 0 };
+        app.store.apply(Event::Voice(VoiceEvent::Guild { guild_id: 9, channels: vec![room], states: Vec::new() }));
+        assert_eq!(seen(&mut app, "Vocal").0.len(), 1);
+        let mut m = crate::state::model::Message {
+            id: 5,
+            channel_id: 30,
+            guild_id: Some(9),
+            author_id: 2,
+            author: "Zoé".into(),
+            author_avatar: Avatar::default_for(2),
+            content: "<@1>".into(),
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            mentions: Vec::new(),
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        };
+        m.mentions = vec![(1, "Moi".into())];
+        app.store.apply(Event::MessageCreate(m));
+        assert_eq!(seen(&mut app, "Vocal, non lu, 1 mention").0.len(), 1, "la ligne vocale dit sa mention");
+        app.store.mark_read(30);
+        assert_eq!(seen(&mut app, "Vocal").0.len(), 1, "lu : plus d'état");
     }
 
     /// Le volet ouvert sur une personne (volume, « muet pour moi ») reste le

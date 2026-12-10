@@ -356,7 +356,7 @@ fn widgets_are_edited_in_the_draft_only() {
     for guild in [None, Some(GUILD)] {
         let known = app.store.people.lock().profiles().profile(ME, guild).cloned();
         if let Some(ProfileState::Ready(p)) = known {
-            app.store.people.lock().profiles_mut().set(ME, guild, ProfileState::Ready(Box::new(crate::state::profiles::Profile { widgets_opaque: true, ..*p })));
+            app.store.people.lock().profiles_mut().set(ME, guild, ProfileState::Ready(std::sync::Arc::new(crate::state::profiles::Profile { widgets_opaque: true, ..(*p).clone() })));
         }
     }
     frame(&mut app, Vec::new());

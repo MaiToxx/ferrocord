@@ -36,7 +36,7 @@ impl Store {
                     for c in now_unread {
                         let ping = mentions.get(&c).is_some_and(|n| *n > 0);
                         // Salon muet (lot C1) : pas de non-lu, sauf mention.
-                        if ping || !self.channel_muted(c) {
+                        if ping || !self.guild_channel_muted(c) {
                             self.mark_unread(c, ping);
                             self.set_mention_count(c, mentions.get(&c).copied().unwrap_or(0));
                         }
@@ -98,7 +98,7 @@ impl Store {
                 } else if self.channel != Some(channel_id) {
                     // Marqué non lu sur un autre appareil (muet : seulement s'il y a une mention).
                     self.clear_unread(channel_id);
-                    if ping || !self.channel_muted(channel_id) {
+                    if ping || !self.guild_channel_muted(channel_id) {
                         self.mark_unread(channel_id, ping);
                         // Marqué non lu ailleurs avec un compte : c'est lui qu'on garde (1 sinon).
                         if let Some(n) = mentions {
@@ -155,13 +155,21 @@ impl Store {
 
     /// Salon muet maintenant (lui, sa catégorie ou son serveur ; pour un MP,
     /// le réglage des messages privés), d'après les réglages du compte.
-    pub(super) fn channel_muted(&self, channel: u64) -> bool {
-        let guild = self.chan_guild.get(&channel).copied();
-        let parent = guild
-            .and_then(|g| self.guilds.iter().find(|x| x.id == g))
-            .and_then(|g| g.channels.iter().find(|c| c.id == channel))
-            .and_then(|c| c.parent);
+    pub(in crate::state) fn channel_muted(&self, channel: u64) -> bool {
+        let guild = self.guild_id_of_channel(channel);
+        let parent = self.parent_of_channel(channel);
         self.account.notifs.muted(guild, channel, parent, super::now_ms())
+    }
+
+    /// Salon d'un serveur muet maintenant : il ne devient pas non lu (sauf mention). Un MP muet,
+    /// lui, garde son non-lu (atténué dans la liste), sans compte pour le rail.
+    pub(super) fn guild_channel_muted(&self, channel: u64) -> bool {
+        self.guild_id_of_channel(channel).is_some() && self.channel_muted(channel)
+    }
+
+    /// MP ou groupe muet maintenant (réglage des messages privés ou de cette conversation).
+    pub fn dm_muted(&self, channel: u64) -> bool {
+        self.guild_id_of_channel(channel).is_none() && self.channel_muted(channel)
     }
 
     /// Salon ou MP supprimé : plus rien à accuser.

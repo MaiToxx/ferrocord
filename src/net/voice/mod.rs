@@ -103,6 +103,8 @@ pub enum VoiceEvent {
     UserLeft(u64),
     /// Aller-retour du dernier heartbeat, en ms.
     Ping(u32),
+    /// Part de mes paquets de son perdue, selon le dernier rapport de réception reçu (dixièmes de %).
+    AudioLoss(u16),
     /// Rapport d'émetteur du son (`video` faux) ou de l'image d'un direct
     /// regardé : l'instant NTP de l'émetteur et l'horodatage RTP du même
     /// instant (`voice::sync`). `valid` faux : la connexion l'a refusé (SSRC

@@ -18,12 +18,12 @@ mod mix;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use codec::{DEFAULT_BITRATE, FRAME, MAX_PACKET, SAMPLE_RATE, SILENCE};
+pub use codec::{DEFAULT_BITRATE, FRAME, MAX_PACKET, SAMPLE_RATE, SHARE_BITRATE, SILENCE};
 /// Décodeur Opus des sons courts (`audio::clip`).
 pub use codec::{MAX_DECODED, VoiceDecoder};
 
 use crate::audio::dsp::level::{self, rms_db, VoiceGate, FLOOR_DB};
-use codec::VoiceEncoder;
+use codec::{MusicEncoder, VoiceEncoder};
 use jitter::{Jitter, Next};
 use crate::voice::sante::{self, Etage, SANTE};
 use mix::{Limiter, Ramp};
@@ -324,6 +324,56 @@ impl Peer {
     }
 }
 
+/// Niveau brut (dBFS, avant tout traitement) sous lequel le micro « n'envoie
+/// aucun son » : le silence numérique d'un micro coupé au matériel (casque,
+/// Windows) ou d'un mauvais périphérique. Un vrai micro, même dans une pièce
+/// calme, garde un bruit de fond bien au-dessus.
+pub const SILENT_MIC_DB: f32 = -90.0;
+/// Durée de silence continu, en échantillons à 48 kHz (5 s), avant l'avertissement.
+pub const SILENT_MIC_SAMPLES: usize = 5 * SAMPLE_RATE as usize;
+
+/// Changement d'état du détecteur de micro silencieux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SilentMicChange {
+    /// Cinq secondes de silence numérique, micro ouvert : à signaler.
+    Silent,
+    /// Le son est revenu après un signalement.
+    Heard,
+}
+
+/// Détecteur de micro silencieux : compte le silence continu d'un micro
+/// ouvert. Sans allocation, une addition par rappel audio. Le signalement
+/// n'a lieu qu'une fois par détecteur (le retour du son, lui, se dit).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SilentMic {
+    quiet: usize,
+    /// Le signalement a été fait : plus de nouvel avertissement.
+    fired: bool,
+    /// Le signalement est en cours (pas encore suivi d'un retour du son).
+    shown: bool,
+}
+
+impl SilentMic {
+    /// `level_db` : niveau brut de la dernière trame ; `samples` : échantillons
+    /// écoulés depuis le dernier appel ; `listening` : le micro compte
+    /// (ni coupé, ni casque coupé, ni volume d'entrée à zéro, avertissement voulu).
+    pub fn update(&mut self, level_db: f32, samples: usize, listening: bool) -> Option<SilentMicChange> {
+        if !listening || level_db >= SILENT_MIC_DB {
+            self.quiet = 0;
+            // Le bandeau se lève aussi quand le micro cesse de compter (coupé,
+            // casque coupé, réglage décoché) : jamais affiché micro coupé.
+            return if std::mem::take(&mut self.shown) { Some(SilentMicChange::Heard) } else { None };
+        }
+        self.quiet = self.quiet.saturating_add(samples);
+        if self.quiet >= SILENT_MIC_SAMPLES && !self.fired {
+            self.fired = true;
+            self.shown = true;
+            return Some(SilentMicChange::Silent);
+        }
+        None
+    }
+}
+
 /// Moitié capture : traitement, porte, encodage.
 pub struct Capture {
     enc: Option<VoiceEncoder>,
@@ -333,6 +383,8 @@ pub struct Capture {
     cap: Vec<f32>,
     cap_len: usize,
     level_db: f32,
+    /// Niveau de la dernière trame avant tout traitement.
+    raw_db: f32,
     open: bool,
     processor: Option<Box<dyn crate::audio::Processor>>,
     far_end: Vec<f32>,
@@ -355,6 +407,7 @@ impl Capture {
             cap: vec![0.0; FRAME],
             cap_len: 0,
             level_db: FLOOR_DB,
+            raw_db: FLOOR_DB,
             open: false,
             processor: None,
             far_end: vec![0.0; FRAME],
@@ -389,6 +442,7 @@ impl Capture {
         // porte apprendrait un bruit de fond à -100 dB et resterait ouverte
         // sur le bruit de la pièce au retour du micro. En appui-pour-parler,
         // la décision ne dépend pas du niveau : la trame suit le chemin normal.
+        self.raw_db = rms_db(&self.cap);
         let dead = matches!(self.gate, Gate::Voice { .. }) && self.cap.iter().all(|s| *s == 0.0);
         if self.muted {
             self.vad.reset_hold();
@@ -405,7 +459,7 @@ impl Capture {
             if let Some(p) = &mut self.processor {
                 p.idle(&self.far_end);
             }
-            self.level_db = rms_db(&self.cap);
+            self.level_db = self.raw_db;
             if coasting {
                 if let Some(tap) = &mut self.tap {
                     tap(&self.cap);
@@ -522,6 +576,11 @@ impl Capture {
         self.level_db
     }
 
+    /// Niveau de la dernière trame capturée avant tout traitement, en dBFS.
+    pub fn raw_level_db(&self) -> f32 {
+        self.raw_db
+    }
+
     /// Seuil de détection de voix en vigueur (réglé ou automatique).
     pub fn threshold_db(&self) -> f32 {
         self.vad.threshold()
@@ -539,6 +598,64 @@ impl Capture {
     /// Pose ou retire la prise de l'enregistrement local.
     pub fn set_tap(&mut self, tap: Option<MicTap>) {
         self.tap = tap;
+    }
+}
+
+/// Capture du son d'un partage : stéréo entrelacé à 48 kHz, directement vers
+/// l'encodeur musique. Aucun étage de la voix (ni passe-haut, ni écho, ni
+/// porte, ni fondu) : le son d'un film ou d'un jeu part tel quel, graves
+/// compris.
+pub struct ShareCapture {
+    enc: Option<MusicEncoder>,
+    buf: Vec<f32>,
+    len: usize,
+}
+
+impl Default for ShareCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShareCapture {
+    pub fn new() -> Self {
+        Self { enc: MusicEncoder::new(), buf: vec![0.0; FRAME * 2], len: 0 }
+    }
+
+    /// Débit voulu, en bits par seconde (relu à chaque rappel ; sans effet s'il ne change pas).
+    pub fn set_bitrate(&mut self, bps: u32) {
+        if let Some(e) = &mut self.enc {
+            e.set_bitrate(bps);
+        }
+    }
+
+    /// Trames Opus prêtes à envoyer, à partir de stéréo entrelacé de longueur quelconque.
+    pub fn push(&mut self, stereo: &[f32]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut rest = stereo;
+        while !rest.is_empty() {
+            let n = (self.buf.len() - self.len).min(rest.len());
+            self.buf[self.len..self.len + n].copy_from_slice(&rest[..n]);
+            self.len += n;
+            rest = &rest[n..];
+            if self.len == self.buf.len() {
+                self.len = 0;
+                let t = sante::chronometre();
+                let f = self.enc.as_mut().and_then(|e| e.encode(&self.buf));
+                sante::noter(Etage::Encodage, t);
+                // libopus : un paquet de 2 octets ou moins est une trame DTX à ne pas envoyer.
+                if let Some(f) = f.filter(|f| f.len() > 2) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+
+    /// Débit réglé dans libopus (pour les essais).
+    #[cfg(test)]
+    pub fn bitrate_in_codec(&mut self) -> Option<i32> {
+        self.enc.as_mut()?.bitrate_in_codec()
     }
 }
 

@@ -45,6 +45,7 @@
 //! - `--middle-hold` : avec `--pointer`, appui du bouton du milieu à cette position, maintenu
 //!   jusqu'à la capture (repère rond du défilement au clic du milieu, lot L96) ;
 //! - `--notice` : une notification (sur l'écran de connexion : une erreur) au départ ;
+//! - `--brouillon` : avec `--scene parametres-serveur`, `salons`, `salons-permissions` (une dérogation de plus ; l'avertissement de perte d'accès ne paraît pas en aperçu), `role`, ou `--settings profil`, un brouillon modifié (la barre « modifications non enregistrées » s'affiche ; lot L29) ;
 //! - `--profile` : carte de profil d'Alice ouverte (vues `guild` et `dm`) ;
 //! - `--profile-full` : profil complet d'Alice ouvert (onglet « À propos ») ;
 //! - `--lang fr|en` : langue de l'interface (par défaut : celle du système) ;
@@ -85,9 +86,9 @@
 //!   2, 3 et 4 images ; `--size 1400,1440`), `mosaique-grande` (10, 8 et 5 images, de haut en bas ;
 //!   essayer `--size 1400,2800`), `images-attente` (comme `mosaique`, mais les images n'arrivent jamais et portent une empreinte ThumbHash : aperçu flou), `images-attente-discret` (idem sous le voile du mode discret), `images-attente-marquees` (idem, avec des images en spoiler et sensibles : aplats sans flou), `saisie` (zone de saisie :
 //!   « X et Y écrivent… », mode lent, autocomplétion de « @al », brouillon
-//!   dans #hors-sujet), `saisie-longue` (même chose, avec un long texte :
+//!   dans #hors-sujet), `saisie-salons` et `saisie-emojis` (propositions de « # » et de « :sm », avec leurs images ; lot L24), `saisie-longue` (même chose, avec un long texte :
 //!   compteur de caractères et hauteur bornée), `saisie-forme` (brouillon mis en forme :
-//!   gras, code, mention, emoji), `fichiers` (plateau de trois
+//!   gras, code, mention, emoji), `fichiers-texte` (fichiers texte joints avec aperçu ; lot L39), `transfert-multiple` (fenêtre de transfert : trois salons cochés et un message d'accompagnement ; lot L39), `fichiers` (plateau de trois
 //!   pièces jointes dans la carte de saisie, un envoi en cours et un envoi en
 //!   échec dans le fil), `fichier-details`
 //!   (fenêtre des détails d'une pièce jointe), `parcourir` (fenêtre
@@ -97,7 +98,8 @@
 //!   `--pointer` sur ‹ et `--left-click`, le mois précédent ; lot L96), `lecture` (lot L96 : message
 //!   avec `~~`code`~~` et `__`bas`__`, souligné et barré, blocs de code HTML, Rust et YAML,
 //!   textes inventés ; avec `--pointer` et `--middle-hold` sur le fil : repère de défilement),
-//!   `liens-discord` (lot L117 : liens de salon, de message, d'un autre serveur, d'un salon caché, de MP et lien
+//!   `messages-types` (lot L24 : message qui porte un fil, mentions de salon vocal, scène, annonces et forum,
+//!   balises `<id:…>`, sous-texte `-#` et citation), `liens-discord` (lot L117 : liens de salon, de message, d'un autre serveur, d'un salon caché, de MP et lien
 //!   masqué, en pastilles ; avec `--pointer` sur une pastille, son survol), `carte-tag` (carte du tag de serveur
 //!   d'Alice, profil fictif chargé, membre du serveur) et `carte-tag-erreur` (la demande a échoué),
 //!   `emojis-carte` (comme `emojis` sans le sélecteur : avec `--pointer` sur un emoji du premier message et
@@ -118,6 +120,10 @@
 //!   `sondages` (sondage, résultat, épingle, annonce suivie, invitation) ;
 //!   `parametres-serveur`, `parametres-serveur-webhooks`, `parametres-serveur-integrations`,
 //!   `parametres-serveur-boosts` (fenêtre « Paramètres du serveur » d'Alpha, lot A8 + A9) ;
+//!   `role-voir` (onglet « Voir en tant que ce rôle » : catégorie, salon masqué, lecture seule, forum, salon inconnu),
+//!   `membres-sans-role` (page Membres filtrée sur « Sans rôle »), `membres-filtres` (recherche avancée ouverte,
+//!   résultat fictif), `verification-edition` (éditeur du formulaire de vérification), `verification-desactivation` (le même, vérification décochée : sort des demandes en attente), `parametres-serveur-tag`
+//!   (Vue d'ensemble défilée jusqu'au tag du serveur ; lot L45) ;
 //!   `salons`, `salons-permissions`, `salons-creer`, `salons-serveur`
 //!   (« Modifier le salon », création, page Salons du serveur, vue `guild`) ;
 //!   `evenements` (liste des événements d'Alpha), `evenement-creer` (fenêtre
@@ -180,6 +186,9 @@
 //!   de profil d'Alice comme la capture de référence (thème violet, effet trouvé par le
 //!   catalogue, bulle de statut, badges, amis en commun, comptes connectés) ; avec
 //!   `--pointer x,y` sur un badge : son infobulle détaillée ;
+//! - `--scene panneau-menu-repli` : comme `panneau-menu`, avec WebRTC en repli (création impossible)
+//!   et sans plugin : le profil d'entrée (survol de sa ligne avec `--pointer`) montre la ligne grisée
+//!   « Suppression du bruit : plugin RNNoise » ;
 //! - `--scene panneau` et `panneau-menu` (lot profil) : panneau utilisateur du bas (ma plaque
 //!   en fond, ma décoration, mon nom stylé, manette, micro coupé) ; le menu du chevron du micro ouvert ;
 //! - `--scene jeu-detecte` et `jeu-detecte-appel` (lot « activité ») : un jeu fictif détecté, son encart
@@ -894,6 +903,19 @@ fn generate_asset(path: &str) -> Option<Vec<u8>> {
 }
 
 fn generate(url: &str) -> Option<Vec<u8>> {
+    // Fichiers texte joints (scène `fichiers-texte`) : un texte inventé selon le nom.
+    if url.contains("/apercu-texte/") {
+        return Some(if url.contains("exemple.rs") {
+            (1..=30).map(|i| if i == 1 { "// Exemple de fichier joint
+".to_string() } else { format!("fn etape_{i}(x: u32) -> u32 {{ x + {i} }}
+") }).collect::<String>().into_bytes()
+        } else {
+            "Première ligne
+Deuxième ligne
+Troisième ligne
+".as_bytes().to_vec()
+        });
+    }
     if let Some(path) = url.strip_prefix("https://cdn.discordapp.com/assets/") {
         return generate_asset(path);
     }
@@ -1166,7 +1188,14 @@ fn account_reply(c: ferrocord::state::usersettings::AccountCmd) -> Vec<Event> {
 fn admin_reply(c: &ferrocord::state::admin::guild::AdminCmd) -> Option<ferrocord::state::admin::guild::AdminEvent> {
     use ferrocord::state::admin::guild::AdminCmd as C;
     let body = match c {
-        C::Load { .. } => fixture("rest_guild_get").to_string(),
+        C::Load { .. } => {
+            // Serveur fictif qui a la fonction des tags : la section « Tag du serveur » est offerte.
+            let mut guild = fixture("rest_guild_get");
+            if let Some(f) = guild["features"].as_array_mut() {
+                f.push("GUILD_TAGS".into());
+            }
+            guild.to_string()
+        }
         C::Vanity { .. } => r#"{ "code": "alpha", "uses": 42 }"#.to_string(),
         C::Webhooks { .. } => fixture("rest_guild_webhooks").to_string(),
         C::Integrations { .. } => fixture("rest_guild_integrations").to_string(),
@@ -1835,6 +1864,9 @@ enum Scene {
     Vocal,
     /// `Vocal` et la fenêtre des codes de vérification DAVE (lot V7).
     VocalCodes,
+    /// `Vocal` : micro ouvert qui n'envoie aucun son (bandeau et lien vers Voix et vidéo), et
+    /// une soixantaine de mesures de latence pour la bulle de détails (lot L34).
+    VocalMicro,
     /// `Vocal` et un plugin vocal (lot E4, `App::voice_e4_preview`) :
     /// `enregistrement` (0), `enregistrement-demarrer` (1), `incrustation` (2),
     /// `rnnoise` (3), `deepfilternet` (4), `deepfilternet-repli` (5), `deepfilternet-plugin` (6).
@@ -1863,6 +1895,8 @@ enum Scene {
     /// Messages portant 2, 3 et 4 images, de proportions variées
     /// (dont une très haute et une très large) : les petits gabarits de la mosaïque.
     Mosaique,
+    /// Fichiers texte joints (lot L39) : un fichier de code de trente lignes et un message.txt de trois lignes, avec leur aperçu.
+    FichiersTexte,
     /// Messages portant 10, 8 et 5 images (de haut en bas ; les trois ne tiennent pas dans une capture de 1440 : le haut du 10 est rogné) : les grands gabarits.
     MosaiqueGrande,
     /// Les messages de `mosaique`, dont les images n'arrivent jamais et portent une empreinte ThumbHash :
@@ -1879,6 +1913,10 @@ enum Scene {
     Ecriture(u8),
     /// Message qui arrive, mention qui pulse, carte qui apparaît (lot ANIM).
     Transitions,
+    /// Comme `Saisie`, avec « Voir # » : propositions de salons, chacune avec l'icône de son type (lot L24).
+    SaisieSalons,
+    /// Comme `Saisie`, avec « Un :sm » : propositions d'emojis, chacune avec son image (lot L24).
+    SaisieEmojis,
     /// Comme `Saisie`, avec un long texte sur plusieurs lignes (compteur de
     /// caractères, hauteur bornée) au lieu de la liste de propositions.
     SaisieLongue,
@@ -1893,6 +1931,8 @@ enum Scene {
     RechercheCalendrier,
     /// Comme `Saisie`, avec une réponse en préparation (bande collée à la carte, lot V3).
     Reponse,
+    /// Fenêtre de transfert d'un message : trois salons cochés, un message d'accompagnement saisi (lot L39).
+    TransfertMultiple,
     /// Envoi de fichiers (lot T8) : trois pièces jointes dans le plateau (image,
     /// texte, fichier trop gros), un envoi en cours et un envoi en échec.
     Fichiers,
@@ -2038,6 +2078,8 @@ enum Scene {
     Panneau,
     /// Comme `Panneau`, menu du chevron du micro ouvert.
     PanneauMenu,
+    /// Comme `PanneauMenu`, avec le repli de WebRTC publié (aucune suppression du bruit sans plugin).
+    PanneauMenuRepli,
     /// Lot « amis » : page Amis et colonne des MP garnies comme l'accueil du client.
     Amis,
     /// Lot « vocal » : page Amis de la scène `amis`, avec des amis en vocal sur un serveur
@@ -2074,6 +2116,9 @@ enum Scene {
     CategoriesMuets,
     /// « Modifier le salon » d'un salon vocal : débit, limite, région, qualité vidéo.
     SalonVocal,
+    /// Non-lus et mentions (lot L27) : salon vocal mentionné, serveur à plus de cent mentions,
+    /// MP muet non lu (vues `guild` et `dm`).
+    NonLus,
     /// Fils (lot T10) : fils sous #général, résumé « N messages » sous le message de départ.
     Fils,
     /// Un fil ouvert : en-tête (parent, rejoindre, archiver) et ses messages.
@@ -2106,6 +2151,9 @@ enum Scene {
     Serveurs,
     /// `Serveurs` et la fenêtre « Ajouter un serveur ».
     ServeursAjouter,
+    ServeursAjouterCreer,
+    ServeursAjouterModele,
+    ServeursAjouterRejoindre,
     /// `Serveurs` et « Inviter des personnes », lien créé.
     ServeursInviter,
     /// `Serveurs` et la liste des invitations d'Alpha.
@@ -2117,6 +2165,9 @@ enum Scene {
     EmojisCarte,
     /// Liens de salon et de message en pastilles (lot L117) : salon, message, autre serveur, salon caché, MP, lien masqué.
     LiensDiscord,
+    /// Messages typés du lot L24 : fil né d'un message (carte et trait coudé), mentions de salon
+    /// vocal, scène, annonces et forum, balises `<id:…>`, sous-texte `-#` et citation.
+    MessagesTypes,
     /// Carte du tag de serveur d'Alice, profil chargé, membre du serveur (lot L117).
     CarteTag,
     /// `CarteTag` quand la demande a échoué : « Informations du serveur indisponibles » et « Réessayer ».
@@ -2159,8 +2210,18 @@ enum Scene {
     Role,
     /// Éditeur du rôle Modérateurs, onglet Permissions.
     RolePermissions,
+    RoleVoir,
     /// Page Membres.
     Membres,
+    /// Page Membres filtrée sur « Sans rôle » (lot L45).
+    MembresSansRole,
+    /// Page Membres, filtres avancés ouverts et résultat fictif (lot L45).
+    MembresFiltres,
+    /// Fenêtre « Règles et vérification » d'Alpha, formulaire en cours de modification (lot L45).
+    VerificationEdition,
+    VerificationDesactivation,
+    /// Vue d'ensemble d'Alpha, défilée jusqu'au tag du serveur (lot L45).
+    ParametresTag,
     /// Dialogue des rôles et du pseudo d'un membre.
     MembreRoles,
     /// Paramètres du serveur Alpha sur une page de la modération (lots A4 + A5) :
@@ -2538,7 +2599,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             }
         }
     }
-    if matches!(scene, Some(Scene::Activite | Scene::RichPresence | Scene::Panneau | Scene::PanneauMenu | Scene::MonCompteJeu | Scene::MpActivite)) {
+    if matches!(scene, Some(Scene::Activite | Scene::RichPresence | Scene::Panneau | Scene::PanneauMenu | Scene::PanneauMenuRepli | Scene::MonCompteJeu | Scene::MpActivite)) {
         activity_store(&mut s);
     }
     if matches!(scene, Some(Scene::JeuDetecte | Scene::JeuDetecteAppel)) {
@@ -2705,11 +2766,31 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             }
         }
     }
+    if scene == Some(Scene::FichiersTexte) {
+        use serde_json::json;
+        let last = s.chans.get(&GENERAL).and_then(|c| c.msgs.back()).map_or(0, |m| m.id);
+        for (k, (name, mime, size, content)) in [("exemple.rs", "text/plain; charset=utf-8", 900u64, "Un fichier de code"), ("message.txt", "text/plain; charset=utf-8", 60, "Un texte long collé")].into_iter().enumerate() {
+            let mut v = fixture("message_create_voice");
+            v["d"]["flags"] = json!(0);
+            v["d"]["id"] = json!((last + 1 + k as u64).to_string());
+            v["d"]["content"] = json!(content);
+            let path = format!("attachments/{GENERAL}/{}/{name}?ex=00000000&is=00000000&hm=00", 9_200_000 + k);
+            v["d"]["attachments"] = json!([{ "id": (9_200_000 + k).to_string(), "filename": name, "size": size, "url": format!("https://cdn.discordapp.com/apercu-texte/{path}"), "proxy_url": "", "content_type": mime }]);
+            v["d"]["embeds"] = json!([]);
+            for e in packet(&v) {
+                s.apply(e);
+            }
+        }
+    }
     if scene == Some(Scene::Lecture) {
         lecture_store(&mut s);
     }
     if scene == Some(Scene::LiensDiscord) {
         liens_store(&mut s);
+    }
+    if scene == Some(Scene::MessagesTypes) {
+        threads_store(&mut s, None);
+        types_store(&mut s);
     }
     if matches!(scene, Some(Scene::CarteTag | Scene::CarteTagErreur)) {
         // Profil du serveur d'Alice, comme après la réponse (jeu inventé, aucun réseau) ou en échec.
@@ -2723,7 +2804,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         };
         s.apply(Event::GuildProfile(GuildProfileEvent::Got { guild: ALPHA, result }));
     }
-    if matches!(scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
+    if matches!(scene, Some(Scene::Saisie | Scene::SaisieSalons | Scene::SaisieEmojis | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
         saisie_store(&mut s);
     }
     if let Some(Scene::Ecriture(n)) = scene {
@@ -2744,6 +2825,9 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     if scene == Some(Scene::SalonVocal) {
         voice_store(&mut s);
+    }
+    if scene == Some(Scene::NonLus) {
+        non_lus_store(&mut s);
     }
     if scene == Some(Scene::Sondages) {
         polls_store(&mut s);
@@ -2773,7 +2857,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
             s.apply(Event::Account(AccountEvent::Profile(Ok(profile))));
         }
     }
-    if matches!(scene, Some(Scene::Vocal | Scene::VocalCodes | Scene::VoixE4(_) | Scene::JeuDetecteAppel | Scene::VocalSalon | Scene::VocalPtt)) {
+    if matches!(scene, Some(Scene::Vocal | Scene::VocalCodes | Scene::VocalMicro | Scene::VoixE4(_) | Scene::JeuDetecteAppel | Scene::VocalSalon | Scene::VocalPtt)) {
         // Scène `vocal-ptt` : Alice est propriétaire, pas moi.
         voice_store_owner(&mut s, (scene == Some(Scene::VocalPtt)).then_some("1000000000000000002"));
         if scene == Some(Scene::VocalSalon) {
@@ -2782,15 +2866,31 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
         if scene == Some(Scene::VocalCodes) {
             voice_codes_store(&mut s);
         }
+        if scene == Some(Scene::VocalMicro) {
+            use ferrocord::state::voice::VoiceEvent;
+            // Dans l'appel pour de bon : sans `voice_join`, mon état vocal est celui d'un autre appareil.
+            let _ = s.voice_join(3_000_000_000_000_000_051);
+            for e in packet(&fixture("voice_state_update")) {
+                s.apply(e);
+            }
+            s.apply(Event::Voice(VoiceEvent::Connected));
+            s.voice_set_mute(false);
+            s.apply(Event::Voice(VoiceEvent::MicSilent(true)));
+            // Un rapport du serveur : la bulle de latence dit la perte de paquets.
+            s.apply(Event::Voice(VoiceEvent::AudioLoss(15)));
+            for i in 0..70u32 {
+                s.apply(Event::Voice(VoiceEvent::Ping(38 + (i * 37) % 41 + if i % 17 == 0 { 60 } else { 0 })));
+            }
+        }
     }
     if matches!(scene, Some(Scene::Appel | Scene::AppelDirect | Scene::AppelPartage | Scene::AppelDirectSansImage)) {
         voice_store(&mut s);
         call_video_store(&mut s, scene);
     }
-    if matches!(scene, Some(Scene::Roles | Scene::Role | Scene::RolePermissions | Scene::Membres | Scene::MembreRoles)) {
+    if matches!(scene, Some(Scene::Roles | Scene::Role | Scene::RolePermissions | Scene::RoleVoir | Scene::Membres | Scene::MembresSansRole | Scene::MembresFiltres | Scene::MembreRoles)) {
         roles_store(&mut s);
     }
-    if matches!(scene, Some(Scene::Serveurs | Scene::ServeursAjouter | Scene::ServeursInviter | Scene::ServeursInvitations | Scene::VocalRail)) {
+    if matches!(scene, Some(Scene::Serveurs | Scene::ServeursAjouter | Scene::ServeursAjouterCreer | Scene::ServeursAjouterModele | Scene::ServeursAjouterRejoindre | Scene::ServeursInviter | Scene::ServeursInvitations | Scene::VocalRail)) {
         servers_store(&mut s);
     }
     if scene == Some(Scene::VocalRail) {
@@ -2817,11 +2917,17 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons | Scene::SonsSelecteur)) {
         calls_store(&mut s, scene);
     }
+    // Scène `parametres-serveur-tag` : Alpha a déjà un tag (modifiable : le bouton n'est pas grisé à vide).
+    if scene == Some(Scene::ParametresTag)
+        && let Some(g) = s.guilds.iter_mut().find(|g| g.id == ALPHA)
+    {
+        g.tag = ferrocord::state::cosmetics::GuildTag::new(ALPHA, "ALFA", None);
+    }
     // Fenêtre « Paramètres du serveur » (phase 3) : droits inconnus, rien n'est
     // proposé ; l'aperçu me rend propriétaire d'Alpha et du serveur communautaire.
     if matches!(
         scene,
-        Some(Scene::ParametresServeur(_) | Scene::SalonsServeur | Scene::Moderation(_) | Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons | Scene::ParametresIntegration | Scene::ParametresBienvenue)
+        Some(Scene::ParametresServeur(_) | Scene::SalonsServeur | Scene::Moderation(_) | Scene::ParametresEmojis | Scene::ParametresAutocollants | Scene::ParametresSons | Scene::ParametresIntegration | Scene::ParametresBienvenue | Scene::VerificationEdition | Scene::VerificationDesactivation | Scene::ParametresTag)
     ) {
         for g in s.guilds.iter_mut().filter(|g| g.id == ALPHA || g.id == COMMUNITY_GUILD) {
             g.owner_id = Some(ME);
@@ -2866,7 +2972,7 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     }
     let pages = if scene == Some(Scene::Present) {
         HashMap::from([(GENERAL, deep)])
-    } else if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes | Scene::Mosaique | Scene::MosaiqueGrande | Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)) {
+    } else if matches!(scene, Some(Scene::Envoi | Scene::NonEnvoyes | Scene::Mosaique | Scene::FichiersTexte | Scene::MosaiqueGrande | Scene::ImagesAttente | Scene::ImagesAttenteDiscret | Scene::ImagesAttenteMarquees)) {
         // Les messages ajoutés à la main survivent à la lecture de l'historique par le faux réseau.
         HashMap::from([(GENERAL, s.chans.get(&GENERAL).map(|c| c.msgs.iter().cloned().collect()).unwrap_or_default())])
     } else {
@@ -3140,7 +3246,24 @@ fn roles_store(s: &mut Store) {
     g["d"]["roles"] = roles.into();
     g["d"]["members"] = members.into();
     g["d"]["member_count"] = 7.into();
-    g["d"]["channels"][0]["id"] = 3_000_000_000_000_000_201u64.to_string().into();
+    // Salons de l'atelier : un salon libre, puis une catégorie avec un salon masqué à @everyone, un salon
+    // en lecture seule, un forum où l'on ne peut pas publier et un salon dont les dérogations manquent.
+    let chan = |id: u64, kind: u8, name: &str, position: u8, parent: Option<u64>, overwrites: Option<Vec<Value>>| {
+        let mut c = json!({ "id": (3_000_000_000_000_000_200 + id).to_string(), "type": kind, "name": name, "position": position, "parent_id": parent.map(|p| (3_000_000_000_000_000_200 + p).to_string()), "nsfw": false, "topic": null, "last_message_id": null, "rate_limit_per_user": 0, "flags": 0 });
+        if let Some(o) = overwrites {
+            c["permission_overwrites"] = o.into();
+        }
+        c
+    };
+    let deny = |bits: u64| vec![json!({ "id": ATELIER.to_string(), "type": 0, "allow": "0", "deny": bits.to_string() })];
+    g["d"]["channels"] = json!([
+        chan(1, 0, "accueil", 0, None, Some(vec![])),
+        chan(10, 4, "coulisses", 1, None, Some(vec![])),
+        chan(11, 0, "équipe", 0, Some(10), Some(deny(1 << 10))),
+        chan(12, 0, "annonces", 1, Some(10), Some(deny(1 << 11))),
+        chan(13, 15, "galerie", 2, Some(10), Some(deny((1 << 11) | (1 << 38)))),
+        chan(14, 0, "archives", 3, Some(10), None),
+    ]);
     for e in packet(&g) {
         s.apply(e);
     }
@@ -3256,6 +3379,58 @@ fn salons_store(s: &mut Store) {
             Overwrite { id: MODERATION_ROLE, kind: OverwriteKind::Role, allow: P::SEND_MESSAGES | P::MANAGE_MESSAGES, deny: P::NONE },
         ]);
         s.apply(Event::ChannelUpsert { guild_id: ALPHA, channel: c });
+    }
+}
+
+/// Scène `non-lus` (lot L27) : Alpha reçoit un salon vocal, qui est mentionné deux fois, et
+/// #hors-sujet cent trente mentions (pastille du serveur : 132) ; le MP de la troisième personne est muet avec deux
+/// messages non lus, le premier MP est muet et lu, celui du groupe ne l'est pas.
+fn non_lus_store(s: &mut Store) {
+    use ferrocord::state::model::Avatar;
+    use ferrocord::state::usersettings::notif::{ChannelNotif, GuildNotif, Level, Mute};
+    use ferrocord::state::usersettings::AccountEvent;
+    use ferrocord::state::voice::{VoiceChannel, VoiceEvent};
+    const VEILLEE: u64 = 3_000_000_000_000_000_014;
+    const AUTEUR: u64 = 1_000_000_000_000_000_002;
+    s.apply(Event::Voice(VoiceEvent::ChannelUpsert(VoiceChannel { id: VEILLEE, guild_id: ALPHA, name: "Veillée du Phare".into(), stage: false, position: 2, parent: None, overwrites: None, user_limit: 0, bitrate: 64_000 })));
+    let message = |id: u64, channel: u64, guild: Option<u64>, mention: bool| Message {
+        id,
+        channel_id: channel,
+        guild_id: guild,
+        author_id: AUTEUR,
+        author: "bob_fictif".into(),
+        author_avatar: Avatar::default_for(AUTEUR),
+        content: "salut".into(),
+        attachments: Vec::new(),
+        embeds: Vec::new(),
+        mentions: if mention { vec![(ME, "moi".into())] } else { Vec::new() },
+        mention_everyone: false,
+        edited: false,
+        system: None,
+        meta: Default::default(),
+    };
+    let mut id = 9_000_000_000_000_000_000;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    for _ in 0..2 {
+        s.apply(Event::MessageCreate(message(next(), VEILLEE, Some(ALPHA), true)));
+    }
+    for _ in 0..130 {
+        s.apply(Event::MessageCreate(message(next(), HORS_SUJET, Some(ALPHA), true)));
+    }
+    let mut muet = GuildNotif::new(None);
+    let carol = s.dms.iter().map(|d| d.id).find(|c| *c != DM && *c != DM_GROUP).unwrap_or(DM);
+    muet.channels.insert(carol, ChannelNotif { mute: Mute { on: true, until_ms: None }, level: Level::Inherit, flags: 0 });
+    // Le premier MP est muet lui aussi, et lu : son avatar est atténué sans marque de non-lu.
+    muet.channels.insert(DM, ChannelNotif { mute: Mute { on: true, until_ms: None }, level: Level::Inherit, flags: 0 });
+    s.apply(Event::Account(AccountEvent::GuildSettings { all: vec![muet], partial: false }));
+    for _ in 0..2 {
+        s.apply(Event::MessageCreate(message(next(), carol, None, false)));
+    }
+    for _ in 0..3 {
+        s.apply(Event::MessageCreate(message(next(), DM_GROUP, None, false)));
     }
 }
 
@@ -3457,6 +3632,12 @@ fn polls_store(s: &mut Store) {
     command["d"]["type"] = 20.into();
     command["d"]["content"] = "Le lancer de dé donne 4.".into();
     command["d"]["interaction_metadata"] = serde_json::json!({ "id": "5000000000000000407", "type": 2, "name": "dé", "user": { "id": "1000000000000000003", "username": "bob_fictif", "global_name": "Bob" } });
+    // Invitation de jeu : contenu vide, `activity` et `application`.
+    let mut game = fixture("message_create_simple");
+    game["d"]["id"] = "5000000000000000408".into();
+    game["d"]["content"] = "".into();
+    game["d"]["activity"] = serde_json::json!({ "type": 1, "party_id": "fictif" });
+    game["d"]["application"] = serde_json::json!({ "id": "9000000000000000001", "name": "Jeu fictif" });
     let mut events = Vec::new();
     for name in ["message_create_poll", "message_create_poll_result"] {
         events.extend(packet(&fixture(name)));
@@ -3464,6 +3645,7 @@ fn polls_store(s: &mut Store) {
     events.extend(packet(&pinned));
     events.extend(packet(&fixture("message_create_crosspost")));
     events.extend(packet(&command));
+    events.extend(packet(&game));
     for e in events {
         s.apply(e);
     }
@@ -3575,6 +3757,36 @@ fn liens_store(s: &mut Store) {
         for e in packet(&m) {
             s.apply(e);
         }
+    }
+}
+
+/// Scène `messages-types` (lot L24) : un message qui porte un fil, des mentions de salon de chaque
+/// type (vocal, scène, annonces, forum), les balises `<id:…>`, un sous-texte et une citation.
+fn types_store(s: &mut Store) {
+    let stage = serde_json::json!({ "t": "CHANNEL_CREATE", "d": { "id": "3000000000000000015", "type": 13, "guild_id": ALPHA.to_string(), "name": "Scène", "position": 3, "parent_id": "3000000000000000010", "permission_overwrites": [], "bitrate": 64000, "user_limit": 0, "flags": 0 } });
+    for e in packet(&stage) {
+        s.apply(e);
+    }
+    let texts = [
+        ("5000000000000000980", format!("Rendez-vous en vocal <#3000000000000000014>, sur la scène <#3000000000000000015>, dans le forum <#{FORUM}> ou sur les annonces <#{ANNONCES}>. Le texte reste <#{GENERAL}>.")),
+        ("5000000000000000981", "Pour commencer : <id:browse>, puis <id:customize> et <id:guide>.".to_string()),
+        ("5000000000000000982", "-# Un sous-texte discret, en petit\n> Une citation sur deux lignes,\n> bornée à 90 % de la largeur\nEt la suite du message.".to_string()),
+    ];
+    for (id, content) in texts {
+        let mut m = fixture("message_create_simple");
+        m["d"]["id"] = id.into();
+        m["d"]["content"] = content.into();
+        for e in packet(&m) {
+            s.apply(e);
+        }
+    }
+    // Message de départ d'un fil : la carte du fil, avec son trait coudé depuis l'avatar.
+    let mut m = fixture("message_create_simple");
+    m["d"]["id"] = "5000000000000000700".into();
+    m["d"]["content"] = "Qui est partant pour la sortie de vendredi ?".into();
+    m["d"]["thread"] = fixture("thread_create")["d"].clone();
+    for e in packet(&m) {
+        s.apply(e);
     }
 }
 
@@ -3819,6 +4031,8 @@ impl Backend for Offline {
                     let invite = ferrocord::net::decode_invite(&code, &fixture("rest_invite").to_string()).ok_or(ferrocord::state::Problem::Http(500));
                     self.push(Event::Invites(ferrocord::state::invites::InviteEvent::Loaded { code, invite }));
                 }
+                // Recherche avancée des membres (lot L45) : deux membres de l'atelier, douze au total.
+                Cmd::Roles(ferrocord::state::admin::roles::RolesCmd::Filter { guild_id, .. }) => self.push(Event::Roles(ferrocord::state::admin::roles::RolesEvent::Filtered { guild_id, users: vec![CAMILLE + 1, CAMILLE + 2], total: Some(12) })),
                 Cmd::Polls(_) | Cmd::Announce(_) | Cmd::Roles(_) => {}
                 // Un défi résolu à rejouer : rien ne part dans l'aperçu.
                 Cmd::Replay { .. } => {}
@@ -3886,6 +4100,7 @@ impl Backend for Offline {
                     self.push(Event::Effects(e));
                 }
                 // Choix du tag de serveur (lot ND) : accepté.
+                Cmd::Tags(ferrocord::state::tags::TagCmd::Guild { guild, tag }) => self.push(Event::Tags(ferrocord::state::tags::TagEvent::GuildSet { guild, tag, result: Ok(()) })),
                 Cmd::Tags(ferrocord::state::tags::TagCmd::Set { guild }) => self.push(Event::Tags(ferrocord::state::tags::TagEvent::Set { guild, result: Ok(()) })),
                 Cmd::Tags(ferrocord::state::tags::TagCmd::Wear { slot, sku }) => self.push(Event::Tags(ferrocord::state::tags::TagEvent::Worn { slot, sku, result: Ok(()) })),
                 Cmd::Tags(ferrocord::state::tags::TagCmd::Style { style }) => self.push(Event::Tags(ferrocord::state::tags::TagEvent::Styled { style, result: Ok(()) })),
@@ -3926,6 +4141,7 @@ impl Backend for Offline {
                         VerifyCmd::Submit { guild_id, .. } => VerifyEvent::Submitted { guild_id, result: Ok(Status::Submitted) },
                         VerifyCmd::Requests { guild_id } => VerifyEvent::Requests { guild_id, result: Ok(ferrocord::net::decode_join_requests(&fixture("nd/rest_join_requests").to_string()).unwrap_or_default()) },
                         VerifyCmd::Action { guild_id, request_id, .. } => VerifyEvent::Actioned { guild_id, request_id, result: Ok(()) },
+                        VerifyCmd::Edit { guild_id, .. } => VerifyEvent::Edited { guild_id, result: Ok(()) },
                     }));
                 }
                 // Résumés de salon (lot ND) : jeu d'essai synthétique.
@@ -4259,6 +4475,8 @@ struct Args {
     middle_hold: bool,
     /// Notification (ou erreur de connexion sur l'écran de connexion) affichée au départ.
     notice: bool,
+    /// Brouillon modifié dans la fenêtre de paramètres ouverte (barre des modifications non enregistrées).
+    brouillon: bool,
     /// Jetons changés (`section.clé=valeur`).
     set: Vec<String>,
     no_images: bool,
@@ -4321,6 +4539,7 @@ fn args() -> Result<Args, String> {
         left_click: false,
         middle_hold: false,
         notice: false,
+        brouillon: false,
         set: Vec::new(),
         no_images: false,
         gallery: None,
@@ -4409,6 +4628,7 @@ fn args() -> Result<Args, String> {
             "--left-click" => a.left_click = true,
             "--middle-hold" => a.middle_hold = true,
             "--notice" => a.notice = true,
+            "--brouillon" => a.brouillon = true,
             "--compte-passes" => a.count_passes = true,
             "--at" => a.at = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--profile" => a.profile = true,
@@ -4450,6 +4670,7 @@ fn args() -> Result<Args, String> {
                     Some("non-envoyes") => Scene::NonEnvoyes,
                     Some("envoi") => Scene::Envoi,
                     Some("mosaique") => Scene::Mosaique,
+                    Some("fichiers-texte") => Scene::FichiersTexte,
                     Some("mosaique-grande") => Scene::MosaiqueGrande,
                     Some("images-attente") => {
                         IMAGES_EN_ATTENTE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4464,6 +4685,8 @@ fn args() -> Result<Args, String> {
                         Scene::ImagesAttenteMarquees
                     }
                     Some("saisie") => Scene::Saisie,
+                    Some("saisie-salons") => Scene::SaisieSalons,
+                    Some("saisie-emojis") => Scene::SaisieEmojis,
                     Some("ecriture") => Scene::Ecriture(1),
                     Some("ecriture-deux") => Scene::Ecriture(2),
                     Some("ecriture-plusieurs") => Scene::Ecriture(4),
@@ -4475,6 +4698,7 @@ fn args() -> Result<Args, String> {
                     Some("lecture") => Scene::Lecture,
                     Some("recherche-calendrier") => Scene::RechercheCalendrier,
                     Some("reponse") => Scene::Reponse,
+                    Some("transfert-multiple") => Scene::TransfertMultiple,
                     Some("fichiers") => Scene::Fichiers,
                     Some("fichier-details") => Scene::FichierDetails,
                     Some("parcourir") => Scene::Parcourir,
@@ -4509,6 +4733,7 @@ fn args() -> Result<Args, String> {
                     Some("jeu-detecte") => Scene::JeuDetecte,
                     Some("jeu-detecte-appel") => Scene::JeuDetecteAppel,
                     Some("panneau-menu") => Scene::PanneauMenu,
+                    Some("panneau-menu-repli") => Scene::PanneauMenuRepli,
                     Some("amis") => Scene::Amis,
                     Some("vocal-amis") => Scene::VocalAmis,
                     Some("vocal-rail") => Scene::VocalRail,
@@ -4522,6 +4747,7 @@ fn args() -> Result<Args, String> {
                     Some("categories") => Scene::Categories,
                     Some("categories-muets") => Scene::CategoriesMuets,
                     Some("salon-vocal") => Scene::SalonVocal,
+                    Some("non-lus") => Scene::NonLus,
                     Some("lecteur") => Scene::Lecteur,
                     Some("lecteur-plein") => Scene::LecteurPlein,
                     Some("videos") => Scene::Videos,
@@ -4535,6 +4761,7 @@ fn args() -> Result<Args, String> {
                     Some("emojis") => Scene::Emojis,
                     Some("emojis-carte") => Scene::EmojisCarte,
                     Some("liens-discord") => Scene::LiensDiscord,
+                    Some("messages-types") => Scene::MessagesTypes,
                     Some("carte-tag") => Scene::CarteTag,
                     Some("carte-tag-erreur") => Scene::CarteTagErreur,
                     Some("autocollants-tous") => Scene::AutocollantsTous,
@@ -4548,6 +4775,9 @@ fn args() -> Result<Args, String> {
                     Some("parures-animees") => Scene::ParuresAnimees,
                     Some("serveurs") => Scene::Serveurs,
                     Some("serveurs-ajouter") => Scene::ServeursAjouter,
+                    Some("serveurs-ajouter-creer") => Scene::ServeursAjouterCreer,
+                    Some("serveurs-ajouter-modele") => Scene::ServeursAjouterModele,
+                    Some("serveurs-ajouter-rejoindre") => Scene::ServeursAjouterRejoindre,
                     Some("serveurs-inviter") => Scene::ServeursInviter,
                     Some("serveurs-invitations") => Scene::ServeursInvitations,
                     Some("parametres-serveur") => Scene::ParametresServeur(ferrocord::ui::guild_settings::Page::Overview),
@@ -4605,7 +4835,13 @@ fn args() -> Result<Args, String> {
                     Some("roles") => Scene::Roles,
                     Some("role") => Scene::Role,
                     Some("role-permissions") => Scene::RolePermissions,
+                    Some("role-voir") => Scene::RoleVoir,
                     Some("membres") => Scene::Membres,
+                    Some("membres-sans-role") => Scene::MembresSansRole,
+                    Some("membres-filtres") => Scene::MembresFiltres,
+                    Some("verification-edition") => Scene::VerificationEdition,
+                    Some("verification-desactivation") => Scene::VerificationDesactivation,
+                    Some("parametres-serveur-tag") => Scene::ParametresTag,
                     Some("membre-roles") => Scene::MembreRoles,
                     Some("moderation-securite") => Scene::Moderation(ferrocord::ui::guild_settings::Page::Safety),
                     Some("moderation-automod") => Scene::Moderation(ferrocord::ui::guild_settings::Page::AutoMod),
@@ -4623,6 +4859,7 @@ fn args() -> Result<Args, String> {
                     Some("parametres-sons") => Scene::ParametresSons,
                     Some("vocal") => Scene::Vocal,
                     Some("vocal-codes") => Scene::VocalCodes,
+                    Some("vocal-micro") => Scene::VocalMicro,
                     Some("enregistrement") => Scene::VoixE4(0),
                     Some("enregistrement-demarrer") => Scene::VoixE4(1),
                     Some("incrustation") => Scene::VoixE4(2),
@@ -4686,7 +4923,7 @@ fn args() -> Result<Args, String> {
                 if a.scene == Some(Scene::Demandes) {
                     a.view = View::Friends;
                 }
-                if a.scene == Some(Scene::VocalAmis) {
+                if matches!(a.scene, Some(Scene::VocalAmis | Scene::MessagesTypes)) {
                     VOCAL.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if matches!(a.scene, Some(Scene::Amis | Scene::VocalAmis)) {
@@ -4708,7 +4945,7 @@ fn args() -> Result<Args, String> {
                 if matches!(a.scene, Some(Scene::Effet | Scene::EffetFixe)) {
                     EFFET.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                if matches!(a.scene, Some(Scene::Panneau | Scene::PanneauMenu)) {
+                if matches!(a.scene, Some(Scene::Panneau | Scene::PanneauMenu | Scene::PanneauMenuRepli)) {
                     PANNEAU.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if a.scene == Some(Scene::ProfilCarte) {
@@ -5579,6 +5816,9 @@ fn main() -> eframe::Result {
             {
                 return Err(format!("--settings : page inconnue « {p} »").into());
             }
+            if args.brouillon && args.settings_page.as_deref() == Some("profil") {
+                app.preview_profile_draft(" (modifiée)");
+            }
             if let Some(rate) = args.cadence {
                 let mut p = app.local_prefs();
                 p.frame_rate = rate;
@@ -5643,7 +5883,7 @@ fn main() -> eframe::Result {
             if args.panel {
                 app.open_appearance();
             }
-            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
+            if matches!(args.scene, Some(Scene::Saisie | Scene::SaisieSalons | Scene::SaisieEmojis | Scene::SaisieLongue | Scene::SaisieForme | Scene::SaisieTraits | Scene::SaisieOrtho | Scene::Reponse)) {
                 app.open(Some(ALPHA), HORS_SUJET);
                 app.set_composer_text("Brouillon pour plus tard");
                 app.open(Some(ALPHA), GENERAL);
@@ -5653,6 +5893,10 @@ fn main() -> eframe::Result {
                     let line = "Compte rendu de la réunion, point par point, avec tous les détails utiles. ";
                     let text: Vec<String> = (0..26).map(|i| format!("{}. {line}", i + 1)).collect();
                     app.set_composer_text(&text.join("\n"));
+                } else if args.scene == Some(Scene::SaisieSalons) {
+                    app.set_composer_text("Voir #");
+                } else if args.scene == Some(Scene::SaisieEmojis) {
+                    app.set_composer_text("Un :sm");
                 } else if args.scene == Some(Scene::SaisieTraits) {
                     app.set_composer_text("Du __souligné__ et ~~barré~~, puis __~~les deux~~__ : gjpqy");
                 } else if args.scene == Some(Scene::SaisieOrtho) {
@@ -5666,6 +5910,10 @@ fn main() -> eframe::Result {
                         app.preview_reply("bob_fictif");
                     }
                 }
+            }
+            if args.scene == Some(Scene::TransfertMultiple) {
+                app.open(Some(ALPHA), GENERAL);
+                app.preview_forward(&[ANNONCES, HORS_SUJET, DM], "Pour info, voir plus bas");
             }
             if args.scene == Some(Scene::Parcourir) {
                 app.show_browse(ALPHA);
@@ -5707,15 +5955,18 @@ fn main() -> eframe::Result {
                 }
             }
             // Vocal (phase 4) : micro coupé retenu dans `local.toml`, Ève rendue muette pour moi.
-            if matches!(args.scene, Some(Scene::Vocal | Scene::VocalCodes)) {
+            if matches!(args.scene, Some(Scene::Vocal | Scene::VocalCodes | Scene::VocalMicro)) {
                 let mut p = app.local_prefs();
                 p.voice.mute = true;
                 p.voice.set_user(1_000_000_000_000_000_006, ferrocord::state::voice::UserVoice { volume: 100, muted: true });
                 app.set_local_prefs(p);
             }
             // Plugins vocaux (lot E4).
-            if matches!(args.scene, Some(Scene::Panneau | Scene::PanneauMenu)) {
-                app.user_panel_preview(args.scene == Some(Scene::PanneauMenu));
+            if matches!(args.scene, Some(Scene::Panneau | Scene::PanneauMenu | Scene::PanneauMenuRepli)) {
+                if args.scene == Some(Scene::PanneauMenuRepli) {
+                    ferrocord::audio::dsp::webrtc::publish(ferrocord::audio::dsp::webrtc::Backend::CreationImpossible);
+                }
+                app.user_panel_preview(matches!(args.scene, Some(Scene::PanneauMenu | Scene::PanneauMenuRepli)));
             }
             // Jeu détecté dans un vocal : le sélecteur de partage est relié, son bouton se montre.
             if args.scene == Some(Scene::JeuDetecteAppel) {
@@ -5739,7 +5990,7 @@ fn main() -> eframe::Result {
                 app.open(Some(ALPHA), GENERAL);
                 app.set_composer_text("dan");
             }
-            if matches!(args.scene, Some(Scene::EmojisCarte | Scene::LiensDiscord | Scene::CarteTag | Scene::CarteTagErreur)) {
+            if matches!(args.scene, Some(Scene::EmojisCarte | Scene::LiensDiscord | Scene::MessagesTypes | Scene::CarteTag | Scene::CarteTagErreur)) {
                 app.open(Some(ALPHA), GENERAL);
             }
             if matches!(args.scene, Some(Scene::CarteTag | Scene::CarteTagErreur)) {
@@ -5770,6 +6021,15 @@ fn main() -> eframe::Result {
                 Some(Scene::Serveurs | Scene::VocalRail) => {
                     app.unfold_rail_folders();
                 }
+                Some(Scene::ServeursAjouterCreer) => {
+                    app.show_server_dialog("creer");
+                }
+                Some(Scene::ServeursAjouterModele) => {
+                    app.show_server_dialog("modele");
+                }
+                Some(Scene::ServeursAjouterRejoindre) => {
+                    app.show_server_dialog("rejoindre");
+                }
                 Some(Scene::ServeursAjouter) => {
                     app.show_server_dialog("choisir");
                 }
@@ -5786,10 +6046,16 @@ fn main() -> eframe::Result {
                     if !app.show_guild_settings(ALPHA, page) {
                         eprintln!("Paramètres du serveur : page {page:?} non permise");
                     }
+                    if args.brouillon {
+                        app.preview_guild_overview_draft("Alpha (modifié)");
+                    }
                 }
                 Some(Scene::Salons) => {
                     app.open(Some(ALPHA), GENERAL);
                     app.show_channel_settings(GENERAL, "vue");
+                    if args.brouillon {
+                        app.preview_channel_draft();
+                    }
                 }
                 Some(Scene::EnteteSujet) => {
                     app.show_head_popup("sujet");
@@ -5877,6 +6143,9 @@ fn main() -> eframe::Result {
                 Some(Scene::SalonsPermissions) => {
                     app.open(Some(ALPHA), GENERAL);
                     app.show_channel_settings(GENERAL, "permissions");
+                    if args.brouillon {
+                        app.preview_channel_draft();
+                    }
                 }
                 Some(Scene::SalonsCreer) => {
                     app.open(Some(ALPHA), GENERAL);
@@ -5893,12 +6162,33 @@ fn main() -> eframe::Result {
                 }
                 Some(Scene::Role) => {
                     app.show_role_editor(ATELIER, R_ANIM, "affichage");
+                    if args.brouillon {
+                        app.preview_role_draft();
+                    }
                 }
                 Some(Scene::RolePermissions) => {
                     app.show_role_editor(ATELIER, R_MODO, "permissions");
                 }
+                Some(Scene::RoleVoir) => {
+                    app.show_role_editor(ATELIER, R_MODO, "voir");
+                }
                 Some(Scene::Membres) => {
                     app.show_guild_settings(ATELIER, ferrocord::ui::guild_settings::Page::Members);
+                }
+                Some(Scene::MembresSansRole) => {
+                    app.show_members_without_role(ATELIER);
+                }
+                Some(Scene::MembresFiltres) => {
+                    app.show_members_filters(ATELIER, "camille, dorian");
+                }
+                Some(Scene::VerificationEdition) => {
+                    app.show_verification_edit(ALPHA);
+                }
+                Some(Scene::VerificationDesactivation) => {
+                    app.show_verification_edit_off(ALPHA);
+                }
+                Some(Scene::ParametresTag) => {
+                    app.show_guild_tag(ALPHA);
                 }
                 Some(Scene::MembreRoles) => {
                     app.show_member_roles(ATELIER, CAMILLE);

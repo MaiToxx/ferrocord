@@ -348,4 +348,4 @@ impl Source for FileReader {
 
 #[cfg(test)]
 #[path = "tests_reader.rs"]
-mod tests;
+pub(crate) mod tests;

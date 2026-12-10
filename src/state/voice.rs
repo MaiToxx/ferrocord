@@ -110,14 +110,20 @@ pub enum ConnStep {
     Devices,
 }
 
-/// Nombre de mesures de latence gardées.
-pub const PING_SAMPLES: usize = 24;
+/// Nombre de mesures de latence gardées (anneau de taille fixe : aucune allocation).
+pub const PING_SAMPLES: usize = 60;
 
 /// Dernières mesures de latence de la connexion vocale (ms), plus anciennes d'abord.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PingHistory {
     ms: [u16; PING_SAMPLES],
     len: usize,
+}
+
+impl Default for PingHistory {
+    fn default() -> Self {
+        PingHistory { ms: [0; PING_SAMPLES], len: 0 }
+    }
 }
 
 impl PingHistory {
@@ -149,6 +155,13 @@ impl PingHistory {
         let sum: u32 = self.samples().iter().map(|m| u32::from(*m)).sum();
         Some((sum + n / 2) / n)
     }
+}
+
+/// Hôte d'un point d'accès vocal : sans protocole, chemin ni port.
+pub fn host_of(endpoint: &str) -> String {
+    let rest = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h).to_string()
 }
 
 /// Salon où je suis (ou que je rejoins).
@@ -258,6 +271,8 @@ pub enum VoiceEvent {
     /// Étape de la connexion en cours (`None` : plus rien à signaler) ; affichage seul.
     Step(Option<ConnStep>),
     Ping(u32),
+    /// Part de mes paquets de son perdue, selon le dernier rapport du serveur (dixièmes de %).
+    AudioLoss(u16),
     Speaking { user_id: u64, speaking: bool },
     Failed(String),
     Closed,
@@ -270,6 +285,8 @@ pub enum VoiceEvent {
     Expired,
     /// Périphérique audio en panne pendant l'appel (`None` : réparé).
     AudioProblem(Option<String>),
+    /// Le micro ouvert n'envoie aucun son (`true`, une fois par appel), ou le son est revenu.
+    MicSilent(bool),
     /// Codes de vérification DAVE demandés.
     Codes(VoiceCodes),
     /// État du chiffrement de bout en bout de l'appel, à chaque changement
@@ -468,6 +485,8 @@ pub struct VoiceStates {
     pub e2ee: E2ee,
     /// Micro ou sortie en panne pendant l'appel (message affiché).
     pub audio_problem: Option<String>,
+    /// Le micro ouvert n'envoie aucun son depuis 5 s : bandeau du panneau vocal.
+    pub mic_silent: bool,
     /// Instants des dernières op 4 renvoyées d'elles-mêmes après une session
     /// vocale expirée (lot « fiable » : jamais en boucle).
     auto_rejoins: Vec<std::time::Instant>,
@@ -483,6 +502,12 @@ pub struct VoiceStates {
     pub step: Option<ConnStep>,
     /// Dernières mesures de latence ; vidées à chaque connexion neuve.
     pub pings: PingHistory,
+    /// Part de mes paquets de son perdue au dernier rapport de réception (dixièmes de %) ;
+    /// `None` tant qu'aucun rapport n'est arrivé. Vidée avec les mesures de latence.
+    pub audio_loss: Option<u16>,
+    /// Hôte du serveur vocal de la connexion (sans protocole ni port), pour la bulle de détails.
+    /// (`Arc<str>` : l'interface le copie à chaque image sans allouer.)
+    pub host: Option<std::sync::Arc<str>>,
     /// Salon où j'étais quand une nouvelle session (READY) a tout effacé ;
     /// rejoint ou signalé une fois les parts du READY appliquées.
     rejoin: Option<MyVoice>,
@@ -517,6 +542,11 @@ impl VoiceStates {
     /// Salons vocaux d'un serveur, par position.
     pub fn channels(&self, guild_id: u64) -> &[VoiceChannel] {
         self.channels.get(&guild_id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Serveur d'un salon vocal (`None` si ce n'en est pas un).
+    pub fn guild_of(&self, id: u64) -> Option<u64> {
+        self.chan_guild.get(&id).copied()
     }
 
     pub fn channel(&self, id: u64) -> Option<&VoiceChannel> {
@@ -682,10 +712,13 @@ impl VoiceStates {
         self.codes = None;
         self.e2ee = E2ee::Off;
         self.audio_problem = None;
+        self.mic_silent = false;
         self.link_down = false;
         self.awaiting_server = false;
         self.step = None;
         self.pings.clear();
+        self.audio_loss = None;
+        self.host = None;
         self.rejoin = None;
     }
 
@@ -710,12 +743,14 @@ impl VoiceStates {
         }
         if let (Some(session_id), Some((endpoint, token))) = (&self.session_id, &self.server) {
             self.connected_session = Some(session_id.clone());
+            self.host = Some(host_of(endpoint)).filter(|h| !h.is_empty()).map(Into::into);
             self.conn = VoiceConnState::Connecting { endpoint: endpoint.clone(), token: token.clone(), session_id: session_id.clone() };
             // Connexion neuve : rien n'est encore chiffré de bout en bout.
             self.link_down = false;
             self.awaiting_server = false;
             self.step = None;
             self.pings.clear();
+            self.audio_loss = None;
             self.codes = None;
             self.e2ee = E2ee::Off;
         }
@@ -773,9 +808,28 @@ impl Store {
     pub(super) fn apply_voice(&mut self, e: VoiceEvent) {
         let was = self.voice.me.filter(|m| m.guild_id.is_none());
         let closing = matches!(e, VoiceEvent::Failed(_) | VoiceEvent::Closed);
+        // Les salons vocaux comptent dans l'index des non-lus : il suit leurs changements.
+        let channels_change = matches!(e, VoiceEvent::Reset | VoiceEvent::Guild { .. } | VoiceEvent::ChannelUpsert(_) | VoiceEvent::ChannelDelete { .. } | VoiceEvent::GuildGone(_));
         // Session neuve : mon salon est retenu pour être rejoint (`Settled`), ce n'est pas un départ.
         let renewed = matches!(e, VoiceEvent::Reset);
+        // Un salon vocal supprimé n'est plus ni non lu ni mentionné (compté tant que sa table le sait encore).
+        if let VoiceEvent::ChannelDelete { id, .. } = &e {
+            self.clear_unread(*id);
+        }
+        let learns_voice = matches!(e, VoiceEvent::Reset | VoiceEvent::Guild { .. } | VoiceEvent::ChannelUpsert(_));
         self.apply_voice_event(e);
+        // Au READY, les relations passent avant le vocal : un salon vocal muet (ou de catégorie ou de
+        // serveur muets) a été pris pour un MP et marqué non lu. Maintenant qu'on le sait, on l'oublie
+        // (sauf mention), comme pour un salon de texte muet.
+        if learns_voice {
+            let muted_voice: Vec<u64> = self.unread().iter().copied().filter(|c| !self.mentioned().contains(c) && self.voice.guild_of(*c).is_some() && self.channel_muted(*c)).collect();
+            for c in muted_voice {
+                self.clear_unread(c);
+            }
+        }
+        if channels_change && !(self.unread().is_empty() && self.mentioned().is_empty()) {
+            self.rebuild_unread_index();
+        }
         // « Appeler » ne survit pas à l'appel qu'il visait : parti, repris ailleurs, échoué ou coupé.
         if let Some(was) = was
             && !renewed
@@ -1003,6 +1057,11 @@ impl Store {
                     v.pings.push(ms);
                 }
             }
+            VoiceEvent::AudioLoss(tenths) => {
+                if matches!(v.conn, VoiceConnState::Connected { .. }) {
+                    v.audio_loss = Some(tenths);
+                }
+            }
             VoiceEvent::Speaking { user_id, speaking } => {
                 if speaking {
                     v.speaking.insert(user_id);
@@ -1025,6 +1084,7 @@ impl Store {
                     // Pas d'ancienne latence après la reprise, ni texte sans courbe.
                     *ping_ms = None;
                     v.pings.clear();
+                    v.audio_loss = None;
                 }
             }
             VoiceEvent::Resumed => v.link_down = false,
@@ -1069,6 +1129,11 @@ impl Store {
             VoiceEvent::AudioProblem(p) => {
                 if v.me.is_some() {
                     v.audio_problem = p;
+                }
+            }
+            VoiceEvent::MicSilent(b) => {
+                if v.me.is_some() {
+                    v.mic_silent = b;
                 }
             }
             VoiceEvent::Codes(c) => {
@@ -1290,6 +1355,82 @@ mod tests {
         }));
         s.take_commands();
         s
+    }
+
+    /// Message de BOB dans `channel` qui mentionne ME.
+    fn ping_in(id: u64, channel: u64) -> crate::state::model::Message {
+        crate::state::model::Message {
+            id,
+            channel_id: channel,
+            guild_id: Some(G),
+            author_id: BOB,
+            author: "bob".into(),
+            author_avatar: Avatar::default_for(BOB),
+            content: "<@1>".into(),
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            mentions: vec![(ME, "moi".into())],
+            mention_everyone: false,
+            edited: false,
+            system: None,
+            meta: Default::default(),
+        }
+    }
+
+    /// La discussion d'un salon vocal compte comme celle d'un salon écrit : non-lu et mention
+    /// dans l'index du serveur (rail, ligne), au titre ; lue, tout retombe ; masqué, rien ne compte.
+    #[test]
+    fn a_voice_channel_chat_counts_in_the_unread_index() {
+        let mut s = store(vec![]);
+        s.apply(Event::MessageCreate(ping_in(10, VOC)));
+        s.apply(Event::MessageCreate(ping_in(11, VOC)));
+        assert_eq!(s.guild_mentions(G), 2);
+        assert_eq!(s.guild_has_unread(&s.guilds[0]), (true, true));
+        assert_eq!(s.mention_total(), 2, "le titre compte les mentions du vocal");
+        s.clear_unread(VOC);
+        assert_eq!(s.guild_has_unread(&s.guilds[0]), (false, false));
+        assert_eq!((s.guild_mentions(G), s.mention_total()), (0, 0));
+        // Salon vocal masqué : ni pastille ni titre.
+        let hidden = Overwrite { id: G, kind: OverwriteKind::Role, allow: Permissions::NONE, deny: Permissions::VIEW_CHANNEL };
+        s.apply(Event::Voice(VoiceEvent::ChannelUpsert(chan(LOCKED, 0, vec![hidden]))));
+        s.apply(Event::MessageCreate(ping_in(12, LOCKED)));
+        assert_eq!((s.guild_has_unread(&s.guilds[0]), s.mention_total()), ((false, false), 0));
+    }
+
+    /// READY : les relations passent avant le vocal. Un salon vocal muet, non lu et sans mention, pris
+    /// pour un MP quand le vocal est encore inconnu, est oublié dès que le vocal arrive.
+    #[test]
+    fn a_muted_voice_channel_unread_at_ready_is_forgotten_when_voice_arrives() {
+        use crate::state::relations::{ReadState, RelationsEvent};
+        use crate::state::usersettings::notif::{Change, Mute};
+        let mut s = Store::new();
+        let g = Guild::new(G, "g".into(), vec![Channel { id: 9, name: "t".into(), kind: ChannelKind::Text, position: 0, parent: None, overwrites: Some(vec![]), slowmode: 0 }]);
+        s.apply(Event::Ready { me: User { id: ME, name: "moi".into(), avatar: Avatar::default_for(ME) }, guilds: vec![g], dms: vec![] });
+        s.account.change_notif(Some(G), None, Change::Mute(Mute { on: true, until_ms: None }), -1).unwrap_or_else(|e| panic!("{e:?}"));
+        s.apply(Event::Relations(RelationsEvent::Ready {
+            relations: vec![],
+            people: vec![],
+            dms: vec![],
+            reads: Some(vec![ReadState { channel_id: VOC, last_acked: 10, mentions: 0 }]),
+            heads: vec![(VOC, 30)],
+        }));
+        s.apply(Event::Voice(VoiceEvent::Guild { guild_id: G, channels: vec![chan(VOC, 0, vec![])], states: vec![] }));
+        assert!(!s.unread().contains(&VOC));
+        assert_eq!(s.guild_has_unread(&s.guilds[0]), (false, false));
+    }
+
+    /// Un non-lu connu avant les salons vocaux (READY dans l'autre ordre) est compté dès qu'ils arrivent,
+    /// et ne l'est plus quand le salon disparaît.
+    #[test]
+    fn a_voice_channel_known_after_its_unread_is_counted_then_forgotten() {
+        let mut s = store(vec![]);
+        s.apply(Event::MessageCreate(ping_in(10, 777)));
+        assert_eq!(s.guild_mentions(G), 0, "salon encore inconnu");
+        s.apply(Event::Voice(VoiceEvent::ChannelUpsert(chan(777, 0, vec![]))));
+        assert_eq!(s.guild_mentions(G), 1);
+        s.apply(Event::Voice(VoiceEvent::ChannelDelete { guild_id: G, id: 777 }));
+        assert_eq!((s.guild_has_unread(&s.guilds[0]), s.mention_total()), ((false, false), 0));
+        assert!(!s.unread().contains(&777));
     }
 
     fn voice_cmds(s: &mut Store) -> Vec<VoiceCmd> {
@@ -1863,20 +2004,53 @@ mod tests {
     }
 
     #[test]
-    fn the_ping_history_keeps_the_last_24_and_averages() {
+    fn the_ping_history_keeps_the_last_60_and_averages() {
         let mut h = PingHistory::default();
         assert_eq!((h.last(), h.average()), (None, None));
-        for ms in 1..=25u32 {
+        assert_eq!(PING_SAMPLES, 60);
+        for ms in 1..=61u32 {
             h.push(ms);
         }
         assert_eq!(h.samples().len(), PING_SAMPLES);
-        assert_eq!((h.samples()[0], h.last()), (2, Some(25)), "les plus anciennes sortent");
-        // 2 + … + 25 = 324, sur 24 mesures : 13,5, arrondi à 14.
-        assert_eq!(h.average(), Some(14));
+        assert_eq!((h.samples()[0], h.last()), (2, Some(61)), "les plus anciennes sortent");
+        // 2 + … + 61 = 1 890, sur 60 mesures : 31,5, arrondi à 32.
+        assert_eq!(h.average(), Some(32));
         h.push(70_000);
         assert_eq!(h.last(), Some(u16::MAX), "borné");
         h.clear();
         assert!(h.samples().is_empty());
+    }
+
+    /// Hôte du serveur vocal : sans protocole, chemin ni port ; gardé après la connexion, oublié à la sortie.
+    #[test]
+    fn the_voice_host_is_kept_for_the_details_bubble() {
+        assert_eq!(host_of("c-ams-1234.example.invalid:443"), "c-ams-1234.example.invalid");
+        assert_eq!(host_of("wss://v.example.invalid:2096/?v=8"), "v.example.invalid");
+        assert_eq!(host_of("v.example.invalid"), "v.example.invalid");
+        let mut s = store(vec![]);
+        connecting(&mut s, "t");
+        assert_eq!(s.voice.host.as_deref(), Some("v.example.invalid"));
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        assert_eq!(s.voice.host.as_deref(), Some("v.example.invalid"), "gardé une fois connecté");
+        s.voice_leave();
+        assert_eq!(s.voice.host, None);
+    }
+
+    /// « Micro silencieux » : levé par l'événement, effacé au retour du son et à la sortie ; sans appel, ignoré.
+    #[test]
+    fn the_silent_mic_banner_follows_the_event() {
+        let mut s = store(vec![]);
+        s.apply(Event::Voice(VoiceEvent::MicSilent(true)));
+        assert!(!s.voice.mic_silent, "hors appel : ignoré");
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        s.apply(Event::Voice(VoiceEvent::MicSilent(true)));
+        assert!(s.voice.mic_silent);
+        s.apply(Event::Voice(VoiceEvent::MicSilent(false)));
+        assert!(!s.voice.mic_silent);
+        s.apply(Event::Voice(VoiceEvent::MicSilent(true)));
+        s.voice_leave();
+        assert!(!s.voice.mic_silent, "quitter l'appel efface le bandeau");
     }
 
     /// Les étapes sont de l'affichage seul : `conn` ne change pas, et les
@@ -1918,6 +2092,28 @@ mod tests {
         assert!(s.voice.pings.samples().is_empty());
         s.voice_leave();
         assert_eq!(s.voice.conn_step(), None);
+    }
+
+    /// La perte de paquets de mon son vient des rapports du serveur, repart à zéro
+    /// à chaque coupure et à chaque connexion neuve, et n'existe qu'en appel connecté.
+    #[test]
+    fn the_audio_loss_follows_the_reports() {
+        let mut s = store(vec![]);
+        s.apply(Event::Voice(VoiceEvent::AudioLoss(5)));
+        assert_eq!(s.voice.audio_loss, None, "hors appel : ignoré");
+        connecting(&mut s, "t");
+        s.apply(Event::Voice(VoiceEvent::Connected));
+        assert_eq!(s.voice.audio_loss, None, "aucun rapport reçu");
+        s.apply(Event::Voice(VoiceEvent::AudioLoss(0)));
+        assert_eq!(s.voice.audio_loss, Some(0));
+        s.apply(Event::Voice(VoiceEvent::AudioLoss(25)));
+        assert_eq!(s.voice.audio_loss, Some(25));
+        s.apply(Event::Voice(VoiceEvent::Reconnecting));
+        assert_eq!(s.voice.audio_loss, None, "coupure : repart de zéro");
+        s.apply(Event::Voice(VoiceEvent::Resumed));
+        s.apply(Event::Voice(VoiceEvent::AudioLoss(7)));
+        s.voice_leave();
+        assert_eq!(s.voice.audio_loss, None);
     }
 
     /// Aperçu d'un direct : une seule requête en vol, gardée 60 s par clé ;

@@ -261,7 +261,8 @@ pub(super) struct Shown {
     pub(super) member: Option<MemberInfo>,
     pub(super) presence: Option<Presence>,
     /// Profil complet reçu (`GET /users/{id}/profile`).
-    pub(super) profile: Option<Profile>,
+    /// Partagé avec `state` : une copie par image n'est qu'un compteur.
+    pub(super) profile: Option<std::sync::Arc<Profile>>,
     pub(super) state: Option<ProfileState>,
     pub(super) note: Option<Note>,
 }
@@ -292,7 +293,7 @@ impl App {
             user: p.user(user_id).cloned(),
             member: guild_id.and_then(|g| p.member(g, user_id).cloned()),
             presence: p.presence(user_id).cloned(),
-            profile: state.as_ref().and_then(ProfileState::profile).cloned(),
+            profile: state.as_ref().and_then(ProfileState::shared),
             state,
             note: p.profiles().note(user_id).cloned(),
         };
@@ -371,6 +372,10 @@ impl App {
             crate::sonde!(ui, "profil.carte", crate::ui::releve::sonde::carte(ui));
             action = self.card_ui(ui, &t, &card, &shown);
         });
+        // Ma bulle de statut (ma propre carte) : la carte cède la place à la fenêtre du statut.
+        if self.own_bubble_gesture(&ctx) {
+            return close(&ctx);
+        }
         match action {
             Some(Action::Message) => {
                 self.store.message_user(card.user_id);
@@ -501,13 +506,13 @@ impl App {
         if self.identity_card(ui, t, name, s, bg, card) {
             *action = Some(Action::Full(Tab::About));
         }
-        if let Some(tab) = self.mutuals_ui(ui, t, s, part_gap(t, 0.0)) {
+        if let Some(tab) = self.mutuals_ui(ui, t, s, part_gap(t, 0.0), !card) {
             *action = Some(Action::Full(tab));
         }
         if s.captcha() {
             ui.add(egui::Label::new(RichText::new(pt::CAPTCHA.get(lang)).color(t.colors.danger)).wrap());
         }
-        if let Some(bio) = s.profile.as_ref().and_then(Profile::bio) {
+        if let Some(bio) = s.profile.as_deref().and_then(Profile::bio) {
             ui.add_space(part_gap(t, gap * 1.5));
             if card {
                 self.bio_folded(ui, t, user_id, guild_id, bio);
@@ -558,7 +563,7 @@ impl App {
         let user_banner = user.and_then(|u| u.banner.flatten()).or(s.profile.as_ref().and_then(|p| p.user.banner)).map(|hash| ImageRef::Banner { user_id, hash });
         // Aperçu de l'édition : l'image choisie remplace celle du profil.
         let banner = if h.banner.is_some() { None } else { guild_banner.or(user_banner) };
-        let accent = user.and_then(|u| u.accent.flatten()).or(s.profile.as_ref().and_then(|p| p.user.accent)).or(s.profile.as_ref().and_then(Profile::theme).map(|[a, _]| a)).map(cosmetics::rgb);
+        let accent = user.and_then(|u| u.accent.flatten()).or(s.profile.as_ref().and_then(|p| p.user.accent)).or(s.profile.as_deref().and_then(Profile::theme).map(|[a, _]| a)).map(cosmetics::rgb);
         let has_banner = banner.is_some() || h.banner.is_some();
         // Profil complet dans une fenêtre basse : la bannière cède la place au contenu.
         // Panneau d'un MP : la bande a la hauteur d'une bannière même sans image, comme dans le client.
@@ -572,8 +577,14 @@ impl App {
         // carte, sinon la texture recadrée changerait de taille (et serait
         // redemandée) dès que la carte bouge d'une fraction de pixel.
         band.max = band.min + egui::vec2(on_pixels(width), on_pixels(height));
-        // Le panneau d'un message privé garde le rayon des cartes ; la carte et le profil complet, celui du profil.
-        let band_r = egui::CornerRadius { sw: 0, se: 0, ..if h.panel { t.r_card() } else { t.r_profile() } };
+        // La carte, le panneau d'un message privé et le profil complet ont le rayon du profil.
+        // Panneau d'un MP calqué : la bande est posée à 2 du bord, ses coins hauts au rayon 6 (8 − 2).
+        let band_r = if h.panel && panel_inset(t) > 0.0 {
+            let r = t.r_profile();
+            egui::CornerRadius { nw: r.nw.saturating_sub(panel_inset(t) as u8), ne: r.ne.saturating_sub(panel_inset(t) as u8), sw: 0, se: 0 }
+        } else {
+            egui::CornerRadius { sw: 0, se: 0, ..t.r_profile() }
+        };
         let play = cosmetics::profile_play(ui);
         let member_avatar = member.and_then(|(guild_id, m)| Some(ImageRef::MemberAvatar { guild_id, user_id, hash: m.avatar? }));
         let base = user.map(|u| u.avatar).unwrap_or(fallback);
@@ -610,7 +621,7 @@ impl App {
         let left = if exact_card && h.themed.is_some() { pad - 2.0 } else { pad };
         let avatar_rect = pixel_square(ui, egui::pos2(top.x + left, band.bottom() - over), side);
         // Anneau de la couleur du fond à cet endroit (dégradé du thème compris).
-        let card_fill = if h.full || h.panel { c.bg1 } else { t.profile_fill() };
+        let card_fill = if h.panel { dm_panel_fill(t) } else if h.full { c.bg1 } else { t.profile_fill() };
         let ring_color = h.themed.map_or(card_fill, |th| th.at(h.window_top.unwrap_or(top.y), avatar_rect.center().y.max(band.bottom())));
         ui.painter().rect_filled(avatar_rect.expand(ring), t.r_avatar(side + 2.0 * ring), ring_color);
         let image = if h.avatar.is_some() { None } else { member_avatar.or(base.image) };
@@ -635,21 +646,36 @@ impl App {
                 t.paint_status(ui.painter(), avatar_rect, p.status, ring_color);
             }
         }
-        // Réserve sous l'en-tête : 35 sous la bande (33 avec un thème de profil), puis 12 ;
-        // la bulle du statut peut la repousser.
-        let (mut below, after, bubble_gap) = if exact_card {
-            (band.height() + if h.themed.is_some() { 33.0 } else { 35.0 }, 12.0, 0.0)
+        // Réserve sous l'en-tête : 35 sous la bande (33 avec un thème de profil), puis 12. Sur la
+        // carte calquée, la bulle est posée en absolu à côté de l'avatar, comme dans le client : elle
+        // ne repousse pas le nom (même une bulle de deux lignes ou un emoji seul de 32, dont le bas
+        // dépasse de 2 à 4 sous la réserve, côté droit, loin du nom). Ailleurs (panneau d'un MP,
+        // profil complet, hors calque), aucune réserve relevée : la bulle repousse le corps.
+        let (mut below, after) = if exact_card {
+            (band.height() + if h.themed.is_some() { 33.0 } else { 35.0 }, 12.0)
         } else {
-            (band.height() + side - over + ring, 0.0, t.spacing.item_y)
+            (band.height() + side - over + ring, 0.0)
         };
-        // Statut personnalisé en bulle de pensée, à droite de l'avatar.
-        if h.bubble
-            && let Some(a) = s.presence.as_ref().and_then(Presence::custom)
-        {
-            let left = avatar_rect.right() + ring + 2.0 * t.spacing.item_x;
-            let at = egui::pos2(left, band.bottom() + t.spacing.item_y);
-            if let Some(r) = super::profile_parts::status_bubble(ui, t, a, at, top.x + width - pad - left, ring_color) {
-                below = below.max(r.bottom() - top.y + bubble_gap);
+        // Statut personnalisé en bulle de pensée, à droite de l'avatar ; calqués : à 105 du bord de la
+        // carte (109 dans le panneau d'un MP) et 7 au-dessus du bas de la bande (valeurs relevées sur le client).
+        // Sur ma carte, la bulle se modifie ; sans statut, une invitation tient sa place.
+        if h.bubble {
+            let mine = h.card && !h.full && !h.panel && self.store.me.as_ref().is_some_and(|u| u.id == user_id);
+            let custom = s.presence.as_ref().and_then(Presence::custom);
+            let invite = (mine && custom.is_none()).then(|| Activity { kind: ActivityKind::Custom, name: String::new(), details: None, state: Some(crate::i18n::table::quick::t::ED_STATUS_HINT.get(self.lang).to_string()), emoji: None, start_ms: None, rich: None });
+            let shown = custom.or(invite.as_ref());
+            if let Some(a) = shown {
+                let (left, y) = if t.calque() { (top.x + if h.panel { 109.0 } else { 105.0 }, band.bottom() - 7.0) } else { (avatar_rect.right() + ring + 2.0 * t.spacing.item_x, band.bottom() + t.spacing.item_y) };
+                let spot = super::profile_parts::BubbleSpot { at: egui::pos2(left, y), max_width: top.x + width - pad - left, base: ring_color, themed: h.themed.is_some(), hint: custom.is_none() };
+                if let Some(r) = super::profile_parts::status_bubble(ui, t, a, spot) {
+                    if !exact_card {
+                        below = below.max(r.bottom() - top.y + t.spacing.item_y);
+                    }
+                    if mine {
+                        let can_write = self.store.account.proto_ready() && !self.store.account.proto_busy();
+                        super::profile_parts::own_bubble_ui(ui, t, self.lang, r, custom.is_some(), can_write);
+                    }
+                }
             }
         }
         ui.add_space(below + after);
@@ -711,7 +737,7 @@ impl App {
                 chip(ui, t, t::PROFILE_BOT.get(lang), c.accent, c.on_accent);
             }
         });
-        let pronouns = s.profile.as_ref().and_then(Profile::pronouns);
+        let pronouns = s.profile.as_deref().and_then(Profile::pronouns);
         let tag = look.tag();
         let badges = card && self.has_badges(s);
         if user.is_some() || pronouns.is_some() || tag.is_some() || badges {
@@ -741,7 +767,7 @@ impl App {
                     if !calque {
                         ui.add_space(t.spacing.item_y);
                     }
-                    cosmetics::tag_ui(ui, &self.images, t, &tag, true);
+                    cosmetics::tag_card_ui(ui, &self.images, t, &tag);
                 }
                 if badges {
                     if !calque {
@@ -1096,7 +1122,7 @@ pub(super) struct Header<'a> {
 
 /// Couleurs de thème du profil affiché (celles du serveur d'abord), s'il en a.
 pub(super) fn profile_theme(t: &Tokens, s: &Shown) -> Option<cosmetics::Themed> {
-    s.profile.as_ref().and_then(Profile::theme).map(|colors| cosmetics::Themed::new(t, colors))
+    s.profile.as_deref().and_then(Profile::theme).map(|colors| cosmetics::Themed::new(t, colors))
 }
 
 /// Fond en dégradé d'un profil à thème, mis à la place `bg` réservée avant
@@ -1260,9 +1286,27 @@ pub(super) fn custom_status_ui(ui: &mut egui::Ui, t: &Tokens, a: &Activity) {
     });
 }
 
+/// Marge au-dessus du bouton « Voir le profil complet » : 16 dans les préréglages calqués (pied de 72,
+/// bouton de 40 entre 16 et 16, valeurs relevées sur le client), `item_y` ailleurs.
+fn full_button_top(t: &Tokens) -> f32 {
+    if t.calque() { t.profile_pad() } else { t.spacing.item_y }
+}
+
 /// Hauteur du pied « Voir le profil complet » (bouton et marges).
 pub(super) fn full_button_height(t: &Tokens) -> f32 {
-    full_button_side(t) + t.profile_pad() + t.spacing.item_y
+    full_button_side(t) + t.profile_pad() + full_button_top(t)
+}
+
+/// Marge entre le bord du panneau de profil d'un MP et son contenu (bande comprise) : 2 dans les
+/// préréglages calqués (le panneau garde son rayon et son fond, l'intérieur est au rayon 6), rien ailleurs.
+pub(super) fn panel_inset(t: &Tokens) -> f32 {
+    if t.calque() { 2.0 } else { 0.0 }
+}
+
+/// Fond du panneau de profil d'un MP : le fond de saisie du client (Sombre, Onyx, Clair) ; le fond
+/// de la colonne des salons ailleurs, Cendre compris.
+pub(super) fn dm_panel_fill(t: &Tokens) -> Color32 {
+    if t.exact() { t.colors.bg3 } else { t.colors.bg1 }
 }
 
 /// Hauteur du bouton « Voir le profil complet » : 40 pour des contrôles de 32, comme dans le client.
@@ -1276,7 +1320,7 @@ pub(super) fn full_button(ui: &mut egui::Ui, t: &Tokens, lang: Lang, width: f32)
     let pad = t.profile_pad();
     let m = t.profile_margin();
     egui::Frame::new()
-        .inner_margin(egui::Margin { top: t.spacing.item_y.round() as i8, ..m })
+        .inner_margin(egui::Margin { top: full_button_top(t).round() as i8, ..m })
         .show(ui, |ui| super::activity::bordered_button(ui, t, pt::FULL_PROFILE.get(lang), width - 2.0 * pad, full_button_side(t)).clicked())
         .inner
 }
@@ -1686,6 +1730,63 @@ mod tests {
         click(&mut app, at);
         let text = frame(&mut app, Vec::new());
         assert!(text.contains("G  Ali"), "{text}");
+    }
+
+    /// Ligne « en commun » : dans les préréglages calqués, texte de 14 sur 18 sur la carte et de 12 sur
+    /// 16 dans le panneau d'un MP (le point compris) ; hors calque, le petit texte du thème dans les
+    /// deux cas. Mesuré sur la police réellement posée.
+    #[test]
+    fn mutuals_line_is_smaller_in_the_dm_panel() {
+        use crate::theme::Preset;
+        let mut app = app();
+        app.store.people.lock().upsert_user(alice());
+        with_full_profile(&mut app);
+        let shown = app.shown(ALICE, Some(GUILD));
+        let ctx = egui::Context::default();
+        // Corps et hauteur de ligne de chaque texte peint (« 2 amis en commun », le point…).
+        let painted = |t: &Tokens, panel: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                install(ui.ctx(), &app.store.people);
+                app.mutuals_ui(ui, t, &shown, 0.0, panel);
+            });
+            out.textures_delta.clear();
+            let mut sizes = Vec::new();
+            fn walk(s: &egui::Shape, sizes: &mut Vec<(String, f32, Option<f32>)>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        if let Some(sec) = t.galley.job.sections.first() {
+                            sizes.push((t.galley.job.text.clone(), sec.format.font_id.size, sec.format.line_height));
+                        }
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, sizes)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut sizes));
+            sizes
+        };
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = p.tokens();
+            for (panel, size, line) in [(false, 14.0, 18.0), (true, 12.0, 16.0)] {
+                let sizes = painted(&t, panel);
+                for want in ["2 amis en commun", "•"] {
+                    let got = sizes.iter().find(|(text, ..)| text == want).unwrap_or_else(|| panic!("{} : « {want} » non peint : {sizes:?}", p.key()));
+                    assert_eq!((got.1, got.2), (size, Some(line)), "{} {} panneau={panel}", p.key(), want);
+                }
+            }
+        }
+        let t = Preset::Rouille.tokens();
+        assert_eq!(painted(&t, false), painted(&t, true), "hors calque : le même texte sur la carte et dans le panneau");
+    }
+
+    /// Panneau d'un MP : le contenu est posé à 2 du bord dans les préréglages calqués, au bord ailleurs.
+    #[test]
+    fn dm_panel_content_is_inset_in_calque_only() {
+        use crate::theme::Preset;
+        for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            assert_eq!(panel_inset(&p.tokens()), 2.0, "{}", p.key());
+        }
+        assert_eq!(panel_inset(&Preset::Rouille.tokens()), 0.0);
     }
 
     /// Note modifiée dans le profil complet, puis fenêtre fermée : enregistrée une fois.

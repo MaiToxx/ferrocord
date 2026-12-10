@@ -84,6 +84,10 @@ compteurs! {
     debordements_lecture: "débordements de lecture",
     /// Trames de micro perdues : file vers le réseau pleine, ou rappel de capture manqué.
     micro_perdues: "trames de micro perdues",
+    /// Discontinuités signalées par le pilote sur un flux de capture (Xrun).
+    xruns_capture: "discontinuités de capture (Xrun)",
+    /// Paquets reçus jetés parce que la file de lecture était pleine (sortie absente).
+    paquets_lecture_jetes: "paquets de lecture jetés (file pleine)",
     /// Pire écart (en millisecondes) entre deux rappels d'un même périphérique.
     ecart_rappel_ms: "pire écart entre deux rappels (ms)",
     /// Rappels de capture qui ont pris plus de la moitié de leur période.

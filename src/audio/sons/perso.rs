@@ -66,6 +66,7 @@ pub fn noms(kind: Kind) -> [&'static str; 2] {
         Kind::ViewerJoin => ["spectateur", "viewer-join"],
         Kind::PttStart => ["parler-debut", "ptt-start"],
         Kind::PttStop => ["parler-fin", "ptt-stop"],
+        Kind::StageInvite => ["invitation-parler", "stage-invite"],
     }
 }
 

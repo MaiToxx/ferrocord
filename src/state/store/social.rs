@@ -229,6 +229,13 @@ impl Store {
         }
     }
 
+    /// Auteur et début du texte (une ligne, balises en mots) d'un message déjà en mémoire, pour
+    /// l'aperçu d'une carte ; `None` s'il n'y est pas (aucune requête n'est faite).
+    pub fn message_preview(&self, channel_id: u64, id: u64) -> Option<(String, String)> {
+        let m = self.find_message(channel_id, id)?;
+        Some((m.author.clone(), excerpt(&self.plain_text(m))))
+    }
+
     /// Mon dernier message modifiable du salon (flèche haut dans une saisie vide).
     pub fn last_own_message(&self, channel_id: u64) -> Option<&Message> {
         let me = self.me.as_ref()?.id;

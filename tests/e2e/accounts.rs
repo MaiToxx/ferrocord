@@ -29,6 +29,8 @@ const TOKEN_ENV: &str = "MTAx.Hd2W-E.pk7Jqs-FAUX";
 const OTHER: u64 = 1000000000000000077;
 /// Message reçu en direct par le compte A seulement.
 const A_ONLY: u64 = 5000000000000000300;
+/// Lecture des enregistrés et des rappels, une fois par READY.
+const SAVED_PATH: &str = "/api/v10/users/@me/saved-messages";
 
 /// Dossier temporaire supprimé à la fin.
 struct TempDir(PathBuf);
@@ -113,10 +115,16 @@ impl Bench {
         (conn, token)
     }
 
-    /// Prochaine requête HTTP : chemin et en-tête Authorization.
+    /// Prochaine requête HTTP : chemin et en-tête Authorization. La lecture des enregistrés et des
+    /// rappels, qui part une fois à chaque READY (lot L39), n'est pas comptée : ces essais jugent
+    /// ce que fait l'application pour le salon.
     fn request(&mut self) -> (String, Option<String>) {
-        let r = self.rt.block_on(self.http.next_request());
-        (r.path, r.authorization)
+        loop {
+            let r = self.rt.block_on(self.http.next_request());
+            if r.path != SAVED_PATH {
+                return (r.path, r.authorization);
+            }
+        }
     }
 }
 
@@ -255,7 +263,7 @@ fn two_accounts_switch_without_mixing() {
     assert!(!msg_ids(&app, GENERAL).contains(&A_ONLY), "session neuve : seul l'historique du serveur");
 
     // Toutes les requêtes HTTP ont porté le jeton de leur session, et rien d'autre.
-    let auths: Vec<Option<String>> = b.http.requests().into_iter().map(|r| r.authorization).collect();
+    let auths: Vec<Option<String>> = b.http.requests().into_iter().filter(|r| r.path != SAVED_PATH).map(|r| r.authorization).collect();
     assert_eq!(auths, vec![Some(TOKEN_A.into()), Some(TOKEN_B.into()), Some(TOKEN_A.into())]);
 
     // Réglages : deux comptes, identité connue, aucun jeton, A en dernier.
@@ -460,7 +468,7 @@ fn last_channel_is_restored_at_startup() {
     assert_eq!(token, TOKEN_A);
     until(&mut app, "dernier salon rouvert", |a| a.store().channel == Some(GENERAL) && msg_ids(a, GENERAL).len() == 3);
     assert_eq!(app.store().guild, Some(ALPHA));
-    let paths: Vec<String> = b.http.requests().into_iter().map(|r| r.path).collect();
+    let paths: Vec<String> = b.http.requests().into_iter().map(|r| r.path).filter(|p| p.as_str() != SAVED_PATH).collect();
     assert_eq!(paths, vec![messages_path(GENERAL) + "?limit=50"]);
 }
 

@@ -1,11 +1,12 @@
 //! MP non lus en haut du rail des serveurs : la liste montrée (avec le titre
 //! de chaque entrée et son avatar), gardée d'une image à l'autre et refaite
 //! seulement quand les non-lus, les comptes ou la liste des MP changent
-//! (`Store::unread_rev`, `Relations::rev`, la langue). Les entrées qui partent
+//! (`Store::unread_rev`, `Relations::rev`, la langue, le salon vocal où je suis). Les entrées qui partent
 //! restent le temps de leur sortie animée (`Entry::leaving`).
 
 use crate::i18n::Lang;
 use crate::state::model::Avatar;
+use crate::state::voice::MyVoice;
 use crate::state::{Rev, Store};
 
 /// Durée de l'apparition et de la disparition d'une entrée (courbe de sortie douce).
@@ -33,11 +34,13 @@ pub(super) struct Entry {
     /// Sortante : plus cliquable ni annoncée, retirée une fois sa sortie finie.
     pub leaving: bool,
     pub intro: Intro,
+    /// C'est le MP de mon appel : pastille d'appel au coin, entrée gardée même sans non-lu.
+    pub call: bool,
 }
 
 #[derive(Default)]
 pub(super) struct RailDms {
-    key: Option<(Rev, u64, Lang)>,
+    key: Option<(Rev, u64, Lang, Option<MyVoice>)>,
     /// Vrai une fois le premier affichage passé : avant, rien ne s'anime.
     primed: bool,
     pub entries: Vec<Entry>,
@@ -51,7 +54,7 @@ impl RailDms {
     /// parcours ni allocation). `animate` : la fenêtre a le focus et les
     /// animations ne sont pas réduites. `title` : nom d'un MP.
     pub(super) fn refresh(&mut self, store: &Store, lang: Lang, animate: bool, title: impl Fn(u64) -> String) {
-        let key = (store.unread_rev(), store.relations.rev(), lang);
+        let key = (store.unread_rev(), store.relations.rev(), lang, store.voice.me);
         if self.key == Some(key) {
             return;
         }
@@ -60,6 +63,7 @@ impl RailDms {
         // Les entrées présentes au premier affichage (READY compris) ne s'animent pas.
         self.primed |= store.me.is_some();
         let list = store.rail_dms();
+        let call = store.voice.me.filter(|m| m.guild_id.is_none()).map(|m| m.channel_id);
         let old = std::mem::take(&mut self.entries);
         let avatar = |c: u64| store.dms.iter().find(|d| d.id == c).map_or_else(|| Avatar::default_for(c), |d| d.avatar);
         let mut next: Vec<Entry> = list
@@ -71,7 +75,7 @@ impl RailDms {
                     None if animate => Intro::Grow,
                     None => Intro::Snap,
                 };
-                Entry { channel, count, title: title(channel), avatar: avatar(channel), leaving: false, intro }
+                Entry { channel, count, title: title(channel), avatar: avatar(channel), leaving: false, intro, call: call == Some(channel) }
             })
             .collect();
         if animate {
@@ -83,7 +87,7 @@ impl RailDms {
             }
         }
         self.entries = next;
-        self.unlisted_unread = store.dms.iter().any(|d| store.unread().contains(&d.id) && !list.iter().any(|(c, _)| *c == d.id));
+        self.unlisted_unread = store.dms.iter().any(|d| store.unread().contains(&d.id) && !list.iter().any(|(c, _)| *c == d.id) && !store.dm_muted(d.id));
     }
 
     /// Retire les entrées sortantes dont la sortie est finie.

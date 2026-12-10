@@ -28,6 +28,7 @@ mod chat;
 mod chat_head;
 mod embeds;
 mod complete;
+mod complete_popup;
 mod composer;
 mod desk;
 mod composer_emoji;
@@ -91,6 +92,8 @@ mod rail;
 mod rail_dms;
 mod rail_dnd;
 mod rail_voice;
+mod scroll_look;
+mod jump_bar;
 mod guild_create;
 // Fenêtre « Paramètres du serveur » (phase 3).
 pub mod guild_settings;
@@ -118,6 +121,7 @@ pub mod scroll;
 pub mod releve;
 #[cfg(test)]
 mod state_table;
+mod text_preview;
 mod upload;
 mod motion;
 mod util;
@@ -632,6 +636,7 @@ impl App {
         let theme = look.edited.scaled();
         look.request_zoom(&ctx, theme.layout.zoom);
         theme.apply(&ctx);
+        scroll_look::install(&ctx, &theme);
         fonts::set_family(&ctx, theme.typography.family);
         settings::shell::remember(&ctx, &theme);
         store.set_clock12(theme.layout.clock == Clock::H12);
@@ -1187,6 +1192,7 @@ impl App {
             self.theme = scaled;
             self.look.request_zoom(&self.ctx, self.theme.layout.zoom);
             self.theme.apply(&self.ctx);
+            scroll_look::install(&self.ctx, &self.theme);
             fonts::set_family(&self.ctx, self.theme.typography.family);
             settings::shell::remember(&self.ctx, &self.theme);
             // Le nouveau style ne vaut qu'à partir de l'image suivante.
@@ -1233,7 +1239,8 @@ impl App {
             return;
         }
         let t = &self.theme;
-        let area = egui::Area::new(Id::unique("toast"));
+        // Annoncée par les lecteurs d'écran comme une alerte, avec son texte pour nom.
+        let area = egui::Area::new(Id::unique("toast")).role(egui::accesskit::Role::Alert).accessible_name(toast.text.as_ref());
         let area = match slot {
             // Centrée dans sa bande : elle ne recouvre aucun message.
             Some(r) => area.pivot(egui::Align2::CENTER_CENTER).fixed_pos(r.center()),
@@ -1245,9 +1252,12 @@ impl App {
         };
         area.show(ui.ctx(), |ui| {
             if let Some(r) = slot.or(chat) {
-                ui.set_max_width((r.width() - 2.0 * t.spacing.chat_pad - t.toast_margin().sum().x).max(1.0));
+                ui.set_max_width((r.width() - 2.0 * t.spacing.chat_pad - t.toast_frame().total_margin().sum().x).max(1.0));
             }
-            t.float_frame().corner_radius(t.r_toast()).inner_margin(t.toast_margin()).show(ui, |ui| {
+            t.toast_frame().show(ui, |ui| {
+                if let Some(w) = t.toast_text_width() {
+                    ui.set_max_width(ui.max_rect().width().min(w));
+                }
                 ui.label(egui::RichText::new(toast.text.as_ref()).color(t.colors.text));
             });
         });
@@ -1370,7 +1380,10 @@ impl App {
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
         // Quand jouer les animations, d'après les réglages (lot A6).
-        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(self.local.motion_level()).in_window(self.any_window_focused()).covered(self.veiled()));
+        // Recouverte par un jeu : rien ne bouge (niveau « aucune »), une image par événement.
+        let level = if self.desk.covered { motion::Level::None } else { self.local.motion_level() };
+        let active = self.any_window_focused() && !self.desk.covered;
+        motion::set(ui.ctx(), motion::Motion::from_settings(&self.store.account, self.local.reduced_motion()).with_level(level).in_window(active).covered(self.veiled()));
         motion::set_typists(ui.ctx(), self.store.channel.unwrap_or(0), self.store.typing.all(self.store.now()));
         // Ce que les messages montrent, d'après « Texte et images » (lot restes).
         attachments::set_shown(ui.ctx(), attachments::Shown::from_settings(&self.store.account));
@@ -1941,6 +1954,21 @@ mod tests {
         }
     }
 
+    /// Liste de membres connue du serveur `guild_id` (un seul membre) : un essai qui juge le repos
+    /// n'a pas derrière lui les lignes fantômes d'une liste en cours de chargement, qui battent.
+    pub(super) fn load_members(store: &mut crate::state::Store, guild_id: u64) {
+        use crate::state::members::{GroupId, ListItem, ListMember, ListOp, ListUpdate, MemberStatus};
+        let member = ListMember { user_id: 5, name: "a".into(), avatar: crate::state::model::Avatar::default_for(5), roles: Vec::new(), status: MemberStatus::Online, activity: None, bot: false, color: 0, line: None };
+        store.apply(crate::state::Event::MemberList(ListUpdate {
+            guild_id,
+            id: "everyone".into(),
+            member_count: 1,
+            online_count: 1,
+            groups: vec![(GroupId::Online, 1)],
+            ops: vec![ListOp::Sync { range: (0, 99), items: vec![ListItem::Member(member)] }],
+        }));
+    }
+
     /// Application dessinable sans fenêtre : moi, un serveur avec icône, un
     /// MP avec avatar, liste des MP affichée ; images servies par `Recorder`.
     struct Harness {
@@ -1967,6 +1995,39 @@ mod tests {
         let mut app = super::App::with_context(ctx, offline_boot(Box::new(Offline), store, images));
         app.theme = theme;
         Harness { _rt: rt, app, urls }
+    }
+
+    /// Une notification est une alerte nommée par son texte pour les lecteurs d'écran, et dans
+    /// les préréglages calqués son cadre est celui du client (rayon 12, texte de 256 au plus).
+    #[test]
+    fn toast_is_announced_as_an_alert() {
+        use egui::accesskit::Role;
+        let long = "Une notification bien trop longue pour tenir sur une seule ligne dans la bulle, elle doit donc revenir à la ligne avant 256 de large.";
+        for (preset, wrapped) in [(Preset::Sombre, true), (Preset::Rouille, false)] {
+            let mut h = harness(preset.tokens().scaled());
+            h.app.ctx.enable_accesskit();
+            h.app.notify(long);
+            let mut out = egui::FullOutput::default();
+            for _ in 0..3 {
+                h.app.logic_pass();
+                let ctx = h.app.ctx.clone();
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+                out = ctx.run_ui(raw, |ui| h.app.ui_pass(ui));
+                out.textures_delta.clear();
+            }
+            let update = out.platform_output.accesskit_update.as_ref().unwrap_or_else(|| panic!("arbre d'accessibilité"));
+            let alert = update.nodes.iter().find(|(_, n)| n.role() == Role::Alert).unwrap_or_else(|| panic!("{} : aucun nœud d'alerte", preset.key()));
+            assert_eq!(alert.1.label(), Some(long), "{}", preset.key());
+            // Largeur du texte : bornée à 256 (280 moins les marges) dans les calqués, libre ailleurs.
+            let text = update.nodes.iter().find(|(_, n)| n.role() != Role::Alert && (n.label() == Some(long) || n.value() == Some(long))).unwrap_or_else(|| panic!("texte"));
+            let b = text.1.bounds().unwrap_or_else(|| panic!("texte sans rectangle"));
+            let width = (b.x1 - b.x0) as f32;
+            // Rouille est borné par la largeur du salon (inchangée) ; seuls les calqués ont la borne de 256.
+            // Hors calque, le texte ne reçoit aucune borne à lui : il n'est limité que par la bande
+            // du salon (ici ~248, plus que les 164 d'un cadre de 190) et la borne du thème est absente.
+            assert_eq!(preset.tokens().toast_text_width().is_some(), wrapped, "{}", preset.key());
+            assert!(if wrapped { width <= 256.5 } else { width > 200.0 }, "{} : largeur {width}", preset.key());
+        }
     }
 
     impl Harness {
@@ -2157,6 +2218,15 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
         out.textures_delta.clear();
         out
+    }
+
+    /// Rectangle d'un texte affiché (étiquette ou valeur du nœud) contenant `text` : les textes simples
+    /// n'ont pas de nom dans l'arbre, ils portent leur texte en valeur.
+    pub(super) fn find_text(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        let update = out.platform_output.accesskit_update.as_ref()?;
+        let (_, node) = update.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.contains(text)) || n.value().is_some_and(|v| v.contains(text)))?;
+        let b = node.bounds()?;
+        Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
     }
 
     /// Rectangle de l'élément dont le nom accessible contient `label`.

@@ -3,6 +3,7 @@
 //! d'un rôle en trois onglets (affichage, permissions, membres). Ce qu'un
 //! rôle au-dessus du mien interdit n'est pas proposé ; rien ne part sans geste.
 
+use crate::ui::widgets;
 use super::super::{App, ToastText};
 use super::{rgb, role_perms};
 use crate::guild_icon::{IconPicker, Outcome, Picked};
@@ -21,6 +22,8 @@ pub(super) enum Tab {
     Display,
     Permissions,
     Members,
+    /// « Voir en tant que ce rôle » : simulation locale.
+    View,
 }
 
 /// Valeurs modifiables d'un rôle.
@@ -95,6 +98,8 @@ pub(in crate::ui) struct RolesUi {
     add_query: String,
     picker: Option<IconPicker>,
     icon_failed: bool,
+    /// Aperçu : le brouillon du rôle ouvert prend un nom modifié dès qu'il existe (la barre s'affiche).
+    preview_dirty: bool,
     pub(super) members: super::members::MembersPage,
     pub(super) dialog: Option<super::member_roles::MemberDialog>,
 }
@@ -126,6 +131,7 @@ fn action_word(lang: Lang, a: RoleAction) -> &'static str {
         RoleAction::MemberRole => rt::ACTION_MEMBER_ROLE.get(lang),
         RoleAction::Nick => rt::ACTION_NICK.get(lang),
         RoleAction::Search => rt::ACTION_SEARCH.get(lang),
+        RoleAction::Filter => rt::ACTION_FILTER.get(lang),
     }
 }
 
@@ -242,6 +248,7 @@ impl App {
             "affichage" => Tab::Display,
             "permissions" => Tab::Permissions,
             "membres" => Tab::Members,
+            "voir" => Tab::View,
             _ => return false,
         };
         self.open_guild_settings(guild_id, Some(super::Page::Roles));
@@ -251,6 +258,13 @@ impl App {
         self.roles_admin.open = Some(role_id);
         self.roles_admin.tab = tab;
         true
+    }
+}
+
+impl App {
+    /// Aperçu : le rôle ouvert dans l'éditeur reçoit un nom modifié (la barre des modifications s'affiche).
+    pub fn preview_role_draft(&mut self) {
+        self.roles_admin.preview_dirty = true;
     }
 }
 
@@ -425,6 +439,11 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
     if stale {
         app.roles_admin.draft = Some(Draft { role: role_id, base: base.clone(), cur: base, icon: IconChange::Keep });
     }
+    if std::mem::take(&mut app.roles_admin.preview_dirty)
+        && let Some(d) = app.roles_admin.draft.as_mut()
+    {
+        d.cur.name.push_str(" (modifié)");
+    }
     if everyone && app.roles_admin.tab != Tab::Permissions {
         app.roles_admin.tab = Tab::Permissions;
     }
@@ -459,28 +478,66 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
         ui.label(RichText::new(kind.get(lang)).family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
         super::super::settings::note(ui, t, rt::MANAGED.get(lang));
     }
-    // Barre « modifications non enregistrées ».
+    // Barre « modifications non enregistrées » : dessinée par-dessus le bas de l'éditeur (plus dans
+    // le flux : rien ne descend quand le brouillon devient modifié), plus bas, dans la zone de défilement.
     let busy = app.store.roles_admin.pending(RoleAction::Edit, guild_id);
     let (mut reset, mut save) = (false, false);
-    if app.roles_admin.draft.as_ref().is_some_and(Draft::dirty) {
-        let guard = app.guild_settings.guard;
-        let shift = guard.offset(ui.ctx());
-        let bar = egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_row()).inner_margin(t.card_margin()).outer_margin(super::super::settings::shell::Guard::margin(shift)).show(ui, |ui| {
-            ui.set_width(ui.available_width() - shift.abs());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(rt::UNSAVED.get(lang)).color(guard.ink(t)));
-                reset = ui.add(crate::ui::form::btn(t, rt::RESET.get(lang))).clicked();
-                save = ui.add_enabled(!busy, crate::ui::form::primary(t, rt::SAVE.get(lang))).clicked();
-                if busy {
-                    crate::ui::spinner::spinner(ui);
-                }
-            });
-        });
-        // Fermeture refusée : la barre est amenée en vue.
-        if std::mem::take(&mut app.guild_settings.guard.reveal) {
-            ui.scroll_to_rect(bar.response.rect, None);
+    // Onglets.
+    let members_n = app.store.known_role_counts(guild_id).get(&role_id).copied().unwrap_or(0);
+    crate::ui::mobile::row(ui, |ui| {
+        let tabs: Vec<(Tab, String)> = if everyone {
+            vec![(Tab::Permissions, rt::TAB_PERMISSIONS.get(lang).to_string())]
+        } else {
+            vec![(Tab::Display, rt::TAB_DISPLAY.get(lang).to_string()), (Tab::Permissions, rt::TAB_PERMISSIONS.get(lang).to_string()), (Tab::Members, f::manage_members(lang, members_n)), (Tab::View, rt::TAB_VIEW_AS.get(lang).to_string())]
+        };
+        for (tab, label) in tabs {
+            if ui.selectable_label(app.roles_admin.tab == tab, label).clicked() {
+                app.roles_admin.tab = tab;
+            }
         }
+    });
+    // Pas de filet ici : le contenu de l'onglet commence par le sien (il y en avait deux).
+    ui.add_space(t.spacing.item_y);
+    if everyone {
+        super::super::settings::note(ui, t, rt::EVERYONE_NOTE.get(lang));
     }
+    let tab = app.roles_admin.tab;
+    egui::ScrollArea::vertical().id_salt(("role-editeur", role_id, tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+        match tab {
+            Tab::Display => display_tab(app, ui, t, guild_id, &role, &extra, editable),
+            Tab::Permissions => {
+                let grant = auth.grantable();
+                let App { roles_admin, .. } = app;
+                if let Some(d) = roles_admin.draft.as_mut() {
+                    role_perms::show(ui, t, lang, &mut d.cur.permissions, grant, editable, &mut roles_admin.perm_search);
+                }
+            }
+            Tab::Members => members_tab(app, ui, t, guild_id, &role, &extra),
+            Tab::View => {
+                let perms = app.roles_admin.draft.as_ref().map_or(role.permissions, |d| d.cur.permissions);
+                if let Some(g) = app.store.guilds.iter().find(|g| g.id == guild_id) {
+                    super::role_view::show(ui, t, lang, g, role_id, perms);
+                }
+            }
+        }
+        if app.roles_admin.draft.as_ref().is_some_and(Draft::dirty) {
+            use super::super::settings::shell::{notice_reset, notice_save, notice_text};
+            // Préréglages calqués : texte et boutons communs à toutes les barres ; ailleurs, ceux d'avant.
+            let calque = t.calque();
+            let notice = super::super::settings::shell::Notice {
+                text: if calque { notice_text(lang) } else { rt::UNSAVED.get(lang) },
+                ink: None,
+                reset: if calque { notice_reset(lang) } else { rt::RESET.get(lang) },
+                save: if calque { notice_save(lang, busy) } else { rt::SAVE.get(lang) },
+                busy,
+                can_save: true,
+                guard: app.guild_settings.guard,
+            };
+            (reset, save) = super::super::settings::shell::unsaved_notice(ui, t, super::super::settings::shell::notice_view(ui), &notice);
+            // Dessinée dans la zone visible : rien à amener en vue.
+            app.guild_settings.guard.reveal = false;
+        }
+    });
     if reset {
         app.roles_admin.draft = None;
         app.roles_admin.icon_failed = false;
@@ -496,37 +553,6 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
             app.guild_settings.guard.clear();
         }
     }
-    // Onglets.
-    let members_n = app.store.known_role_counts(guild_id).get(&role_id).copied().unwrap_or(0);
-    crate::ui::mobile::row(ui, |ui| {
-        let tabs: Vec<(Tab, String)> = if everyone {
-            vec![(Tab::Permissions, rt::TAB_PERMISSIONS.get(lang).to_string())]
-        } else {
-            vec![(Tab::Display, rt::TAB_DISPLAY.get(lang).to_string()), (Tab::Permissions, rt::TAB_PERMISSIONS.get(lang).to_string()), (Tab::Members, f::manage_members(lang, members_n))]
-        };
-        for (tab, label) in tabs {
-            if ui.selectable_label(app.roles_admin.tab == tab, label).clicked() {
-                app.roles_admin.tab = tab;
-            }
-        }
-    });
-    // Pas de filet ici : le contenu de l'onglet commence par le sien (il y en avait deux).
-    ui.add_space(t.spacing.item_y);
-    if everyone {
-        super::super::settings::note(ui, t, rt::EVERYONE_NOTE.get(lang));
-    }
-    let tab = app.roles_admin.tab;
-    egui::ScrollArea::vertical().id_salt(("role-editeur", role_id, tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
-        Tab::Display => display_tab(app, ui, t, guild_id, &role, &extra, editable),
-        Tab::Permissions => {
-            let grant = auth.grantable();
-            let App { roles_admin, .. } = app;
-            if let Some(d) = roles_admin.draft.as_mut() {
-                role_perms::show(ui, t, lang, &mut d.cur.permissions, grant, editable, &mut roles_admin.perm_search);
-            }
-        }
-        Tab::Members => members_tab(app, ui, t, guild_id, &role, &extra),
-    });
 }
 
 fn display_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role: &Role, extra: &RoleExtra, editable: bool) {
@@ -540,7 +566,7 @@ fn display_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role
     let Some(d) = roles_admin.draft.as_mut() else { return };
     ui.add_enabled_ui(editable, |ui| {
         super::super::settings::section(ui, t, rt::ROLE_NAME.get(lang));
-        ui.add_enabled(!extra.managed, egui::TextEdit::singleline(&mut d.cur.name).char_limit(NAME_MAX).desired_width(f32::INFINITY));
+        ui.add_enabled(!extra.managed, widgets::field_edit(t, egui::TextEdit::singleline(&mut d.cur.name).char_limit(NAME_MAX).desired_width(f32::INFINITY)));
 
         super::super::settings::section(ui, t, rt::ROLE_COLOR.get(lang));
         super::super::settings::note(ui, t, rt::COLOR_DETAIL.get(lang));
@@ -621,7 +647,7 @@ fn display_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role
             if boost.role_icons || !d.base.emoji.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(rt::EMOJI.get(lang));
-                    ui.add(egui::TextEdit::singleline(&mut d.cur.emoji).hint_text(rt::EMOJI_HINT.get(lang)).char_limit(16).desired_width(side * 6.0));
+                    ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.cur.emoji).hint_text(rt::EMOJI_HINT.get(lang)).char_limit(16).desired_width(side * 6.0)));
                 });
             }
         }
@@ -675,7 +701,7 @@ fn members_tab(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role
         let loading = app.store.roles_admin.search(guild_id).is_some_and(|s| s.loading);
         ui.horizontal(|ui| {
             let w = (ui.available_width() * 0.6).max(t.layout.button_height);
-            ui.add(egui::TextEdit::singleline(&mut app.roles_admin.add_query).hint_text(rt::SEARCH_MEMBERS.get(lang)).desired_width(w));
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut app.roles_admin.add_query).hint_text(rt::SEARCH_MEMBERS.get(lang)).desired_width(w)));
             search = ui.add_enabled(!q.is_empty() && !loading, crate::ui::form::btn(t, rt::SEARCH_SERVER.get(lang))).clicked();
             if loading {
                 crate::ui::spinner::spinner(ui);

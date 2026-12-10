@@ -85,6 +85,7 @@ pub mod t {
         SND_VIEWER_JOIN = "Spectateur de votre direct", "Viewer Joined Your Stream";
         SND_PTT_START = "Appuyer pour parler\u{a0}: début", "Push to Talk: Start";
         SND_PTT_STOP = "Appuyer pour parler\u{a0}: fin", "Push to Talk: Stop";
+        SND_STAGE_INVITE = "Invitation à parler", "Invited to Speak";
         SOMEONE = "Quelqu'un", "Someone";
         REMINDER_TITLE = "Rappel", "Reminder";
         REMINDER_BODY = "Un message enregistré vous attend dans la boîte de réception.", "A saved message is waiting in your inbox.";

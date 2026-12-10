@@ -2,6 +2,7 @@
 //! page À propos : textes complets des licences (lot C6). Chaque changement
 //! part au fil d'installation ; rien ne touche au registre ni au disque ici.
 
+use crate::ui::{form, widgets};
 use super::{note, section, toggle, value_row, App};
 use crate::i18n::table::install::{f, t as it};
 use crate::install::update::{source, Status};
@@ -39,7 +40,7 @@ impl App {
         if crate::install::setup::running_installable() {
             section(ui, t, it::SEC_INSTALL.get(lang));
             note(ui, t, it::INSTALL_TIP.get(lang));
-            if ui.button(it::INSTALL_NOW.get(lang)).clicked() {
+            if ui.add(form::page(t, it::INSTALL_NOW.get(lang))).clicked() {
                 match crate::install::setup::install_running() {
                     Ok(target) => {
                         crate::install::request_restart_as(target);
@@ -108,7 +109,7 @@ impl App {
             crate::ui::spinner::spinner(ui);
         }
         if let Some(label) = label
-            && ui.button(label.get(lang)).clicked()
+            && ui.add(form::page(t, label.get(lang))).clicked()
         {
             match &status {
                 Some(Status::Available(m)) => {
@@ -140,7 +141,7 @@ impl App {
             }
         };
         note(ui, t, &f::packages(lang, l.packages.len()));
-        ui.add(egui::TextEdit::singleline(&mut self.install.license_filter).hint_text(it::LICENSE_FILTER.get(lang)).desired_width(f32::INFINITY));
+        ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut self.install.license_filter).hint_text(it::LICENSE_FILTER.get(lang)).desired_width(f32::INFINITY)));
         let q = self.install.license_filter.trim().to_lowercase();
         let shown: Vec<usize> = (0..l.packages.len()).filter(|i| q.is_empty() || l.packages[*i].name.to_lowercase().contains(&q) || l.packages[*i].license.to_lowercase().contains(&q)).collect();
         let row = ui.text_style_height(&egui::TextStyle::Body) + t.spacing.item_y;

@@ -10,7 +10,7 @@ use eframe::egui::{self, emath::lerp, vec2, Pos2, Sense, Shape, Stroke};
 use std::time::Duration;
 
 /// Images par seconde de l'animation : assez pour qu'elle reste fluide à l'œil.
-pub const FPS: u64 = 30;
+pub const FPS: u64 = 25;
 
 /// Arc dessiné quand rien ne bouge (degrés) : trois quarts de tour, ouvert en haut à droite.
 const STILL: (f64, f64) = (0.0, 270.0);
@@ -33,10 +33,12 @@ pub(super) fn tinted(ui: &mut egui::Ui, color: egui::Color32) -> egui::Response 
             // « Réduire les animations », cran « aucune » : arc fixe, aucune image demandée.
             (STILL.0.to_radians(), STILL.1.to_radians())
         } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(1000 / FPS));
+            // Fenêtre inactive : même cadence que les points d'écriture (12 images par seconde).
+            let ms = if super::motion::idle(ui.ctx()) { super::motion::dur::IDLE_FRAME_MS } else { 1000 / FPS };
+            ui.ctx().request_repaint_after(crate::rendu::cadence::wake_after(Duration::from_millis(ms)));
             // Temps arrondi au pas de l'animation : une image due à autre chose
             // (souris) ne la fait pas avancer plus vite.
-            let step = 1.0 / FPS as f64;
+            let step = ms as f64 / 1000.0;
             let time = (ui.input(|i| i.time) / step).floor() * step;
             let start_angle = time * std::f64::consts::TAU;
             (start_angle, start_angle + 240f64.to_radians() * time.sin())
@@ -75,7 +77,28 @@ mod tests {
         for d in delays.into_iter().skip(3) {
             let d = d.expect("fenêtre principale");
             assert!(d >= Duration::from_millis(1000 / FPS - 2), "{d:?}");
-            assert!(d <= Duration::from_millis(1000 / FPS), "{d:?}");
+            // Calé sur la grille commune des animations : moins de 20 ms de plus.
+            assert!(d < Duration::from_millis(1000 / FPS) + crate::rendu::cadence::GRID, "{d:?}");
+        }
+    }
+
+    /// Fenêtre inactive : réveil d'au moins 66 ms, comme les points d'écriture.
+    #[test]
+    fn beats_slower_when_no_window_is_active() {
+        let ctx = egui::Context::default();
+        crate::ui::motion::set(&ctx, crate::ui::motion::Motion::default().with_level(crate::ui::motion::Level::Full).in_window(false));
+        let mut delays = Vec::new();
+        for i in 0..6 {
+            let input = egui::RawInput { time: Some(f64::from(i) * 0.01), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                spinner(ui);
+            });
+            out.textures_delta.clear();
+            delays.push(out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay));
+        }
+        for d in delays.into_iter().skip(3) {
+            let d = d.expect("fenêtre principale");
+            assert!(d >= Duration::from_millis(66), "{d:?}");
         }
     }
 

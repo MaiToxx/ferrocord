@@ -15,6 +15,7 @@
 //! Direct3D 12, la cadence reste celle de l'écran.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 /// Intervalle d'échange le plus long qu'acceptent ANGLE et DXGI.
 pub const MAX_INTERVAL: u32 = 4;
@@ -27,6 +28,116 @@ pub fn interval(hz: u32, limit: Option<u32>) -> u32 {
     match limit {
         Some(limit) if limit > 0 => ((hz + limit / 10) / limit).clamp(1, MAX_INTERVAL),
         _ => 1,
+    }
+}
+
+/// Où est la fenêtre de Ferrocord, pour ce qui est de la cadence qu'elle mérite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Presence {
+    /// Une fenêtre de Ferrocord est au premier plan : le réglage de l'utilisateur.
+    #[default]
+    Active,
+    /// Aucune n'est au premier plan : au plus 60 images par seconde.
+    Inactive,
+    /// Recouverte par une fenêtre plein écran d'un autre programme : le plus lent possible.
+    Covered,
+}
+
+/// Limite d'images par seconde à appliquer, sachant le réglage `limit` (`None` : l'écran) et
+/// la présence de la fenêtre. Une fenêtre inactive n'a pas besoin de plus de 60 images par
+/// seconde ; une fenêtre recouverte n'a besoin que d'une image par événement.
+pub fn limit_for(limit: Option<u32>, presence: Presence) -> Option<u32> {
+    match presence {
+        Presence::Active => limit,
+        Presence::Inactive => Some(limit.map_or(INACTIVE_FPS, |l| l.min(INACTIVE_FPS))),
+        Presence::Covered => Some(1),
+    }
+}
+
+/// Images par seconde au plus d'une fenêtre inactive.
+const INACTIVE_FPS: u32 = 60;
+
+/// Pas de la grille commune des animations décoratives (GIF, emojis, effets, points
+/// d'écriture, squelettes, indicateur de chargement) : 50 Hz, le plus petit délai que
+/// respectent les navigateurs pour un GIF.
+pub const GRID: Duration = Duration::from_millis(20);
+
+/// Délai à demander, `elapsed` après l'origine de l'horloge commune, pour se réveiller
+/// `delay` plus tard, arrondi au multiple suivant de [`GRID`]. Jamais plus court que `delay`,
+/// jamais plus long de `GRID`. Sans cela, chaque animation garde sa phase et la fenêtre se
+/// réveille à la somme de leurs cadences ; calées sur la même grille, leurs échéances voisines
+/// se réunissent en un seul réveil, et la fenêtre ne dépasse jamais 50 réveils par seconde.
+pub fn snap(elapsed: Duration, delay: Duration) -> Duration {
+    let grid = GRID.as_nanos();
+    let due = elapsed.as_nanos() + delay.as_nanos();
+    let on_grid = due.div_ceil(grid) * grid;
+    Duration::from_nanos(u64::try_from(on_grid - elapsed.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// [`snap`] sur l'horloge du processus : la même origine pour toutes les animations.
+pub fn wake_after(delay: Duration) -> Duration {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    snap(ORIGIN.get_or_init(Instant::now).elapsed(), delay)
+}
+
+/// Écart minimal entre deux déplacements du pointeur transmis à l'interface, sans bouton
+/// enfoncé : 60 par seconde. Chaque déplacement redessine toute la fenêtre ; une souris à
+/// 1 000 Hz la ferait redessiner à la cadence maximale pour rien, car rien ne change sous
+/// le pointeur entre deux images de 8 ms (mesures du lot « cadence », `docs/mesures.md`).
+pub const POINTER_PERIOD: Duration = Duration::from_nanos(16_666_667);
+
+/// Bridage des déplacements du pointeur en service (limite de 120 images par seconde ou de l'écran).
+static POINTER_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Règle le bridage : en service si la limite d'images effective dépasse 60 (`None` : l'écran).
+/// À 60 et en dessous, l'intervalle d'échange borne déjà les images.
+pub fn limit_pointer(limit: Option<u32>) {
+    POINTER_LIMITED.store(limit.is_none_or(|l| l > 60), Relaxed);
+}
+
+/// Le bridage des déplacements du pointeur est-il en service ?
+pub fn pointer_limited() -> bool {
+    POINTER_LIMITED.load(Relaxed)
+}
+
+/// Bride une suite d'événements à un par [`POINTER_PERIOD`] : le premier passe, les suivants
+/// sont retenus (le dernier remplace le précédent) jusqu'à l'échéance ou jusqu'à ce que l'appelant
+/// les réclame. Un événement n'est jamais perdu en dernier : seul l'intermédiaire l'est.
+#[derive(Debug)]
+pub struct Throttle<T> {
+    last: Option<Instant>,
+    held: Option<T>,
+}
+
+impl<T> Default for Throttle<T> {
+    fn default() -> Self {
+        Throttle { last: None, held: None }
+    }
+}
+
+impl<T> Throttle<T> {
+    /// Un événement arrive à `now` : à transmettre tout de suite (`Some`), ou retenu (`None`).
+    pub fn offer(&mut self, now: Instant, event: T) -> Option<T> {
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= POINTER_PERIOD) {
+            self.last = Some(now);
+            self.held = None;
+            Some(event)
+        } else {
+            self.held = Some(event);
+            None
+        }
+    }
+
+    /// L'événement retenu, à transmettre avant tout autre événement ou à l'échéance.
+    pub fn release(&mut self, now: Instant) -> Option<T> {
+        let event = self.held.take()?;
+        self.last = Some(now);
+        Some(event)
+    }
+
+    /// Instant où l'événement retenu doit partir (`None` : rien de retenu).
+    pub fn due(&self) -> Option<Instant> {
+        self.held.as_ref().and(self.last).map(|t| t + POINTER_PERIOD)
     }
 }
 
@@ -126,6 +237,8 @@ pub fn watch_window(hwnd: isize) {
     sys::WINDOW.store(hwnd, Relaxed);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = hwnd;
+    // La même fenêtre sert à savoir si un jeu la recouvre.
+    crate::platform::couverture::watch_window(hwnd);
 }
 
 /// Tout l'`unsafe` de la cadence : la question à Windows et les trois fonctions d'EGL.
@@ -254,6 +367,115 @@ mod tests {
         // Cadence inconnue ou limite nulle : rien ne change.
         assert_eq!(interval(0, Some(120)), 1);
         assert_eq!(interval(239, Some(0)), 1);
+    }
+
+    #[test]
+    fn la_limite_suit_la_presence_de_la_fenetre() {
+        // Fenêtre active : le réglage, tel quel.
+        for limit in [None, Some(60), Some(120)] {
+            assert_eq!(limit_for(limit, Presence::Active), limit);
+        }
+        // Inactive : 60 au plus, jamais plus que le réglage.
+        assert_eq!(limit_for(None, Presence::Inactive), Some(60));
+        assert_eq!(limit_for(Some(120), Presence::Inactive), Some(60));
+        assert_eq!(limit_for(Some(30), Presence::Inactive), Some(30));
+        // Recouverte : l'intervalle le plus long, sur tout écran.
+        for hz in [60, 144, 239, 360] {
+            assert_eq!(interval(hz, limit_for(Some(120), Presence::Covered)), (hz).clamp(1, MAX_INTERVAL), "{hz} Hz");
+        }
+        assert_eq!(interval(239, limit_for(None, Presence::Inactive)), 4, "239 Hz inactif : 59,75 images par seconde");
+        assert_eq!(interval(239, limit_for(Some(120), Presence::Covered)), MAX_INTERVAL);
+    }
+
+    #[test]
+    fn la_grille_arrondit_au_pas_suivant_sans_raccourcir() {
+        let ms = Duration::from_millis;
+        assert_eq!(snap(ms(0), ms(30)), ms(40));
+        assert_eq!(snap(ms(7), ms(30)), ms(33));
+        assert_eq!(snap(ms(10), ms(30)), ms(30));
+        assert_eq!(snap(ms(1234), ms(0)), ms(6));
+        for e in 0..200u64 {
+            for d in [1u64, 19, 20, 21, 33, 40, 100] {
+                let got = snap(ms(e), ms(d));
+                assert!(got >= ms(d) && got < ms(d) + GRID, "{e} {d} : {got:?}");
+                assert_eq!((e + got.as_millis() as u64) % 20, 0, "sur la grille : {e} {d}");
+            }
+        }
+        // L'horloge réelle donne un délai dans les mêmes bornes.
+        let d = wake_after(ms(30));
+        assert!(d >= ms(30) && d < ms(50), "{d:?}");
+    }
+
+    /// Quatre lecteurs de phases différentes à 30 ms : sur une seconde, au plus 50 instants de
+    /// réveil distincts (environ 130 sans grille).
+    #[test]
+    fn quatre_lecteurs_de_phases_differentes_ne_font_que_cinquante_reveils_par_seconde() {
+        fn wakes(grid: bool) -> usize {
+            let ms = Duration::from_millis;
+            let mut due: Vec<Duration> = [0u64, 7, 13, 22].iter().map(|p| ms(*p)).collect();
+            let (mut t, mut count) = (Duration::ZERO, 0);
+            while t < ms(1000) {
+                let next = *due.iter().min().expect("des lecteurs");
+                let delay = next.saturating_sub(t);
+                // Chaque lecteur demande son réveil après sa propre échéance ; egui garde le plus proche.
+                t += if grid { snap(t, delay) } else { delay };
+                count += usize::from(t < ms(1000));
+                for d in &mut due {
+                    while *d <= t {
+                        *d += ms(30);
+                    }
+                }
+            }
+            count
+        }
+        assert!(wakes(false) > 60, "sans grille : {}", wakes(false));
+        assert!(wakes(true) <= 50, "avec la grille : {}", wakes(true));
+    }
+
+    /// Une rafale de déplacements (1 000 par seconde) ne donne qu'un événement par 16,7 ms ; le
+    /// dernier n'est jamais perdu.
+    #[test]
+    fn le_brideur_laisse_passer_soixante_deplacements_par_seconde_sans_perdre_le_dernier() {
+        let t0 = Instant::now();
+        let mut b = Throttle::default();
+        let mut sent = Vec::new();
+        for n in 0..1000u32 {
+            let now = t0 + Duration::from_millis(u64::from(n));
+            // L'échéance passée est servie avant l'événement suivant.
+            if b.due().is_some_and(|d| d <= now) {
+                sent.extend(b.release(now));
+            }
+            sent.extend(b.offer(now, n));
+        }
+        assert!(sent.len() <= 61, "{} événements en 1 s", sent.len());
+        assert!(sent.len() >= 55, "{} : assez pour suivre la main", sent.len());
+        assert!(sent.windows(2).all(|w| w[0] < w[1]), "dans l'ordre");
+        // Rafale finie : le dernier retenu part à l'échéance, ou avant un autre événement.
+        match b.due() {
+            Some(d) => assert_eq!(b.release(d), Some(999), "le dernier déplacement est livré"),
+            None => assert_eq!(sent.last(), Some(&999)),
+        }
+        assert_eq!(b.due(), None);
+        // Un déplacement isolé passe tout de suite.
+        let mut b = Throttle::default();
+        assert_eq!(b.offer(t0, 1), Some(1));
+        assert_eq!(b.offer(t0 + Duration::from_millis(2), 2), None);
+        assert_eq!(b.release(t0 + Duration::from_millis(3)), Some(2), "réclamé avant un clic");
+        assert_eq!(b.release(t0 + Duration::from_millis(4)), None);
+        assert_eq!(b.offer(t0 + Duration::from_millis(40), 3), Some(3));
+    }
+
+    #[test]
+    fn le_brideur_n_est_en_service_qu_au_dessus_de_soixante() {
+        limit_pointer(Some(120));
+        assert!(pointer_limited());
+        limit_pointer(None);
+        assert!(pointer_limited());
+        limit_pointer(Some(60));
+        assert!(!pointer_limited());
+        limit_pointer(Some(1));
+        assert!(!pointer_limited());
+        limit_pointer(Some(120));
     }
 
     #[test]

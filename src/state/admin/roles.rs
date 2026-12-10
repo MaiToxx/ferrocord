@@ -25,6 +25,8 @@ pub const NICK_MAX: usize = 32;
 /// Résultats demandés à la recherche de membres (la documentation borne à 1 000).
 pub const SEARCH_LIMIT: u32 = 100;
 pub const QUERY_MAX: usize = 100;
+/// Noms d'utilisateur d'une recherche avancée.
+pub const FILTER_NAMES: usize = 10;
 
 /// Couleurs proposées par Discord pour un rôle (valeurs de rôle, pas des
 /// couleurs d'interface : elles ne dépendent pas du thème).
@@ -105,6 +107,28 @@ pub enum RolesCmd {
     Nick { guild_id: u64, user_id: u64, nick: String },
     /// `GET /guilds/{id}/members/search`.
     Search { guild_id: u64, query: String },
+    /// `POST /guilds/{id}/members-search` : recherche avec filtres.
+    Filter { guild_id: u64, query: MemberQuery },
+}
+
+/// Filtres de la recherche avancée des membres (`members-search`). Les dates
+/// sont des millisecondes Unix, calculées par l'appelant (l'horloge n'est pas lue ici).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberQuery {
+    /// Noms d'utilisateur exacts (l'un ou l'autre).
+    pub usernames: Vec<String>,
+    pub role: Option<u64>,
+    /// Arrivée sur le serveur : (au plus tôt, au plus tard).
+    pub joined: (Option<i64>, Option<i64>),
+    /// Création du compte : (au plus tôt, au plus tard), envoyée comme intervalle d'identifiants
+    /// d'utilisateur (le flocon contient l'instant de création).
+    pub created: (Option<i64>, Option<i64>),
+}
+
+impl MemberQuery {
+    pub fn is_empty(&self) -> bool {
+        *self == MemberQuery::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,6 +140,7 @@ pub enum RoleAction {
     MemberRole,
     Nick,
     Search,
+    Filter,
 }
 
 /// Réseau -> magasin.
@@ -135,6 +160,8 @@ pub enum RolesEvent {
     /// les tables des membres (`people`).
     MemberDone { action: RoleAction, guild_id: u64, user_id: u64, role_id: Option<u64> },
     Found { guild_id: u64, query: String, users: Vec<u64> },
+    /// Résultat de la recherche avancée : les membres lus, et le total annoncé par Discord.
+    Filtered { guild_id: u64, users: Vec<u64>, total: Option<u64> },
     Failed { action: RoleAction, guild_id: u64, user_id: Option<u64>, role_id: Option<u64>, problem: Problem },
 }
 
@@ -151,6 +178,10 @@ pub struct Search {
     pub query: String,
     pub loading: bool,
     pub users: Vec<u64>,
+    /// Résultat de la recherche avancée (filtres) plutôt que d'une recherche par nom.
+    pub filtered: bool,
+    /// Nombre total de résultats annoncé par Discord (recherche avancée).
+    pub total: Option<u64>,
 }
 
 #[derive(Default)]
@@ -423,8 +454,31 @@ impl Store {
             return false;
         }
         let users = self.roles_admin.search.remove(&guild_id).map(|s| s.users).unwrap_or_default();
-        self.roles_admin.search.insert(guild_id, Search { query: q, loading: true, users });
+        self.roles_admin.search.insert(guild_id, Search { query: q, loading: true, users, ..Search::default() });
         true
+    }
+
+    /// Recherche avancée (geste de l'utilisateur) : au moins un filtre, une à la fois.
+    pub fn filter_members(&mut self, guild_id: u64, query: MemberQuery) -> bool {
+        let mut query = query;
+        query.usernames = query.usernames.iter().map(|n| n.trim().chars().take(QUERY_MAX).collect::<String>()).filter(|n| !n.is_empty()).take(FILTER_NAMES).collect();
+        if query.is_empty() || self.roles_admin.search(guild_id).is_some_and(|s| s.loading) {
+            return false;
+        }
+        if !self.roles_cmd(RoleAction::Filter, guild_id, RolesCmd::Filter { guild_id, query }) {
+            return false;
+        }
+        let was = self.roles_admin.search.remove(&guild_id).unwrap_or_default();
+        self.roles_admin.search.insert(guild_id, Search { loading: true, ..was });
+        true
+    }
+
+    /// Abandonne le résultat de la recherche avancée : la liste redevient celle des membres connus.
+    pub fn clear_member_filter(&mut self, guild_id: u64) {
+        if self.roles_admin.search.get(&guild_id).is_some_and(|s| s.filtered && !s.loading) {
+            self.roles_admin.search.remove(&guild_id);
+            self.roles_admin.bump();
+        }
     }
 
     /// Membres connus d'un serveur (liste des membres, messages, recherche).
@@ -513,7 +567,11 @@ impl Store {
             },
             RolesEvent::Found { guild_id, query, users } => {
                 s.pending.remove(&(RoleAction::Search, guild_id));
-                s.search.insert(guild_id, Search { query, loading: false, users });
+                s.search.insert(guild_id, Search { query, loading: false, users, ..Search::default() });
+            }
+            RolesEvent::Filtered { guild_id, users, total } => {
+                s.pending.remove(&(RoleAction::Filter, guild_id));
+                s.search.insert(guild_id, Search { query: String::new(), loading: false, users, filtered: true, total });
             }
             RolesEvent::Failed { action, guild_id, user_id, role_id, problem } => {
                 s.pending.remove(&(action, guild_id));
@@ -524,7 +582,7 @@ impl Store {
                     (RoleAction::Nick, Some(u), _) => {
                         s.nicks.remove(&(guild_id, u));
                     }
-                    (RoleAction::Search, ..) => {
+                    (RoleAction::Search | RoleAction::Filter, ..) => {
                         if let Some(x) = s.search.get_mut(&guild_id) {
                             x.loading = false;
                         }
@@ -570,6 +628,26 @@ mod tests {
 
     fn roles_cmds(s: &mut Store) -> Vec<RolesCmd> {
         s.take_commands().into_iter().filter_map(|c| if let Cmd::Roles(r) = c { Some(r) } else { None }).collect()
+    }
+
+    #[test]
+    fn advanced_member_search_needs_a_filter_and_keeps_its_result_until_cleared() {
+        let mut s = store();
+        assert!(!s.filter_members(G, MemberQuery::default()), "aucun filtre");
+        assert!(!s.filter_members(G, MemberQuery { usernames: vec!["  ".into()], ..Default::default() }), "nom vide");
+        let q = MemberQuery { usernames: vec![" alice ".into()], role: Some(R1), ..Default::default() };
+        assert!(s.filter_members(G, q));
+        assert!(!s.filter_members(G, MemberQuery { role: Some(R2), ..Default::default() }), "une recherche à la fois");
+        assert_eq!(roles_cmds(&mut s), vec![RolesCmd::Filter { guild_id: G, query: MemberQuery { usernames: vec!["alice".into()], role: Some(R1), ..Default::default() } }]);
+        s.apply(Event::Roles(RolesEvent::Filtered { guild_id: G, users: vec![BOB], total: Some(40) }));
+        let found = s.roles_admin.search(G).cloned().unwrap_or_default();
+        assert_eq!((found.filtered, found.loading, found.users, found.total), (true, false, vec![BOB], Some(40)));
+        // Une recherche par nom remplace le résultat ; une recherche avancée refusée le laisse en place.
+        assert!(s.filter_members(G, MemberQuery { role: Some(R2), ..Default::default() }));
+        s.apply(Event::Roles(RolesEvent::Failed { action: RoleAction::Filter, guild_id: G, user_id: None, role_id: None, problem: Problem::Forbidden }));
+        assert!(s.roles_admin.search(G).is_some_and(|x| x.filtered && !x.loading));
+        s.clear_member_filter(G);
+        assert!(s.roles_admin.search(G).is_none());
     }
 
     #[test]

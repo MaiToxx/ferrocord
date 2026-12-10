@@ -523,3 +523,54 @@ fn embed_widths_are_kept_per_slot_and_key() {
     b.embed_widths.put(2, 1, [3.0, 4.0]);
     assert_eq!(a, b, "la mémoire ne compte pas dans l'égalité");
 }
+
+// ------------------------------------------------------------------ mentions de salon typées et balises `<id:…>` (lot L24)
+
+/// Résolveur d'essai : le salon 7 est vocal, le 8 un forum ; les trois balises `<id:…>` sont traduites.
+struct Typed;
+
+impl Resolve for Typed {
+    fn user(&self, _: u64) -> String {
+        "inconnu".into()
+    }
+    fn role(&self, _: u64) -> (String, u32) {
+        ("rôle".into(), 0)
+    }
+    fn channel(&self, id: u64) -> String {
+        format!("salon{id}")
+    }
+    fn channel_mark(&self, id: u64) -> Option<ChannelMark> {
+        match id {
+            7 => Some(ChannelMark::Voice),
+            8 => Some(ChannelMark::Forum),
+            _ => None,
+        }
+    }
+    fn guide(&self, which: Guide) -> Option<String> {
+        Some(format!("{which:?}"))
+    }
+    fn time(&self, _: i64, _: TimeStyle) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn channel_mentions_carry_their_type() {
+    let d = parse("<#7> <#8> <#9>", &Typed);
+    let kinds: Vec<_> = d.blocks[0].spans.iter().filter_map(|s| if let SpanKind::Mention(m) = &s.kind { Some((*m, s.text.clone())) } else { None }).collect();
+    assert_eq!(kinds, vec![(Mention::Typed { id: 7, mark: ChannelMark::Voice }, "#salon7".into()), (Mention::Typed { id: 8, mark: ChannelMark::Forum }, "#salon8".into()), (Mention::Channel(9), "#salon9".into())]);
+}
+
+#[test]
+fn guide_tags_become_text_pills() {
+    let d = parse("va dans <id:customize>, <id:browse> ou <id:guide>", &Typed);
+    let guides: Vec<_> = d.blocks[0].spans.iter().filter_map(|s| if let SpanKind::Mention(Mention::Guide(g)) = &s.kind { Some((*g, s.text.as_str())) } else { None }).collect();
+    assert_eq!(guides, vec![(Guide::Customize, "Customize"), (Guide::Browse, "Browse"), (Guide::Guide, "Guide")]);
+    // Autre nom, ou résolveur sans traduction : la balise reste du texte.
+    for src in ["<id:autre>", "<id:>"] {
+        let d = parse(src, &Typed);
+        assert!(d.blocks[0].spans.iter().all(|s| s.kind == SpanKind::Text), "{src}");
+    }
+    let d = doc("<id:guide>");
+    assert!(d.blocks[0].spans.iter().all(|s| s.kind == SpanKind::Text));
+}

@@ -1,6 +1,7 @@
 //! Pages du compte : Mon compte, Profil, Applications autorisées, Appareils,
 //! Comptes liés, Facturation, et la page Ferrocord.
 
+use crate::ui::{form, widgets};
 use super::{in_discord, note, section, value_row, Confirm, App};
 use crate::i18n::table::s::{f as sf, t as st};
 use crate::i18n::{time, Lang};
@@ -51,6 +52,8 @@ pub(in crate::ui) struct Drafts {
     nick: String,
     show_email: bool,
     show_phone: bool,
+    /// Aperçu : texte ajouté à la bio dès que le brouillon du profil existe (la barre s'affiche).
+    preview_bio: Option<String>,
 }
 
 /// Brouillon du profil du compte, partagé par la page Profils et par
@@ -238,14 +241,14 @@ impl App {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(super::DISCORD_WEB));
                     }
                 } else {
-                    in_discord(ui, lang, label.get(lang), tip.get(lang));
+                    in_discord(ui, t, lang, label.get(lang), tip.get(lang));
                 }
             }
         });
 
         section(ui, t, st::SAVED_ACCOUNTS.get(lang));
         note(ui, t, st::SAVED_ACCOUNTS_TIP.get(lang));
-        let open = if t.calque() { row_button(ui, t, st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() } else { ui.button(st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() };
+        let open = if t.calque() { row_button(ui, t, st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() } else { ui.add(form::page(t, st::OPEN_ACCOUNT_SWITCHER.get(lang))).clicked() };
         if open {
             self.params.open = false;
             self.menu_open = true;
@@ -294,6 +297,48 @@ impl App {
         edit
     }
 
+    /// Envoie les modifications du profil ; le brouillon devient la nouvelle base, ou, refusé, la page
+    /// repart du profil rétabli.
+    fn send_profile(&mut self, edit: Option<ProfileEdit>) {
+        if let Some(edit) = edit {
+            match self.store.account.save_profile(edit) {
+                Ok(()) => self.params.drafts.profile = None,
+                Err(r) => self.refused(r),
+            }
+        }
+    }
+
+    /// Barre commune des modifications non enregistrées du profil, flottante au bas de la page
+    /// (préréglages calqués) : « Réinitialiser » reprend le profil reçu, « Enregistrer » l'envoie.
+    fn profile_bar(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        let lang = self.lang;
+        let busy = self.store.account.profile_busy();
+        let Some((base, draft)) = &mut self.params.drafts.profile else { return };
+        let edit = draft.edit(base, None);
+        if edit.is_empty() && !busy {
+            return;
+        }
+        let notice = super::shell::Notice {
+            text: super::shell::notice_text(lang),
+            ink: None,
+            reset: super::shell::notice_reset(lang),
+            save: super::shell::notice_save(lang, busy),
+            busy,
+            can_save: !edit.is_empty(),
+            guard: super::shell::Guard::default(),
+        };
+        let (reset, save) = super::shell::unsaved_notice(ui, t, super::shell::notice_view(ui), &notice);
+        if reset {
+            *draft = ProfileDraft::of(base, None);
+        }
+        self.send_profile(save.then_some(edit));
+    }
+
+    /// Aperçu : le brouillon du profil reçoit un texte de plus dans la bio (la barre des modifications s'affiche).
+    pub fn preview_profile_draft(&mut self, text: &str) {
+        self.params.drafts.preview_bio = Some(text.to_string());
+    }
+
     pub(super) fn page_profile(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let lang = self.lang;
         if self.store.account.profile == Remote::Idle {
@@ -314,17 +359,22 @@ impl App {
             if reset {
                 d.profile = Some((p.clone(), ProfileDraft::of(&p, None)));
             }
+            if let Some(text) = d.preview_bio.take()
+                && let Some((_, draft)) = &mut d.profile
+            {
+                draft.bio.push_str(&text);
+            }
             let mut save = None;
             if let Some((base, draft)) = &mut d.profile {
                 super::super::appearance::row(ui, st::DISPLAY_NAME.get(lang), st::DISPLAY_NAME_TIP.get(lang), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut draft.global_name).char_limit(32).desired_width(f32::INFINITY));
+                    ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut draft.global_name).char_limit(32).desired_width(f32::INFINITY)));
                 });
                 super::super::appearance::row(ui, st::PRONOUNS.get(lang), st::PRONOUNS_TIP.get(lang), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut draft.pronouns).char_limit(40).desired_width(f32::INFINITY));
+                    ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut draft.pronouns).char_limit(40).desired_width(f32::INFINITY)));
                 });
                 // Même encre que les libellés des lignes voisines (il restait gris).
                 ui.label(RichText::new(st::BIO.get(lang)).color(ui.visuals().strong_text_color())).on_hover_text(st::BIO_TIP.get(lang));
-                ui.add(egui::TextEdit::multiline(&mut draft.bio).char_limit(190).desired_rows(3).desired_width(f32::INFINITY));
+                ui.add(widgets::field_area(t, egui::TextEdit::multiline(&mut draft.bio).char_limit(190).desired_rows(3).desired_width(f32::INFINITY)));
                 super::super::appearance::row(ui, st::ACCENT.get(lang), st::ACCENT_TIP.get(lang), |ui| {
                     let mut on = draft.accent.is_some();
                     if crate::ui::choice::check_box(ui, t, &mut on, ()).changed() {
@@ -334,28 +384,24 @@ impl App {
                         ui.color_edit_button_srgb(c);
                     }
                 });
-                let edit = draft.edit(base, None);
-                ui.add_space(t.spacing.item_y);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && !edit.is_empty(), egui::Button::new(st::SAVE.get(lang))).clicked() {
-                        save = Some(edit.clone());
-                    }
-                    if ui.add_enabled(!busy && !edit.is_empty(), egui::Button::new(st::CANCEL.get(lang))).clicked() {
-                        *draft = ProfileDraft::of(base, None);
-                    }
-                    if busy {
-                        ui.label(RichText::new(st::SAVING.get(lang)).color(t.colors.muted));
-                    }
-                });
-            }
-            if let Some(edit) = save {
-                match self.store.account.save_profile(edit) {
-                    // Le brouillon devient la nouvelle base : refusé, la page
-                    // repart du profil rétabli.
-                    Ok(()) => self.params.drafts.profile = None,
-                    Err(r) => self.refused(r),
+                // Calqués : la barre commune flotte au bas de la page (dessinée en fin de page).
+                if !t.calque() {
+                    let edit = draft.edit(base, None);
+                    ui.add_space(t.spacing.item_y);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy && !edit.is_empty(), form::page_primary(t, st::SAVE.get(lang))).clicked() {
+                            save = Some(edit.clone());
+                        }
+                        if ui.add_enabled(!busy && !edit.is_empty(), form::page(t, st::CANCEL.get(lang))).clicked() {
+                            *draft = ProfileDraft::of(base, None);
+                        }
+                        if busy {
+                            ui.label(RichText::new(st::SAVING.get(lang)).color(t.colors.muted));
+                        }
+                    });
                 }
             }
+            self.send_profile(save);
         }
         self.avatar_editor(ui, t);
 
@@ -383,8 +429,8 @@ impl App {
             let saving = self.store.account.nick_saving.is_some();
             let mut send = false;
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.nick).char_limit(32).hint_text(st::NICK_HINT.get(lang)));
-                send = ui.add_enabled(!saving, egui::Button::new(st::SAVE.get(lang))).clicked();
+                ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.nick).char_limit(32).hint_text(st::NICK_HINT.get(lang))));
+                send = ui.add_enabled(!saving, form::page_primary(t, st::SAVE.get(lang))).clicked();
                 if saving {
                     ui.label(RichText::new(st::SAVING.get(lang)).color(t.colors.muted));
                 }
@@ -395,6 +441,9 @@ impl App {
                     self.refused(r);
                 }
             }
+        }
+        if t.calque() {
+            self.profile_bar(ui, t);
         }
     }
 
@@ -430,13 +479,13 @@ impl App {
                 ui.horizontal(|ui| {
                     if asking {
                         ui.label(RichText::new(st::LOGOUT_SESSION_CONFIRM.get(lang)).color(t.colors.danger));
-                        if ui.button(st::LOGOUT_SESSION.get(lang)).clicked() {
+                        if ui.add(form::page_danger(t, st::LOGOUT_SESSION.get(lang))).clicked() {
                             action = Some((s.id_hash.clone(), true));
                         }
-                        if ui.button(st::CANCEL.get(lang)).clicked() {
+                        if ui.add(form::page(t, st::CANCEL.get(lang))).clicked() {
                             action = Some((s.id_hash.clone(), false));
                         }
-                    } else if ui.button(st::LOGOUT_SESSION.get(lang)).clicked() {
+                    } else if ui.add(form::page(t, st::LOGOUT_SESSION.get(lang))).clicked() {
                         self.params.confirm = Some(Confirm::Logout(s.id_hash.clone()));
                     }
                 });
@@ -479,7 +528,7 @@ impl App {
                 }
             }
         }
-        in_discord(ui, lang, st::MANAGE_CONNECTIONS.get(lang), st::MANAGE_CONNECTIONS_TIP.get(lang));
+        in_discord(ui, t, lang, st::MANAGE_CONNECTIONS.get(lang), st::MANAGE_CONNECTIONS_TIP.get(lang));
     }
 
     pub(super) fn page_apps(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -507,13 +556,13 @@ impl App {
                 ui.horizontal(|ui| {
                     if self.params.confirm == Some(Confirm::Revoke(a.id)) {
                         ui.label(RichText::new(sf::revoke_confirm(lang, name)).color(t.colors.danger));
-                        if ui.button(st::REVOKE.get(lang)).clicked() {
+                        if ui.add(form::page_danger(t, st::REVOKE.get(lang))).clicked() {
                             action = Some((a.id, true));
                         }
-                        if ui.button(st::CANCEL.get(lang)).clicked() {
+                        if ui.add(form::page(t, st::CANCEL.get(lang))).clicked() {
                             action = Some((a.id, false));
                         }
-                    } else if ui.button(st::REVOKE.get(lang)).clicked() {
+                    } else if ui.add(form::page(t, st::REVOKE.get(lang))).clicked() {
                         self.params.confirm = Some(Confirm::Revoke(a.id));
                     }
                 });
@@ -541,7 +590,7 @@ impl App {
         };
         value_row(ui, st::NITRO_STATE.get(lang), st::NITRO_STATE_TIP.get(lang), state.get(lang));
         for (label, tip) in [(st::NITRO, st::NITRO_MANAGE_TIP), (st::BILLING, st::BILLING_MANAGE_TIP), (st::GIFTS, st::GIFTS_TIP)] {
-            in_discord(ui, lang, label.get(lang), tip.get(lang));
+            in_discord(ui, t, lang, label.get(lang), tip.get(lang));
         }
     }
 
@@ -550,7 +599,7 @@ impl App {
         value_row(ui, st::VERSION.get(lang), st::VERSION_TIP.get(lang), env!("CARGO_PKG_VERSION"));
         section(ui, t, st::SAVED_ACCOUNTS.get(lang));
         note(ui, t, st::SAVED_ACCOUNTS_TIP.get(lang));
-        if ui.button(st::OPEN_ACCOUNT_SWITCHER.get(lang)).clicked() {
+        if ui.add(form::page(t, st::OPEN_ACCOUNT_SWITCHER.get(lang))).clicked() {
             self.params.open = false;
             self.menu_open = true;
         }
@@ -581,7 +630,7 @@ enum Line<'a> {
 
 /// Bouton secondaire moyen du client : 39,33 de haut, 100 de large au moins, texte 16 en graisse
 /// moyenne, fond et contour du gris du client, rayon 8. À n'employer que dans un préréglage calqué.
-fn row_button(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
+pub(super) fn row_button(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
     let (hover, active, edge) = match t.button_states(crate::theme::ButtonTone::Secondary) {
         Some(s) => (s.hover, s.active, s.edge),
         None => (t.colors.control_bg, t.colors.control_bg, egui::Stroke::NONE),
@@ -760,6 +809,33 @@ mod tests {
         assert_eq!((e.pronouns, e.accent, e.theme), (None, None, None));
         d.accent = Some([0xff, 0, 0]);
         assert_eq!(d.edit(&base, None).accent, Some(Some(0xff0000)));
+    }
+
+    /// Page Profils, brouillon modifié : dans les préréglages calqués, la barre commune flotte au bas
+    /// de la page (mêmes textes que le salon, le serveur et le rôle), « Réinitialiser » reprend le profil.
+    #[test]
+    fn profile_page_shows_the_common_bar_in_calque_presets() {
+        use crate::ui::tests::{find, frame};
+        let (reset_text, save_text, notice) = (super::super::shell::notice_reset(Lang::Fr), super::super::shell::notice_save(Lang::Fr, false), super::super::shell::notice_text(Lang::Fr));
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Clair, crate::theme::Preset::Rouille] {
+            let mut app = crate::ui::keys::tests::app();
+            app.theme = preset.tokens();
+            let base = Profile { global_name: Some("Nom".into()), ..Default::default() };
+            app.store.account.profile = Remote::Ready(base.clone());
+            app.show_settings(super::super::Page::Profile);
+            frame(&mut app, Vec::new());
+            app.params.drafts.profile = Some((base.clone(), ProfileDraft { global_name: "Autre".into(), ..ProfileDraft::of(&base, None) }));
+            let mut out = frame(&mut app, Vec::new());
+            for _ in 0..3 {
+                out = frame(&mut app, Vec::new());
+            }
+            if preset.tokens().calque() {
+                let reset = find(&out, reset_text).unwrap_or_else(|| panic!("{preset:?} : « Réinitialiser » introuvable"));
+                let save = find(&out, save_text).unwrap_or_else(|| panic!("{preset:?} : « Enregistrer » introuvable"));
+                assert!(crate::ui::tests::find_text(&out, notice).is_some(), "{preset:?} : texte commun de la barre introuvable");
+                assert!(reset.bottom() <= 720.0 - 20.0 && save.bottom() <= 720.0 - 20.0, "{preset:?} : barre flottante en bas ({save:?})");
+            }
+        }
 
     }
 }

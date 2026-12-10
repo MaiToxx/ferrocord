@@ -39,6 +39,14 @@ impl MediaKind {
     }
 }
 
+/// Taille au plus d'un fichier texte dont l'aperçu est montré (octets) : au-delà, la carte seule.
+pub const TEXT_PREVIEW_MAX: u64 = 256 * 1024;
+
+/// Extensions de fichiers texte ou de code reconnues quand le type MIME manque ou est générique.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "log", "md", "markdown", "csv", "tsv", "json", "jsonc", "json5", "yml", "yaml", "toml", "ini", "cfg", "conf", "xml", "html", "htm", "css", "scss", "js", "mjs", "cjs", "jsx", "ts", "tsx", "rs", "py", "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cc", "cs", "php", "rb", "lua", "sh", "bat", "ps1", "sql", "diff", "patch", "dart", "zig", "vue", "svg", "gradle",
+];
+
 /// Indicateurs documentés d'une pièce jointe (`flags`).
 pub const ATTACHMENT_IS_SPOILER: u64 = 1 << 3;
 /// Pièce jointe que l'analyse de Discord a marquée « contenu sensible »
@@ -97,6 +105,25 @@ impl Attachment {
         self.spoiler = self.name.starts_with("SPOILER_") || flags & ATTACHMENT_IS_SPOILER != 0;
         self.explicit = flags & ATTACHMENT_IS_EXPLICIT != 0;
         self
+    }
+
+    /// Fichier texte ou de code dont l'aperçu peut être montré sous sa carte : rend l'extension
+    /// (minuscules), qui donne le langage de la coloration. Ni image, ni vidéo, ni son, ni message
+    /// vocal, ni fichier masqué (spoiler, contenu sensible), et pas plus de [`TEXT_PREVIEW_MAX`] octets.
+    pub fn text_preview(&self) -> Option<String> {
+        if self.kind != MediaKind::File || self.voice.is_some() || self.spoiler || self.explicit || self.url.is_empty() || self.size == 0 || self.size > TEXT_PREVIEW_MAX {
+            return None;
+        }
+        let ext = self.name.rsplit_once('.').map_or("", |(_, e)| e);
+        let mime = self.content_type.as_deref().map(|c| c.split(';').next().unwrap_or("").trim());
+        let is = |m: &str, list: &[&str]| list.iter().any(|x| m.eq_ignore_ascii_case(x));
+        let text_mime = mime.is_some_and(|m| {
+            m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("text/"))
+                || is(m, &["application/json", "application/xml", "application/x-yaml", "application/yaml", "application/toml", "application/javascript", "application/x-sh", "application/sql"])
+        });
+        // Type absent ou générique : l'extension décide.
+        let generic = mime.is_none_or(|m| m.eq_ignore_ascii_case("application/octet-stream"));
+        (text_mime || (generic && TEXT_EXTENSIONS.iter().any(|x| ext.eq_ignore_ascii_case(x)))).then(|| ext.to_ascii_lowercase())
     }
 
     /// Clé de l'image de cette pièce jointe.
@@ -337,6 +364,28 @@ impl Embed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Aperçu des fichiers texte (lot L39) : par le type MIME, ou par l'extension quand il manque.
+    #[test]
+    fn text_files_get_a_preview_but_media_and_hidden_files_do_not() {
+        let file = |name: &str, mime: Option<&str>, size: u64| Attachment { name: name.into(), url: "https://cdn.discordapp.com/a".into(), size, content_type: mime.map(String::from), ..Attachment::default() }.analysed(0);
+        assert_eq!(file("message.txt", Some("text/plain; charset=utf-8"), 900).text_preview().as_deref(), Some("txt"));
+        assert_eq!(file("main.RS", None, 900).text_preview().as_deref(), Some("rs"));
+        assert_eq!(file("data.json", Some("application/octet-stream"), 900).text_preview().as_deref(), Some("json"));
+        assert!(file("notes", Some("text/plain"), 900).text_preview().is_some(), "type texte sans extension");
+        assert!(file("archive.zip", Some("application/zip"), 900).text_preview().is_none());
+        assert!(file("photo.png", Some("image/png"), 900).text_preview().is_none());
+        assert!(file("clip.mp4", None, 900).text_preview().is_none());
+        assert!(file("trop.txt", Some("text/plain"), TEXT_PREVIEW_MAX + 1).text_preview().is_none(), "plafond de taille");
+        assert!(file("vide.txt", Some("text/plain"), 0).text_preview().is_none());
+        assert!(file("SPOILER_a.txt", Some("text/plain"), 9).text_preview().is_none(), "spoiler");
+        let mut hidden = file("a.txt", Some("text/plain"), 9);
+        hidden.explicit = true;
+        assert!(hidden.text_preview().is_none(), "contenu sensible");
+        hidden.explicit = false;
+        hidden.url.clear();
+        assert!(hidden.text_preview().is_none(), "pas encore envoyé");
+    }
 
     #[test]
     fn classify_by_mime_then_extension() {

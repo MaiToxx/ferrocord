@@ -6,7 +6,7 @@
 
 use crate::i18n::table::voice::{f as vf, t as vt};
 use crate::i18n::Lang;
-use crate::state::voice::{PingHistory, PING_SAMPLES};
+use crate::state::voice::{E2ee, PingHistory, PING_SAMPLES};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align2, FontId, Pos2, Sense, Shape, Stroke, Ui};
 
@@ -29,8 +29,18 @@ pub(in crate::ui) fn plot_point(index: usize, len: usize, ms: u16, max: u32) -> 
     (x, f32::from(ms) / max.max(1) as f32)
 }
 
+/// Autres détails de la connexion, montrés dans la bulle.
+pub(in crate::ui) struct Details {
+    /// Hôte du serveur vocal.
+    pub host: Option<std::sync::Arc<str>>,
+    /// Part de mes paquets de son perdue au dernier rapport (dixièmes de %), si un rapport est arrivé.
+    pub loss: Option<u16>,
+    /// État du chiffrement de bout en bout (DAVE).
+    pub e2ee: E2ee,
+}
+
 /// Le texte de latence `text` (déjà écrit), survolable et cliquable.
-pub(in crate::ui) fn label(ui: &mut Ui, t: &Tokens, lang: Lang, text: String, history: &PingHistory) {
+pub(in crate::ui) fn label(ui: &mut Ui, t: &Tokens, lang: Lang, text: String, history: &PingHistory, details: &Details) {
     let resp = ui.add(egui::Label::new(egui::RichText::new(text).small().color(t.colors.muted)).sense(Sense::click()).selectable(false));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = match history.last() {
@@ -41,15 +51,40 @@ pub(in crate::ui) fn label(ui: &mut Ui, t: &Tokens, lang: Lang, text: String, hi
         ui.set_width(POPUP_WIDTH);
         ui.label(egui::RichText::new(vt::PING_TITLE.get(lang)).family(crate::ui::fonts::demi()).color(t.colors.text_strong));
         ui.separator();
-        let (Some(last), Some(average)) = (history.last(), history.average()) else {
+        if let (Some(last), Some(average)) = (history.last(), history.average()) {
+            graph(ui, t, history.samples());
+            ui.label(vf::ping_average(lang, average));
+            ui.label(vf::ping_last(lang, last));
+        } else {
             ui.label(vt::PING_PENDING.get(lang));
-            return;
-        };
-        graph(ui, t, history.samples());
-        ui.label(vf::ping_average(lang, average));
-        ui.label(vf::ping_last(lang, last));
+        }
+        // Lignes longues : à gauche, sans l'étirement du menu (qui espacerait les mots).
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            if let Some(host) = &details.host {
+                ui.label(vf::ping_host(lang, &**host));
+            }
+            if let Some(loss) = details.loss {
+                ui.label(vf::ping_loss(lang, loss_percent(lang, loss)));
+            }
+            ui.label(e2ee_text(details.e2ee).get(lang));
+        });
         ui.label(egui::RichText::new(vt::PING_NOTE.get(lang)).small().color(t.colors.muted));
     });
+}
+
+/// Part perdue écrite en pourcentage à une décimale (virgule en français).
+pub(in crate::ui) fn loss_percent(lang: Lang, tenths: u16) -> String {
+    let sep = if lang == Lang::Fr { ',' } else { '.' };
+    format!("{}{sep}{}", tenths / 10, tenths % 10)
+}
+
+/// Ligne de l'état du chiffrement de bout en bout.
+fn e2ee_text(e: E2ee) -> crate::i18n::Text {
+    match e {
+        E2ee::On => vt::PING_E2EE_ON,
+        E2ee::Pending => vt::PING_E2EE_PENDING,
+        E2ee::Off => vt::PING_E2EE_OFF,
+    }
 }
 
 /// Courbe des mesures, axe gradué à 0, à la moitié et au maximum.
@@ -85,6 +120,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn la_perte_s_ecrit_a_une_decimale() {
+        assert_eq!(loss_percent(Lang::Fr, 0), "0,0");
+        assert_eq!(loss_percent(Lang::Fr, 25), "2,5");
+        assert_eq!(loss_percent(Lang::En, 1000), "100.0");
+    }
+
+    #[test]
     fn l_axe_monte_a_la_centaine_au_dessus() {
         assert_eq!(axis_max(&[]), 100);
         assert_eq!(axis_max(&[20, 99]), 100);
@@ -95,7 +137,7 @@ mod tests {
 
     #[test]
     fn le_graphique_se_remplit_de_la_droite() {
-        // Une seule mesure : tout à droite ; 24 mesures : de bord à bord.
+        // Une seule mesure : tout à droite ; 60 mesures : de bord à bord.
         assert_eq!(plot_point(0, 1, 50, 100), (1.0, 0.5));
         assert_eq!(plot_point(0, PING_SAMPLES, 0, 100).0, 0.0);
         assert_eq!(plot_point(PING_SAMPLES - 1, PING_SAMPLES, 100, 100), (1.0, 1.0));

@@ -64,6 +64,8 @@ pub mod app_identity;
 pub mod orthographe;
 // Résolution des minuteries pendant un média (audit 2, lot L90).
 pub mod media_timer;
+// Priorité MMCSS « Pro Audio » des fils des flux audio (audit 2, lot L10).
+pub mod mmcss;
 // Mémoire de travail rendue en arrière-plan (audit 2, lot L92).
 pub mod memoire;
 // Retour du réseau et sortie de veille (audit 2, lot L06).
@@ -80,6 +82,8 @@ pub mod hotkeys;
 // Pointeur pendant un glisser-déposer de fichiers (dépôt sur un salon de la liste).
 pub mod drop_point;
 
+// Fenêtre recouverte par un jeu plein écran (audit 2, lot L12).
+pub mod couverture;
 // Signal de changement d'un dossier, icône de la fenêtre (lot « cpu »).
 pub mod dirwatch;
 pub mod app_icon;

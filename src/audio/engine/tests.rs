@@ -825,3 +825,116 @@ fn le_debit_de_la_capture_suit_la_demande() {
     cap.set_bitrate(8_000);
     assert_eq!(cap.bitrate_in_codec(), Some(8_000));
 }
+
+/// Énergie moyenne (RMS) d'une voie d'un signal stéréo entrelacé, après `skip` trames.
+fn rms_voie(stereo: &[f32], voie: usize, skip: usize) -> f32 {
+    let v: Vec<f32> = stereo.as_chunks::<2>().0.iter().skip(skip).map(|p| p[voie]).collect();
+    (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt()
+}
+
+/// Le son d'un partage passe sans passe-haut ni filtre de la voix : un sinus
+/// à 40 Hz ressort du décodeur à 1 dB près, chaque voie à sa place, et les
+/// paquets sont en stéréo, en mode CELT (musique), au débit du partage.
+#[test]
+fn le_son_du_partage_garde_les_graves_et_la_stereo() {
+    let mut cap = ShareCapture::new();
+    assert_eq!(cap.bitrate_in_codec(), Some(SHARE_BITRATE as i32));
+    // Gauche : 40 Hz à 0,5 ; droite : 1 kHz à 0,25. 2 s entrelacées.
+    let n = SAMPLE_RATE as usize * 2;
+    let (g, d) = (sine(40.0, 0.5, 0, n), sine(1000.0, 0.25, 0, n));
+    let stereo: Vec<f32> = g.iter().zip(&d).flat_map(|(a, b)| [*a, *b]).collect();
+    // Par morceaux irréguliers, comme les rappels du périphérique.
+    let mut packets = Vec::new();
+    for chunk in stereo.chunks(1000) {
+        packets.extend(cap.push(chunk));
+    }
+    assert!(packets.len() >= 95, "{} paquets", packets.len());
+    for p in &packets {
+        assert!(p[0] & 0x04 != 0, "bit stéréo absent (TOC {:#04x})", p[0]);
+        assert!(p[0] >> 3 >= 16, "pas en mode CELT (TOC {:#04x})", p[0]);
+    }
+    let mut dec = VoiceDecoder::new().expect("décodeur");
+    let mut out = Vec::new();
+    let mut buf = vec![0.0f32; MAX_DECODED * 2];
+    for p in &packets {
+        let k = dec.decode(p, &mut buf);
+        out.extend_from_slice(&buf[..k * 2]);
+    }
+    let db = 20.0 * (rms_voie(&out, 0, 4800) / rms_voie(&stereo, 0, 4800)).log10();
+    assert!(db.abs() < 1.0, "40 Hz : {db:.2} dB d'écart");
+    let db_d = 20.0 * (rms_voie(&out, 1, 4800) / rms_voie(&stereo, 1, 4800)).log10();
+    assert!(db_d.abs() < 1.0, "1 kHz à droite : {db_d:.2} dB d'écart");
+}
+
+/// Le débit du partage se règle entre deux trames, sans recréer l'encodeur.
+#[test]
+fn le_debit_du_partage_suit_la_demande() {
+    let mut cap = ShareCapture::new();
+    cap.set_bitrate(96_000);
+    assert_eq!(cap.bitrate_in_codec(), Some(96_000));
+    cap.set_bitrate(1);
+    assert_eq!(cap.bitrate_in_codec(), Some(8_000));
+}
+
+/// Micro silencieux : cinq secondes de silence numérique d'un micro ouvert, une fois.
+#[test]
+fn micro_silencieux_apres_cinq_secondes_une_seule_fois() {
+    let mut d = SilentMic::default();
+    let rappel = SAMPLE_RATE as usize / 100;
+    // 5 s moins un rappel : rien.
+    for _ in 0..(SILENT_MIC_SAMPLES / rappel - 1) {
+        assert_eq!(d.update(FLOOR_DB, rappel, true), None);
+    }
+    assert_eq!(d.update(FLOOR_DB, rappel, true), Some(SilentMicChange::Silent));
+    assert_eq!(d.update(FLOOR_DB, rappel, true), None, "une seule fois");
+    // Le son revient : dit une fois ; un nouveau silence ne se redit pas (une fois par appel).
+    assert_eq!(d.update(-60.0, rappel, true), Some(SilentMicChange::Heard));
+    assert_eq!(d.update(-60.0, rappel, true), None);
+    for _ in 0..(2 * SILENT_MIC_SAMPLES / rappel) {
+        assert_eq!(d.update(FLOOR_DB, rappel, true), None);
+    }
+}
+
+/// Micro coupé (ou casque, volume à zéro, réglage coupé) : le silence ne compte pas, et un silence
+/// interrompu repart de zéro.
+#[test]
+fn micro_silencieux_jamais_micro_coupe_ni_bruit_de_fond() {
+    let mut d = SilentMic::default();
+    assert_eq!(d.update(FLOOR_DB, 10 * SILENT_MIC_SAMPLES, false), None, "micro coupé");
+    // Un bruit de fond de pièce calme (-70 dBFS) n'est pas du silence numérique.
+    assert_eq!(d.update(-70.0, 10 * SILENT_MIC_SAMPLES, true), None);
+    // 4 s de silence, un souffle, 4 s de silence : jamais 5 s de suite.
+    assert_eq!(d.update(FLOOR_DB, 4 * SAMPLE_RATE as usize, true), None);
+    assert_eq!(d.update(-70.0, 480, true), None);
+    assert_eq!(d.update(FLOOR_DB, 4 * SAMPLE_RATE as usize, true), None);
+    // Coupé en plein silence : le compte repart de zéro au retour.
+    assert_eq!(d.update(FLOOR_DB, SAMPLE_RATE as usize, false), None);
+    assert_eq!(d.update(FLOOR_DB, 4 * SAMPLE_RATE as usize, true), None);
+}
+
+/// Le bandeau affiché se lève quand le micro est coupé, et ne revient pas au retour du son.
+#[test]
+fn micro_silencieux_leve_quand_le_micro_est_coupe() {
+    let mut d = SilentMic::default();
+    let rappel = SAMPLE_RATE as usize / 100;
+    assert_eq!(d.update(FLOOR_DB, SILENT_MIC_SAMPLES, true), Some(SilentMicChange::Silent));
+    // Micro coupé : le bandeau est retiré tout de suite, une seule fois.
+    assert_eq!(d.update(FLOOR_DB, rappel, false), Some(SilentMicChange::Heard));
+    assert_eq!(d.update(FLOOR_DB, rappel, false), None);
+    // Rétabli, avec du son : rien de plus à lever ; et pas de second avertissement.
+    assert_eq!(d.update(-60.0, rappel, true), None);
+    assert_eq!(d.update(FLOOR_DB, 2 * SILENT_MIC_SAMPLES, true), None);
+}
+
+/// Le niveau brut est celui d'avant tout traitement, y compris micro coupé (silence au matériel).
+#[test]
+fn le_niveau_brut_suit_la_trame_capturee() {
+    let mut c = Capture::new();
+    let _ = c.push_with(&vec![0.0; FRAME], |_| {});
+    assert_eq!(c.raw_level_db(), FLOOR_DB);
+    let _ = c.push_with(&sine(440.0, 0.1, 0, FRAME), |_| {});
+    assert!(c.raw_level_db() > -30.0, "{}", c.raw_level_db());
+    c.set_muted(true);
+    let _ = c.push_with(&vec![0.0; FRAME], |_| {});
+    assert_eq!(c.raw_level_db(), FLOOR_DB);
+}

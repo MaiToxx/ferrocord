@@ -35,6 +35,7 @@ pub mod anim;
 pub mod decode;
 pub mod disk;
 mod lottie;
+mod mp4;
 pub mod palette;
 pub mod thumbhash;
 mod webm;
@@ -55,12 +56,61 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::mpsc as tmpsc};
 use worker::{FromWorker, Job, Probe, Reply, Shared, Ticket, ToWorker};
+
+/// Octets compressés gardés en mémoire pour [`Images::fetch_cached`], au plus
+/// (deux effets de profil de 8 Mio).
+const RAW_KEEP_BYTES: usize = 16 << 20;
+/// Octets de textures montrées le plus récemment gardés par `evict` quand
+/// l'écran seul dépasse le plafond.
+const EVICT_RESERVE: usize = 4 << 20;
+/// Durée de garde de ces octets : le temps de refermer et rouvrir une carte.
+const RAW_KEEP_FOR: Duration = Duration::from_secs(300);
+
+/// Fichiers téléchargés récemment ([`Images::fetch_cached`]), les plus
+/// anciens d'abord.
+#[derive(Default)]
+struct RawCache {
+    files: VecDeque<(String, Arc<[u8]>, Instant)>,
+    bytes: usize,
+}
+
+impl RawCache {
+    /// Oublie ce qui a plus de [`RAW_KEEP_FOR`].
+    fn expire(&mut self, now: Instant) {
+        while let Some((_, f, at)) = self.files.front() {
+            if now.duration_since(*at) < RAW_KEEP_FOR {
+                break;
+            }
+            self.bytes -= f.len().min(self.bytes);
+            self.files.pop_front();
+        }
+    }
+
+    fn get(&mut self, url: &str, now: Instant) -> Option<Arc<[u8]>> {
+        self.expire(now);
+        self.files.iter().find(|(u, ..)| u == url).map(|(_, f, _)| f.clone())
+    }
+
+    fn put(&mut self, url: String, file: Arc<[u8]>, now: Instant) {
+        self.expire(now);
+        if file.len() > RAW_KEEP_BYTES || self.files.iter().any(|(u, ..)| *u == url) {
+            return;
+        }
+        self.bytes += file.len();
+        self.files.push_back((url, file, now));
+        while self.bytes > RAW_KEEP_BYTES
+            && let Some((_, f, _)) = self.files.pop_front()
+        {
+            self.bytes -= f.len().min(self.bytes);
+        }
+    }
+}
 
 /// Forme qui dessine la texture `tex` dans `rect`, coins arrondis de `radius`.
 pub fn textured(rect: egui::Rect, radius: egui::CornerRadius, tex: TextureId) -> egui::Shape {
@@ -346,6 +396,8 @@ pub struct Images {
     /// Où lancer un téléchargement à la demande ([`Images::fetch_raw`]).
     rt: Option<Handle>,
     source: Arc<dyn Source>,
+    /// Derniers fichiers de [`Images::fetch_cached`] (partagé avec les réponses, sur d'autres fils).
+    raw: Arc<Mutex<RawCache>>,
     /// `None` : chargement désactivé (tout est `Failed`, aucune demande).
     tx: Option<tmpsc::UnboundedSender<ToWorker>>,
     rx: mpsc::Receiver<FromWorker>,
@@ -397,6 +449,33 @@ impl Images {
         let job = self.source.fetch(url);
         rt.spawn(async move { done(job.await) });
         true
+    }
+
+    /// Comme [`Images::fetch_raw`], par le cache : octets gardés en mémoire
+    /// (16 Mio au plus, cinq minutes : refermer puis rouvrir une carte à
+    /// effet de profil ne retélécharge rien), sinon lus sur la partie commune
+    /// du cache disque, sinon téléchargés puis écrits sur le disque. `done`
+    /// est appelé tout de suite si les octets sont en mémoire, sinon sur un
+    /// fil de l'ordonnanceur. `false` : chargement désactivé.
+    pub fn fetch_cached(&self, url: String, done: impl FnOnce(Result<Arc<[u8]>, cdn::FetchError>) + Send + 'static) -> bool {
+        let Some(tx) = &self.tx else { return false };
+        let kept = self.raw.lock().unwrap_or_else(|p| p.into_inner()).get(&url, Instant::now());
+        if let Some(file) = kept {
+            done(Ok(file));
+            return true;
+        }
+        let (raw, key) = (self.raw.clone(), url.clone());
+        let sent = tx.send(ToWorker::Raw(
+            url,
+            Box::new(move |res| {
+                done(res.map(|bytes| {
+                    let file: Arc<[u8]> = bytes.into();
+                    raw.lock().unwrap_or_else(|p| p.into_inner()).put(key, file.clone(), Instant::now());
+                    file
+                }));
+            }),
+        ));
+        sent.is_ok()
     }
 
     /// Télécharge `url` dans le fichier `dest`, à la demande de l'utilisateur (pièce jointe) : en
@@ -504,7 +583,7 @@ impl Images {
             tints: HashMap::new(),
             blurs: HashMap::new(),
         };
-        Images { ctx, net_back: Arc::new(AtomicBool::new(false)), _net: None, rt: None, source, tx, rx, woken, shared, memory, inner: RefCell::new(inner) }
+        Images { ctx, net_back: Arc::new(AtomicBool::new(false)), _net: None, rt: None, source, raw: Arc::default(), tx, rx, woken, shared, memory, inner: RefCell::new(inner) }
     }
 
     /// Image `image` affichée en carré de `points` points de côté (taille
@@ -599,7 +678,7 @@ impl Images {
     pub fn get_moving_still_first(&self, image: ImageRef, points: f32, play: bool) -> Image {
         let key = self.key(image, points);
         let size = cdn::cdn_size(points, self.ctx.pixels_per_point());
-        self.moving_as(key, Key { anim: true, ..key }, play, true, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
+        self.moving_as(key, Key { anim: true, ..key }, play, true, false, || Some((self.source.anim_url(&image, size)?, anim_accepted_side(&image, size))), || self.get_key(key, size))
     }
 
     /// [`Images::get_within`], animée si `play`.
@@ -616,10 +695,32 @@ impl Images {
 
     /// [`Images::get_media`], animée si `play` (GIF, WebP ou APNG joint).
     /// Une image d'une seule image reste fixe, sans réveil.
+    ///
+    /// L'animation est demandée à la taille arrondie au palier, comme l'image
+    /// fixe : la même adresse, donc un seul téléchargement (le cache disque
+    /// sert la seconde demande) ; le décodage l'ajuste à la taille exacte.
+    /// Au repos, une animation chargée montre sa première image rembobinée :
+    /// l'image fixe n'est pas redemandée.
     pub fn get_media_moving(&self, image: ImageRef, url: &str, size: egui::Vec2, play: bool) -> Image {
         let key = self.media_key(image, size);
         let Fit::Contain(w, h) = key.fit else { return Image::Failed };
-        self.moving(key, play, || Some((self.source.media_url(url, w, h), decode::accepted_side(w.max(h)))), || self.get_media(image, url, size))
+        let job = || {
+            let (sw, sh) = cdn::stepped(w, h, decode::MAX_SIDE);
+            Some((self.source.media_url(url, sw, sh), decode::accepted_side(sw.max(sh))))
+        };
+        self.moving_as(key, Key { anim: true, ..key }, play, false, true, job, || self.get_media(image, url, size))
+    }
+
+    /// [`Images::get_media_moving`] pour un GIF de Tenor (embed `gifv`) :
+    /// `url` est la vignette (image fixe, demandée d'emblée et gardée tant
+    /// que l'animation charge ou si elle échoue), `clip` le MP4 que Discord
+    /// sert pour ce GIF, demandé tel quel (jamais redimensionné) seulement
+    /// si `play`. Un MP4 illisible, ou sans décodeur H.264, garde la
+    /// vignette sans nouvelle demande.
+    pub fn get_clip_moving(&self, image: ImageRef, url: &str, clip: &str, size: egui::Vec2, play: bool) -> Image {
+        let key = self.media_key(image, size);
+        let job = || Some((clip.to_string(), decode::MAX_SIDE));
+        self.moving_as(key, Key { anim: true, ..key }, play, true, true, job, || self.get_media(image, url, size))
     }
 
     /// Image recadrée au centre pour remplir exactement `w` × `h` points,
@@ -635,7 +736,7 @@ impl Images {
     /// si elle n'a en fait qu'une image.
     pub fn get_fill_moving(&self, image: ImageRef, w: f32, h: f32, aspect: f32, play: bool) -> Image {
         let p = self.fill_plan(image, w, h, aspect);
-        self.moving_as(p.still, p.akey, play, true, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize))), || self.fill_still(&p))
+        self.moving_as(p.still, p.akey, play, true, false, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize))), || self.fill_still(&p))
     }
 
     /// [`Images::get_fill_moving`] pour une image qui ne s'anime que sous le
@@ -653,7 +754,7 @@ impl Images {
             self.rest(&p.akey);
             return self.fill_still(&p);
         }
-        self.moving_as(p.still, p.akey, true, true, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize).max(FILL_MIN_ACCEPTED))), || self.fill_still(&p))
+        self.moving_as(p.still, p.akey, true, true, false, || Some((self.source.anim_url(&image, p.asize)?, decode::accepted_side(p.asize).max(FILL_MIN_ACCEPTED))), || self.fill_still(&p))
     }
 
     /// Animation `akey` au repos : remise à sa première image, sans compter
@@ -693,14 +794,21 @@ impl Images {
     }
 
     fn moving(&self, still: Key, play: bool, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
-        self.moving_as(still, Key { anim: true, ..still }, play, false, job, still_get)
+        self.moving_as(still, Key { anim: true, ..still }, play, false, false, job, still_get)
     }
 
     /// `akey` : clé de l'animation (même image, éventuellement plus petite).
     /// `still_first` : l'image fixe est demandée en même temps que
     /// l'animation et affichée en l'attendant (une bannière animée pèse
     /// parfois plusieurs Mo : le profil ne reste pas vide entre-temps).
-    fn moving_as(&self, still: Key, akey: Key, play: bool, still_first: bool, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
+    ///
+    /// `rest_on_anim` : au repos, l'animation en mémoire montre sa première
+    /// image (rembobinée) au lieu de laisser passer l'image fixe, que l'on ne
+    /// demande alors pas : pour un GIF joint, dont la première image est
+    /// l'image fixe, évite un second téléchargement et un second décodage à
+    /// chaque passage de la fenêtre au second plan.
+    #[allow(clippy::too_many_arguments)]
+    fn moving_as(&self, still: Key, akey: Key, play: bool, still_first: bool, rest_on_anim: bool, job: impl FnOnce() -> Option<(String, u32)>, still_get: impl FnOnce() -> Image) -> Image {
         // Animation en mémoire mais au repos (pointeur parti, animations
         // coupées) : l'image fixe passe devant dès qu'elle est là, et
         // l'animation n'est plus tenue pour affichée. Sans cela, toutes ses
@@ -708,7 +816,7 @@ impl Images {
         // (jusqu'à 12 Mio par avatar ou bannière survolés une fois).
         let mut still_get = Some(still_get);
         // Lu à part : l'emprunt du cache est rendu avant de demander l'image fixe.
-        let resting = !play && matches!(self.inner.borrow().entries.get(&akey), Some(Entry::Anim { .. }));
+        let resting = !play && !rest_on_anim && matches!(self.inner.borrow().entries.get(&akey), Some(Entry::Anim { .. }));
         if resting
             && let Some(get) = still_get.take()
             && let Image::Ready(id) = get()
@@ -976,7 +1084,9 @@ impl Images {
         // Une animation jouée dans cette image : un seul réveil, à l'échéance
         // de la plus proche. Aucune affichée : aucun réveil.
         if let Some(at) = inner.next_wake {
-            self.ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            // Sur la grille commune des animations : chaque lecteur garde sa phase, mais leurs
+            // réveils se réunissent au lieu de s'additionner.
+            self.ctx.request_repaint_after(crate::rendu::cadence::wake_after(at.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -986,6 +1096,7 @@ impl Images {
     /// restent ; ce qui est redemandé revient du cache disque.
     pub fn release_all(&self) {
         let mut inner = self.inner.borrow_mut();
+        *self.raw.lock().unwrap_or_else(|p| p.into_inner()) = RawCache::default();
         inner.entries.retain(|_, e| !matches!(e, Entry::Ready { .. } | Entry::Anim { .. }));
         // Images décodées qui attendaient leur envoi : jetées avec leur demande,
         // sinon la prochaine passe de logique les renverrait en textures.
@@ -1001,21 +1112,37 @@ impl Images {
     /// Au-delà du plafond, libère les textures affichées le moins récemment
     /// jusqu'à 90 % du plafond ; jamais celles affichées depuis l'image
     /// `shown_from` (l'image en cours ; au début d'une image, la précédente).
+    ///
+    /// Si ce qui est à l'écran dépasse à lui seul le plafond (deux grandes
+    /// animations), la cible est hors d'atteinte : tout ce qui vient de
+    /// quitter l'écran partait alors à l'image suivante, puis était relu et
+    /// redécodé au défilement de retour. Une réserve de [`EVICT_RESERVE`]
+    /// octets des textures montrées le plus récemment est gardée dans ce cas.
     fn evict(&self, inner: &mut Inner, shown_from: u64) {
         if inner.bytes <= self.memory.max_bytes {
             return;
         }
         let target = self.memory.max_bytes / 10 * 9;
-        let mut old: Vec<(u64, Instant, Key)> = inner
+        let mut old: Vec<(u64, Instant, Key, usize)> = inner
             .entries
             .iter()
             .filter_map(|(k, e)| match e {
-                Entry::Ready { last_frame, last_used, .. } | Entry::Anim { last_frame, last_used, .. } if *last_frame < shown_from => Some((*last_frame, *last_used, *k)),
+                Entry::Ready { last_frame, last_used, bytes, .. } | Entry::Anim { last_frame, last_used, bytes, .. } if *last_frame < shown_from => Some((*last_frame, *last_used, *k, *bytes)),
                 _ => None,
             })
             .collect();
-        old.sort_by_key(|(f, t, _)| (*f, *t));
-        for (_, _, key) in old {
+        let on_screen = inner.bytes - old.iter().map(|o| o.3).sum::<usize>().min(inner.bytes);
+        old.sort_by_key(|(f, t, ..)| (*f, *t));
+        // Les plus récentes sont au bout : la réserve se prend par là.
+        let mut evictable = old.len();
+        if on_screen > self.memory.max_bytes {
+            let mut kept = 0usize;
+            while evictable > 0 && kept + old[evictable - 1].3 <= EVICT_RESERVE {
+                evictable -= 1;
+                kept += old[evictable].3;
+            }
+        }
+        for (_, _, key, _) in old.into_iter().take(evictable) {
             if inner.bytes <= target {
                 break;
             }
@@ -1464,7 +1591,9 @@ mod tests {
     /// étaient redemandées (bannière vide, clignotement, rechargement sans fin).
     #[test]
     fn shown_animations_are_never_evicted() {
-        let b = bench(false, Config::default());
+        // Plafond abaissé : les animations, ramenées à un budget plus petit par le
+        // plan de décodage, tiennent sinon dans les 16 Mio par défaut.
+        let b = bench(false, Config { memory: MemoryConfig { max_bytes: 8 << 20, ..MemoryConfig::default() }, ..Config::default() });
         let moving = |seed: u64| {
             let mut h = ImageHash::synthetic(seed);
             h.animated = true;
@@ -1508,6 +1637,240 @@ mod tests {
             b.images.end_frame();
         }
         assert!(b.images.stats().bytes <= b.images.memory.max_bytes, "{:?}", b.images.stats());
+    }
+
+    /// Deux animations de 12 Mio à l'écran (plus que le plafond à elles
+    /// seules) : les images fixes qui viennent de quitter l'écran restent en
+    /// mémoire, dans la réserve ; avant, elles étaient libérées à l'image
+    /// suivante, puis relues et redécodées au défilement de retour.
+    #[test]
+    fn evict_keeps_a_reserve_when_the_screen_alone_exceeds_the_cap() {
+        let images = Images::disabled(egui::Context::default());
+        let max = images.memory.max_bytes;
+        let tex = || images.ctx.load_texture("essai", egui::ColorImage::filled([1, 1], egui::Color32::WHITE), TextureOptions::LINEAR);
+        let base = Instant::now();
+        let mut inner = images.inner.borrow_mut();
+        inner.frame = 10;
+        let add = |inner: &mut Inner, id: u64, bytes: usize, frame: u64, age: u64| {
+            let key = Key { image: avatar(id), fit: Fit::Cover(64), anim: false };
+            inner.entries.insert(key, Entry::Ready { tex: tex(), bytes, last_frame: frame, last_used: base + Duration::from_millis(age) });
+            inner.bytes += bytes;
+            key
+        };
+        // À l'écran : deux animations de 12 Mio.
+        let shown = [add(&mut inner, 1, 12 << 20, 10, 0), add(&mut inner, 2, 12 << 20, 10, 0)];
+        // Six images fixes de 1 Mio sorties de l'écran à l'image précédente, de la plus vieille à la plus récente.
+        let stills: Vec<Key> = (0..6).map(|i| add(&mut inner, 10 + i, 1 << 20, 9, i)).collect();
+        assert!(inner.bytes > max);
+        images.evict(&mut inner, 10);
+        for k in &shown {
+            assert!(inner.entries.contains_key(k), "ce qui est à l'écran reste");
+        }
+        let kept: Vec<bool> = stills.iter().map(|k| inner.entries.contains_key(k)).collect();
+        assert_eq!(kept, [false, false, true, true, true, true], "la réserve de 4 Mio garde les plus récentes, le reste part");
+        assert_eq!(inner.bytes, (24 + 4) << 20);
+        // L'écran tient dans le plafond : la règle d'avant (tout ce qui est évictable part jusqu'à 90 %).
+        inner.entries.clear();
+        inner.bytes = 0;
+        let big = add(&mut inner, 1, 8 << 20, 10, 0);
+        let olds: Vec<Key> = (0..4).map(|i| add(&mut inner, 10 + i, 4 << 20, 9, i)).collect();
+        images.evict(&mut inner, 10);
+        assert!(inner.entries.contains_key(&big) && inner.bytes <= max / 10 * 9, "{}", inner.bytes);
+        assert!(!inner.entries.contains_key(&olds[0]), "la plus ancienne est partie");
+    }
+
+    /// GIF joint : au repos (fenêtre inactive), l'animation chargée montre sa
+    /// première image et l'image fixe n'est pas demandée ; l'animation est
+    /// demandée à la taille au palier, la même adresse que l'image fixe.
+    #[test]
+    fn resting_attachment_gif_does_not_ask_for_its_still() {
+        struct Gifs(Mutex<Vec<String>>);
+        impl Source for Gifs {
+            fn url(&self, _: &ImageRef, _: u32) -> String {
+                String::new()
+            }
+            fn fetch(&self, url: String) -> FetchFuture {
+                if let Ok(mut v) = self.0.lock() {
+                    v.push(url);
+                }
+                Box::pin(async { Ok(anim::tests::gif(3, 64)) })
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap_or_else(|e| panic!("{e}"));
+        let source = Arc::new(Gifs(Mutex::new(Vec::new())));
+        let images = Images::start(egui::Context::default(), rt.handle(), source.clone(), None, Config::default(), Arc::new(|| {}));
+        let photo = "https://media.discordapp.net/attachments/1/2/a.gif?ex=0a&is=0b&hm=0c";
+        let image = ImageRef::Media { owner: 5, slot: 0, rev: 0 };
+        let size = egui::vec2(60.0, 60.0);
+        let show = |play: bool| {
+            images.begin_frame();
+            let got = images.get_media_moving(image, photo, size, play);
+            images.end_frame();
+            got
+        };
+        until("animation chargée", || matches!(show(true), Image::Ready(_)));
+        let asked = || source.0.lock().map(|v| v.clone()).unwrap_or_default();
+        let (sw, sh) = cdn::stepped(60, 60, decode::MAX_SIDE);
+        assert_eq!(asked(), [cdn::still_url(photo, sw, sh)], "une seule adresse, au palier");
+        // Fenêtre inactive : l'animation montre sa première image, rien n'est redemandé.
+        for _ in 0..20 {
+            assert!(matches!(show(false), Image::Ready(_)));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(asked().len(), 1, "aucun second téléchargement");
+        assert_eq!(images.stats().pending, 0, "aucune demande de l'image fixe");
+        assert_eq!(images.stats().textures, 1);
+    }
+
+    /// Source d'un GIF de Tenor : la vignette (PNG) et le MP4 (`clip`), dont
+    /// `mp4` donne les octets ; compte ce qui est demandé.
+    struct Tenor {
+        mp4: Vec<u8>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Source for Tenor {
+        fn url(&self, _: &ImageRef, _: u32) -> String {
+            String::new()
+        }
+        fn fetch(&self, url: String) -> FetchFuture {
+            let body = if url.contains("/clip.mp4") { self.mp4.clone() } else { png(64, 1) };
+            if let Ok(mut v) = self.asked.lock() {
+                v.push(url);
+            }
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    const TENOR_STILL: &str = "https://media.discordapp.net/external/sig/https/media.tenor.com/vue.png";
+    const TENOR_CLIP: &str = "https://media.discordapp.net/external/sig/https/media.tenor.com/clip.mp4";
+
+    /// Session d'essai d'un GIF de Tenor : `run` reçoit les images, une
+    /// fonction qui montre l'image (animée ou non) et ce qui a été demandé au réseau.
+    fn tenor_session(mp4: Vec<u8>, size: egui::Vec2, run: impl FnOnce(&Images, &dyn Fn(bool) -> Image, &dyn Fn() -> Vec<String>)) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap_or_else(|e| panic!("{e}"));
+        let source = Arc::new(Tenor { mp4, asked: Mutex::new(Vec::new()) });
+        let images = Images::start(egui::Context::default(), rt.handle(), source.clone(), None, Config::default(), Arc::new(|| {}));
+        let image = ImageRef::Media { owner: 6, slot: 0, rev: 0 };
+        let show = |play: bool| {
+            images.begin_frame();
+            let got = images.get_clip_moving(image, TENOR_STILL, TENOR_CLIP, size, play);
+            images.end_frame();
+            got
+        };
+        let asked = || source.asked.lock().map(|v| v.clone()).unwrap_or_default();
+        run(&images, &show, &asked);
+    }
+
+    fn tenor_anim_key(images: &Images, size: egui::Vec2) -> Key {
+        Key { anim: true, ..images.media_key(ImageRef::Media { owner: 6, slot: 0, rev: 0 }, size) }
+    }
+
+    /// GIF de Tenor : la vignette tient la place, le MP4 est demandé tel quel
+    /// (jamais redimensionné) seulement quand l'animation joue, et ses 30
+    /// images deviennent l'animation (essai sauté sans encodeur H.264).
+    #[test]
+    fn tenor_clip_plays_by_itself_and_stays_still_at_rest() {
+        let Some(mp4) = mp4::tests::synthetic(30) else { return };
+        let size = egui::vec2(80.0, 48.0);
+        tenor_session(mp4, size, |images, show, asked| {
+            // Animations coupées : la vignette seule, le MP4 n'est pas demandé.
+            until("vignette", || matches!(show(false), Image::Ready(_)));
+            assert!(asked().iter().all(|u| !u.contains("clip.mp4")), "{:?}", asked());
+            until("animation chargée", || {
+                show(true);
+                matches!(images.inner.borrow().entries.get(&tenor_anim_key(images, size)), Some(Entry::Anim { .. }))
+            });
+            let n = match images.inner.borrow().entries.get(&tenor_anim_key(images, size)) {
+                Some(Entry::Anim { frames, .. }) => frames.len(),
+                _ => 0,
+            };
+            assert_eq!(n, 30);
+            let clips: Vec<String> = asked().into_iter().filter(|u| u.contains("clip.mp4")).collect();
+            assert_eq!(clips, [TENOR_CLIP], "le MP4, tel quel et une seule fois");
+        });
+    }
+
+    /// MP4 illisible (ou décodeur H.264 absent) : la vignette reste, et le MP4
+    /// n'est jamais redemandé.
+    #[test]
+    fn tenor_clip_that_fails_keeps_the_still_without_asking_again() {
+        let junk = mp4::tests::with_header(b"isom", &[0x55; 512]);
+        let size = egui::vec2(80.0, 48.0);
+        tenor_session(junk, size, |images, show, asked| {
+            until("animation échouée", || {
+                show(true);
+                matches!(images.inner.borrow().entries.get(&tenor_anim_key(images, size)), Some(Entry::Failed { .. }))
+            });
+            for _ in 0..40 {
+                assert!(matches!(show(true), Image::Ready(_)), "la vignette tient la place");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let clips = asked().iter().filter(|u| u.contains("clip.mp4")).count();
+            assert_eq!(clips, 1, "{:?}", asked());
+        });
+    }
+
+    /// Couches d'un effet de profil : ouvrir, fermer puis rouvrir la même
+    /// carte ne télécharge chaque couche qu'une fois (mémoire), et une autre
+    /// session la relit sur le disque.
+    #[test]
+    fn fetch_cached_downloads_once_then_serves_memory_and_disk() {
+        struct Counting(AtomicUsize);
+        impl Source for Counting {
+            fn url(&self, _: &ImageRef, _: u32) -> String {
+                String::new()
+            }
+            fn fetch(&self, _: String) -> FetchFuture {
+                self.0.fetch_add(1, SeqCst);
+                Box::pin(async { Ok(png(64, 3)) })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ferrocord-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://cdn.discordapp.com/assets/profile-effects/x/layer.png";
+        let session = || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap_or_else(|e| panic!("{e}"));
+            let source = Arc::new(Counting(AtomicUsize::new(0)));
+            let images = Images::start(egui::Context::default(), rt.handle(), source.clone(), Some(DiskConfig::new(dir.clone())), Config::default(), Arc::new(|| {}));
+            (rt, source, images)
+        };
+        let get = |images: &Images| {
+            let (tx, rx) = mpsc::channel();
+            assert!(images.fetch_cached(url.to_string(), move |r| {
+                let _ = tx.send(r);
+            }));
+            rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|e| panic!("{e:?}"))
+        };
+        let (_rt, source, images) = session();
+        let first = get(&images);
+        assert_eq!(source.0.load(SeqCst), 1);
+        // « Fermée puis rouverte » : la mémoire répond, sans téléchargement.
+        assert_eq!(get(&images), first);
+        assert_eq!(source.0.load(SeqCst), 1);
+        // Autre session (mémoire vide) : le disque répond, une fois l'écriture de fond faite.
+        until("fichier écrit sur le disque", || std::fs::read_dir(dir.join(disk::COMMON_DIR)).is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "img"))));
+        let (_rt2, source2, images2) = session();
+        assert_eq!(get(&images2), first);
+        assert_eq!(source2.0.load(SeqCst), 0, "relu sur le disque");
+        // Désactivé : refusé.
+        assert!(!Images::disabled(egui::Context::default()).fetch_cached(url.to_string(), |_| {}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mémoire des fichiers récents : bornée à 16 Mio, expirée après cinq minutes.
+    #[test]
+    fn raw_cache_is_bounded_and_expires() {
+        let mut c = RawCache::default();
+        let now = Instant::now();
+        let file = |n: usize| -> Arc<[u8]> { vec![0u8; n].into() };
+        c.put("a".into(), file(8 << 20), now);
+        c.put("b".into(), file(8 << 20), now);
+        c.put("c".into(), file(8 << 20), now);
+        assert!(c.get("a", now).is_none() && c.get("b", now).is_some() && c.get("c", now).is_some(), "les deux derniers effets");
+        assert!(c.bytes <= RAW_KEEP_BYTES);
+        assert!(c.get("c", now + RAW_KEEP_FOR + Duration::from_secs(1)).is_none(), "expiré");
+        assert_eq!(c.bytes, 0);
     }
 
     /// L'APNG d'une décoration est servi tel quel (288 px pour 96 demandés) :

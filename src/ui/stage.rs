@@ -5,7 +5,7 @@
 //! mains levées, auditeurs), gestes des auditeurs et des modérateurs,
 //! rejoindre, tableau de sons, sons joués par les autres.
 
-use super::call::{filled_button, paint_glyph, Glyph};
+use super::call::{filled_button, paint_glyph, success_button, Glyph};
 use super::App;
 use crate::i18n::table::calls::{f, p, t as tx};
 use crate::state::admin::expressions::SoundEmoji;
@@ -86,7 +86,7 @@ impl App {
                         if ui.button(tx::SOUNDBOARD.get(lang)).clicked() {
                             act = Some(RoomAct::Soundboard);
                         }
-                    } else if filled_button(ui, &t, tx::JOIN.get(lang), t.colors.online).clicked() {
+                    } else if success_button(ui, &t, tx::JOIN.get(lang)).clicked() {
                         act = Some(RoomAct::Join);
                     }
                 });

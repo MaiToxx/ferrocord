@@ -76,6 +76,35 @@ pub(super) enum ToWorker {
     KeepOnly(Vec<u64>),
     /// Le dossier de ce compte est supprimé (déconnexion).
     Erase(u64),
+    /// Fichier téléchargé tel quel (couche d'un effet de profil) : partie
+    /// commune du cache disque, sinon réseau puis écriture sur le disque.
+    Raw(String, RawDone),
+}
+
+/// Réponse d'un téléchargement brut ([`ToWorker::Raw`]).
+pub(super) type RawDone = Box<dyn FnOnce(Result<Vec<u8>, FetchError>) + Send>;
+
+/// Octets de `url` : lus sur le disque (fil bloquant, sans permis de
+/// décodage : rien à décoder ici), sinon téléchargés puis gardés sur le
+/// disque en tâche de fond s'ils se lisent comme une image. Une erreur
+/// réseau n'est pas mémorisée : la prochaine demande réessaie.
+async fn fetch_raw(source: Arc<dyn Source>, disk: Option<Arc<Disk>>, url: String, done: RawDone) {
+    let key = crate::net::cdn::cache_key(&url);
+    if let Some(d) = disk.clone() {
+        let k = key.clone();
+        if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || d.get(&k).filter(|b| super::anim::readable(b))).await {
+            return done(Ok(bytes));
+        }
+    }
+    match source.fetch(url).await {
+        Ok(bytes) => {
+            if let Some(d) = disk.filter(|_| super::anim::readable(&bytes)) {
+                put_in_background(d, key, bytes.clone());
+            }
+            done(Ok(bytes));
+        }
+        Err(e) => done(Err(e)),
+    }
 }
 
 /// Échec rapporté à l'interface.
@@ -421,6 +450,10 @@ pub(super) async fn run(
                             queue.push(job);
                         }
                     }
+                    ToWorker::Raw(url, done) => {
+                        let disk = layout.as_ref().and_then(|l| l.common().cloned());
+                        tokio::spawn(fetch_raw(source.clone(), disk, url, done));
+                    }
                     ToWorker::NetworkBack => memo.network_back(),
                     ToWorker::Account(user) => {
                         if let Some(d) = layout.as_mut().and_then(|l| l.set_account(user)) {
@@ -565,6 +598,15 @@ async fn sleep_until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// Écrit `bytes` dans le cache disque sur un fil bloquant à part, sans
+/// l'attendre et sans permis de décodage : une écriture sur disque (lente
+/// avec un antivirus) ne bloque ni l'image qui s'affiche ni l'un des deux
+/// décodeurs. Écrite dans un fichier temporaire puis renommée : une lecture
+/// du même fichier voit l'ancien contenu ou le nouveau, jamais la moitié.
+fn put_in_background(disk: Arc<Disk>, key: String, bytes: Vec<u8>) {
+    tokio::task::spawn_blocking(move || disk.put(&key, &bytes));
 }
 
 /// Marque des chargements d'animations : la même adresse (pièce jointe GIF)
@@ -757,13 +799,10 @@ impl Task {
         if !super::anim::readable(&bytes) {
             return Err(LoadError::Decode);
         }
-        let Some(d) = self.disk.clone() else { return Ok(bytes) };
-        let u = crate::net::cdn::cache_key(&self.url);
-        let kept = self.shared.decode(move |_| {
-            d.put(&u, &bytes);
-            bytes
-        });
-        kept.await.ok_or(LoadError::Decode)
+        if let Some(d) = self.disk.clone() {
+            put_in_background(d, crate::net::cdn::cache_key(&self.url), bytes.clone());
+        }
+        Ok(bytes)
     }
 
     async fn source_image(&self) -> Result<DynamicImage, LoadError> {
@@ -791,11 +830,12 @@ impl Task {
         let decoded = self.shared.decode(move |probe| {
             let _busy = Busy::enter(probe);
             let img = decode::decode(&bytes, max).ok()?;
-            if let Some(d) = d {
-                d.put(&u, &bytes);
-            }
-            Some(img)
+            Some((img, bytes))
         });
-        decoded.await.flatten().ok_or(LoadError::Decode)
+        let (img, bytes) = decoded.await.flatten().ok_or(LoadError::Decode)?;
+        if let Some(d) = d {
+            put_in_background(d, u, bytes);
+        }
+        Ok(img)
     }
 }

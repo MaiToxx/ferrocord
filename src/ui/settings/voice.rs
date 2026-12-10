@@ -5,6 +5,7 @@
 //! les périphériques ne sont touchés que par le service audio
 //! (`state::audio_prefs::AudioService`), jamais d'ici.
 
+use crate::ui::form;
 use super::{choice, note, section, toggle, App, Page};
 use crate::audio::io::{display_name, AudioError, DeviceInfo};
 use crate::i18n::table::audio::{f as af, t as at};
@@ -328,11 +329,11 @@ impl App {
         }
         let mut refresh = false;
         super::super::appearance::row(ui, "", "", |ui| {
-            refresh = ui.add_enabled(!self.voice_cfg.listing, egui::Button::new(at::REFRESH.get(lang))).clicked();
+            refresh = super::row_btn(ui, t, !self.voice_cfg.listing, at::REFRESH.get(lang)).clicked();
         });
         for (slot, label, tip) in [(&mut v.input_volume, at::INPUT_VOLUME, at::INPUT_VOLUME_TIP), (&mut v.output_volume, at::OUTPUT_VOLUME, at::OUTPUT_VOLUME_TIP)] {
             super::super::appearance::row(ui, label.get(lang), tip.get(lang), |ui| {
-                let r = ui.add(egui::Slider::new(slot, 0..=VOLUME_MAX).custom_formatter(|n, _| sf2::percent(lang, n as u8)));
+                let r = crate::ui::widgets::slider(ui, t, slot, 0..=VOLUME_MAX, 1.0, |n| sf2::percent(lang, n as u8));
                 super::super::a11y::name(ui.ctx(), r.id, label.get(lang));
                 dragging |= r.dragged();
             });
@@ -345,7 +346,7 @@ impl App {
         let extras = crate::audio::dsp::Extras::current();
         let mut toggle_test = false;
         ui.horizontal(|ui| {
-            toggle_test = ui.button(if testing { at::TEST_STOP } else { at::TEST_START }.get(lang)).clicked();
+            toggle_test = ui.add(form::page(t, if testing { at::TEST_STOP } else { at::TEST_START }.get(lang))).clicked();
         });
         let m = self.voice_cfg.backend.meter();
         let shown_threshold = (v.mode == InputMode::Voice).then(|| if v.auto_threshold { m.map(|m| m.threshold_db) } else { Some(f32::from(v.threshold_db)) }).flatten();
@@ -369,7 +370,7 @@ impl App {
                 }
                 if !v.auto_threshold {
                     super::super::appearance::row(ui, at::THRESHOLD.get(lang), at::THRESHOLD_TIP.get(lang), |ui| {
-                        let r = ui.add(egui::Slider::new(&mut v.threshold_db, THRESHOLD_MIN_DB..=0).custom_formatter(|n, _| af::db(lang, n as i32)));
+                        let r = crate::ui::widgets::slider(ui, t, &mut v.threshold_db, THRESHOLD_MIN_DB..=0, 1.0, |n| af::db(lang, n as i32));
                         super::super::a11y::name(ui.ctx(), r.id, at::THRESHOLD.get(lang));
                         dragging |= r.dragged();
                     });
@@ -379,7 +380,7 @@ impl App {
                 self.ptt_key_row(ui, t, Action::PushToTalk, (at::PTT_KEY, at::PTT_KEY_TIP));
                 self.ptt_key_row(ui, t, Action::PushToTalk2, (at::PTT_KEY2, at::PTT_KEY2_TIP));
                 super::super::appearance::row(ui, at::PTT_RELEASE.get(lang), at::PTT_RELEASE_TIP.get(lang), |ui| {
-                    let r = ui.add(egui::Slider::new(&mut v.ptt_release_ms, 0..=RELEASE_MAX_MS).custom_formatter(|n, _| af::ms(lang, n as u32)));
+                    let r = crate::ui::widgets::slider(ui, t, &mut v.ptt_release_ms, 0..=RELEASE_MAX_MS, 1.0, |n| af::ms(lang, n as u32));
                     super::super::a11y::name(ui.ctx(), r.id, at::PTT_RELEASE.get(lang));
                     dragging |= r.dragged();
                 });
@@ -421,6 +422,9 @@ impl App {
             if shown && let Some(on) = toggle(ui, label.get(lang), tip.get(lang), Some(*slot), true) {
                 *slot = on;
             }
+        }
+        if let Some(on) = toggle(ui, at::WARN_SILENT_MIC.get(lang), at::WARN_SILENT_MIC_TIP.get(lang), Some(v.warn_silent_mic), true) {
+            v.warn_silent_mic = on;
         }
         if crate::audio::dsp::webrtc::fallback_active() {
             note(ui, t, at::PROCESSING_FALLBACK.get(lang));
@@ -494,7 +498,7 @@ impl App {
         let running = self.voice_cfg.camera.running();
         let mut toggle_cam = false;
         ui.horizontal(|ui| {
-            toggle_cam = ui.button(if running { at::VIDEO_TEST_STOP } else { at::VIDEO_TEST }.get(lang)).clicked();
+            toggle_cam = ui.add(form::page(t, if running { at::VIDEO_TEST_STOP } else { at::VIDEO_TEST }.get(lang))).clicked();
         });
         note(ui, t, at::VIDEO_TEST_TIP.get(lang));
         if running && let Some(f) = self.voice_cfg.camera.frame() {
@@ -572,10 +576,10 @@ impl App {
         let mut n = self.voice_cfg.rnn_draft.unwrap_or(saved);
         let (mut hear, mut dragged) = (false, false);
         super::super::appearance::row(ui, xt::RNN_STRENGTH.get(lang), xt::RNN_STRENGTH_TIP.get(lang), |ui| {
-            let r = ui.add(egui::Slider::new(&mut n, 10..=100).custom_formatter(|n, _| xf::percent(lang, n as i64)));
+            let r = crate::ui::widgets::slider(ui, t, &mut n, 10..=100, 1.0, |n| xf::percent(lang, n as i64));
             super::super::a11y::name(ui.ctx(), r.id, xt::RNN_STRENGTH.get(lang));
             dragged = r.dragged();
-            hear = ui.button(if testing { xt::RNN_HEAR_STOP } else { xt::RNN_HEAR }.get(lang)).clicked();
+            hear = super::row_btn(ui, t, true, if testing { xt::RNN_HEAR_STOP } else { xt::RNN_HEAR }.get(lang)).clicked();
         });
         if !noise_on {
             note(ui, t, xt::RNN_NEEDS_NOISE.get(lang));
@@ -602,7 +606,7 @@ impl App {
         let lang = self.lang;
         let mut hear = false;
         super::super::appearance::row(ui, xt::DFN.get(lang), xt::DFN_ABOUT.get(lang), |ui| {
-            hear = ui.button(if testing { xt::RNN_HEAR_STOP } else { xt::DFN_HEAR }.get(lang)).clicked();
+            hear = super::row_btn(ui, t, true, if testing { xt::RNN_HEAR_STOP } else { xt::DFN_HEAR }.get(lang)).clicked();
         });
         if !noise_on {
             note(ui, t, xt::DFN_NEEDS_NOISE.get(lang));
@@ -644,8 +648,8 @@ impl App {
         super::super::appearance::row(ui, label.get(lang), tip.get(lang), |ui| {
             let shown = if capturing { at::PTT_WAITING.get(lang).to_string() } else { current.clone().unwrap_or_else(|| at::PTT_NONE.get(lang).to_string()) };
             ui.label(RichText::new(shown).family(crate::ui::fonts::demi()).strong());
-            start = ui.add_enabled(!busy, egui::Button::new(at::PTT_SET.get(lang))).clicked();
-            clear = current.is_some() && !busy && ui.button(at::PTT_CLEAR.get(lang)).clicked();
+            start = super::row_btn(ui, t, !busy, at::PTT_SET.get(lang)).clicked();
+            clear = current.is_some() && !busy && super::row_btn(ui, t, true, at::PTT_CLEAR.get(lang)).clicked();
         });
         if window_only {
             note(ui, t, at::PTT_WINDOW_ONLY.get(lang));

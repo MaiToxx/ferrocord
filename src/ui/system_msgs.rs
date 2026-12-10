@@ -44,6 +44,16 @@ fn call_parts(m: &Message) -> Option<(&str, &str)> {
     m.content.split_once(m.author.as_str())
 }
 
+/// Côté de l'icône d'un message système : 16 dans le client, celui du corps ailleurs.
+fn icon_side(t: &Tokens) -> f32 {
+    if t.calque() { 16.0 } else { Tokens::icon_side(t.typography.body) }
+}
+
+/// Heure d'un message système : la même que celle de l'en-tête d'un message ordinaire.
+pub(super) fn stamp(lang: Lang, ts: i64, h24: bool) -> String {
+    time::message(lang, ts, h24)
+}
+
 /// Ligne d'un message système. `ts` : heure du message.
 pub(super) fn system_line(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, ts: i64, acts: &mut Acts) {
     let Some(kind) = m.system else { return };
@@ -52,7 +62,7 @@ pub(super) fn system_line(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message
     // Clic utile seulement si la cible est dans un salon que je connais.
     let target = target.filter(|r| r.channel_id.is_none_or(|c| acts.store.channel_exists(c)));
     let color = if target.is_some() { t.colors.text } else { t.colors.muted };
-    let side = Tokens::icon_side(t.typography.body);
+    let side = icon_side(t);
     // Appel : combiné vert, rouge quand je l'ai manqué (comme dans le client).
     let call = kind == SystemKind::Call;
     let missed = call && crate::state::system_msgs::call_missed(m, acts.store.me.as_ref().map(|u| u.id));
@@ -65,34 +75,43 @@ pub(super) fn system_line(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message
         Mark::Icon(i) => crate::theme::icons::paint(i, ui.painter(), rect, ink),
         Mark::Glyph(g) => msg_actions::paint_glyph(g, ui.painter(), rect, ink),
     };
+    // Rectangle du nom de l'auteur dans la phrase, pour sa carte de profil.
+    let name_rect = std::cell::Cell::new(None);
     // Rend le milieu de la première ligne de la phrase : egui lui donne la
     // hauteur de la rangée (celle d'un contrôle) ; une étiquette simple y est
-    // centrée, la phrase composée d'un appel posée en bas.
+    // centrée, la phrase composée posée en bas.
     let words = |ui: &mut egui::Ui| -> f32 {
         let cursor = ui.cursor();
         let line = ui.text_style_height(&egui::TextStyle::Body);
         let high = cursor.height().max(line);
-        let mid = cursor.top() + if call_parts(m).is_some() && call { high - line / 2.0 } else { high / 2.0 };
-        match call_parts(m).filter(|_| call) {
-            // Le nom de l'auteur dans la police de son style de nom, le reste en gris.
+        let parts = call_parts(m);
+        let mid = cursor.top() + if parts.is_some() { high - line / 2.0 } else { high / 2.0 };
+        match parts {
+            // Le nom de l'auteur dans la police de son style de nom, le reste en gris (la phrase d'un
+            // message qui vise quelque chose reste en `text` hors des préréglages calqués).
             // Une seule phrase (même ligne de base, renvoi à la ligne propre).
             Some((before, after)) => {
                 let worn = super::cosmetics::author(ui.ctx(), m.author_id);
                 let body = egui::TextStyle::Body.resolve(ui.style());
-                let name = super::cosmetics::name_font(ui.ctx(), body.size, worn.look.name_style());
-                let rest = egui::TextFormat { font_id: body, color: t.colors.muted, ..Default::default() };
+                let name = super::cosmetics::message_name_font(ui.ctx(), t, body.size, worn.look.name_style());
+                let rest_color = if call || t.calque() { t.colors.muted } else { color };
+                let rest = egui::TextFormat { font_id: body, color: rest_color, ..Default::default() };
                 let mut job = egui::text::LayoutJob::default();
                 job.append(before, 0.0, rest.clone());
                 job.append(&m.author, 0.0, egui::TextFormat { font_id: name, color: super::cosmetics::author_color(ui.ctx(), t, m.author_id, &worn), ..Default::default() });
                 job.append(after, 0.0, rest);
-                // L'heure courte des messages (« 16:28 », « Hier à 00:04 »), à droite du texte.
-                let small = egui::TextStyle::Small.resolve(ui.style());
-                job.append(&time::message(lang, ts, h24), t.spacing.item_x, egui::TextFormat { font_id: small, color: t.colors.faint, ..Default::default() });
-                super::emoji::label_job(ui, job, false);
+                job.append(&stamp(lang, ts, h24), stamp_gap(t), stamp_format(ui, t));
+                let (_, pos, galley) = super::emoji::label_job_laid(ui, job, false);
+                // Le nom retrouvé dans la mise en page (introuvable si ses emojis ont été remplacés).
+                let first = galley.job.text.find(m.author.as_str()).map(|b| galley.job.text[..b].chars().count());
+                if let Some(first) = first {
+                    let range = first..first + m.author.chars().count();
+                    name_rect.set(super::markdown::spans_rects(&galley, pos, &[range], false).into_iter().map(|(_, r)| r).reduce(|a, b| a.union(b)));
+                }
             }
             None => {
                 ui.label(RichText::new(&m.content).color(color));
-                ui.label(RichText::new(time::clock(lang, ts, true, h24)).small().color(t.colors.faint));
+                ui.label(RichText::new(stamp(lang, ts, h24)).small().color(t.colors.faint));
             }
         }
         mid
@@ -110,6 +129,9 @@ pub(super) fn system_line(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message
             if let Some(r) = target {
                 acts.hits.push((row, Hit::Extra(ExtraHit::Target(r))));
             }
+            if let Some(r) = name_rect.get() {
+                acts.hits.push((r, Hit::Author));
+            }
             automod_alert(ui, t, lang, m, acts.store);
             super::reactions::pills(ui, t, m, acts);
         });
@@ -126,8 +148,22 @@ pub(super) fn system_line(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message
     if let Some(r) = target {
         acts.hits.push((row, Hit::Extra(ExtraHit::Target(r))));
     }
+    if let Some(r) = name_rect.get() {
+        acts.hits.push((r, Hit::Author));
+    }
     automod_alert(ui, t, lang, m, acts.store);
     super::reactions::pills(ui, t, m, acts);
+}
+
+/// Écart avant l'heure : 4 dans le client, l'écart ordinaire ailleurs.
+fn stamp_gap(t: &Tokens) -> f32 {
+    if t.calque() { 4.0 } else { t.spacing.item_x }
+}
+
+/// Police et encre de l'heure : 12 en graisse moyenne dans le client, le petit corps ailleurs.
+fn stamp_format(ui: &egui::Ui, t: &Tokens) -> egui::TextFormat {
+    let font_id = if t.stamp_weight() == crate::theme::Weight::Regular { egui::TextStyle::Small.resolve(ui.style()) } else { egui::FontId::new(t.typography.small, super::fonts::weighted(t.stamp_weight())) };
+    egui::TextFormat { font_id, color: if t.calque() { t.message_time_ink() } else { t.colors.faint }, ..Default::default() }
 }
 
 /// Ce qu'une alerte AutoMod dit dans son embed (`auto_moderation_message`,

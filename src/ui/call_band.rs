@@ -16,8 +16,12 @@
 //!   les tuiles vidéo (`video/`), sa bordure basse se tire à la souris ; le
 //!   bouton « Agrandir l'appel » passe en plein cadre (la vue d'appel).
 //!
-//! Rien n'est animé hors des points d'attente d'une sonnerie : aucun redessin
-//! au repos, ni hors appel ni pendant l'appel.
+//! La rangée de commandes sert aussi à la vue d'appel (`video/`), par
+//! `view_controls` : sans « Agrandir », avec « Masquer les participants sans vidéo ».
+//!
+//! Rien n'est animé hors des points d'attente d'une sonnerie (anneau qui pulse
+//! dans les préréglages calqués) : aucun redessin au repos, ni hors appel ni
+//! pendant l'appel.
 
 use super::call::clock;
 use super::menu::{self, Lead, Line};
@@ -48,6 +52,16 @@ const CHAT_KEEP: f32 = 180.0;
 const GRIP: f32 = 6.0;
 /// Largeur minimale d'un menu du bandeau.
 const MENU_WIDTH: f32 = 260.0;
+/// Épaisseur de l'anneau qui pulse autour de qui n'a pas décroché (calqués).
+const RING_PULSE: f32 = 3.0;
+/// Rouge de la pastille « micro coupé » du client (valeur relevée sur le client), identique dans les quatre calqués.
+const BADGE_RED: Color32 = Color32::from_rgb(0xda, 0x3e, 0x44);
+
+/// Disque et glyphe de la pastille « micro coupé » ou « casque coupé » d'un avatar. Calqués :
+/// aplat rouge du client et glyphe `on_media` (blanc) ; ailleurs, disque `bg3` et glyphe de danger.
+fn state_badge(t: &Tokens) -> (Color32, Color32) {
+    if t.calque() { (BADGE_RED, t.on_media()) } else { (t.colors.bg3, t.colors.danger) }
+}
 
 /// Ce que le bandeau retient d'une image à l'autre.
 #[derive(Default)]
@@ -351,6 +365,8 @@ enum Act {
     Ring,
     StopRinging,
     Wide,
+    /// Montrer ou cacher les participants sans vidéo (vue d'appel et bandeau agrandi).
+    HideIdle,
 }
 
 /// Ce que les commandes ont besoin de savoir de l'appel.
@@ -366,6 +382,10 @@ struct Ctl {
     can_ring: bool,
     /// Durée de l'appel, pour l'infobulle de « Raccrocher ».
     since_ms: Option<i64>,
+    /// « Agrandir l'appel » dans « … » : seul le bandeau d'un MP le propose.
+    expand: bool,
+    /// « Masquer les participants sans vidéo » dans « … », avec son état ; `None` : pas de case.
+    hide_idle: Option<bool>,
 }
 
 impl App {
@@ -383,14 +403,11 @@ impl App {
         }
         let t = self.theme.clone();
         let lang = self.lang;
-        let me = self.store.me.as_ref().map(|u| u.id);
         let people = band_people(&self.store, cid);
         let incoming = !joined && self.store.incoming_calls().contains(&cid);
         let video = joined && self.call_has_video(cid);
         let unavailable = call.as_ref().is_some_and(|c| c.unavailable);
-        let others_ringing = call.as_ref().is_some_and(|c| c.ringing.iter().any(|u| Some(*u) != me));
-        let can_ring = call.is_some() && !calling && !self.store.calls.is_busy(if others_ringing { CallAction::StopRinging } else { CallAction::Ring }, cid);
-        let since_ms = call.as_ref().and_then(|c| c.started_ms()).map(|s| self.store.now() - s);
+        let (others_ringing, can_ring, since_ms) = self.ring_state(cid);
         // Place offerte à la conversation et à l'appel, sous l'en-tête.
         let zone = ui.available_height();
         let mut act = None;
@@ -418,7 +435,8 @@ impl App {
                     ui.painter().text(pos2(rect.center().x, avatars.bottom() + gap / 2.0), egui::Align2::CENTER_TOP, tx::UNAVAILABLE.get(lang), egui::FontId::proportional(t.typography.small), t.colors.danger);
                 }
             }
-            let ctl = Ctl { row, fit, tools, others_ringing, can_ring, since_ms };
+            let hide_idle = video.then(|| self.video_ui.hides_idle(cid));
+            let ctl = Ctl { row, fit, tools, others_ringing, can_ring, since_ms, expand: true, hide_idle };
             act = if joined {
                 self.band_controls(ui, &t, ctl)
             } else {
@@ -427,8 +445,10 @@ impl App {
                 }
                 band_answer(ui, &t, lang, ctl, incoming)
             };
-            // Filet sous le bandeau, comme dans le client.
-            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(t.shapes.border.max(1.0), t.colors.border));
+            // Filet sous le bandeau : seul Onyx en porte un parmi les calqués, comme dans le client.
+            if let Some(rule) = t.band_rule() {
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, rule);
+            }
             if video {
                 // Bordure basse : se tire pour changer la hauteur.
                 let grip = Rect::from_min_max(pos2(rect.left(), rect.bottom() - GRIP), rect.max);
@@ -443,7 +463,42 @@ impl App {
                 }
             }
         });
-        let Some(act) = act else { return };
+        if let Some(act) = act {
+            self.band_act(cid, act);
+        }
+    }
+
+    /// Sonnerie de l'appel du MP : (d'autres que moi sonnent, on peut faire sonner ou arrêter,
+    /// durée écoulée en ms).
+    fn ring_state(&self, cid: u64) -> (bool, bool, Option<i64>) {
+        let me = self.store.me.as_ref().map(|u| u.id);
+        let calling = self.store.calls.calling(cid);
+        let call = self.store.calls.call(cid);
+        let others_ringing = call.is_some_and(|c| c.ringing.iter().any(|u| Some(*u) != me));
+        let can_ring = call.is_some() && !calling && !self.store.calls.is_busy(if others_ringing { CallAction::StopRinging } else { CallAction::Ring }, cid);
+        let since_ms = call.and_then(|c| c.started_ms()).map(|s| self.store.now() - s);
+        (others_ringing, can_ring, since_ms)
+    }
+
+    /// Rangée de commandes de la vue d'appel (salon vocal ou MP en plein cadre) : les mêmes blocs
+    /// que le bandeau d'un MP, sans « Agrandir » (on y est déjà), avec la sonnerie quand l'appel
+    /// est celui d'un MP. Occupe la largeur de `ui`, centrée.
+    pub(super) fn view_controls(&mut self, ui: &mut egui::Ui, t: &Tokens, cid: u64) {
+        let tools = self.voice_tools();
+        let tools = (tools.camera, tools.share, tools.sounds);
+        let width = ui.available_width();
+        let fit = fit(width - 2.0 * SIDE.min(width / 8.0), HEIGHTS[0], tools.0, tools.1, tools.2);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, fit.h), Sense::hover());
+        let dm = self.store.voice.channel(cid).is_none();
+        let (others_ringing, can_ring, since_ms) = if dm { self.ring_state(cid) } else { (false, false, None) };
+        let ctl = Ctl { row: rect, fit, tools, others_ringing, can_ring: dm && can_ring, since_ms, expand: false, hide_idle: Some(self.video_ui.hides_idle(cid)) };
+        if let Some(act) = self.band_controls(ui, t, ctl) {
+            self.band_act(cid, act);
+        }
+    }
+
+    /// Applique le geste fait dans le bandeau ou dans la rangée de la vue d'appel.
+    fn band_act(&mut self, cid: u64, act: Act) {
         match act {
             Act::Mute => self.voice_toggle_mute(),
             Act::Deaf => self.voice_toggle_deaf(),
@@ -470,6 +525,7 @@ impl App {
                 self.store.stop_ringing(cid);
             }
             Act::Wide => self.calls_ui.band.wide = Some(cid),
+            Act::HideIdle => self.video_ui.toggle_hide_idle(cid),
         }
         self.flush_commands();
     }
@@ -514,9 +570,13 @@ impl App {
             } else if person.ringing {
                 // Pas encore décroché : avatar estompé, points d'attente par-dessus.
                 veil(p, t, rect, bg.gamma_multiply(0.72));
-                // Calqué : l'encre du thème, `on_media` ne se lit pas sur le blanc de Clair.
-                let dots = if t.calque() { t.colors.text_strong } else { t.on_media() };
-                super::motion::dots(ui, Rect::from_center_size(rect.center(), vec2(side * 0.44, side * 0.18)), dots);
+                if t.calque() {
+                    // Calqué : anneau de 3 en encre forte qui pulse, à la cadence des points (seule
+                    // animation du bandeau) ; l'encre du thème, `on_media` ne se lit pas sur le blanc de Clair.
+                    super::motion::ring_pulse(ui, rect, round_avatar(t, rect), f32::from(t.r_avatar(side).nw), RING_PULSE, t.colors.text_strong);
+                } else {
+                    super::motion::dots(ui, Rect::from_center_size(rect.center(), vec2(side * 0.44, side * 0.18)), t.on_media());
+                }
             } else if person.speaking {
                 let ring = (side * 0.035).clamp(2.0, 4.0);
                 ring_around(p, t, rect, Stroke::new(ring, t.colors.online));
@@ -525,10 +585,11 @@ impl App {
                 // Pastille en bas à droite : casque coupé, sinon micro coupé.
                 let r = (side * 0.16).max(7.0);
                 let c = pos2(rect.right() - r * 0.9, rect.bottom() - r * 0.9);
+                let (disc, glyph) = state_badge(t);
                 p.circle_filled(c, r + 2.0, bg);
-                p.circle_filled(c, r, t.colors.bg3);
+                p.circle_filled(c, r, disc);
                 let icon = if person.deafened { Icon::HeadphonesOff } else { Icon::MicOff };
-                icons::paint(icon, p, Rect::from_center_size(c, Vec2::splat(r * 1.25)), t.colors.danger);
+                icons::paint(icon, p, Rect::from_center_size(c, Vec2::splat(r * 1.25)), glyph);
             }
             let resp = super::widgets::tip(resp, t, &label);
             // Volume et « muet pour moi » d'une personne connectée : au clic sur
@@ -701,7 +762,12 @@ impl App {
             if c.can_ring && menu::item(ui, t, if c.others_ringing { tx::STOP_RINGING } else { tx::RING }.get(lang), Some(Icon::Phone), false).clicked() {
                 act = Some(if c.others_ringing { Act::StopRinging } else { Act::Ring });
             }
-            if menu::item(ui, t, xt::EXPAND.get(lang), Some(Icon::Fullscreen), false).clicked() {
+            if let Some(mut hidden) = c.hide_idle
+                && menu::check(ui, t, xt::HIDE_IDLE.get(lang), &mut hidden)
+            {
+                act = Some(Act::HideIdle);
+            }
+            if c.expand && menu::item(ui, t, xt::EXPAND.get(lang), Some(Icon::Fullscreen), false).clicked() {
                 act = Some(Act::Wide);
             }
         });

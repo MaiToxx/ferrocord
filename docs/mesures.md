@@ -1515,6 +1515,49 @@ animation tourne. Mesuré sur l'aperçu (`--angle`, pointeur simulé par 1 000
   l'incrustation gardent la cadence de leur écran (l'intervalle se règle par
   surface, seule celle de la fenêtre principale est réglée).
 
+**Rendu : pointeur, horloge commune, fenêtre recouverte ou inactive (audit 2,
+lot L12).** Ce qui suit est écrit, pas encore mesuré au banc : la mesure par
+cycles (pointeur seul en mouvement, quatre emojis animés pointeur immobile, jeu
+plein écran par-dessus) reste à faire après publication ; les cibles sont
+données ci-dessous.
+
+- Déplacements du pointeur : sans bouton enfoncé, et seulement avec la limite
+  de 120 images par seconde ou de l'écran, `WithMonitors` (`lib.rs`) n'en
+  transmet qu'un par 1/60 s et par fenêtre. Le dernier retenu part avant tout
+  autre événement de la fenêtre (clic, molette, touche, sortie du pointeur,
+  demande de dessin) et à son échéance (le réveil de la boucle d'événements est
+  avancé au besoin). Un glisser n'est jamais bridé. Cible : 1 000 `WM_MOUSEMOVE`
+  par seconde pendant 8 s donnent au plus 61 images par seconde et des cycles du
+  fil proches de la ligne « 60 » du tableau ci-dessus ; les animations, elles,
+  restent à 120.
+- Horloge commune : les réveils des animations décoratives (GIF et emojis
+  animés, effets de profil, points d'écriture, squelettes, indicateur de
+  chargement) sont arrondis au multiple suivant de 20 ms d'une origine propre au
+  processus (`rendu::cadence::wake_after`). Chaque lecteur garde son cumul de
+  délais : la cadence de chaque animation est inchangée, à moins de 20 ms près,
+  et les échéances voisines se réunissent en un seul réveil. Quatre lecteurs de
+  phases différentes à 30 ms donnent au plus 50 réveils par seconde (environ 130
+  sans la grille). Points d'écriture, squelettes et indicateur battent à 25
+  images par seconde (40 ms). Le lecteur vidéo garde son propre réveil.
+- Fenêtre inactive (aucune fenêtre de Ferrocord au premier plan) : l'intervalle
+  d'échange est porté à 60 images par seconde au plus, et points d'écriture et
+  squelettes battent à 12 images par seconde (80 ms).
+- Fenêtre recouverte : au début de chaque image de la fenêtre principale,
+  `platform::couverture` regarde la fenêtre au premier plan. Elle recouvre si
+  elle est d'un autre processus, sur le même écran, qu'elle en couvre tout le
+  rectangle, et qu'elle n'est ni le bureau, ni une incrustation (à couches,
+  transparente aux clics ou fenêtre d'outil), ni masquée par le système ; une
+  fenêtre de Ferrocord toujours au premier plan n'est jamais recouverte.
+  Alors : niveau d'animation « aucune », intervalle d'échange au plus haut, images
+  animées au survol seulement ; le relevé est refait chaque seconde tant que la
+  fenêtre est recouverte, et tout est rétabli dès que le premier plan change.
+- La barre d'actions d'un message apparaît et disparaît sans fondu ni fantôme
+  (`motion::steady`). Les formes d'une zone flottante ouverte ne sont recopiées
+  pour son fantôme de fermeture qu'une passe sur quatre, et à toute passe qui
+  porte un clic ou une touche. La couleur du texte d'une mention n'a que deux
+  états au survol (bascule à mi-fondu), la pastille garde son fondu continu :
+  les deux mises en page restent dans le cache.
+
 **Lot « partage régulier » (0.1.52) : à-coups chez ceux qui regardent un
 partage.**
 

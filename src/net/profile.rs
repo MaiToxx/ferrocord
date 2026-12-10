@@ -284,7 +284,7 @@ pub(super) fn store(hub: &PeopleHub, user_id: u64, guild_id: Option<u64>, body: 
     {
         store_member(&mut p, g, m);
     }
-    p.profiles_mut().set(user_id, guild_id, ProfileState::Ready(Box::new(profile)));
+    p.profiles_mut().set(user_id, guild_id, ProfileState::Ready(std::sync::Arc::new(profile)));
     true
 }
 

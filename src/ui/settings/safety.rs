@@ -2,6 +2,7 @@
 //! le centre de sécurité de Discord dit du compte, lu au clic. Lecture
 //! seule : les recours se font dans l'application officielle.
 
+use crate::ui::form;
 use super::{note, section, App};
 use crate::i18n::table::nd::{f as nf, p as np, t as nt};
 use crate::state::safety::Standing;
@@ -24,7 +25,7 @@ impl App {
         let busy = matches!(self.store.safety_hub, Remote::Loading);
         let mut load = false;
         ui.horizontal(|ui| {
-            load = ui.add_enabled(!busy, egui::Button::new(nt::SAFETY_CHECK.get(lang))).clicked();
+            load = ui.add_enabled(!busy, form::page(t, nt::SAFETY_CHECK.get(lang))).clicked();
             if busy {
                 crate::ui::spinner::spinner(ui);
             }

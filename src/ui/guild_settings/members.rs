@@ -2,6 +2,7 @@
 //! membres, messages, recherche sur le serveur), filtre par rôle, tri par
 //! nom ou date d'arrivée, et les actions permises sur chacun.
 
+use crate::ui::widgets;
 use super::super::App;
 use super::roles::{matches, member_names, member_roles};
 use super::rgb;
@@ -19,6 +20,54 @@ enum Sort {
     Name,
     Newest,
     Oldest,
+}
+
+/// Ancienneté demandée à la recherche avancée (arrivée sur le serveur, création du compte).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Age {
+    #[default]
+    Any,
+    Day,
+    Week,
+    Month,
+    Older,
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+impl Age {
+    const ALL: [Age; 5] = [Age::Any, Age::Day, Age::Week, Age::Month, Age::Older];
+
+    /// (au plus tôt, au plus tard) en millisecondes Unix.
+    fn range(self, now_ms: i64) -> (Option<i64>, Option<i64>) {
+        match self {
+            Age::Any => (None, None),
+            Age::Day => (Some(now_ms - DAY_MS), None),
+            Age::Week => (Some(now_ms - 7 * DAY_MS), None),
+            Age::Month => (Some(now_ms - 30 * DAY_MS), None),
+            Age::Older => (None, Some(now_ms - 30 * DAY_MS)),
+        }
+    }
+
+    fn text(self) -> crate::i18n::Text {
+        match self {
+            Age::Any => rt::ADV_ANY,
+            Age::Day => rt::ADV_DAY,
+            Age::Week => rt::ADV_WEEK,
+            Age::Month => rt::ADV_MONTH,
+            Age::Older => rt::ADV_OLDER,
+        }
+    }
+}
+
+/// Filtres de la recherche avancée tels que saisis : noms (séparés par des virgules), rôle, dates.
+fn advanced_query(names: &str, role: Option<u64>, joined: Age, created: Age, now_ms: i64) -> admin::MemberQuery {
+    admin::MemberQuery {
+        usernames: names.split(',').map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect(),
+        role: role.filter(|r| *r != NO_ROLE),
+        joined: joined.range(now_ms),
+        created: created.range(now_ms),
+    }
 }
 
 /// Ligne calculée une fois par changement de filtre (pas à chaque image).
@@ -39,6 +88,11 @@ pub(in crate::ui) struct MembersPage {
     query: String,
     role: Option<u64>,
     sort: Sort,
+    /// Recherche avancée : panneau ouvert, noms saisis, anciennetés choisies.
+    advanced: bool,
+    names: String,
+    joined: Age,
+    created: Age,
     rows: Vec<Row>,
     key: Option<Key>,
     /// Les rôles d'un membre changent sans changer la taille des tables :
@@ -62,13 +116,27 @@ fn moderation_actions(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u6
     }
 }
 
-fn rows(app: &App, guild_id: u64, q: &str, role: Option<u64>, sort: Sort) -> Vec<Row> {
+/// Filtre par rôle : `NO_ROLE` ne garde que les membres connus sans aucun rôle (hors @everyone),
+/// un rôle ne garde que ses membres ; rôles inconnus, le membre est écarté dans les deux cas.
+const NO_ROLE: u64 = 0;
+
+fn role_matches(filter: Option<u64>, roles: Option<&[u64]>) -> bool {
+    match (filter, roles) {
+        (None, _) => true,
+        (Some(NO_ROLE), r) => r.is_some_and(<[u64]>::is_empty),
+        (Some(id), r) => r.is_some_and(|rs| rs.contains(&id)),
+    }
+}
+
+fn rows(app: &App, guild_id: u64, q: &str, role: Option<u64>, sort: Sort, only: Option<&[u64]>) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     for u in app.store.known_members(guild_id) {
+        // Résultat de la recherche avancée affiché : lui seul.
+        if only.is_some_and(|ids| !ids.contains(&u)) {
+            continue;
+        }
         let roles = member_roles(app, guild_id, u);
-        if let Some(r) = role
-            && !roles.as_ref().is_some_and(|rs| rs.contains(&r))
-        {
+        if !role_matches(role, roles.as_deref()) {
             continue;
         }
         let (name, handle) = member_names(app, guild_id, u);
@@ -89,6 +157,70 @@ fn rows(app: &App, guild_id: u64, q: &str, role: Option<u64>, sort: Sort) -> Vec
     out
 }
 
+/// Panneau « Filtres avancés » : recherche sur le serveur (`members-search`), geste de l'utilisateur.
+fn advanced_panel(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) {
+    let lang = app.lang;
+    let (loading, filtered) = app.store.roles_admin.search(guild_id).map_or((false, false), |s| (s.loading, s.filtered));
+    let (mut search, mut clear) = (false, false);
+    let page = &mut app.roles_admin.members;
+    ui.add_space(t.spacing.item_y);
+    ui.horizontal(|ui| {
+        // Chevron dessiné (aucune police n'a les triangles) : vers le bas ouvert, vers la droite fermé.
+        let (chev, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+        let icon = if page.advanced { crate::theme::icons::Icon::ChevronDown } else { crate::theme::icons::Icon::ChevronRight };
+        crate::theme::icons::paint(icon, ui.painter(), chev, t.colors.link);
+        if ui.add(crate::ui::form::link(t, rt::ADV_FILTERS.get(lang))).on_hover_text(rt::ADV_FILTERS_TIP.get(lang)).clicked() {
+            page.advanced = !page.advanced;
+        }
+        if filtered && ui.add_enabled(!loading, crate::ui::form::link(t, rt::ADV_CLEAR.get(lang))).clicked() {
+            clear = true;
+        }
+        if loading {
+            crate::ui::spinner::spinner(ui);
+        }
+    });
+    if page.advanced {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut page.names).hint_text(rt::ADV_NAMES_HINT.get(lang)).desired_width(t.layout.card_width * 0.7)));
+            for (id, value, title) in [("membres-arrivee", &mut page.joined, rt::ADV_JOINED), ("membres-compte", &mut page.created, rt::ADV_CREATED)] {
+                crate::ui::widgets::combo(ui, (id, guild_id), value.text().get(lang)).show_ui(ui, |ui| {
+                    for a in Age::ALL {
+                        crate::ui::widgets::option_value(ui, value, a, a.text().get(lang));
+                    }
+                }).response.on_hover_text(title.get(lang));
+            }
+            let query = advanced_query(&page.names, page.role, page.joined, page.created, crate::state::store::now_ms());
+            search = ui.add_enabled(!loading && !query.is_empty(), crate::ui::form::btn(t, rt::ADV_SEARCH.get(lang))).clicked();
+        });
+    }
+    if search {
+        let query = advanced_query(&page.names, page.role, page.joined, page.created, crate::state::store::now_ms());
+        app.store.filter_members(guild_id, query);
+    }
+    if clear {
+        app.store.clear_member_filter(guild_id);
+    }
+}
+
+impl App {
+    /// Aperçu : page Membres filtrée sur « Sans rôle ».
+    pub fn show_members_without_role(&mut self, guild_id: u64) {
+        self.show_guild_settings(guild_id, super::Page::Members);
+        self.roles_admin.members.role = Some(NO_ROLE);
+    }
+
+    /// Aperçu : page Membres, filtres avancés ouverts avec ces noms, et la recherche lancée.
+    pub fn show_members_filters(&mut self, guild_id: u64, names: &str) {
+        self.show_guild_settings(guild_id, super::Page::Members);
+        let page = &mut self.roles_admin.members;
+        page.advanced = true;
+        page.names = names.to_owned();
+        page.joined = Age::Month;
+        let q = advanced_query(names, None, page.joined, page.created, crate::state::store::now_ms());
+        self.store.filter_members(guild_id, q);
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) {
     let lang = app.lang;
     super::super::settings::note(ui, t, rt::MEMBERS_INTRO.get(lang));
@@ -99,7 +231,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
     let mut search = false;
     {
         let page = &mut app.roles_admin.members;
-        if page.role.is_some_and(|r| !roles.iter().any(|(id, _, _)| *id == r)) {
+        if page.role.is_some_and(|r| r != NO_ROLE && !roles.iter().any(|(id, _, _)| *id == r)) {
             page.role = None;
         }
         // Une seule ligne, jusqu'au bord droit de la page : les filtres d'abord
@@ -108,9 +240,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
         // Page étroite : pas la place d'une seule ligne, le champ serait écrasé.
         let mobile = crate::ui::mobile::is_active(ui.ctx()) || ui.available_width() < 1.75 * t.layout.card_width;
         let by_role = |ui: &mut egui::Ui, page: &mut MembersPage| {
-            let current = page.role.and_then(|r| roles.iter().find(|(id, _, _)| *id == r)).map_or(rt::ALL_ROLES.get(lang).to_string(), |(_, n, _)| n.clone());
+            let current = match page.role {
+                Some(NO_ROLE) => rt::NO_ROLE_FILTER.get(lang).to_string(),
+                r => r.and_then(|r| roles.iter().find(|(id, _, _)| *id == r)).map_or(rt::ALL_ROLES.get(lang).to_string(), |(_, n, _)| n.clone()),
+            };
             crate::ui::widgets::combo(ui, ("membres-role", guild_id), current).show_ui(ui, |ui| {
                 crate::ui::widgets::option_value(ui, &mut page.role, None, rt::ALL_ROLES.get(lang));
+                crate::ui::widgets::option_value(ui, &mut page.role, Some(NO_ROLE), rt::NO_ROLE_FILTER.get(lang));
                 for (id, name, _) in &roles {
                     crate::ui::widgets::option_value(ui, &mut page.role, Some(*id), name);
                 }
@@ -137,7 +273,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
         if mobile {
             ui.horizontal_wrapped(|ui| {
                 let w = (ui.available_width() * 0.4).max(t.layout.button_height);
-                ui.add(egui::TextEdit::singleline(&mut page.query).hint_text(rt::SEARCH_MEMBERS.get(lang)).desired_width(w));
+                ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut page.query).hint_text(rt::SEARCH_MEMBERS.get(lang)).desired_width(w)));
                 find(ui, page, &mut search);
                 by_role(ui, page);
                 by_sort(ui, page);
@@ -155,13 +291,15 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
         let q = app.roles_admin.members.query.clone();
         app.store.search_members(guild_id, &q);
     }
+    advanced_panel(app, ui, t, guild_id);
     // Liste refaite si un filtre, les tables ou les rôles changent.
     let page = &app.roles_admin.members;
     let q = page.query.trim().to_lowercase();
     let key: Key = (guild_id, q.clone(), page.role, page.sort, app.store.people.lock().sizes(), app.store.roles_admin.rev());
     let stale = page.key.as_ref() != Some(&key) || page.built.is_none_or(|at| at.elapsed() > REFRESH);
     if stale {
-        let built = rows(app, guild_id, &q, page.role, page.sort);
+        let only = app.store.roles_admin.search(guild_id).filter(|s| s.filtered).map(|s| s.users.as_slice());
+        let built = rows(app, guild_id, &q, page.role, page.sort, only);
         let page = &mut app.roles_admin.members;
         page.rows = built;
         page.key = Some(key);
@@ -169,7 +307,14 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
     }
     let n = app.roles_admin.members.rows.len();
     ui.add_space(t.spacing.item_y);
-    ui.label(RichText::new(p::known_members(lang, n as u64)).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
+    let count = match app.store.roles_admin.search(guild_id).filter(|s| s.filtered) {
+        Some(s) => match s.total {
+            Some(total) => crate::i18n::table::roles::f::found_of(lang, n.to_string(), total.to_string()),
+            None => p::found_members(lang, n as u64),
+        },
+        None => p::known_members(lang, n as u64),
+    };
+    ui.label(RichText::new(count).small().family(crate::ui::fonts::demi()).strong().color(t.colors.muted));
     ui.separator();
     if n == 0 {
         ui.label(RichText::new(if q.is_empty() { rt::NO_MEMBERS.get(lang) } else { rt::NO_MEMBER_FOUND.get(lang) }).color(t.colors.muted));
@@ -184,7 +329,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
     let reserve = ui.data(|d| d.get_temp::<f32>(actions_id)).unwrap_or(0.0);
     let mut widest = reserve;
     // Page étroite : les boutons ne laissent plus de place au nom, ils passent dans un menu.
-    let narrow = crate::ui::mobile::is_active(ui.ctx()) || ui.available_width() < reserve + avatar + t.layout.card_width / 2.0;
+    // Préréglages calqués : toujours le menu, comme le client (un bouton « ⋯ » par ligne).
+    let narrow = t.calque() || crate::ui::mobile::is_active(ui.ctx()) || ui.available_width() < reserve + avatar + t.layout.card_width / 2.0;
     let mut open = None;
     let name_w = (ui.available_width() * 0.14).clamp(96.0, 150.0);
     let small = egui::FontId::proportional(t.typography.small);
@@ -206,6 +352,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
                     let nick = app.store.can_set_nick(guild_id, r.user_id);
                     // Disposition mobile : les actions dans un menu, le nom reste lisible.
                     if narrow {
+                        // Aucune action possible sur ce membre (au-dessus de moi, par exemple) :
+                        // pas de menu vide ; dans les calqués la place de l'icône est gardée,
+                        // pour que les dates restent alignées.
+                        let has_action = (can_roles && r.roles.is_some()) || nick || !app.moderation_picks_in(guild_id, r.user_id).is_empty();
                         let more = |ui: &mut egui::Ui| {
                             if ((can_roles && r.roles.is_some()) || nick) && ui.add(crate::ui::form::btn(t, if can_roles { rt::MENU_ROLES } else { rt::MENU_NICK }.get(lang))).clicked() {
                                 open = Some(r.user_id);
@@ -213,10 +363,24 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
                             moderation_actions(app, ui, t, guild_id, r.user_id, &r.name);
                         };
                         if crate::ui::mobile::is_active(ui.ctx()) {
-                            crate::ui::mobile::more_menu(ui, more);
+                            // Pas de menu vide : sans action, rien n'est posé.
+                            if has_action {
+                                crate::ui::mobile::more_menu(ui, more);
+                            }
                             return;
                         }
-                        egui::containers::menu::MenuButton::new("…").ui(ui, more);
+                        if !has_action {
+                            if t.calque() {
+                                // `add_space` n'ajoute pas l'espacement d'élément que laisse
+                                // l'icône : on le compte pour que les dates s'alignent.
+                                ui.add_space(crate::theme::Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y) + ui.spacing().item_spacing.x);
+                            }
+                        } else if t.calque() {
+                            let resp = crate::ui::util::icon_button(ui, t, crate::theme::icons::Icon::MoreVertical, rt::MORE.get(lang));
+                            egui::Popup::menu(&resp).show(more);
+                        } else {
+                            egui::containers::menu::MenuButton::new("…").ui(ui, more);
+                        }
                     } else {
                     ui.allocate_ui_with_layout(egui::vec2(reserve, ui.available_height()), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if (can_roles && r.roles.is_some()) || nick {
@@ -263,5 +427,62 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) 
     }
     if let Some(u) = open {
         app.open_member_dialog(guild_id, u);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::{icons::Icon, Preset, Tokens};
+
+    #[test]
+    fn advanced_query_reads_names_role_and_ages() {
+        use super::{advanced_query, Age, NO_ROLE, DAY_MS};
+        let now = 100 * DAY_MS;
+        let q = advanced_query(" alice, ,bob ", Some(7), Age::Week, Age::Older, now);
+        assert_eq!((q.usernames.as_slice(), q.role), (["alice".to_owned(), "bob".to_owned()].as_slice(), Some(7)));
+        assert_eq!((q.joined, q.created), ((Some(93 * DAY_MS), None), (None, Some(70 * DAY_MS))));
+        assert!(advanced_query("", None, Age::Any, Age::Any, now).is_empty(), "aucun filtre : rien à chercher");
+        assert!(advanced_query("", Some(NO_ROLE), Age::Any, Age::Any, now).is_empty(), "« Sans rôle » n'est pas un filtre du serveur");
+    }
+
+    #[test]
+    fn role_filter_keeps_members_without_role_or_with_the_chosen_one() {
+        use super::role_matches;
+        assert!(role_matches(None, None));
+        assert!(role_matches(Some(super::NO_ROLE), Some(&[])));
+        assert!(!role_matches(Some(super::NO_ROLE), Some(&[7])));
+        assert!(!role_matches(Some(super::NO_ROLE), None));
+        assert!(role_matches(Some(7), Some(&[3, 7])));
+        assert!(!role_matches(Some(7), Some(&[])));
+        assert!(!role_matches(Some(7), None));
+    }
+
+    /// Bord droit d'une date posée après la place de l'icône « ⋮ », avec l'icône ou sans elle.
+    fn date_right(with_icon: bool) -> f32 {
+        let t = Preset::Sombre.tokens();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_quiet(&ctx);
+        t.apply(&ctx);
+        let mut x = 0.0;
+        for _ in 0..2 {
+            let mut done = ctx.run_ui(Default::default(), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if with_icon {
+                        crate::ui::util::icon_button(ui, &t, Icon::MoreVertical, "");
+                    } else {
+                        ui.add_space(Tokens::icon_button_side(t.typography.button, ui.spacing().button_padding.y) + ui.spacing().item_spacing.x);
+                    }
+                    x = ui.label("12/03/2024").rect.right();
+                });
+            });
+            done.textures_delta.clear();
+        }
+        x
+    }
+
+    /// Un membre sans action garde la place de l'icône : sa date est au même bord que les autres.
+    #[test]
+    fn row_without_action_keeps_dates_aligned() {
+        assert!((date_right(true) - date_right(false)).abs() < 0.01);
     }
 }

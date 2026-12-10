@@ -338,6 +338,9 @@ impl App {
                     menu::check(ui, &t, pt::NOISE_RNN.get(lang), &mut v.noise_suppression);
                 } else if noise_works {
                     menu::check(ui, &t, at::NOISE.get(lang), &mut v.noise_suppression);
+                } else {
+                    // Repli sans plugin : rien ne supprime le bruit, le profil ne le prétend pas.
+                    menu::note(ui, &t, pt::NOISE_NEEDS_RNN.get(lang));
                 }
                 menu::check(ui, &t, at::ECHO.get(lang), &mut v.echo_cancellation);
                 menu::check(ui, &t, at::AGC.get(lang), &mut v.auto_gain);

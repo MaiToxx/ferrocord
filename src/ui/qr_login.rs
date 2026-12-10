@@ -385,12 +385,7 @@ impl App {
                     // Limite de débit : le bouton attend l'échéance, sans animation (une image à l'échéance).
                     let waiting = self.login_waiting(ui.ctx());
                     let label = if waiting { crate::i18n::table::login::f::retry_in(lang, self.login_wait_secs) } else { qt::RENEW.get(lang).to_string() };
-                    renew = ui
-                        .add_enabled(
-                            !waiting,
-                            egui::Button::new(RichText::new(label).family(crate::ui::fonts::demi()).strong().color(t.colors.on_accent)).fill(t.colors.accent).min_size(egui::vec2(ui.available_width(), t.layout.button_height)),
-                        )
-                        .clicked();
+                    renew = super::login_form::primary_button(ui, t, &label, !waiting).clicked();
                 }
             }
         }

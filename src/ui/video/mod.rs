@@ -22,6 +22,7 @@ use crate::i18n::table::video::{f as vf, p as vp, t as vt};
 use crate::state::stream::{EndReason, StreamConnState};
 use crate::state::video::{Tile, TileInfo, TileKind, VideoSink};
 use crate::state::voice::MyVoice;
+use crate::theme::icons::Icon;
 use crate::theme::Tokens;
 use crate::ui::voice::icons::{self as vicons, VIcon};
 use crate::video::Quality;
@@ -47,9 +48,44 @@ pub(super) struct VideoUi {
     picker_requested: bool,
     /// Réveil donné à `VideoSink` (une fois).
     wake_set: bool,
+    /// Salons dont les participants sans vidéo sont masqués (« … » de la rangée de commandes).
+    hide_idle: HashSet<u64>,
+    /// Personnes dont je ne reçois plus la vidéo (menu de leur tuile) : leur tuile reste, sans image
+    /// demandée. Retenu pour la session seulement.
+    no_video: HashSet<u64>,
+    /// Instant (temps d'egui) du dernier geste dans la vue d'appel : l'en-tête et les commandes
+    /// des préréglages calqués s'effacent après [`IDLE_HIDE`] sans geste.
+    last_activity: Option<f64>,
+}
+
+/// Secondes sans geste après lesquelles l'en-tête et les commandes de la vue d'appel s'effacent
+/// (préréglages calqués). Valeur de Ferrocord, sans relevé du client.
+const IDLE_HIDE: f64 = 3.0;
+
+/// Les commandes sont-elles montrées ? Oui tant qu'un geste est récent ou que le focus est dedans
+/// (le clavier les garde visibles, un menu ouvert aussi).
+pub(super) fn controls_shown(last_activity: f64, now: f64, focus_inside: bool) -> bool {
+    focus_inside || now - last_activity < IDLE_HIDE
+}
+
+/// Secondes avant l'effacement des commandes (0 : déjà effacées).
+pub(super) fn controls_remaining(last_activity: f64, now: f64) -> f64 {
+    (IDLE_HIDE - (now - last_activity)).max(0.0)
 }
 
 impl VideoUi {
+    /// Les participants sans vidéo de ce salon sont masqués.
+    pub(super) fn hides_idle(&self, cid: u64) -> bool {
+        self.hide_idle.contains(&cid)
+    }
+
+    /// Masque ou montre les participants sans vidéo de ce salon.
+    pub(super) fn toggle_hide_idle(&mut self, cid: u64) {
+        if !self.hide_idle.remove(&cid) {
+            self.hide_idle.insert(cid);
+        }
+    }
+
     /// Une tuile occupe toute la fenêtre : l'interface dessous n'est plus dessinée.
     pub(super) fn fullscreen_open(&self) -> bool {
         self.fullscreen.is_some()
@@ -110,27 +146,44 @@ fn pin_rect(t: &Tokens, area: Rect) -> Rect {
     Rect::from_min_size(pos2(area.right() - side - t.spacing.media_gap, area.bottom() - side - t.spacing.media_gap), Vec2::splat(side))
 }
 
-/// Bouton rond de la barre de contrôle ; `fill` : fond, `color` : icône.
-fn round_button(ui: &mut egui::Ui, t: &Tokens, side: f32, tip: &str, fill: Color32, color: Color32, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> bool {
-    pill_button(ui, t, Vec2::splat(side), tip, fill, color, paint)
-}
-
 /// Hauteur de la zone des tuiles du bandeau d'un MP sous laquelle seules les vidéos sont montrées.
 const LEAD_ROOMY: f32 = 240.0;
 
-/// Largeur du bouton « Raccrocher » : une pilule, plus large que haute.
-const HANGUP_WIDTH: f32 = 1.6;
-
-/// Bouton en pilule (rond quand il est carré) ; l'icône garde la taille de celle d'un bouton rond.
-fn pill_button(ui: &mut egui::Ui, t: &Tokens, size: Vec2, tip: &str, fill: Color32, color: Color32, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> bool {
-    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if r.hovered() || r.has_focus() { t.colors.hover.lerp_to_gamma(fill, 0.5) } else { fill };
-    let side = size.y;
-    ui.painter().rect_filled(rect, side / 2.0, fill);
-    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)).shrink(side * 0.27), color);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-    r.on_hover_text(tip).clicked()
+/// Bouton-icône de l'en-tête de la vue d'appel (préréglages calqués) : l'icône sur la scène noire,
+/// un voile au survol et au focus ; `name` est son nom accessible, `tip` son infobulle.
+fn head_button(ui: &mut egui::Ui, t: &Tokens, icon: Icon, name: &str, tip: &str) -> bool {
+    let side = Tokens::icon_side(t.typography.icon) + 2.0 * t.spacing.item_y;
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    if r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(rect, t.r_row(), t.overlay_fill());
+    }
+    crate::ui::keys::focus_ring(ui, t, &r);
+    crate::theme::icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(Tokens::icon_side(t.typography.icon))), t.on_media());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    crate::ui::widgets::tip(r.on_hover_cursor(egui::CursorIcon::PointingHand), t, tip).clicked()
 }
+
+/// Dégradé du noir au transparent sur `rect` (haut ou bas de la scène), en un maillage de quatre
+/// sommets colorés : rien à mettre en cache, une seule primitive. `alpha` : opacité des commandes.
+fn fade_band(ui: &egui::Ui, rect: Rect, dark_at_top: bool, alpha: f32) {
+    let a = (alpha.clamp(0.0, 1.0) * 160.0).round() as u8;
+    if a == 0 || rect.height() <= 0.0 {
+        return;
+    }
+    let (dark, clear) = (Color32::from_black_alpha(a), Color32::TRANSPARENT);
+    let (top, bottom) = if dark_at_top { (dark, clear) } else { (clear, dark) };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// Hauteur du dégradé de la scène d'appel (valeur relevée sur le client).
+const FADE_HEIGHT: f32 = 160.0;
 
 impl App {
     /// Salon ouvert = salon vocal (pas une conférence), ou appel de MP où je
@@ -164,15 +217,23 @@ impl App {
 
     /// Ce que montrent les tuiles d'un salon (lu avant de dessiner).
     fn tile_views(&self, cid: u64) -> Vec<TileView> {
+        let hide_idle = self.video_ui.hides_idle(cid);
         self.store
             .call_tiles(cid)
             .into_iter()
             .filter(|i| !self.store.video.popped.contains(&i.tile))
             .map(|i| self.tile_view(i))
+            .filter(|v| !hide_idle || !matches!(v.kind, TileKind::Person { camera: false }) || v.video_toggle.is_some_and(|(_, off)| off))
             .collect()
     }
 
-    fn tile_view(&self, i: TileInfo) -> TileView {
+    fn tile_view(&self, mut i: TileInfo) -> TileView {
+        // Vidéo que je ne reçois plus : la tuile reste, sans caméra, donc sans image demandée.
+        let video_off = matches!(i.kind, TileKind::Person { camera: true }) && self.video_ui.no_video.contains(&i.user_id);
+        if video_off {
+            i.kind = TileKind::Person { camera: false };
+        }
+        let others_video = matches!(i.kind, TileKind::Person { camera: true }) || video_off;
         let v = &self.store.voice;
         let st = v.state(i.user_id);
         let (name, avatar) = match st {
@@ -191,9 +252,11 @@ impl App {
         });
         // Voix d'une autre personne connectée : réglable depuis sa tuile.
         let voice = (person && st.is_some() && self.store.me.as_ref().is_none_or(|m| m.id != i.user_id)).then(|| (i.user_id, self.voice_user_prefs(i.user_id)));
+        let video_toggle = (others_video && self.store.me.as_ref().is_none_or(|m| m.id != i.user_id)).then_some((i.user_id, video_off));
         TileView {
             sound,
             voice,
+            video_toggle,
             who: name.clone(),
             name: if person { name } else { vf::screen_of(self.lang, name) },
             avatar,
@@ -209,6 +272,33 @@ impl App {
         }
     }
 
+    /// Opacité de l'en-tête et des commandes de la vue d'appel (préréglages calqués) : pleine tant
+    /// qu'un geste est récent, qu'un élément a le focus, qu'un menu est ouvert, que je n'ai pas
+    /// rejoint l'appel ou que l'écran est tactile ; puis elles s'effacent en fondu. Un seul réveil
+    /// programmé pour l'échéance, aucun redessin continu au repos.
+    fn call_overlay_opacity(&mut self, ui: &egui::Ui, joined: bool, stage: Rect) -> f32 {
+        let ctx = ui.ctx();
+        let now = ui.input(|i| i.time);
+        let moved = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::Key { .. } | egui::Event::Touch { .. })));
+        let last = match self.video_ui.last_activity {
+            Some(at) if !moved => at,
+            _ => now,
+        };
+        self.video_ui.last_activity = Some(last);
+        // Pointeur sur l'en-tête ou la barre : les commandes restent visibles (donc cliquables en connaissance de cause).
+        let fade = FADE_HEIGHT.min(stage.height() / 2.0);
+        let over_controls = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| stage.contains(p) && (p.y < stage.top() + fade || p.y > stage.bottom() - fade));
+        let inside = !joined || over_controls || crate::ui::mobile::is_active(ctx) || ctx.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ctx);
+        let shown = controls_shown(last, now, inside);
+        if shown && !inside {
+            ctx.request_repaint_after_secs(controls_remaining(last, now) as f32 + 0.02);
+        }
+        if !shown && ui.rect_contains_pointer(stage) {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        crate::ui::motion::hover(ctx, Id::unique("ferrocord.appel.commandes"), shown)
+    }
+
     fn call_view(&mut self, ui: &mut egui::Ui, cid: u64) {
         let t = self.theme.clone();
         let lang = self.lang;
@@ -218,28 +308,54 @@ impl App {
         // Appel d'un MP en plein cadre : la discussion est sous le bandeau, on y revient en réduisant l'appel.
         let dm = self.store.voice.channel(cid).is_none();
         let (back, back_tip) = if dm { (vt::SHRINK, vt::SHRINK_TIP) } else { (vt::SHOW_CHAT, vt::SHOW_CHAT_TIP) };
+        let (back_icon, back_name) = if dm { (Icon::ChevronDown, vt::SHRINK) } else { (Icon::Chat, vt::SHOW_CHAT) };
+        let calque = t.calque();
+        let stage = ui.available_rect_before_wrap();
+        // Préréglages calqués : scène noire sous tout, tuiles sur toute la scène, en-tête et commandes
+        // en surimpression (dégradé derrière) qui s'effacent au repos.
+        let k = if calque { self.call_overlay_opacity(ui, joined, stage) } else { 1.0 };
+        if calque {
+            ui.painter().rect_filled(stage, 0.0, t.call_stage_bg());
+            // Dans un `Ui` à part : la bande des autres tuiles ne doit pas avancer le curseur des panneaux.
+            let mut scene = ui.new_child(egui::UiBuilder::new().max_rect(stage));
+            self.call_tiles_ui(&mut scene, cid, stage.shrink(t.spacing.chat_pad), false);
+            let fade = FADE_HEIGHT.min(stage.height() / 2.0);
+            fade_band(ui, Rect::from_min_size(stage.min, vec2(stage.width(), fade)), true, k);
+            fade_band(ui, Rect::from_min_max(pos2(stage.left(), stage.bottom() - fade), stage.max), false, k);
+        }
+        let (head_fill, title_ink, faint_ink) = if calque { (Color32::TRANSPARENT, t.on_media(), t.on_media_dim()) } else { (t.colors.bg2, t.colors.text_strong, t.colors.faint) };
         let mut open_chat = false;
-        egui::Panel::top("call_head").frame(egui::Frame::new().fill(t.colors.bg2).inner_margin(crate::ui::chat_head::head_margin(&t, t.spacing.chat_head_x))).show(ui, |ui| {
+        egui::Panel::top("call_head").frame(egui::Frame::new().fill(head_fill).inner_margin(crate::ui::chat_head::head_margin(&t, t.spacing.chat_head_x))).show_separator_line(!calque).show(ui, |ui| {
+            if calque {
+                ui.set_opacity(k);
+            }
+            let back_button = |ui: &mut egui::Ui| {
+                if calque {
+                    head_button(ui, &t, back_icon, back_name.get(lang), back_tip.get(lang))
+                } else {
+                    ui.button(back.get(lang)).on_hover_text(back_tip.get(lang)).clicked()
+                }
+            };
             ui.horizontal(|ui| {
                 ui.set_min_height(crate::ui::chat_head::head_row(&t));
                 // Disposition mobile : retour à la liste (phase 7).
                 self.mobile_back(ui);
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(Tokens::icon_side(t.typography.icon)), Sense::hover());
-                vicons::paint(VIcon::Speaker, ui.painter(), r, t.colors.faint);
-                let title = || egui::Label::new(RichText::new(&name).family(crate::ui::fonts::demi()).strong().size(t.typography.title).color(t.colors.text_strong)).truncate();
+                vicons::paint(VIcon::Speaker, ui.painter(), r, faint_ink);
+                let title = || egui::Label::new(RichText::new(&name).family(crate::ui::fonts::demi()).strong().size(t.typography.title).color(title_ink)).truncate();
                 if crate::ui::mobile::is_active(ui.ctx()) {
                     // Écran étroit : le bouton d'abord, le nom tronqué dans la place restante,
                     // sans le nombre de personnes qui le recouvrait.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        open_chat = ui.button(back.get(lang)).on_hover_text(back_tip.get(lang)).clicked();
+                        open_chat = back_button(ui);
                         let size = ui.available_size();
                         ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(title()));
                     });
                 } else {
                     ui.add(title());
-                    ui.label(RichText::new(vp::people(lang, count)).small().color(t.colors.faint));
+                    ui.label(RichText::new(vp::people(lang, count)).small().color(faint_ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        open_chat = ui.button(back.get(lang)).on_hover_text(back_tip.get(lang)).clicked();
+                        open_chat = back_button(ui);
                     });
                 }
             });
@@ -249,18 +365,21 @@ impl App {
         } else if open_chat {
             self.video_ui.chat_open.insert(cid);
         }
-        self.call_controls(ui, cid, joined);
-        // Fond de la vue d'appel : noir, comme dans le client.
-        ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, t.call_bg());
-        let area = ui.available_rect_before_wrap().shrink(t.spacing.chat_pad);
-        ui.allocate_rect(area, Sense::hover());
-        self.call_tiles_ui(ui, cid, area, false);
+        self.call_controls(ui, cid, joined, k);
+        if !calque {
+            // Fond de la vue d'appel : noir, comme dans le client.
+            ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, t.call_bg());
+            let area = ui.available_rect_before_wrap().shrink(t.spacing.chat_pad);
+            ui.allocate_rect(area, Sense::hover());
+            self.call_tiles_ui(ui, cid, area, false);
+        }
     }
 
     /// Une tuile au moins de cet appel montre une vidéo ou un direct (caméra
     /// allumée, partage d'écran, le mien compris) : le bandeau d'un MP s'agrandit.
     pub(in crate::ui) fn call_has_video(&self, cid: u64) -> bool {
-        self.store.call_tiles(cid).iter().any(|i| !matches!(i.kind, TileKind::Person { camera: false }))
+        let off = |i: &TileInfo| matches!(i.kind, TileKind::Person { camera: false }) || (matches!(i.kind, TileKind::Person { camera: true }) && self.video_ui.no_video.contains(&i.user_id));
+        self.store.call_tiles(cid).iter().any(|i| !off(i))
     }
 
     /// Tuiles d'un appel dans `area` (déjà réservée) : grille, ou tuile mise en
@@ -275,7 +394,10 @@ impl App {
             views.retain(has_video);
         }
         if views.is_empty() {
-            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, vt::EMPTY.get(lang), egui::FontId::proportional(t.typography.body), t.colors.muted);
+            // Calqués : la scène est noire, on y écrit en encre de média (le gris du thème ne s'y lit pas en Clair).
+            let ink = if t.calque() { t.on_media_dim() } else { t.colors.muted };
+            let text = if self.video_ui.hides_idle(cid) { vt::NO_VIDEO_HERE } else { vt::EMPTY };
+            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text.get(lang), egui::FontId::proportional(t.typography.body), ink);
             return;
         }
         // Plein écran : la grille n'est pas dessinée dessous.
@@ -285,9 +407,9 @@ impl App {
         // `lead` (bandeau d'un MP) : sans tuile choisie, la vidéo passe devant (un direct d'abord).
         let auto = || views.iter().filter(|v| has_video(v)).max_by_key(|v| matches!(v.kind, TileKind::Stream { .. })).map(|v| v.tile.clone());
         let focus = self.store.video.focus.clone().filter(|f| views.iter().any(|v| &v.tile == f)).or_else(|| if lead { auto() } else { None });
-        let gap = t.spacing.media_gap.max(2.0);
+        let gap = t.call_tile_gap();
         let mut acts = Vec::new();
-        let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[] };
+        let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[], compact: false };
         match focus {
             None => {
                 for (r, v) in grid(area, views.len(), gap).into_iter().zip(&views) {
@@ -313,6 +435,8 @@ impl App {
                     let fit = (strip.width() - gap * (n - 1.0)) / n;
                     let w = (strip_h * RATIO).min(fit.floor()).max(strip_h * RATIO * 0.6);
                     let size = vec2(w, w / RATIO);
+                    // Petites tuiles de la bande : marges réduites.
+                    cx.compact = true;
                     ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
                         egui::ScrollArea::horizontal().id_salt("bande").show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -357,43 +481,52 @@ impl App {
                 TileAct::Volume { user, volume, done } => self.voice_acts(vec![crate::ui::voice::VoiceAct::Volume { user, volume, done }]),
                 TileAct::LocalMute(user, muted) => self.voice_acts(vec![crate::ui::voice::VoiceAct::LocalMute(user, muted)]),
                 TileAct::StopWatching(k) => self.store.video_stop_watching(&k),
+                TileAct::VideoOff(user, off) => {
+                    if off {
+                        self.video_ui.no_video.insert(user);
+                    } else {
+                        self.video_ui.no_video.remove(&user);
+                    }
+                }
             }
         }
     }
 
-    /// Barre de contrôle en bas de la vue, et bandeau du partage en cours.
-    fn call_controls(&mut self, ui: &mut egui::Ui, cid: u64, joined: bool) {
+    /// Barre de contrôle en bas de la vue (la rangée de blocs du bandeau d'un MP, voir
+    /// `call_band.rs`), et bandeau du partage en cours. `k` : opacité (préréglages calqués, où la
+    /// barre est en surimpression et s'efface au repos).
+    fn call_controls(&mut self, ui: &mut egui::Ui, cid: u64, joined: bool, k: f32) {
         let t = self.theme.clone();
         let lang = self.lang;
-        let v = &self.store.voice;
-        let (mute, deaf) = (v.self_mute, v.self_deaf);
-        let camera = self.store.video.camera;
+        let calque = t.calque();
         let share = self.store.video.share.as_ref().map(|s| s.name.clone());
         let stats = self.store.video.share.as_ref().and_then(|s| s.stats).map(|st| share_stats_text(lang, &st));
         let picker = self.video_ui.picker_linked;
         enum Act {
-            Mute,
-            Deaf,
-            Camera,
             Share,
             StopShare,
-            Leave,
             Join,
         }
         let mut act = None;
-        egui::Panel::bottom("call_controls").frame(egui::Frame::new().fill(t.call_bg()).inner_margin(t.chat_head_margin())).show(ui, |ui| {
+        // Calqués : la scène est noire, on y écrit en encre de média ; ailleurs, les encres du thème.
+        let (fill, strong, soft) = if calque { (Color32::TRANSPARENT, t.on_media(), t.on_media_dim()) } else { (t.call_bg(), t.colors.text_strong, t.colors.muted) };
+        egui::Panel::bottom("call_controls").frame(egui::Frame::new().fill(fill).inner_margin(t.chat_head_margin())).show_separator_line(!calque).show(ui, |ui| {
+            if calque {
+                ui.set_opacity(k);
+            }
             if let Some(what) = &share {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(Tokens::icon_side(t.typography.body)), Sense::hover());
                     icons::paint(Glyph::Screen, ui.painter(), r, t.colors.danger);
-                    let label = || egui::Label::new(RichText::new(vf::sharing(lang, what)).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).truncate();
+                    let label = || egui::Label::new(RichText::new(vf::sharing(lang, what)).family(crate::ui::fonts::demi()).strong().color(strong)).truncate();
                     // Disposition mobile : « Arrêter » d'abord, le texte raccourci dans la place qui reste.
                     let mobile = crate::ui::mobile::is_active(ui.ctx());
                     if !mobile {
                         ui.add(label());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new(vt::STOP.get(lang)).color(t.colors.on_accent)).fill(t.danger_fill())).clicked() {
+                        let stop = if t.calque() { crate::ui::widgets::button(ui, &t, crate::ui::widgets::Kind::Danger, vt::STOP.get(lang)) } else { ui.add(egui::Button::new(RichText::new(vt::STOP.get(lang)).color(t.colors.on_accent)).fill(t.danger_fill())) };
+                        if stop.clicked() {
                             act = Some(Act::StopShare);
                         }
                         // Une autre fenêtre ou un autre écran, sans arrêter le partage.
@@ -408,68 +541,25 @@ impl App {
                 });
                 // Ce qui part vraiment : définition, cadence, débit, encodeur.
                 if let Some(text) = &stats {
-                    ui.add(egui::Label::new(RichText::new(text).small().color(t.colors.muted)).truncate());
+                    ui.add(egui::Label::new(RichText::new(text).small().color(soft)).truncate());
                 }
                 ui.add_space(t.spacing.item_y);
             }
             if !joined {
                 ui.vertical_centered(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(vt::JOIN.get(lang)).color(t.colors.on_accent)).fill(t.colors.online)).clicked() {
+                    if crate::ui::call::success_button(ui, &t, vt::JOIN.get(lang)).clicked() {
                         act = Some(Act::Join);
                     }
                 });
                 return;
             }
-            let pad = ui.spacing().button_padding.y;
-            let side = Tokens::icon_button_side(t.typography.icon, pad) * 1.4;
-            let gap = t.spacing.item_x.max(4.0);
-            let n = if picker || share.is_some() { 5.0 } else { 4.0 } - if crate::video::capture::AVAILABLE { 0.0 } else { 1.0 };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.add_space(((ui.available_width() - (n - 1.0 + HANGUP_WIDTH) * side - (n - 1.0) * gap) / 2.0).max(0.0));
-                let idle = (t.colors.bg3, t.colors.text_strong);
-                let (f, c) = if mute { (t.colors.bg3, t.colors.danger) } else { idle };
-                if round_button(ui, &t, side, if mute { crate::i18n::table::voice::t::UNMUTE.get(lang) } else { crate::i18n::table::voice::t::MUTE.get(lang) }, f, c, |p, r, c| vicons::paint(if mute { VIcon::MicOff } else { VIcon::Mic }, p, r, c)) {
-                    act = Some(Act::Mute);
-                }
-                let (f, c) = if deaf { (t.colors.bg3, t.colors.danger) } else { idle };
-                if round_button(ui, &t, side, if deaf { crate::i18n::table::voice::t::UNDEAFEN.get(lang) } else { crate::i18n::table::voice::t::DEAFEN.get(lang) }, f, c, |p, r, c| vicons::paint(if deaf { VIcon::HeadphonesOff } else { VIcon::Headphones }, p, r, c)) {
-                    act = Some(Act::Deaf);
-                }
-                let (f, c) = if camera { (t.colors.accent, t.colors.on_accent) } else { idle };
-                // Sans capture sur ce système (Android), pas de bouton caméra.
-                if crate::video::capture::AVAILABLE
-                    && round_button(ui, &t, side, if camera { vt::CAMERA_OFF.get(lang) } else { vt::CAMERA_ON.get(lang) }, f, c, |p, r, c| {
-                    if camera {
-                        vicons::paint(VIcon::Camera, p, r, c)
-                    } else {
-                        icons::paint(Glyph::CameraOff, p, r, c)
-                    }
-                }) {
-                    act = Some(Act::Camera);
-                }
-                if share.is_some() {
-                    if round_button(ui, &t, side, vt::STOP_SHARE.get(lang), t.colors.accent, t.colors.on_accent, |p, r, c| icons::paint(Glyph::ScreenOff, p, r, c)) {
-                        act = Some(Act::StopShare);
-                    }
-                } else if picker && round_button(ui, &t, side, vt::SHARE.get(lang), idle.0, idle.1, |p, r, c| icons::paint(Glyph::Screen, p, r, c)) {
-                    act = Some(Act::Share);
-                }
-                // Raccrocher : pilule rouge, plus large que les boutons ronds.
-                if pill_button(ui, &t, egui::vec2((side * HANGUP_WIDTH).round(), side), vt::LEAVE.get(lang), t.danger_fill(), t.colors.on_accent, |p, r, c| vicons::paint(VIcon::Hangup, p, r, c)) {
-                    act = Some(Act::Leave);
-                }
-            });
+            // Les mêmes blocs que le bandeau d'un MP : micro et caméra avec leurs menus, partage,
+            // tableau de sons, « … » (sourdine, « masquer les participants sans vidéo »), raccrocher.
+            self.view_controls(ui, &t, cid);
         });
         match act {
-            Some(Act::Mute) => self.voice_toggle_mute(),
-            Some(Act::Deaf) => self.voice_toggle_deaf(),
-            Some(Act::Camera) => {
-                self.toggle_camera();
-            }
             Some(Act::Share) => self.request_share_picker(),
             Some(Act::StopShare) => self.store.video_stop_share(),
-            Some(Act::Leave) => self.store.voice_leave(),
             Some(Act::Join) => self.voice_join(cid),
             None => {}
         }
@@ -566,7 +656,7 @@ impl App {
             ui.painter().rect_filled(screen, 0.0, t.colors.bg0);
             ui.allocate_rect(screen, Sense::hover());
             let cross_rect = exit_rect(&t, screen);
-            let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[cross_rect] };
+            let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[cross_rect], compact: false };
             if let Some(a) = tile_ui(ui, screen, &view, false, &mut cx) {
                 match a {
                     // Double-clic ou bouton « plein écran » : on en sort.
@@ -614,7 +704,7 @@ impl App {
                     let area = ui.max_rect();
                     let r = pin_rect(&t, area);
                     let side = r.width();
-                    let mut cx = Cx { t: &t, lang, images, sink, screens, avoid: &[r] };
+                    let mut cx = Cx { t: &t, lang, images, sink, screens, avoid: &[r], compact: false };
                     acts.extend(tile_ui(ui, area, &view, false, &mut cx));
                     let resp = ui.interact(r, ui.scope_id().with("au_dessus"), Sense::click());
                     ui.painter().rect_filled(r, t.r_row(), if on_top { t.colors.accent } else { t.media_veil() });
@@ -857,5 +947,159 @@ mod render_tests {
         assert!(button.bottom() < tile.center().y, "{button:?} dans {tile:?}");
         assert_eq!(lives.len(), 1);
         assert!(lives[0].x < tile.center().x - tile.width() / 4.0 && lives[0].y < tile.top() + tile.height() / 4.0);
+    }
+
+    /// Les commandes ne s'effacent qu'après une pause, et le focus les garde.
+    #[test]
+    fn controls_fade_only_after_a_pause_and_keep_the_focus() {
+        assert!(controls_shown(10.0, 10.0, false));
+        assert!(controls_shown(10.0, 10.0 + IDLE_HIDE - 0.01, false));
+        assert!(!controls_shown(10.0, 10.0 + IDLE_HIDE, false));
+        assert!(controls_shown(10.0, 1000.0, true), "le clavier garde les commandes visibles");
+        assert_eq!(controls_remaining(10.0, 11.0), IDLE_HIDE - 1.0);
+        assert_eq!(controls_remaining(10.0, 100.0), 0.0);
+    }
+
+    /// Vue d'appel : la rangée est celle du bandeau d'un MP, sans bouton de sourdine ; la sourdine
+    /// est dans « … », avec « Masquer les participants sans vidéo » et sans « Agrandir ».
+    #[test]
+    fn the_call_view_bar_is_the_band_row_with_deafen_in_more() {
+        use crate::i18n::table::calls::t as tx;
+        use crate::i18n::table::voice::t as voice;
+        use crate::ui::tests::{click, find};
+        let lang = crate::i18n::language();
+        for preset in [crate::theme::Preset::Sombre, crate::theme::Preset::Rouille] {
+            let (mut app, _) = watching();
+            app.set_theme(preset.tokens());
+            app.show_call(None, DM);
+            for _ in 0..4 {
+                frame(&mut app, Vec::new());
+            }
+            let out = frame(&mut app, Vec::new());
+            for want in [tx::CAMERA_MENU, tx::MORE, tx::SOUNDBOARD] {
+                assert!(find(&out, want.get(lang)).is_some(), "{} : « {} » dans la rangée", preset.key(), want.get(lang));
+            }
+            // Le panneau utilisateur a son propre bouton de sourdine : on compte ceux de la rangée de la barre.
+            let nodes = |out: &egui::FullOutput, label: &str| -> Vec<Rect> {
+                let Some(u) = out.platform_output.accesskit_update.as_ref() else { return Vec::new() };
+                u.nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.contains(label))).filter_map(|(_, n)| n.bounds()).map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))).collect()
+            };
+            let more = find(&out, tx::MORE.get(lang)).expect("« … »");
+            let deafen = voice::DEAFEN.get(lang);
+            let before = nodes(&out, deafen).len();
+            assert!(nodes(&out, deafen).iter().all(|r| (r.center().y - more.center().y).abs() > 1.0), "{} : pas de bouton de sourdine dans la rangée", preset.key());
+            click(&mut app, tx::MORE.get(lang));
+            let out = frame(&mut app, Vec::new());
+            assert!(nodes(&out, deafen).len() > before, "{} : sourdine dans « … »", preset.key());
+            assert!(find(&out, vt::HIDE_IDLE.get(lang)).is_some(), "{} : « masquer » dans « … »", preset.key());
+            assert!(find(&out, vt::EXPAND.get(lang)).is_none(), "{} : pas d'« Agrandir » dans la vue d'appel", preset.key());
+        }
+    }
+
+    /// Après un geste, un seul réveil est programmé pour l'échéance (jamais un redessin continu) ;
+    /// une fois les commandes effacées, plus rien n'est demandé.
+    #[test]
+    fn the_call_view_asks_for_one_wake_then_rests() {
+        use crate::ui::tests::frame_with;
+        let (mut app, _) = watching();
+        app.set_theme(crate::theme::Preset::Sombre.tokens());
+        app.show_call(None, DM);
+        let at = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let out = frame_with(app, |raw| {
+                raw.time = Some(time);
+                raw.events = events;
+            });
+            out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(std::time::Duration::MAX)
+        };
+        let moved = || vec![egui::Event::PointerMoved(pos2(500.0, 400.0))];
+        for (time, events) in [(1.0, moved()), (1.1, Vec::new()), (1.5, Vec::new()), (2.0, Vec::new())] {
+            at(&mut app, time, events);
+        }
+        let wake = at(&mut app, 2.5, Vec::new());
+        assert!(wake > std::time::Duration::from_millis(300) && wake <= std::time::Duration::from_secs_f64(IDLE_HIDE), "un réveil à l'échéance, pas de redessin continu : {wake:?}");
+        // Bien après l'échéance : commandes effacées, rien n'est demandé.
+        for time in [6.0, 6.3, 6.6, 7.0] {
+            at(&mut app, time, Vec::new());
+        }
+        let rest = at(&mut app, 7.5, Vec::new());
+        assert!(rest >= std::time::Duration::from_secs(1), "au repos : {rest:?}");
+    }
+
+    /// « Discussion » et « Réduire » : boutons-icônes nommés dans les calqués, sans texte peint.
+    #[test]
+    fn calque_head_buttons_are_named_icons() {
+        use crate::ui::tests::find;
+        let lang = crate::i18n::language();
+        let (mut app, _) = watching();
+        app.set_theme(crate::theme::Preset::Sombre.tokens());
+        app.show_call(None, DM);
+        for _ in 0..4 {
+            frame(&mut app, Vec::new());
+        }
+        let out = frame(&mut app, Vec::new());
+        assert!(find(&out, vt::SHRINK.get(lang)).is_some(), "bouton nommé");
+        assert!(!painted(&mut app, vt::SHRINK.get(lang)), "aucun texte peint : une icône");
+    }
+
+    /// Participants sans vidéo masqués ; vidéo d'une personne coupée : sa tuile reste, sans caméra.
+    #[test]
+    fn hiding_idle_people_and_stopping_a_video_change_the_tiles() {
+        use crate::state::voice::{VoiceEvent, VoiceState};
+        let (mut app, _) = watching();
+        let all = app.tile_views(DM);
+        assert!(all.iter().any(|v| !v.has_video()) && all.iter().any(TileView::has_video));
+        app.video_ui.toggle_hide_idle(DM);
+        let shown = app.tile_views(DM);
+        assert!(!shown.is_empty() && shown.iter().all(TileView::has_video) && shown.len() < all.len());
+        app.video_ui.toggle_hide_idle(DM);
+        assert_eq!(app.tile_views(DM).len(), all.len());
+        // Un direct que je ne regarde pas encore reste affiché quand la case est cochée.
+        let key = stream_key(None, DM, ALICE);
+        app.store.video_stop_watching(&key);
+        let unwatched = |app: &App| app.tile_views(DM).into_iter().any(|v| matches!(v.kind, TileKind::Stream { watching: false, .. }));
+        assert!(unwatched(&app), "tuile « Regarder »");
+        app.video_ui.toggle_hide_idle(DM);
+        assert!(unwatched(&app), "un direct non regardé reste affiché");
+        assert!(app.call_has_video(DM), "le direct compte comme une vidéo");
+        app.video_ui.toggle_hide_idle(DM);
+        assert!(app.store.video_watch(&key));
+        // Alice allume sa caméra ; je ne reçois plus sa vidéo.
+        let cam = VoiceState { user_id: ALICE, guild_id: None, channel_id: DM, self_video: true, ..Default::default() };
+        app.store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: None, user_id: ALICE, state: Some(cam), session_id: None }));
+        let camera = |app: &App| app.tile_views(DM).into_iter().find(|v| v.tile == Tile::Camera(ALICE)).expect("tuile de sa caméra");
+        assert!(camera(&app).has_video());
+        assert_eq!(camera(&app).video_toggle, Some((ALICE, false)));
+        app.tile_acts(vec![TileAct::VideoOff(ALICE, true)]);
+        assert!(!camera(&app).has_video(), "plus de vidéo : aucune image demandée");
+        assert_eq!(camera(&app).video_toggle, Some((ALICE, true)));
+        // Masquer les sans-vidéo : la tuile reste, avec le menu qui rétablit la vidéo.
+        app.video_ui.toggle_hide_idle(DM);
+        assert_eq!(camera(&app).video_toggle, Some((ALICE, true)), "tuile gardée pour pouvoir la rétablir");
+        app.video_ui.toggle_hide_idle(DM);
+        app.tile_acts(vec![TileAct::VideoOff(ALICE, false)]);
+        assert!(camera(&app).has_video());
+    }
+
+    /// Scène noire dans les calqués, Clair compris ; celle d'avant ailleurs.
+    #[test]
+    fn the_stage_is_black_in_traced_presets() {
+        let big_fill = |out: &egui::FullOutput, color: Color32| {
+            fn has(s: &egui::Shape, color: Color32) -> bool {
+                match s {
+                    egui::Shape::Rect(r) => r.fill == color && r.rect.width() > 500.0 && r.rect.height() > 300.0,
+                    egui::Shape::Vec(v) => v.iter().any(|s| has(s, color)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|c| has(&c.shape, color))
+        };
+        for preset in [crate::theme::Preset::Clair, crate::theme::Preset::Sombre, crate::theme::Preset::Rouille] {
+            let (mut app, _) = watching();
+            app.set_theme(preset.tokens());
+            app.show_call(None, DM);
+            frame(&mut app, Vec::new());
+            let out = frame(&mut app, Vec::new());
+            assert!(big_fill(&out, app.theme.call_stage_bg()), "{} : fond de scène", preset.key());
+        }
     }
 }

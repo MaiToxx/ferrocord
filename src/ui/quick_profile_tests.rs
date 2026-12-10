@@ -62,8 +62,8 @@ pub(in crate::ui) fn app() -> App {
             guild: Some(ProfileText { bio: Some("Bio du serveur.".into()), ..Default::default() }),
             ..Default::default()
         };
-        people.profiles_mut().set(ME, Some(GUILD), ProfileState::Ready(Box::new(full.clone())));
-        people.profiles_mut().set(ME, None, ProfileState::Ready(Box::new(crate::state::profiles::Profile { guild: None, ..full })));
+        people.profiles_mut().set(ME, Some(GUILD), ProfileState::Ready(std::sync::Arc::new(full.clone())));
+        people.profiles_mut().set(ME, None, ProfileState::Ready(std::sync::Arc::new(crate::state::profiles::Profile { guild: None, ..full })));
     }
     store.take_commands();
     let images = crate::images::Images::disabled(ctx.clone());
@@ -157,7 +157,8 @@ fn card_shows_my_profile_and_its_actions() {
     // Première image : mesure (rien n'est peint) ; la suivante montre la carte.
     frame(&mut app, Vec::new());
     let texts = frame(&mut app, Vec::new());
-    for want in ["Pseudo", "moi.fictif", "iel", "Bio du serveur.", "Modifier le profil", "Statut", "Définir un statut personnalisé", "Changer de compte", "Copier l'identifiant"] {
+    // Pas de ligne de statut personnalisé : sa bulle d'invite tient sa place, au-dessus de l'en-tête.
+    for want in ["Pseudo", "moi.fictif", "iel", "Bio du serveur.", "Modifier le profil", "Statut", "Définir un statut", "Changer de compte", "Copier l'identifiant"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
     // Des lignes de menu, plus de formulaire : ni titres de section, ni champ, ni boutons d'enregistrement.
@@ -175,7 +176,7 @@ fn card_shows_my_profile_and_its_actions() {
     // Anglais : mêmes actions, traduites.
     app.lang = Lang::En;
     let texts = frame(&mut app, Vec::new());
-    for want in ["Edit Profile", "Set Custom Status", "Do Not Disturb", "You will not receive any desktop notifications.", "Switch Accounts", "Copy user ID"] {
+    for want in ["Edit Profile", "Set a status", "Do Not Disturb", "You will not receive any desktop notifications.", "Switch Accounts", "Copy user ID"] {
         assert!(has(&texts, want), "« {want} » absent de {texts:?}");
     }
 }
@@ -207,7 +208,11 @@ fn custom_status_is_set_in_its_window_and_cleared_from_the_card() {
     let mut app = app();
     app.open_account_card();
     frame(&mut app, Vec::new());
-    click(&mut app, "Définir un statut personnalisé");
+    frame(&mut app, Vec::new());
+    // Sans statut : plus de ligne dans l'encart, une bulle d'invite à la place de la bulle.
+    let texts = frame(&mut app, Vec::new());
+    assert!(!has(&texts, "Définir un statut personnalisé"), "plus de ligne de statut dans la carte : {texts:?}");
+    click(&mut app, "Définir un statut");
     assert!(!app.account_card_open() && app.custom_status_open(), "la fenêtre remplace la carte");
     frame(&mut app, Vec::new());
     let texts = frame(&mut app, Vec::new());
@@ -234,17 +239,21 @@ fn custom_status_is_set_in_its_window_and_cleared_from_the_card() {
     let custom = p.as_ref().and_then(Presence::custom).cloned().unwrap_or_else(|| panic!("{p:?}"));
     assert_eq!(custom.state.as_deref(), Some("En pause"));
     app.store.apply(Event::Account(AccountEvent::ProtoWritten { id: *id, result: Ok(crate::state::usersettings::ProtoReply { bytes: None, out_of_date: false }) }));
-    // La carte propose maintenant de le modifier, et une croix le retire d'un clic.
+    // La carte montre le statut dans sa bulle ; au survol, un bouton l'efface d'un clic.
     app.open_account_card();
     frame(&mut app, Vec::new());
     frame(&mut app, Vec::new());
     let texts = frame(&mut app, Vec::new());
-    assert!(has(&texts, "Modifier le statut personnalisé") && has(&texts, "En pause"), "{texts:?}");
-    let cross = app.ctx.read_response(clear_button_id()).map(|r| r.rect.center()).unwrap_or_else(|| panic!("croix absente"));
+    assert!(has(&texts, "En pause"), "{texts:?}");
+    let on_bubble = texts.iter().find(|(t, _)| t == "En pause").map(|(_, p)| *p).unwrap_or_else(|| panic!("bulle absente"));
+    assert!(app.ctx.read_response(super::super::profile_parts::own_bubble_clear_id()).is_none(), "boutons cachés hors survol");
+    frame_with(&mut app, vec![egui::Event::PointerMoved(on_bubble)], &mut false);
+    frame(&mut app, Vec::new());
+    let cross = app.ctx.read_response(super::super::profile_parts::own_bubble_clear_id()).map(|r| r.rect.center()).unwrap_or_else(|| panic!("bouton d'effacement absent"));
     click_at(&mut app, cross);
     assert!(matches!(sent(&mut app).as_slice(), [AccountCmd::PatchProto { .. }]));
     assert_eq!(app.saved_custom_status(), None);
-    assert!(app.account_card_open() && !app.custom_status_open(), "la croix n'ouvre pas la fenêtre");
+    assert!(app.account_card_open() && !app.custom_status_open(), "le bouton n'ouvre pas la fenêtre");
 }
 
 /// « Annuler » ou Échap ferment la fenêtre sans rien écrire, et le brouillon
@@ -362,21 +371,26 @@ fn over(bg: Color32, top: Color32) -> Color32 {
 #[test]
 fn rows_are_readable_on_every_card_background() {
     use crate::theme::{contrast_ratio, Preset, MIN_TEXT};
-    let check = |what: &str, t: &Tokens, bg: Color32| {
-        let block = over(bg, block_fill(t));
-        assert_ne!(block, bg, "{what} : le bloc ne se détache pas du fond");
-        let (_, ink, _) = menu::line_colors(t, false, true);
-        assert!(contrast_ratio(ink, block) >= MIN_TEXT, "{what} : {:.2}", contrast_ratio(ink, block));
-        let (fill, ink, _) = menu::line_colors(t, true, true);
-        assert!(contrast_ratio(ink, fill) >= MIN_TEXT, "{what}, survol : {:.2}", contrast_ratio(ink, fill));
+    // `bg` : le fond de la carte ; `themed` : profil à thème. L'encart est celui que la carte pose
+    // vraiment (surface la plus haute du client, ou teinte translucide), le survol est composé dessus.
+    let check = |what: &str, t: &Tokens, bg: Color32, themed: bool| {
+        let block_over = if t.calque() && !themed { over(bg, t.highest_fill(block_fill(t))) } else { over(bg, block_fill(t)) };
+        // Dans Clair, l'encart est blanc sur blanc : c'est son filet qui le détache.
+        let outlined = t.calque() && !themed && t.exact() && t.is_light();
+        assert!(block_over != bg || outlined, "{what} : le bloc ne se détache pas du fond");
+        let (_, ink, _) = menu::line_colors(t, false, true, themed);
+        assert!(contrast_ratio(ink, block_over) >= MIN_TEXT, "{what} : {:.2}", contrast_ratio(ink, block_over));
+        let (fill, ink, _) = menu::line_colors(t, true, true, themed);
+        let hovered = over(block_over, fill);
+        assert!(contrast_ratio(ink, hovered) >= MIN_TEXT, "{what}, survol : {:.2}", contrast_ratio(ink, hovered));
     };
     for p in Preset::ALL {
         let t = p.tokens();
-        check(p.key(), &t, t.colors.bg1);
+        check(p.key(), &t, t.profile_fill(), false);
         for pair in [[0x5b2a86, 0x2d1b4e], [0xf6e7ff, 0xffd9ec], [0x112233, 0x445566], [0xffffff, 0x000000], [0xff7a00, 0x00c2ff], [0x808080, 0x808080]] {
             let th = super::super::cosmetics::Themed::new(&t, pair);
             for y in [0.0, 100_000.0] {
-                check(&format!("{} thème {pair:06x?} y={y}", p.key()), &th.tokens, th.at(0.0, y));
+                check(&format!("{} thème {pair:06x?} y={y}", p.key()), &th.tokens, th.at(0.0, y), true);
             }
         }
     }
@@ -429,4 +443,97 @@ fn submenu_placement_follows_the_client() {
     let gap = rouille.spacing.item_y;
     assert_eq!(submenu_place(&rouille, anchor, 250.0, 8.0, 1000.0), (Align2::LEFT_TOP, egui::pos2(400.0 + gap, 392.0)));
     assert_eq!(submenu_place(&rouille, anchor, 250.0, 8.0, 600.0), (Align2::RIGHT_TOP, egui::pos2(100.0 - gap, 392.0)));
+}
+
+/// Encart de lignes : calqués, 8 de marge, trois lignes de 32 et deux filets de 17 (8, 1, 8) font 146 de
+/// haut ; deux lignes 8 + 32 + 17 + 32 + 8 ; ailleurs, pas de filet.
+#[test]
+fn block_height_follows_the_client() {
+    use crate::theme::Preset;
+    let ctx = egui::Context::default();
+    let heights = |t: &Tokens, lines: usize| {
+        let mut h = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() }, |ui| {
+            ui.set_width(300.0);
+            let frame = ui.scope(|ui| block(ui, t, false, |ui| {
+                for i in 0..lines {
+                    if i > 0 {
+                        rule(ui, t);
+                    }
+                    menu::line(ui, t, Line { on_card: true, ..Line::new(Lead::Icon(Icon::Pencil), "Ligne") });
+                }
+            }));
+            h = frame.response.rect.height();
+        });
+        out.textures_delta.clear();
+        h
+    };
+    for p in [Preset::Sombre, Preset::Cendre, Preset::Onyx] {
+        let t = p.tokens();
+        assert_eq!(heights(&t, 3), 146.0, "{}", p.key());
+        assert_eq!(heights(&t, 2), 8.0 + 32.0 + 17.0 + 32.0 + 8.0, "{}", p.key());
+    }
+    // Clair : le filet de 1 autour de l'encart garde la même hauteur totale (marge de 7 + 1).
+    assert_eq!(heights(&Preset::Clair.tokens(), 3), 146.0);
+    // Hors calque : aucun filet entre les lignes.
+    let t = Preset::Rouille.tokens();
+    assert_eq!(heights(&t, 3), heights(&t, 1) + 2.0 * menu::row_height(&t));
+}
+
+/// Ma bulle de statut est modifiable : sans statut, l'invitation est cliquable à la place de la bulle ;
+/// les boutons de la bulle sont nommés pour les lecteurs d'écran.
+#[test]
+fn own_status_bubble_is_named_and_invites_without_status() {
+    use eframe::egui::accesskit::Role;
+    let mut app = app();
+    app.ctx.enable_accesskit();
+    app.open_account_card();
+    frame(&mut app, Vec::new());
+    let ctx = app.ctx.clone();
+    let run = |app: &mut App| {
+        let input = egui::RawInput { time: Some(ctx.cumulative_frame_nr() as f64 / 10.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            super::super::profile::install(ui.ctx(), &app.store.people);
+            app.account_card_ui(ui, PANEL);
+            app.store.people.lock().end_frame();
+        });
+        out.textures_delta.clear();
+        crate::ui::a11y::tests::nodes(&out)
+    };
+    let names = |nodes: &[eframe::egui::accesskit::Node]| nodes.iter().filter(|n| n.role() == Role::Button).filter_map(|n| n.label().map(str::to_string)).collect::<Vec<_>>();
+    let nodes = run(&mut app);
+    assert!(names(&nodes).iter().any(|n| n == "Définir un statut personnalisé"), "invitation nommée : {:?}", names(&nodes));
+    assert!(!names(&nodes).iter().any(|n| n == "Retirer le statut personnalisé"), "rien à effacer sans statut");
+    // Avec un statut : la bulle porte « Modifier », et la barre du survol « Retirer ».
+    app.open_custom_status();
+    frame(&mut app, Vec::new());
+    frame(&mut app, Vec::new());
+    app.params.status.text = "En pause".into();
+    app.params.status.emoji = "☕".into();
+    click(&mut app, "Enregistrer");
+    let cmds = sent(&mut app);
+    let [AccountCmd::PatchProto { id, .. }] = cmds.as_slice() else { panic!("{cmds:?}") };
+    app.store.apply(Event::Account(AccountEvent::ProtoWritten { id: *id, result: Ok(crate::state::usersettings::ProtoReply { bytes: None, out_of_date: false }) }));
+    app.open_account_card();
+    run(&mut app);
+    let texts = frame(&mut app, Vec::new());
+    let at = texts.iter().find(|(t, _)| t == "En pause").map(|(_, p)| *p).unwrap_or_else(|| panic!("bulle absente"));
+    frame_with(&mut app, vec![egui::Event::PointerMoved(at)], &mut false);
+    run(&mut app);
+    let nodes = run(&mut app);
+    let n = names(&nodes);
+    assert!(n.iter().any(|n| n == "Modifier le statut personnalisé"), "{n:?}");
+    assert!(n.iter().any(|n| n == "Retirer le statut personnalisé"), "{n:?}");
+}
+
+/// Le profil reçu est partagé : deux lectures à la suite pointent le même profil (un compteur, pas une
+/// copie), et le même que celui de l'état gardé.
+#[test]
+fn shown_shares_the_profile_instead_of_copying_it() {
+    let app = app();
+    let (a, b) = (app.shown(ME, Some(GUILD)), app.shown(ME, Some(GUILD)));
+    let (Some(pa), Some(pb)) = (&a.profile, &b.profile) else { panic!("profil absent") };
+    assert!(std::sync::Arc::ptr_eq(pa, pb), "deux images : un seul profil en mémoire");
+    let Some(ProfileState::Ready(state)) = &a.state else { panic!("état prêt") };
+    assert!(std::sync::Arc::ptr_eq(pa, state), "l'état et le champ partagent le profil");
 }

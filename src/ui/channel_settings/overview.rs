@@ -4,6 +4,7 @@
 //! vidéo d'un salon vocal. Le brouillon part de ce que Discord a donné
 //! (`Details`) ; seul ce qui change est envoyé.
 
+use crate::ui::{form, widgets};
 use super::{unsaved_bar, App};
 use crate::i18n::table::chadmin::{f, p, t as tx};
 use crate::i18n::Lang;
@@ -143,7 +144,7 @@ impl App {
                     crate::ui::spinner::spinner(ui);
                     ui.label(tx::LOADING.get(lang));
                 });
-            } else if ui.button(tx::RETRY.get(lang)).clicked() {
+            } else if ui.add(form::page(t, tx::RETRY.get(lang))).clicked() {
                 self.store.load_channel(channel);
             }
             return;
@@ -156,17 +157,20 @@ impl App {
             e.overview = Some(Draft::new(&details));
         }
         let Some(d) = e.overview.as_mut() else { return };
+        if std::mem::take(&mut e.preview) {
+            d.name.push_str("-modifie");
+        }
         let k = d.base.kind;
         let category = k == CATEGORY;
         let textual = matches!(k, TEXT | ANNOUNCEMENT | FORUM | MEDIA);
         let forum = matches!(k, FORUM | MEDIA);
 
         super::super::settings::section(ui, t, if category { tx::CATEGORY_NAME.get(lang) } else { tx::CHANNEL_NAME.get(lang) });
-        ui.add(egui::TextEdit::singleline(&mut d.name).char_limit(NAME_MAX).desired_width(f32::INFINITY));
+        ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.name).char_limit(NAME_MAX).desired_width(f32::INFINITY)));
         if textual {
             super::super::settings::section(ui, t, if forum { tx::GUIDELINES.get(lang) } else { tx::TOPIC.get(lang) });
             let max = if forum { FORUM_TOPIC_MAX } else { TOPIC_MAX };
-            ui.add(egui::TextEdit::multiline(&mut d.topic).char_limit(max).desired_rows(3).hint_text(tx::TOPIC_HINT.get(lang)).desired_width(f32::INFINITY));
+            ui.add(widgets::field_area(t, egui::TextEdit::multiline(&mut d.topic).char_limit(max).desired_rows(3).hint_text(tx::TOPIC_HINT.get(lang)).desired_width(f32::INFINITY)));
             ui.label(RichText::new(format!("{}/{max}", d.topic.chars().count())).small().color(t.colors.faint));
 
             super::super::settings::section(ui, t, tx::SLOWMODE.get(lang));
@@ -219,7 +223,7 @@ impl App {
             return;
         }
         let guard = self.chan_ui.edit.as_ref().map(|e| e.guard).unwrap_or_default();
-        let (reset, save) = unsaved_bar(ui, t, lang, busy, tx::SAVE.get(lang), guard);
+        let (reset, save) = unsaved_bar(ui, t, lang, busy, tx::SAVE.get(lang), guard, None);
         if (reset || save) && let Some(e) = self.chan_ui.edit.as_mut() {
             e.guard.clear();
         }
@@ -241,7 +245,7 @@ fn voice_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft, bitr
     // Un débit déjà au-dessus du plafond (boost perdu) reste affichable.
     let top = (bitrate_max / 1000).max(kbps);
     ui.spacing_mut().slider_width = ui.available_width() * 0.6;
-    if ui.add(egui::Slider::new(&mut kbps, BITRATE_MIN / 1000..=top).custom_formatter(move |v, _| f::kbps(lang, v as u64))).changed() {
+    if crate::ui::widgets::slider(ui, t, &mut kbps, BITRATE_MIN / 1000..=top, 1.0, move |v| f::kbps(lang, v as u64)).changed() {
         d.bitrate = kbps * 1000;
     }
     super::super::settings::note(ui, t, tx::BITRATE_TIP.get(lang));
@@ -249,7 +253,7 @@ fn voice_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft, bitr
     if !stage {
         super::super::settings::section(ui, t, tx::USER_LIMIT.get(lang));
         let no_limit = tx::NO_LIMIT.get(lang);
-        ui.add(egui::Slider::new(&mut d.user_limit, 0..=USER_LIMIT_MAX).custom_formatter(move |v, _| if v < 1.0 { no_limit.to_string() } else { p::users(lang, v as u64) }));
+        crate::ui::widgets::slider(ui, t, &mut d.user_limit, 0..=USER_LIMIT_MAX, 1.0, move |v| if v < 1.0 { no_limit.to_string() } else { p::users(lang, v as u64) });
         super::super::settings::note(ui, t, tx::USER_LIMIT_TIP.get(lang));
     }
 
@@ -287,18 +291,18 @@ fn forum_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft) {
     let mut remove = None;
     for (i, tag) in d.tags.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut tag.name).char_limit(TAG_NAME_MAX).hint_text(tx::TAG_NAME.get(lang)).desired_width(ui.available_width() * 0.4));
+            ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut tag.name).char_limit(TAG_NAME_MAX).hint_text(tx::TAG_NAME.get(lang)).desired_width(ui.available_width() * 0.4)));
             if tag.emoji_id.is_some() {
                 ui.label(RichText::new(tx::CUSTOM_EMOJI.get(lang)).small().color(t.colors.muted));
             } else {
                 crate::ui::welcome::emoji_icon(ui, None, tag.emoji_name.as_deref(), t.typography.body * 1.3);
                 let mut e = crate::state::emoji::field_text(tag.emoji_name.as_deref().unwrap_or_default());
-                if ui.add(egui::TextEdit::singleline(&mut e).char_limit(40).hint_text(tx::TAG_EMOJI.get(lang)).desired_width(t.layout.small_avatar * 3.0)).changed() {
+                if ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut e).char_limit(40).hint_text(tx::TAG_EMOJI.get(lang)).desired_width(t.layout.small_avatar * 3.0))).changed() {
                     tag.emoji_name = crate::state::emoji::from_field(e.trim());
                 }
             }
             crate::ui::settings::shell::switch_label(ui, &mut tag.moderated, tx::TAG_MODERATED.get(lang));
-            if ui.button(tx::REMOVE.get(lang)).clicked() {
+            if ui.add(form::page(t, tx::REMOVE.get(lang))).clicked() {
                 remove = Some(i);
             }
         });
@@ -306,7 +310,7 @@ fn forum_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft) {
     if let Some(i) = remove {
         d.tags.remove(i);
     }
-    if d.tags.len() < TAGS_MAX && ui.button(tx::ADD_TAG.get(lang)).clicked() {
+    if d.tags.len() < TAGS_MAX && ui.add(form::page(t, tx::ADD_TAG.get(lang))).clicked() {
         d.tags.push(Tag::default());
     }
 
@@ -314,12 +318,12 @@ fn forum_settings(ui: &mut egui::Ui, t: &Tokens, lang: Lang, d: &mut Draft) {
     ui.horizontal(|ui| match &d.reaction {
         Some(Reaction::Custom(_)) => {
             ui.label(tx::CUSTOM_EMOJI.get(lang));
-            if ui.button(tx::REMOVE.get(lang)).clicked() {
+            if ui.add(form::page(t, tx::REMOVE.get(lang))).clicked() {
                 d.reaction = None;
             }
         }
         _ => {
-            if ui.add(egui::TextEdit::singleline(&mut d.reaction_text).char_limit(8).desired_width(t.layout.small_avatar * 3.0)).changed() {
+            if ui.add(widgets::field_edit(t, egui::TextEdit::singleline(&mut d.reaction_text).char_limit(8).desired_width(t.layout.small_avatar * 3.0))).changed() {
                 let s = d.reaction_text.trim();
                 d.reaction = (!s.is_empty()).then(|| Reaction::Unicode(s.to_string()));
             }

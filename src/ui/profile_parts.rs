@@ -41,6 +41,15 @@ const STACKED: usize = 3;
 /// Badges montrés dans la capsule d'une carte avant « +N ».
 const CAPSULE: usize = 6;
 
+/// Côté d'un badge de la capsule dans les préréglages calqués (valeur relevée sur le client).
+const CAPSULE_SIDE: f32 = 20.0;
+
+/// Côté d'un badge, marge intérieure et écart de la capsule des badges. Calqués : badges de 20, marges
+/// de 3 sur 1, écart de 2 (valeurs relevées sur le client) ; ailleurs, les cotes de la carte.
+pub(super) fn capsule_metrics(t: &Tokens) -> (f32, egui::Margin, f32) {
+    if t.calque() { (CAPSULE_SIDE, egui::Margin::symmetric(3, 1), 2.0) } else { (t.profile_badge(), t.profile_chip_margin(), t.spacing.item_y) }
+}
+
 /// Fond translucide d'un bloc posé sur la carte.
 pub(super) fn tint(t: &Tokens) -> Color32 {
     t.colors.text_strong.gamma_multiply(BLOCK_TINT)
@@ -384,11 +393,55 @@ pub(super) fn paint_mobile_status(p: &egui::Painter, t: &Tokens, avatar: Rect, s
     paint_phone(p, glyph, t.status_color(status), Some(ring));
 }
 
-/// Bulle de pensée du statut personnalisé `a`, son coin haut gauche en
-/// `at`, large d'au plus `max_width` ; `base` : le fond de la carte à cet
-/// endroit. Emoji en image, texte sur trois lignes au plus. Rend son
-/// rectangle (rien si le statut est vide).
-pub(super) fn status_bubble(ui: &egui::Ui, t: &Tokens, a: &Activity, at: Pos2, max_width: f32, base: Color32) -> Option<Rect> {
+/// Où et comment poser la bulle du statut personnalisé.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BubbleSpot {
+    /// Coin haut gauche de la bulle.
+    pub(super) at: Pos2,
+    /// Largeur au plus.
+    pub(super) max_width: f32,
+    /// Fond de la carte à cet endroit.
+    pub(super) base: Color32,
+    /// Profil à thème : le fond de la bulle est celui de la carte éclairci, son contour plus marqué.
+    pub(super) themed: bool,
+    /// Invitation à définir un statut (texte atténué) et non un statut défini.
+    pub(super) hint: bool,
+}
+
+/// Largeur au plus de la bulle dans les préréglages calqués (valeur relevée sur le client).
+pub(super) const BUBBLE_WIDTH: f32 = 181.0;
+/// Lignes de la bulle dans les préréglages calqués : deux au plus.
+const BUBBLE_ROWS_CALQUE: usize = 2;
+/// Hauteur d'une ligne de la bulle dans les préréglages calqués (texte de 14).
+const BUBBLE_LINE: f32 = 18.0;
+
+/// Fond de la bulle : la surface la plus haute du client dans Sombre, Onyx et Clair ; sinon, et sur un
+/// profil à thème, la couleur de la carte éclaircie vers le texte fort. Hors calque : plus sombre que
+/// la carte sur un thème sombre, plus claire sur un thème clair.
+pub(super) fn bubble_fill(t: &Tokens, base: Color32, themed: bool) -> Color32 {
+    if t.calque() {
+        let lifted = mix(base, t.colors.text_strong, BLOCK_TINT);
+        return if themed { lifted } else { t.highest_fill(lifted) };
+    }
+    let dark = super::cosmetics::legible(Color32::WHITE, base, 3.0) == Color32::WHITE;
+    mix(base, if dark { Color32::BLACK } else { Color32::WHITE }, 0.45)
+}
+
+/// Contour de la bulle : le filet du client (4 %, 16 % dans Onyx, 20 % dans Clair) ; 44 % sur un
+/// profil à thème sombre. Hors calque : le filet fort ordinaire.
+fn bubble_edge(t: &Tokens, base: Color32, themed: bool) -> Color32 {
+    if !t.calque() {
+        return t.hairline(true);
+    }
+    let dark = super::cosmetics::legible(Color32::WHITE, base, 3.0) == Color32::WHITE;
+    if themed && dark { t.edge_strong() } else { t.edge_muted() }
+}
+
+/// Bulle de pensée du statut personnalisé `a`, posée selon `spot` ; emoji en
+/// image, texte sur deux lignes au plus dans les préréglages calqués (trois
+/// ailleurs). Rend son rectangle (rien si le statut est vide).
+pub(super) fn status_bubble(ui: &egui::Ui, t: &Tokens, a: &Activity, spot: BubbleSpot) -> Option<Rect> {
+    let BubbleSpot { at, max_width, base, themed, hint } = spot;
     let img = a.emoji.as_ref().and_then(|e| match (e.id, e.name.as_deref()) {
         (Some(id), _) => Some(super::emoji::Img::custom(id, e.animated)),
         (None, Some(n)) => crate::state::emoji::find(n).map(super::emoji::Img::Unicode),
@@ -398,43 +451,166 @@ pub(super) fn status_bubble(ui: &egui::Ui, t: &Tokens, a: &Activity, at: Pos2, m
     if img.is_none() && text.is_empty() {
         return None;
     }
-    let font = egui::FontId::proportional(t.typography.body);
-    let side = super::emoji::row_height(ui, &font);
+    let calque = t.calque();
+    // Calqués : texte de 14 sur 18, emoji de 16 devant le texte (4 de marge), de 32 s'il est seul.
+    let font = egui::FontId::proportional(if calque { 14.0 } else { t.typography.body });
+    let line = if calque { BUBBLE_LINE } else { super::emoji::row_height(ui, &font) };
+    let side = match (calque, text.is_empty()) {
+        (true, true) => 32.0,
+        (true, false) => 16.0,
+        (false, _) => line,
+    };
     let pad = egui::vec2((t.spacing.item_x * 1.5).round(), t.spacing.item_x);
-    let lead = if img.is_some() { side + t.spacing.item_y } else { 0.0 };
-    let (mut job, spots) = super::emoji::job(ui, text, &font, t.colors.text);
-    job.wrap = egui::text::TextWrapping { max_width: (max_width - 2.0 * pad.x).max(side), max_rows: BUBBLE_ROWS, break_anywhere: false, overflow_character: Some('…') };
+    let lead = match (img.is_some(), calque, text.is_empty()) {
+        (false, ..) | (true, true, true) => 0.0,
+        (true, true, false) => side + 4.0,
+        (true, false, _) => side + t.spacing.item_y,
+    };
+    let ink = if hint { t.colors.muted } else { t.colors.text };
+    let (mut job, spots) = super::emoji::job(ui, text, &font, ink);
+    let (width, rows) = if calque { (max_width.min(BUBBLE_WIDTH) - 2.0 * pad.x - 2.0, BUBBLE_ROWS_CALQUE) } else { (max_width - 2.0 * pad.x, BUBBLE_ROWS) };
+    job.wrap = egui::text::TextWrapping { max_width: width.max(side), max_rows: rows, break_anywhere: false, overflow_character: Some('…') };
+    if calque {
+        for sec in &mut job.sections {
+            sec.format.line_height = Some(BUBBLE_LINE);
+        }
+    }
     match job.sections.first_mut() {
         Some(first) => first.leading_space += lead,
         // Emoji seul : une ligne vide de sa hauteur.
-        None => job.append("", lead, egui::TextFormat { font_id: font.clone(), ..Default::default() }),
+        None => job.append("", lead, egui::TextFormat { font_id: font.clone(), line_height: calque.then_some(BUBBLE_LINE), ..Default::default() }),
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let size = egui::vec2(galley.size().x.max(lead), galley.size().y.max(side)) + 2.0 * pad;
+    let lone = if calque && img.is_some() && text.is_empty() { side } else { 0.0 };
+    let size = egui::vec2(galley.size().x.max(lead).max(lone), galley.size().y.max(line).max(lone)) + 2.0 * pad;
     let rect = Rect::from_min_size(at, size);
     if !ui.is_rect_visible(rect.expand(3.0 * t.spacing.item_x)) {
         return Some(rect);
     }
-    // Plus sombre que la carte sur un thème sombre, plus claire sur un thème clair.
-    let dark = super::cosmetics::legible(Color32::WHITE, base, 3.0) == Color32::WHITE;
-    let fill = mix(base, if dark { Color32::BLACK } else { Color32::WHITE }, 0.45);
-    let stroke = Stroke::new(t.shapes.border.max(1.0), t.hairline(true));
-    let u = t.spacing.item_x;
+    let fill = bubble_fill(t, base, themed);
+    let stroke = Stroke::new(t.shapes.border.max(1.0), bubble_edge(t, base, themed));
     let p = ui.painter();
-    // Les deux petits ronds qui relient la bulle à l'avatar.
-    for (center, r) in [(at + egui::vec2(0.2 * u, -1.5 * u), 0.55 * u), (at + egui::vec2(2.2 * u, -0.1 * u), 1.05 * u)] {
+    let radius = bubble_radius(t);
+    if calque {
+        let shadow = t.shadow_low();
+        if shadow.color.a() > 0 {
+            p.add(shadow.as_shape(rect, radius));
+        }
+    }
+    // Les deux petits ronds qui relient la bulle à l'avatar : calqués, de 20 en (10, -8) et de 10 en
+    // (-3, -15) du coin de la bulle (valeurs relevées sur le client) ; ailleurs, les ronds d'avant.
+    let u = t.spacing.item_x;
+    let (big, small) = if calque {
+        ((at + egui::vec2(20.0, 2.0), 10.0), (at + egui::vec2(2.0, -10.0), 5.0))
+    } else {
+        ((at + egui::vec2(2.2 * u, -0.1 * u), 1.05 * u), (at + egui::vec2(0.2 * u, -1.5 * u), 0.55 * u))
+    };
+    for (center, r) in [small, big] {
         p.circle(center, r, fill, stroke);
     }
-    p.rect(rect, t.r_card(), fill, stroke, egui::StrokeKind::Inside);
+    p.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
     // Le grand rond se fond dans la bulle : son bord intérieur est recouvert.
-    p.circle_filled(at + egui::vec2(2.2 * u, 0.1 * u + stroke.width), 1.05 * u - stroke.width, fill);
+    let cover = if calque { big.0 + egui::vec2(0.0, stroke.width) } else { at + egui::vec2(2.2 * u, 0.1 * u + stroke.width) };
+    p.circle_filled(cover, big.1 - stroke.width, fill);
     let pos = rect.min + pad;
     if let Some(img) = img {
-        super::emoji::paint(ui, Rect::from_min_size(pos, egui::Vec2::splat(side)), img);
+        // Devant le texte : centré sur la première ligne.
+        let lift = ((line - side) / 2.0).max(0.0);
+        super::emoji::paint(ui, Rect::from_min_size(pos + egui::vec2(0.0, lift), egui::Vec2::splat(side)), img);
     }
     super::emoji::paint_spots(ui, pos, &galley, &spots);
-    p.galley(pos, galley, t.colors.text);
+    p.galley(pos, galley, ink);
     Some(rect)
+}
+
+/// Rayon de la bulle de statut : 16 calqués, celui des cartes ailleurs ; le voile de survol de ma
+/// bulle prend le même.
+fn bubble_radius(t: &Tokens) -> egui::CornerRadius {
+    if t.calque() { egui::CornerRadius::same(16) } else { t.r_card() }
+}
+
+/// Geste fait sur ma bulle de statut : la fenêtre du statut, ou l'effacement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BubbleGesture {
+    #[default]
+    Edit,
+    Clear,
+}
+
+fn bubble_gesture_id() -> Id {
+    Id::unique("ferrocord.profils.bulle-geste")
+}
+
+/// Geste fait sur ma bulle à cette image ou à la précédente, une seule fois.
+pub(super) fn take_bubble_gesture(ctx: &egui::Context) -> Option<BubbleGesture> {
+    ctx.data_mut(|d| d.remove_temp::<BubbleGesture>(bubble_gesture_id()))
+}
+
+fn own_bubble_id() -> Id {
+    Id::unique("ferrocord.profils.bulle-statut")
+}
+
+fn own_bubble_edit_id() -> Id {
+    Id::unique("ferrocord.profils.bulle-statut.modifier")
+}
+
+/// Bouton « effacer » qui paraît sur ma bulle au survol.
+pub(super) fn own_bubble_clear_id() -> Id {
+    Id::unique("ferrocord.profils.bulle-statut.effacer")
+}
+
+/// Côté des deux boutons qui paraissent sur ma bulle au survol.
+const BUBBLE_BUTTON: f32 = 24.0;
+
+/// Rend ma bulle de statut `rect` interactive (carte du compte et ma propre
+/// carte) : un clic ouvre la fenêtre du statut ; au survol, un voile léger et
+/// deux boutons de 24 (modifier, effacer) posés sur son bord haut, nommés pour
+/// les lecteurs d'écran. `set` : un statut est défini (sinon `rect` est
+/// l'invitation et n'a ni bouton ni effacement) ; `can_write` : les réglages
+/// sont prêts à recevoir une écriture. Le geste est repris par
+/// [`take_bubble_gesture`].
+pub(super) fn own_bubble_ui(ui: &mut egui::Ui, t: &Tokens, lang: Lang, rect: Rect, set: bool, can_write: bool) {
+    use crate::i18n::table::quick::t as qt;
+    let edit_tip = if set { qt::EDIT_CUSTOM_STATUS } else { qt::SET_CUSTOM_STATUS }.get(lang);
+    let clear_tip = qt::CLEAR_CUSTOM_STATUS.get(lang);
+    let (body_id, edit_id, clear_id) = (own_bubble_id(), own_bubble_edit_id(), own_bubble_clear_id());
+    let bar = Rect::from_min_size(egui::pos2(rect.right() - 2.0 * BUBBLE_BUTTON - 2.0, rect.top() - BUBBLE_BUTTON / 2.0), egui::vec2(2.0 * BUBBLE_BUTTON + 2.0, BUBBLE_BUTTON));
+    let focused = ui.memory(|m| m.has_focus(body_id) || m.has_focus(edit_id) || m.has_focus(clear_id));
+    let hot = set && (ui.rect_contains_pointer(rect.union(bar)) || focused);
+    let mut gesture = None;
+    // La bulle d'abord : les boutons, posés après, passent devant et reçoivent leurs clics.
+    let body = ui.interact(rect, body_id, Sense::click());
+    body.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, edit_tip));
+    if body.hovered() || body.has_focus() {
+        // Voile de 4 % de l'encre sur la bulle survolée.
+        ui.painter().rect_filled(rect, bubble_radius(t), t.colors.text_strong.gamma_multiply(0.04));
+    }
+    if body.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        gesture = Some(BubbleGesture::Edit);
+    }
+    if hot {
+        let slot = |i: f32| Rect::from_min_size(bar.min + egui::vec2(i * (BUBBLE_BUTTON + 2.0), 0.0), egui::Vec2::splat(BUBBLE_BUTTON));
+        let r = t.r_row();
+        ui.painter().rect(bar.expand(1.0), r, t.highest_fill(t.colors.bg3), Stroke::new(1.0, t.edge_muted()), egui::StrokeKind::Inside);
+        for (i, id, icon, tip, enabled, what) in [(0.0, edit_id, Icon::Pencil, edit_tip, true, BubbleGesture::Edit), (1.0, clear_id, Icon::Close, clear_tip, can_write, BubbleGesture::Clear)] {
+            let rect = slot(i);
+            let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+            let lit = enabled && (resp.hovered() || resp.has_focus());
+            if lit {
+                ui.painter().rect_filled(rect, r, t.tint_subtle());
+            }
+            let ink = if lit { t.colors.text_strong } else { t.colors.muted };
+            icons::paint(icon, ui.painter(), Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)), ink.gamma_multiply(if enabled { 1.0 } else { 0.45 }));
+            if enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                gesture = Some(what);
+            }
+        }
+    }
+    if let Some(g) = gesture {
+        ui.ctx().data_mut(|d| d.insert_temp(bubble_gesture_id(), g));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Couleur de marque d'un service de comptes liés (fond de sa pastille).
@@ -699,16 +875,21 @@ impl App {
         let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
         let shown = if open || badges.len() <= CAPSULE { badges.len() } else { CAPSULE };
         let more = badges.len() - shown;
-        let (side, m, gap) = (t.profile_badge(), t.profile_chip_margin(), t.spacing.item_y);
-        let plus = (more > 0).then(|| ui.painter().layout_no_wrap(format!("+{more}"), crate::ui::fonts::demi_font(t.typography.small + 1.0), t.colors.text));
-        let plus_w = plus.as_ref().map_or(0.0, |g| g.size().x + gap + t.spacing.item_y);
+        let (side, m, gap) = capsule_metrics(t);
+        let calque = t.calque();
+        // Calqués : « +N » dans une case de 20 au moins, texte de 14 en 400 ; ailleurs, demi-gras.
+        let plus_font = if calque { egui::FontId::proportional(14.0) } else { crate::ui::fonts::demi_font(t.typography.small + 1.0) };
+        let plus = (more > 0).then(|| ui.painter().layout_no_wrap(format!("+{more}"), plus_font, t.colors.text));
+        let plus_w = plus.as_ref().map_or(0.0, |g| if calque { gap + g.size().x.max(CAPSULE_SIDE) } else { g.size().x + gap + t.spacing.item_y });
+        // Calqués : 1 de marge au-dessus et au-dessous de la capsule (rangée de 24).
+        let outer = if calque { 1.0 } else { 0.0 };
         let n = shown + lead;
         // Rangées : une seule tant que tout tient dans la carte.
         let room = (ui.max_rect().width() - m.sum().x - plus_w).max(side);
         let per_row = (((room + gap) / (side + gap)).floor() as usize).clamp(1, n.max(1));
         let rows = n.div_ceil(per_row).max(1);
         let cols = n.min(per_row);
-        let size = egui::vec2(cols as f32 * side + cols.saturating_sub(1) as f32 * gap + plus_w + m.sum().x, rows as f32 * side + (rows - 1) as f32 * gap + m.sum().y);
+        let size = egui::vec2(cols as f32 * side + cols.saturating_sub(1) as f32 * gap + plus_w + m.sum().x, rows as f32 * side + (rows - 1) as f32 * gap + m.sum().y + 2.0 * outer);
         if size.x > ui.available_size_before_wrap().x {
             ui.end_row();
         }
@@ -716,7 +897,9 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        ui.painter().rect(rect, t.r_row(), tint(t), Stroke::new(t.shapes.border.max(1.0), t.hairline(false)), egui::StrokeKind::Inside);
+        let rect = rect.shrink2(egui::vec2(0.0, outer));
+        let (fill, edge) = if calque { (t.tint_subtle(), t.edge_muted()) } else { (tint(t), t.hairline(false)) };
+        ui.painter().rect(rect, t.r_row(), fill, Stroke::new(t.shapes.border.max(1.0), edge), egui::StrokeKind::Inside);
         let slot = |i: usize| Rect::from_min_size(rect.min + m.left_top() + egui::vec2((i % per_row) as f32 * (side + gap), (i / per_row) as f32 * (side + gap)), egui::Vec2::splat(side));
         if let Some(p) = mobile {
             let at = slot(0);
@@ -743,12 +926,14 @@ impl App {
         if let Some(g) = plus {
             // « +N » : au bout de la rangée, centré sur sa hauteur.
             let last = slot(n - 1);
-            let at = Rect::from_min_size(egui::pos2(last.right() + gap, last.top()), egui::vec2(g.size().x + t.spacing.item_y, side));
+            let width = if calque { g.size().x.max(CAPSULE_SIDE) } else { g.size().x + t.spacing.item_y };
+            let at = Rect::from_min_size(egui::pos2(last.right() + gap, last.top()), egui::vec2(width, side));
             let resp = ui.interact(at, ui.scope_id().with("badges-plus"), Sense::click());
             let tip = pt::BADGES_MORE.get(lang);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
             let ink = if resp.hovered() || resp.has_focus() { t.colors.text_strong } else { t.colors.text };
-            ui.painter().galley(egui::pos2(at.left(), at.center().y - g.size().y / 2.0), g, ink);
+            let x = if calque { at.center().x - g.size().x / 2.0 } else { at.left() };
+            ui.painter().galley(egui::pos2(x, at.center().y - g.size().y / 2.0), g, ink);
             if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 ui.data_mut(|d| d.insert_temp(open_id, true));
             }
@@ -894,7 +1079,7 @@ impl App {
         let resp = resp.on_hover_ui(|ui| match &dir {
             Some(d) => dir_tip_ui(ui, t, &self.images, d),
             None => {
-                let tip = badge_tip(self.lang, b, user_id, s.profile.as_ref(), self.store.now());
+                let tip = badge_tip(self.lang, b, user_id, s.profile.as_deref(), self.store.now());
                 badge_tip_ui(ui, t, &self.images, b, &tip);
             }
         });
@@ -935,7 +1120,9 @@ impl App {
     /// « avatars empilés + N amis en commun • N serveurs en commun », en
     /// gris : chaque partie ouvre l'onglet correspondant du profil complet.
     /// `lead` : écart posé avant, seulement s'il y a quelque chose à montrer.
-    pub(super) fn mutuals_ui(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown, lead: f32) -> Option<Tab> {
+    /// `panel` : le panneau de profil d'un MP, où le client garde un texte plus petit
+    /// que sur la carte (calqués seulement).
+    pub(super) fn mutuals_ui(&self, ui: &mut egui::Ui, t: &Tokens, s: &Shown, lead: f32, panel: bool) -> Option<Tab> {
         let lang = self.lang;
         let p = s.profile.as_ref()?;
         let servers = p.mutual_guilds.as_ref().map(Vec::len).filter(|n| *n > 0);
@@ -944,14 +1131,23 @@ impl App {
             return None;
         }
         ui.add_space(lead);
+        // Calqués : texte de 14 sur 18 (12 sur 16 dans le panneau d'un MP), avatars de 16, 4 entre les
+        // avatars et le texte, 6 entre les parties, 4 de marge en haut et en bas (valeurs relevées sur
+        // le client).
+        let calque = t.calque();
+        let (text_size, text_line) = mutuals_text(t, panel);
+        if calque {
+            ui.add_space(4.0);
+        }
         let faces: Vec<(Avatar, String)> = {
             let people = self.store.people.lock();
             let ids = p.mutual_friends.as_deref().unwrap_or_default();
             ids.iter().filter_map(|id| people.user(*id).map(|u| (u.avatar, u.display_name().to_string()))).take(STACKED).collect()
         };
         let mut out = None;
+        let ink = |text: String| if calque { RichText::new(text).size(text_size).line_height(Some(text_line)) } else { RichText::new(text).small() };
         let mut link = |ui: &mut egui::Ui, text: String, tab: Tab| {
-            let resp = ui.add(egui::Label::new(RichText::new(text).small().color(t.colors.muted)).extend().sense(Sense::click()));
+            let resp = ui.add(egui::Label::new(ink(text).color(t.colors.muted)).extend().sense(Sense::click()));
             if resp.hovered() {
                 let y = resp.rect.bottom() - 1.0;
                 ui.painter().hline(resp.rect.x_range(), y, Stroke::new(1.0, t.colors.muted));
@@ -962,11 +1158,11 @@ impl App {
         };
         // Les deux parties sur une ligne, séparées par un point ; si la carte est trop
         // étroite : deux lignes, le point au bout de la première.
-        let gap = t.spacing.item_y * 1.5;
-        let side = Tokens::icon_side(t.typography.body);
+        let (gap, after_faces) = if calque { (6.0, 4.0) } else { (t.spacing.item_y * 1.5, t.spacing.item_y * 1.5) };
+        let side = if calque { 16.0 } else { Tokens::icon_side(t.typography.body) };
         let step = (side * 0.7).round();
-        let stack = if friends.is_some() && t.avatars_shown() && !faces.is_empty() { side + step * (faces.len() - 1) as f32 + gap } else { 0.0 };
-        let small = egui::TextStyle::Small.resolve(ui.style());
+        let stack = if friends.is_some() && t.avatars_shown() && !faces.is_empty() { side + step * (faces.len() - 1) as f32 + after_faces } else { 0.0 };
+        let small = if calque { egui::FontId::proportional(text_size) } else { egui::TextStyle::Small.resolve(ui.style()) };
         let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), small.clone(), t.colors.muted).size().x;
         let one_line = match (friends, servers) {
             (Some(f), Some(s)) => stack + wide(&pp::friends(lang, f as u64)) + gap + wide("•") + gap + wide(&pp::servers(lang, s as u64)) <= ui.available_width(),
@@ -976,18 +1172,21 @@ impl App {
             ui.spacing_mut().item_spacing.x = gap;
             if let Some(n) = friends {
                 if stack > 0.0 {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(stack - gap, side), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(stack - after_faces, side), Sense::hover());
                     for (i, (avatar, name)) in faces.iter().enumerate() {
                         let slot = super::util::pixel_square(ui, rect.min + egui::vec2(step * i as f32, 0.0), side);
                         super::util::paint_avatar(ui, &self.images, t, slot, avatar, name);
                     }
+                    // Les avatars sont plus près du texte que les parties entre elles.
+                    ui.spacing_mut().item_spacing.x = after_faces;
                 }
                 link(ui, pp::friends(lang, n as u64), Tab::Friends);
+                ui.spacing_mut().item_spacing.x = gap;
             }
             if let Some(n) = servers {
                 if friends.is_some() {
                     // Le point reste au bout de la première ligne, comme dans le client.
-                    ui.label(RichText::new("•").small().color(t.colors.faint));
+                    ui.label(ink("•".into()).color(t.colors.faint));
                     if !one_line {
                         ui.end_row();
                     }
@@ -995,7 +1194,20 @@ impl App {
                 link(ui, pp::servers(lang, n as u64), Tab::Servers);
             }
         });
+        if calque {
+            ui.add_space(4.0);
+        }
         out
+    }
+}
+
+/// Corps et hauteur de ligne du texte « en commun » : calqués, 14 sur 18 sur la carte et 12 sur 16
+/// dans le panneau d'un MP ; ailleurs, le petit texte du thème (hauteur de ligne laissée au texte).
+pub(super) fn mutuals_text(t: &Tokens, panel: bool) -> (f32, f32) {
+    match (t.calque(), panel) {
+        (true, true) => (12.0, 16.0),
+        (true, false) => (14.0, 18.0),
+        (false, _) => (t.typography.small, 0.0),
     }
 }
 
@@ -1187,28 +1399,109 @@ mod tests {
         assert_eq!(platforms(&p(Status::Offline, both)), [false; 3]);
     }
 
-    /// Bulle : rien pour un statut vide ; trois lignes au plus, dans la largeur donnée.
-    #[test]
-    fn bubble_is_clamped_to_three_rows() {
+    fn custom(state: Option<&str>) -> Activity {
         use crate::state::people::ActivityKind;
+        Activity { kind: ActivityKind::Custom, name: "Custom Status".into(), details: None, state: state.map(Into::into), emoji: None, start_ms: None, rich: None }
+    }
+
+    fn spot(max_width: f32, base: Color32) -> BubbleSpot {
+        BubbleSpot { at: egui::pos2(100.0, 100.0), max_width, base, themed: false, hint: false }
+    }
+
+    /// Bulle : rien pour un statut vide ; dans les préréglages calqués, deux lignes de 18 au plus et 181
+    /// de large au plus ; ailleurs, trois lignes dans la largeur donnée.
+    #[test]
+    fn bubble_is_clamped_to_two_rows_in_calque_and_three_elsewhere() {
+        use crate::theme::Preset;
         let ctx = egui::Context::default();
-        let t = Tokens::default();
-        let a = |state: Option<&str>| Activity { kind: ActivityKind::Custom, name: "Custom Status".into(), details: None, state: state.map(Into::into), emoji: None, start_ms: None, rich: None };
-        let mut rects = Vec::new();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            for text in [None, Some("Court"), Some("mot ".repeat(200).as_str())] {
-                rects.push(status_bubble(ui, &t, &a(text), egui::pos2(100.0, 100.0), 200.0, t.colors.bg1));
+        for (preset, rows, wide) in [(Preset::Sombre, 2.0, 181.0), (Preset::Clair, 2.0, 181.0), (Preset::Rouille, 3.0, 300.0)] {
+            let t = preset.tokens();
+            let mut rects = Vec::new();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for text in [None, Some("Court"), Some("mot ".repeat(200).as_str())] {
+                    rects.push(status_bubble(ui, &t, &custom(text), spot(300.0, t.colors.bg1)));
+                }
+                let row = if t.calque() { BUBBLE_LINE } else { super::super::emoji::row_height(ui, &egui::FontId::proportional(t.typography.body)) };
+                let long = rects[2].unwrap_or_else(|| panic!("bulle"));
+                let want = rows * row + 2.0 * t.spacing.item_x;
+                assert!(long.width() <= wide + 0.5 && long.height() <= want + 1.0, "{}: {long:?} pour {rows} lignes de {row}", preset.key());
+                assert!(long.height() > (rows - 1.0) * row + 2.0 * t.spacing.item_x, "{} : le texte long remplit ses lignes", preset.key());
+            })
+            .textures_delta
+            .clear();
+            assert!(rects[0].is_none());
+            assert!(rects[1].is_some_and(|r| r.width() < 120.0), "la bulle suit un texte court");
+        }
+    }
+
+    /// Calqués : fond de la surface la plus haute du client dans Sombre, Onyx et Clair ; la couleur de la
+    /// carte éclaircie dans Cendre et sur un profil à thème ; hors calque, les teintes d'avant.
+    #[test]
+    fn bubble_fill_follows_the_client() {
+        use crate::theme::Preset;
+        let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        for (preset, want) in [(Preset::Sombre, 0x2c2d32), (Preset::Onyx, 0x17181b), (Preset::Clair, 0xffffff)] {
+            let t = preset.tokens();
+            assert_eq!(bubble_fill(&t, t.colors.bg1, false), rgb(want), "{}", preset.key());
+            assert_ne!(bubble_fill(&t, t.colors.bg1, true), rgb(want), "{} : profil à thème", preset.key());
+        }
+        let cendre = Preset::Cendre.tokens();
+        assert_eq!(bubble_fill(&cendre, cendre.colors.bg1, false), mix(cendre.colors.bg1, cendre.colors.text_strong, BLOCK_TINT));
+        let rouille = Preset::Rouille.tokens();
+        assert_eq!(bubble_fill(&rouille, rouille.colors.bg1, false), mix(rouille.colors.bg1, Color32::BLACK, 0.45));
+    }
+
+    /// Le texte de la bulle (et son invitation, atténuée) se lit sur son fond réel : les quatre calqués,
+    /// et les profils à thème sombres et clairs.
+    #[test]
+    fn bubble_text_is_readable_on_its_real_fill() {
+        use crate::theme::{contrast_ratio, Preset, MIN_MUTED, MIN_TEXT};
+        for preset in [Preset::Sombre, Preset::Cendre, Preset::Onyx, Preset::Clair] {
+            let t = preset.tokens();
+            let fill = bubble_fill(&t, t.profile_fill(), false);
+            assert!(contrast_ratio(t.colors.text, fill) >= MIN_TEXT, "{} : texte {:.2}", preset.key(), contrast_ratio(t.colors.text, fill));
+            assert!(contrast_ratio(t.colors.muted, fill) >= MIN_MUTED, "{} : invitation {:.2}", preset.key(), contrast_ratio(t.colors.muted, fill));
+        }
+        let base = Tokens::default();
+        for colors in [[0x5b_6eef, 0x2b_2b2b], [0xff_ffff, 0xff_ffff], [0x00_0000, 0x00_0000], [0xff_ff00, 0x00_00ff], [0x1a_1a2e, 0x16_213e]] {
+            let th = super::super::cosmetics::Themed::new(&base, colors);
+            for y in [0.0, 80.0, 400.0] {
+                let fill = bubble_fill(&th.tokens, th.at(0.0, y), true);
+                let got = contrast_ratio(th.tokens.colors.text, fill);
+                assert!(got >= MIN_TEXT, "{colors:06x?} à {y} : {got:.2}");
             }
-            let font = egui::FontId::proportional(t.typography.body);
-            let row = super::super::emoji::row_height(ui, &font);
-            let long = rects[2].unwrap_or_else(|| panic!("bulle"));
-            assert!(long.width() <= 200.5 && long.height() <= 3.0 * row + 2.0 * t.spacing.item_x + 1.0, "{long:?} pour des lignes de {row}");
-            assert!(long.height() > 2.0 * row);
+        }
+    }
+
+    /// Capsule des badges : calqués, badges de 20, marges de 3 sur 1, écart de 2 ; ailleurs, les cotes de
+    /// la carte.
+    #[test]
+    fn capsule_metrics_follow_the_client_in_calque() {
+        use crate::theme::Preset;
+        assert_eq!(capsule_metrics(&Preset::Onyx.tokens()), (20.0, egui::Margin::symmetric(3, 1), 2.0));
+        let t = Preset::Rouille.tokens();
+        assert_eq!(capsule_metrics(&t), (t.profile_badge(), t.profile_chip_margin(), t.spacing.item_y));
+    }
+
+    /// Tag de serveur de la carte : calqués, 24 de haut et marges de 8 ; ailleurs, la pastille d'avant.
+    #[test]
+    fn card_tag_is_24_high_in_calque() {
+        use crate::state::cosmetics::GuildTag;
+        use crate::theme::Preset;
+        let ctx = egui::Context::default();
+        let tag = GuildTag::new(1, "ABCD", None).unwrap_or_else(|| panic!("tag"));
+        let mut sizes = Vec::new();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for p in [Preset::Sombre, Preset::Rouille] {
+                let t = p.tokens();
+                sizes.push((super::super::cosmetics::TagChip::new_card(ui, &t, &tag, t.colors.text).size, super::super::cosmetics::TagChip::new(ui, &t, &tag, t.colors.text).size));
+            }
         })
         .textures_delta
         .clear();
-        assert!(rects[0].is_none());
-        assert!(rects[1].is_some_and(|r| r.width() < 120.0), "la bulle suit un texte court");
+        assert_eq!(sizes[0].0.y, 24.0);
+        assert!(sizes[0].0.x > 16.0, "marges de 8 de chaque côté du texte");
+        assert_eq!(sizes[1].0, sizes[1].1, "hors calque : la pastille d'avant");
     }
 
     /// Thèmes de profil clairs et sombres : le texte reste lisible sur les

@@ -7,7 +7,7 @@
 //! étroite. Le profil est demandé une fois par conversation ouverte (les
 //! mêmes requêtes que la carte de profil).
 
-use super::profile::{full_button, full_button_height, name_of, profile_theme, themed_background, Action, Header};
+use super::profile::{dm_panel_fill, full_button, full_button_height, name_of, profile_theme, themed_background, Action, Header};
 use super::App;
 
 use eframe::egui;
@@ -75,32 +75,38 @@ impl App {
             // Place du fond (uni, ou dégradé du thème du profil), derrière tout le contenu.
             let bg = ui.painter().add(egui::Shape::Noop);
             let whole = ui.max_rect();
-            let r = t.r_card();
+            let r = t.r_profile();
+            let fill = dm_panel_fill(t);
             // Rien ne dépasse des coins arrondis ni du filet de la carte.
             ui.set_clip_rect(whole.intersect(ui.clip_rect()));
             if let Some(th) = &themed {
                 th.apply(ui);
             }
-            let head = ui.cursor().min;
-            self.profile_header(ui, t, width, user, None, &shown, avatar, &name, Header { themed: themed.as_ref(), bubble: true, panel: true, ..Header::default() });
-            if let Some(p) = self.header_buttons(ui, t, head, width, true, user) {
-                action = Some(Action::Head(p));
-            }
-            // Le corps défile ; « Voir le profil complet » reste collé en bas.
-            let body = (ui.available_height() - full_button_height(t)).max(0.0);
-            egui::ScrollArea::vertical().id_salt("profil-mp").auto_shrink(false).max_height(body).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { top: 0, ..t.profile_margin() }).show(ui, |ui| {
-                    ui.set_width(width - 2.0 * pad);
-                    self.card_body(ui, t, user, None, &name, &shown, false, t.colors.bg1, &mut action);
+            // Calqués : le contenu (bande comprise) est posé à 2 du bord, le panneau gardant son rayon.
+            let inset = super::profile::panel_inset(t);
+            let inner = width - 2.0 * inset;
+            egui::Frame::new().inner_margin(egui::Margin::same(inset as i8)).show(ui, |ui| {
+                let head = ui.cursor().min;
+                self.profile_header(ui, t, inner, user, None, &shown, avatar, &name, Header { themed: themed.as_ref(), bubble: true, panel: true, ..Header::default() });
+                if let Some(p) = self.header_buttons(ui, t, head, inner, true, user) {
+                    action = Some(Action::Head(p));
+                }
+                // Le corps défile ; « Voir le profil complet » reste collé en bas.
+                let body = (ui.available_height() - full_button_height(t)).max(0.0);
+                egui::ScrollArea::vertical().id_salt("profil-mp").auto_shrink(false).max_height(body).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { top: 0, ..t.profile_margin() }).show(ui, |ui| {
+                        ui.set_width(inner - 2.0 * pad);
+                        self.card_body(ui, t, user, None, &name, &shown, false, fill, &mut action);
+                    });
                 });
+                if full_button(ui, t, lang, inner) {
+                    action = Some(Action::Full(super::profile_full::Tab::About));
+                }
             });
-            if full_button(ui, t, lang, width) {
-                action = Some(Action::Full(super::profile_full::Tab::About));
-            }
             match &themed {
                 Some(th) => themed_background(ui.painter(), th, bg, whole, r, Some(th.edge(t))),
                 None => {
-                    ui.painter().set(bg, egui::Shape::rect_filled(whole, r, t.colors.bg1));
+                    ui.painter().set(bg, egui::Shape::rect_filled(whole, r, fill));
                     ui.painter().rect_stroke(whole, r, t.border(), egui::StrokeKind::Inside);
                 }
             }
