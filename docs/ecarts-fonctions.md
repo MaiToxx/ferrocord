@@ -190,6 +190,8 @@ lancé pour cet audit.
 | Vérification des membres (règles à accepter avant de parler) | fait | fenêtre « Règles et vérification » du menu du serveur, demandes d'adhésion pour la modération (lot ND, `ui/verification.rs`) ; l'état « en attente » du compte n'est pas affiché à l'avance |
 | Événements : liste, création, modification, intéressé, récurrence, couverture, lien | fait | `ui/events.rs` |
 | Tableau de sons : écouter, jouer, gérer | fait | `ui/soundboard.rs` |
+| Tableau de sons : recherche, favoris (gardés dans `local.toml`), « Écouter pour moi », volume du tableau (Voix et vidéo), sons d'une personne coupés (menu de la personne), sons des autres serveurs (grisés sans le droit « sons externes ») | fait (lot L37) | `ui/soundboard.rs`, `ui/voice/notes.rs`, `state/voice.rs` |
+| Réactions émoji en vocal : envoi depuis le panneau vocal et le menu « … » de la barre d'appel, émoji flottant 3 s à côté du nom et sur la tuile | fait (lot L37), animation de base seulement | `ui/voice/reactions.rs`, `state/calls.rs` |
 | Salons de conférence : orateurs, lever la main, sujet, modération | fait | `ui/stage.rs` |
 | Activités intégrées | écarté | plan, chapitre 5 |
 | Bannière du serveur dans l'en-tête de la colonne, barre de progression des boosts | partiel | bannière derrière le nom faite (`ui/channels.rs`) ; barre de progression des boosts absente |
@@ -202,13 +204,13 @@ lancé pour cet audit.
 | Rejoindre, quitter, muet, sourdine, volume par personne, muet local, modération vocale, déplacer, déconnecter | fait | `ui/voice/` |
 | Détection de voix, appui-pour-parler (global : touche, ponctuation par son code réel (² en AZERTY), modificateur seul, pavé numérique ou bouton de souris, deux raccourcis, choisis de la même façon depuis « Voix et vidéo » et « Raccourcis clavier » ; les modificateurs tenus en plus ne gênent pas), suppression de bruit (celle de WebRTC ; en repli de WebRTC, le plugin RNNoise ou DeepFilterNet seulement : sans lui, le profil « Isolation de la voix » n'est pas présenté comme actif et le menu du panneau dit qu'il faut le plugin), écho, gain, choix et test des périphériques | fait | `src/audio/dsp/`, `ui/settings/voice.rs` |
 | Parole en appel : appui-pour-parler exigé dans un salon sans « Utiliser la détection de la voix » (mention dans le panneau, lien vers les raccourcis si aucune touche), écoute seule sans droit de parler ou en auditeur de conférence (le micro n'est ni choisi ni ouvert), appui-pour-couper (raccourci « Appui pour couper le micro », sans combinaison par défaut, global comme l'appui-pour-parler : le crochet clavier n'avale aucune touche et reste posé pendant tout appel, sans regarder « touches globales »), débit de la voix réglé sur celui du salon (8 à 510 kb/s, 64 kb/s en appel privé), avertissement « le micro n'envoie aucun son » (niveau brut sous −90 dBFS pendant 5 s, micro ouvert ; jamais micro coupé, casque coupé ni volume d'entrée à zéro ; une fois par appel, bandeau du panneau vocal avec un lien vers Voix et vidéo ; réglage « Avertir quand le micro n'envoie aucun son », actif par défaut, `audio::engine::SilentMic`), bulle de détails de la connexion au clic sur la latence (graphique des 60 dernières mesures, moyenne, dernière, hôte du serveur vocal, part de paquets de son perdue d'après le dernier rapport de réception du serveur (RTCP, une fois un rapport arrivé), état du chiffrement de bout en bout), son d'invitation à parler dans une conférence | fait | `src/state/voice.rs`, `src/voice/`, `src/audio/engine/codec.rs` |
-| Atténuation des autres applications | absent | — |
+| Atténuation des autres applications pendant la parole | fait | réglage local « Atténuation » de « Voix et vidéo » (0 à 100 %, coupée par défaut ; « Quand je parle », « Quand les autres parlent ») : le volume des sessions audio des autres applications est baissé de ce pourcentage, la session de Ferrocord et les sons système jamais, puis rétabli 1,2 s après la fin de la parole, à la fin de l'appel et au lancement suivant si Ferrocord s'est arrêté en route (volumes d'origine écrits dans `attenuation.txt`, données locales, avant d'être baissés ; une application fermée ou relancée en pleine atténuation retrouve son volume dès que sa session réapparaît) ; un volume changé à la main pendant l'atténuation n'est pas écrasé ; seule la sortie par défaut de Windows est concernée ; `platform/attenuation.rs`, `voice/call.rs` ; **à essayer sur un vrai appel** |
 | Voix prioritaire : touche « Voix prioritaire » (tenue, ouvre le micro, annonce le drapeau 4 de l'op 5 si la permission « Voix prioritaire » est là dans le salon), et les autres voix baissées chez moi (environ -10 dB, facteur à confirmer sur un vrai appel) tant qu'une personne parle avec ce drapeau | fait | `voice/ptt_hook.rs`, `net/voice/conn.rs`, `audio/engine/mod.rs` |
 | Chiffrement DAVE, codes de vérification ; état affiché dans le panneau d'appel (« Pas chiffré de bout en bout » quand l'appel n'a que le chiffrement de transport, codes proposés seulement quand le bout en bout est en vigueur) | fait | `net/voice/dave/`, `ui/voice/link.rs` |
 | Statut du salon vocal | fait | `calls::SET_STATUS` |
 | Statut « traîne » (hang status) | absent | — |
 | Caméra, partage d'écran et de fenêtre avec le son, qualité, regarder un direct, plein écran, fenêtre détachée, toujours au-dessus | fait | `ui/video/`, `ui/share_picker.rs` ; changer de fenêtre, d'écran ou de qualité pendant un direct ouvre la nouvelle capture à côté de l'ancienne et bascule à sa première image (même horloge, une image clé : le direct n'est pas coupé) ; si la bascule échoue, l'ancienne source continue et le bandeau y revient, caméras virtuelles DirectShow (`video/capture/dshow.rs`) |
-| Arrière-plan vidéo flou ou image | absent | — |
+| Arrière-plan vidéo flou ou image | absent | pas de segmentation de personne (chantier à cadrer : dépendance d'inférence, coût par image) ; la page Voix et vidéo renvoie aux Effets Windows Studio, qui relèvent du pilote de la caméra (lot L48) |
 | Aperçu de son direct, pointeur | partiel *(à confirmer)* | aperçu avant de partager ; changer de fenêtre sans arrêter : fait, voir la ligne précédente |
 | Panneau vocal : boutons caméra, partage, tableau de sons, suppression de bruit | **fait** | bruit, caméra, partage, tableau de sons dans le panneau (`ui/voice/panel.rs`, lot V) |
 | Appels privés et de groupe, sonnerie | fait | `ui/call.rs` |
@@ -300,7 +302,7 @@ sélectionné (R, E, +, P, Ctrl+C, Retour arrière).
 
 | Fonction | État |
 |---|---|
-| Statut en ligne, inactif, ne pas déranger, invisible | fait ; inactif après dix minutes sans geste ou au verrouillage de la session (jamais pendant un appel), et « absent » (`afk`, notifications vers le téléphone) au délai d'inactivité des notifications push du compte |
+| Statut en ligne, inactif, ne pas déranger, invisible | fait, avec durée (15 minutes, 1 heure, 8 heures, 24 heures, 3 jours ou pour toujours : survol d'Inactif, Ne pas déranger ou Invisible dans la carte du compte, échéance écrite avec le statut ; à l'échéance le statut redevient « en ligne », même si Ferrocord était fermé) ; inactif après dix minutes sans geste ou au verrouillage de la session (jamais pendant un appel), et « absent » (`afk`, notifications vers le téléphone) au délai d'inactivité des notifications push du compte |
 | Statut personnalisé : texte, emoji, expiration (30 min, 1 h, 4 h, 24 h, jamais) | **fait** — `ui/settings/synced.rs`, emoji animé compris ; seul « effacer aujourd'hui » manque |
 | Menu du panneau utilisateur (clic sur l'avatar : statut, statut personnalisé, changer de compte, copier l'identifiant) | **fait** — clic : carte de mon compte ; clic droit : statut, statut personnalisé, compte, identifiant (`ui/quick_profile.rs`) |
 | Changement de compte, plusieurs comptes | fait (`ui/accounts.rs`) |
@@ -327,7 +329,7 @@ modification renvoyée vers Discord.
 | Nitro, Boost de serveur, Abonnements, Inventaire de cadeaux, Facturation | écarté pour les achats | une page « Nitro et facturation » en affichage ; pas de liste des boosts posés ni des cadeaux reçus |
 | Apparence | fait, différent | thème propre à Ferrocord, bien plus réglable ; thème du compte Discord affiché avec « Appliquer à Ferrocord » ; pas d'icône d'application (dégradés et image de fond : **faits**, lot PERSO) |
 | Accessibilité | fait | mouvement, contraste, saturation, liens soulignés, couleurs de rôle, infobulles ; « synthèse vocale : débit » absent |
-| Voix et vidéo | fait | voir 1.8 ; manque : atténuation, arrière-plan vidéo, diagnostic, journal de débogage vocal |
+| Voix et vidéo | fait | voir 1.8 ; manque : arrière-plan vidéo, diagnostic, journal de débogage vocal |
 | Discussion (ex-Texte et images) | fait | médias, embeds, réactions, emojis animés, GIF, émoticônes, autocollants, suggestions de commandes, synthèse vocale |
 | Notifications | partiel | voir 1.3 |
 | Raccourcis clavier | fait | — |
@@ -485,7 +487,7 @@ d'agent), M, L, XL.
 |---|---|---|
 | 28 | Paramètres du serveur : vérification des membres, guide, modèle, widget, tag, élagage, permissions des commandes modifiables (guide fait au lot L45) | L |
 | 29 | Actions des alertes AutoMod | S |
-| 30 | Atténuation, arrière-plan vidéo, AV1 et VP9, son d'un direct hors appel | L à XL |
+| 30 | Arrière-plan vidéo, AV1 et VP9, son d'un direct hors appel | L à XL |
 | 31 | Glisser un fichier sur un salon, un membre sur un salon vocal | S |
 | 32 | Menus contextuels du rôle, du lien, de la zone de saisie | S |
 | 33 | Recherches récentes, onglets de résultats | M |
@@ -604,7 +606,7 @@ raccourcis globaux, notes de version, renvois Centre familial et Clips.
 
 Fonctions : panneau vocal (caméra, partage, tableau de sons, suppression de
 bruit) ; inviter depuis un salon vocal ; glisser un membre vers un salon vocal ;
-atténuation ; paramètres du serveur manquants (vérification des membres,
+paramètres du serveur manquants (vérification des membres,
 modèle, widget, tag, élagage, permissions des commandes) ; actions des alertes
 AutoMod.
 

@@ -262,6 +262,9 @@ const S_PEOPLE: &str = "personnes";
 const K_MUTE: &str = "muet";
 const K_DEAF: &str = "sourdine";
 const K_VOLUME: &str = "volume";
+const K_SOUND_VOLUME: &str = "volume_sons";
+const K_FAV_SOUNDS: &str = "sons_favoris";
+const K_MUTED_SOUNDS: &str = "sons_coupes";
 const S_UPDATES: &str = "mises_a_jour";
 const K_MANIFEST: &str = "manifeste";
 
@@ -325,6 +328,17 @@ impl LocalPrefs {
         use std::fmt::Write as _;
         let v = &self.voice;
         let mut s = format!("\n[{S_VOICE}]\n{K_MUTE} = {}\n{K_DEAF} = {}\n", v.mute, v.deaf);
+        // Identifiants écrits entre guillemets : un entier TOML ne tiendrait pas tous les identifiants.
+        let ids = |list: &mut dyn Iterator<Item = &u64>| list.map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(", ");
+        if v.sound_volume != 100 {
+            let _ = writeln!(s, "{K_SOUND_VOLUME} = {}", v.sound_volume.min(100));
+        }
+        if !v.favorite_sounds.is_empty() {
+            let _ = writeln!(s, "{K_FAV_SOUNDS} = [{}]", ids(&mut v.favorite_sounds.iter()));
+        }
+        if !v.sounds_muted.is_empty() {
+            let _ = writeln!(s, "{K_MUTED_SOUNDS} = [{}]", ids(&mut v.sounds_muted.iter()));
+        }
         if !v.users.is_empty() {
             let _ = writeln!(s, "\n[{S_VOICE}.{S_PEOPLE}]");
             for (id, u) in &v.users {
@@ -421,6 +435,26 @@ impl LocalPrefs {
                         match k.get_ref().as_ref() {
                             K_MUTE => flag(v, &mut p.voice.mute),
                             K_DEAF => flag(v, &mut p.voice.deaf),
+                            K_SOUND_VOLUME => {
+                                if let Some(i) = v.as_integer()
+                                    && let Ok(n) = i64::from_str_radix(i.as_str(), i.radix())
+                                {
+                                    p.voice.sound_volume = n.clamp(0, 100) as u8;
+                                }
+                            }
+                            K_FAV_SOUNDS | K_MUTED_SOUNDS => {
+                                let Some(list) = v.as_array() else { continue };
+                                let ids = list.iter().filter_map(|i| i.get_ref().as_str()?.parse::<u64>().ok());
+                                if k.get_ref().as_ref() == K_FAV_SOUNDS {
+                                    for id in ids {
+                                        p.voice.set_favorite_sound(id, true);
+                                    }
+                                } else {
+                                    for id in ids {
+                                        p.voice.set_sounds_muted(id, true);
+                                    }
+                                }
+                            }
                             S_PEOPLE => {
                                 let Some(people) = v.as_table() else { continue };
                                 for (id, u) in people.iter() {
@@ -617,6 +651,10 @@ actif = true
     fn voice_section_round_trips_and_ignores_garbage() {
         let mut p = LocalPrefs::default();
         p.voice.mute = true;
+        p.voice.sound_volume = 40;
+        p.voice.set_favorite_sound(1000000000000000009, true);
+        p.voice.set_favorite_sound(5, true);
+        p.voice.set_sounds_muted(1000000000000000004, true);
         p.voice.set_user(1000000000000000002, crate::state::voice::UserVoice { volume: 150, muted: false });
         p.voice.set_user(1000000000000000003, crate::state::voice::UserVoice { volume: 100, muted: true });
         let text = p.to_toml();
@@ -626,6 +664,10 @@ actif = true
         assert!(!got.voice.mute && got.voice.deaf);
         assert_eq!(got.voice.users.len(), 1);
         assert_eq!(got.voice.user(42), crate::state::voice::UserVoice { volume: 200, muted: true });
+        // Tableau de sons : volume borné, identifiants illisibles ignorés.
+        let sounds = LocalPrefs::parse("[vocal]\nvolume_sons = 900\nsons_favoris = [\"7\", \"x\", 3]\nsons_coupes = \"1\"\n").unwrap();
+        assert_eq!((sounds.voice.sound_volume, sounds.voice.favorite_sounds.as_slice(), sounds.voice.sounds_muted.len()), (100, &[7][..], 0));
+        assert_eq!(LocalPrefs::default().voice.sound_volume, 100);
     }
 
     #[test]

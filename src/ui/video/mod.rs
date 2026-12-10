@@ -315,10 +315,16 @@ impl App {
         // Voix d'une autre personne connectée : réglable depuis sa tuile.
         let voice = (person && st.is_some() && self.store.me.as_ref().is_none_or(|m| m.id != i.user_id)).then(|| (i.user_id, self.voice_user_prefs(i.user_id)));
         let video_toggle = (others_video && self.store.me.as_ref().is_none_or(|m| m.id != i.user_id)).then_some((i.user_id, video_off));
+        // Réaction émoji de la personne, dans son salon (celui de la tuile) : flotte 3 s sur sa tuile.
+        let reaction = person
+            .then(|| st.and_then(|s| self.store.calls.floating_of(s.channel_id, i.user_id, self.store.now())))
+            .flatten()
+            .map(|(e, age)| (e.clone(), age));
         TileView {
             sound,
             voice,
             video_toggle,
+            reaction,
             who: name.clone(),
             name: if person { name } else { vf::screen_of(self.lang, name) },
             avatar,

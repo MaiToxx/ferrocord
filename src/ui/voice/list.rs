@@ -278,13 +278,22 @@ impl App {
             (galley, spots) = crate::ui::emoji::truncated(ui, name, &font, color, (text_rect.width() - t.spacing.item_x - c.size.x).max(1.0));
         }
         let pos = Align2::LEFT_CENTER.align_size_within_rect(galley.size(), text_rect).min;
+        // Largeur prise par le nom et son tag : l'émoji flottant démarre après eux.
+        let mut name_w = galley.size().x;
         if let Some(chip) = chip {
             let size = chip.size;
+            name_w += t.spacing.item_x + size.x;
             let at = egui::pos2(pos.x + galley.size().x + t.spacing.item_x, (rect.center().y - size.y / 2.0).round());
             chip.paint(ui, &self.images, t, Rect::from_min_size(at, size), col.bg3);
         }
         crate::ui::emoji::paint_spots(ui, pos, &galley, &spots);
         ui.painter().galley(pos, galley, color);
+        // Réaction émoji reçue il y a moins de 3 s : flotte à côté du nom.
+        if let Some((emoji, age)) = self.store.calls.floating_of(s.channel_id, s.user_id, self.store.now()) {
+            let side = t.voice_state_icon() * 1.25;
+            let x = (pos.x + name_w + side).min(text_rect.right() - side / 2.0).max(text_rect.left() + side / 2.0);
+            super::reactions::float(ui, egui::pos2(x, rect.center().y), side, emoji, age);
+        }
         crate::ui::keys::focus_ring(ui, t, &resp);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         // Carte d'aperçu d'un direct, au survol de qui diffuse (pas le mien).

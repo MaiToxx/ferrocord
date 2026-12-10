@@ -20,6 +20,7 @@ pub enum InputMode {
 pub const VOLUME_MAX: u8 = 200;
 pub const THRESHOLD_MIN_DB: i8 = -100;
 pub const RELEASE_MAX_MS: u16 = 2000;
+pub const DUCK_MAX: u8 = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioPrefs {
@@ -52,6 +53,13 @@ pub struct AudioPrefs {
     /// Avertit en appel quand le micro n'envoie aucun son (niveau sous −90 dBFS
     /// pendant 5 s, micro ouvert), une fois par appel. Actif par défaut.
     pub warn_silent_mic: bool,
+    /// Atténuation des autres applications pendant la parole, de 0 (aucune,
+    /// par défaut) à [`DUCK_MAX`] pour cent du volume retiré.
+    pub duck_percent: u8,
+    /// Atténuer quand je parle.
+    pub duck_when_me: bool,
+    /// Atténuer quand les autres parlent.
+    pub duck_when_others: bool,
 }
 
 impl Default for AudioPrefs {
@@ -71,6 +79,9 @@ impl Default for AudioPrefs {
             global_keys: true,
             extra_codecs: false,
             warn_silent_mic: true,
+            duck_percent: 0,
+            duck_when_me: true,
+            duck_when_others: true,
         }
     }
 }
@@ -105,6 +116,9 @@ const K_GAIN: &str = "gain_automatique";
 const K_GLOBAL: &str = "raccourcis_globaux";
 const K_EXTRA_CODECS: &str = "codecs_vp9_av1";
 const K_WARN_SILENT: &str = "avertir_micro_silencieux";
+const K_DUCK: &str = "attenuation_pct";
+const K_DUCK_ME: &str = "attenuer_quand_je_parle";
+const K_DUCK_OTHERS: &str = "attenuer_quand_les_autres_parlent";
 const MODE_VOICE: &str = "voix";
 const MODE_PTT: &str = "appui";
 
@@ -141,6 +155,7 @@ impl AudioPrefs {
         );
         s += &format!("{K_RELEASE} = {}\n{K_NOISE} = {}\n{K_ECHO} = {}\n{K_GAIN} = {}\n", self.ptt_release_ms, self.noise_suppression, self.echo_cancellation, self.auto_gain);
         s += &format!("{K_GLOBAL} = {}\n{K_EXTRA_CODECS} = {}\n{K_WARN_SILENT} = {}\n", self.global_keys, self.extra_codecs, self.warn_silent_mic);
+        s += &format!("{K_DUCK} = {}\n{K_DUCK_ME} = {}\n{K_DUCK_OTHERS} = {}\n", self.duck_percent, self.duck_when_me, self.duck_when_others);
         s
     }
 
@@ -171,6 +186,9 @@ impl AudioPrefs {
                 K_GLOBAL => p.global_keys = v.as_bool().unwrap_or(p.global_keys),
                 K_EXTRA_CODECS => p.extra_codecs = v.as_bool().unwrap_or(p.extra_codecs),
                 K_WARN_SILENT => p.warn_silent_mic = v.as_bool().unwrap_or(p.warn_silent_mic),
+                K_DUCK => p.duck_percent = int(v).map_or(p.duck_percent, |n| n.clamp(0, i64::from(DUCK_MAX)) as u8),
+                K_DUCK_ME => p.duck_when_me = v.as_bool().unwrap_or(p.duck_when_me),
+                K_DUCK_OTHERS => p.duck_when_others = v.as_bool().unwrap_or(p.duck_when_others),
                 _ => {}
             }
         }
@@ -258,6 +276,9 @@ mod tests {
             global_keys: true,
             extra_codecs: true,
             warn_silent_mic: false,
+            duck_percent: 65,
+            duck_when_me: false,
+            duck_when_others: false,
         };
         assert_eq!(parse(&p.to_toml()), p);
         assert_eq!(parse(&AudioPrefs::default().to_toml()), AudioPrefs::default());
@@ -286,6 +307,18 @@ mod tests {
         assert!(AudioPrefs::default().warn_silent_mic);
         assert!(parse("[voix]\n").warn_silent_mic, "clé absente : actif");
         assert!(!parse("[voix]\navertir_micro_silencieux = false\n").warn_silent_mic);
+    }
+
+    #[test]
+    fn the_attenuation_is_off_by_default_saved_and_clamped() {
+        let d = AudioPrefs::default();
+        assert_eq!(d.duck_percent, 0, "aucune atténuation tant qu'on ne la règle pas");
+        assert!(parse("[voix]\n").duck_when_me && parse("[voix]\n").duck_when_others, "clés absentes : les deux cas");
+        let got = parse("[voix]\nattenuation_pct = 40\nattenuer_quand_je_parle = false\nattenuer_quand_les_autres_parlent = false\n");
+        assert_eq!((got.duck_percent, got.duck_when_me, got.duck_when_others), (40, false, false));
+        assert_eq!(parse("[voix]\nattenuation_pct = 900\n").duck_percent, DUCK_MAX);
+        assert_eq!(parse("[voix]\nattenuation_pct = -3\n").duck_percent, 0);
+        assert_eq!(parse("[voix]\nattenuation_pct = \"beaucoup\"\n").duck_percent, 0);
     }
 
     #[test]

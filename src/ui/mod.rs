@@ -803,6 +803,11 @@ impl App {
         self.show_settings(settings::Page::Appearance);
     }
 
+    /// Tape `q` dans la recherche des réglages (aperçu, tests).
+    pub fn set_settings_search(&mut self, q: &str) {
+        self.params.set_search(q);
+    }
+
     /// Ouvre la fenêtre Paramètres sur une page nommée (aperçu, tests) ;
     /// `false` si le nom est inconnu.
     pub fn open_settings(&mut self, page: &str) -> bool {
@@ -1300,10 +1305,16 @@ impl App {
         self.window_seen_tick();
         crate::voice::set_extra_codecs(self.local.prefs.audio.extra_codecs);
         crate::video::capture::sound::set_share_output(self.local.prefs.video.share_output.as_deref());
+        crate::video::codec::set_hardware_decoding(self.local.prefs.video.hardware_decoding);
+        crate::video::capture::set_gpu_conversion(self.local.prefs.video.gpu_conversion);
         // Quêtes « jouer » : battement tant que le jeu détecté tourne, et
         // réveil pour le suivant (aucun réveil sans quête en cours).
         if let Some(wait) = self.store.quests_tick(self.local.prefs.quest_progress) {
             self.ctx.request_repaint_after(std::time::Duration::from_millis(wait.clamp(1_000, crate::state::quests::BEAT_EVERY_MS) as u64));
+        }
+        // Statut à durée : retour à « en ligne » à l'échéance, réveil pour elle seule.
+        if let Some(wait) = self.store.status_expiry_tick() {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(wait.saturating_add(50)));
         }
         // Journal de débogage : polices de nom que Ferrocord ne connaît pas.
         for id in fonts::take_unknown() {

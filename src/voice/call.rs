@@ -275,7 +275,10 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     let mut mic_warned = false;
     // Le bandeau est affiché en ce moment (levé au retour du son ou à la réouverture de la capture).
     let mut mic_banner = false;
+    // Autres applications baissées pendant la parole (fil à part, absent tant que le réglage est à 0).
+    let mut attenuation = crate::platform::attenuation::Attenuation::new();
     loop {
+        attenuation.set(attenuation_setting(&settings), me_speaking, !settings.deafened && !others.is_empty());
         tokio::select! {
             o = joined(&mut opening) => {
                 // Panique à l'ouverture (pilote) : l'appel continue, sans son.
@@ -536,7 +539,15 @@ pub(super) async fn run(s: Start, mut rx: tmpsc::UnboundedReceiver<Msg>) {
     video.in_call.store(false, std::sync::atomic::Ordering::Relaxed);
     *lock_player(&video.player) = None;
     close_media(media);
+    // Volumes des autres applications rendus avant la fin annoncée.
+    drop(attenuation);
     out.up(Up::Ended);
+}
+
+/// Réglage d'atténuation de l'appel ; jamais pour le son d'un direct, qui n'est pas une voix.
+fn attenuation_setting(s: &Settings) -> crate::platform::attenuation::Reglage {
+    let p = &s.prefs;
+    crate::platform::attenuation::Reglage { percent: if s.share { 0 } else { p.duck_percent }, when_me: p.duck_when_me, when_others: p.duck_when_others }
 }
 
 fn lock_player(p: &Player) -> MutexGuard<'_, Option<super::media::PlayTx>> {
@@ -604,6 +615,17 @@ mod tests {
         fn share_sound(&self, _: &crate::video::capture::Source) -> Option<Arc<dyn super::super::AudioBackend>> {
             None
         }
+    }
+
+    #[test]
+    fn the_attenuation_follows_the_prefs_but_never_applies_to_a_stream_sound() {
+        let mut s = Settings::default();
+        s.prefs.duck_percent = 40;
+        s.prefs.duck_when_me = false;
+        let r = attenuation_setting(&s);
+        assert_eq!((r.percent, r.when_me, r.when_others), (40, false, true));
+        s.share = true;
+        assert_eq!(attenuation_setting(&s).percent, 0, "le son d'un direct n'est pas une voix");
     }
 
     fn wait_for(what: &str, ok: &dyn Fn() -> bool) {

@@ -11,7 +11,7 @@ use crate::audio::io::{display_name, AudioError, DeviceInfo};
 use crate::i18n::table::audio::{f as af, t as at};
 use crate::i18n::table::s2::f as sf2;
 use crate::i18n::Lang;
-use crate::state::audio_prefs::{AudioEvent, AudioPrefs, AudioService, InputMode, Meter, NoAudio, RELEASE_MAX_MS, THRESHOLD_MIN_DB, VOLUME_MAX};
+use crate::state::audio_prefs::{AudioEvent, AudioPrefs, AudioService, InputMode, Meter, NoAudio, DUCK_MAX, RELEASE_MAX_MS, THRESHOLD_MIN_DB, VOLUME_MAX};
 use crate::i18n::table::share::t as st;
 use crate::state::keys::{Action, Chord};
 use crate::state::video_prefs::{CameraEvent, CameraService, NoCamera};
@@ -47,6 +47,8 @@ pub(in crate::ui) struct VoiceUi {
     extras: crate::audio::dsp::Extras,
     /// Intensité de RNNoise pendant le glissement du curseur.
     rnn_draft: Option<i64>,
+    /// Volume du tableau de sons pendant le glissement du curseur.
+    sound_draft: Option<u8>,
     /// Caméra de la section « Vidéo » : liste et « Tester la vidéo ».
     camera: Box<dyn CameraService>,
     cameras: Option<Vec<DeviceInfo>>,
@@ -71,6 +73,7 @@ impl Default for VoiceUi {
             draft: None,
             extras: Default::default(),
             rnn_draft: None,
+            sound_draft: None,
             camera: Box::new(NoCamera),
             cameras: None,
             cam_listing: false,
@@ -338,6 +341,17 @@ impl App {
                 dragging |= r.dragged();
             });
         }
+        // Volume des sons du tableau reçus : enregistré à part, dans la section `[vocal]`.
+        let mut sounds = self.voice_cfg.sound_draft.unwrap_or(self.local.prefs.voice.sound_volume);
+        let mut held = false;
+        super::super::appearance::row(ui, at::SOUNDBOARD_VOLUME.get(lang), at::SOUNDBOARD_VOLUME_TIP.get(lang), |ui| {
+            let r = crate::ui::widgets::slider(ui, t, &mut sounds, 0..=100, 1.0, |n| sf2::percent(lang, n as u8));
+            super::super::a11y::name(ui.ctx(), r.id, at::SOUNDBOARD_VOLUME.get(lang));
+            held = r.dragged();
+        });
+        // Enregistré au lâcher du curseur, pas à chaque image du glissé.
+        self.voice_cfg.sound_draft = held.then_some(sounds);
+        let sound_commit = (!held && sounds != self.local.prefs.voice.sound_volume).then_some(sounds);
 
         section(ui, t, at::SEC_TEST.get(lang));
         note(ui, t, at::TEST_TIP.get(lang));
@@ -443,6 +457,24 @@ impl App {
 
         self.video_section(ui, t);
 
+        // Atténuation des autres applications pendant la parole (audit 2, lot L38).
+        if cfg!(windows) {
+            section(ui, t, at::SEC_DUCK.get(lang));
+            super::super::appearance::row(ui, at::DUCK.get(lang), at::DUCK_TIP.get(lang), |ui| {
+                let r = crate::ui::widgets::slider(ui, t, &mut v.duck_percent, 0..=DUCK_MAX, 1.0, |n| sf2::percent(lang, n as u8));
+                super::super::a11y::name(ui.ctx(), r.id, at::DUCK.get(lang));
+                dragging |= r.dragged();
+            });
+            if v.duck_percent > 0 {
+                if let Some(on) = toggle(ui, at::DUCK_ME.get(lang), at::DUCK_ME_TIP.get(lang), Some(v.duck_when_me), true) {
+                    v.duck_when_me = on;
+                }
+                if let Some(on) = toggle(ui, at::DUCK_OTHERS.get(lang), at::DUCK_OTHERS_TIP.get(lang), Some(v.duck_when_others), true) {
+                    v.duck_when_others = on;
+                }
+            }
+        }
+
         if refresh {
             self.voice_cfg.listing = true;
             self.voice_cfg.backend.list_devices();
@@ -467,6 +499,11 @@ impl App {
             if v != self.local.prefs.audio {
                 self.commit_voice(v);
             }
+        }
+        if let Some(volume) = sound_commit {
+            let mut p = self.local.prefs.clone();
+            p.voice.sound_volume = volume;
+            self.set_local_prefs(p);
         }
         if self.voice_cfg.backend.testing() {
             // « Réduire les animations » : le vumètre avance par paliers (lot C5).
@@ -500,6 +537,7 @@ impl App {
             toggle_cam = ui.add(form::page(t, if running { at::VIDEO_TEST_STOP } else { at::VIDEO_TEST }.get(lang))).clicked();
         });
         note(ui, t, at::VIDEO_TEST_TIP.get(lang));
+        note(ui, t, at::VIDEO_EFFECTS_NOTE.get(lang));
         if running && let Some(f) = self.voice_cfg.camera.frame() {
             let rgba = &mut self.voice_cfg.cam_rgba;
             if f.width > 0 && crate::video::convert::frame_to_rgba(&f, rgba).is_ok() {
@@ -994,12 +1032,12 @@ mod video_tests {
         (app, fake)
     }
 
-    /// Une passe sur un écran assez haut pour toute la page (rien à faire défiler).
+    /// Une passe sur un écran assez haut (3600) pour toute la page (rien à faire défiler).
     fn frame(app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
         let ctx = app.ctx.clone();
         ctx.enable_accesskit();
         app.logic_pass();
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 2800.0))), events, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 3600.0))), events, ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
         out.textures_delta.clear();
         out
@@ -1035,6 +1073,32 @@ mod video_tests {
         assert_eq!(device_label(fr, None, app.voice_cfg.cameras.as_deref()), "Par défaut (Windows)\u{a0}: Webcam intégrée", "« Par défaut » nomme la première caméra");
         let seen = fake.seen.lock().unwrap();
         assert_eq!((seen.lists, seen.starts.len(), seen.running), (1, 0, false));
+    }
+
+    #[test]
+    fn the_attenuation_rows_show_their_toggles_only_above_zero() {
+        let (mut app, _fake) = app_with(Store::new());
+        app.show_settings(Page::Voice);
+        let out = settle(&mut app);
+        let fr = Lang::Fr;
+        if cfg!(windows) {
+            assert!(find(&out, at::DUCK.get(fr)).is_some(), "curseur d'atténuation présent");
+        }
+        for label in [at::DUCK_ME, at::DUCK_OTHERS] {
+            assert!(find(&out, label.get(fr)).is_none(), "« {} » caché à 0 %", label.get(fr));
+        }
+        let mut p = app.local_prefs();
+        p.audio.duck_percent = 50;
+        app.set_local_prefs(p);
+        let out = settle(&mut app);
+        if cfg!(windows) {
+            for label in [at::DUCK_ME, at::DUCK_OTHERS] {
+                assert!(find(&out, label.get(fr)).is_some(), "« {} » attendu au-dessus de 0 %", label.get(fr));
+            }
+            click(&mut app, at::DUCK_ME.get(fr));
+            let saved = app.local_prefs();
+            assert!(!saved.audio.duck_when_me && saved.audio.duck_when_others && saved.audio.duck_percent == 50, "{:?}", saved.audio);
+        }
     }
 
     #[test]

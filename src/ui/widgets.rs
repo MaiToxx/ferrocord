@@ -284,6 +284,8 @@ pub(crate) fn field(ui: &mut Ui, t: &Tokens, text: &mut String, hint: &str) -> R
         .margin(Margin::symmetric(px(t.spacing.item_x + t.spacing.item_y), 0))
         .align(egui::Align2::LEFT_CENTER);
     let resp = ui.add_sized(size, edit);
+    // Nommé par son invite : un lecteur d'écran ne lit pas toujours l'indication.
+    super::a11y::name(ui.ctx(), resp.id, hint);
     crate::sonde!(ui, "champ", resp.rect, actif = resp.has_focus());
     resp
 }

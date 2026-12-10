@@ -237,6 +237,8 @@ struct PendingGuild {
 pub struct Snapshot {
     pub values: HashMap<Key, SValue>,
     pub custom_status: Option<CustomStatus>,
+    /// Échéance du statut choisi (ms Unix), 0 : pour toujours.
+    pub status_expires_at_ms: u64,
     pub folders: Vec<Folder>,
     /// Listes de serveurs de `privacy` (rang : `GuildList::slot`), triées ; `None` : réglages inconnus ou illisibles.
     pub guild_lists: Option<[Vec<u64>; 4]>,
@@ -426,6 +428,7 @@ impl AccountState {
                     // Un réglage illisible manque, et seul lui : sa ligne dit « inconnu ».
                     values: ALL.iter().filter_map(|k| Some((*k, schema::read(root, *k).ok()?))).collect(),
                     custom_status: schema::read_custom_status(root).ok().flatten(),
+                    status_expires_at_ms: schema::read_status_expiry(root),
                     folders: schema::read_folders(root).unwrap_or_default(),
                     guild_lists: read_guild_lists(root),
                 }
@@ -457,8 +460,28 @@ impl AccountState {
     }
 
     /// Écrit un réglage synchronisé.
+    /// Un statut écrit sans durée (réglages, menu de la barre, palette) efface l'échéance d'un statut à durée.
     pub fn write(&mut self, key: Key, value: SValue) -> Result<(), Refusal> {
+        if let (Key::Status, SValue::Str(code)) = (key, &value) {
+            return self.edit_top(schema::top::STATUS, |root| schema::write_status(root, code, 0, None).is_ok());
+        }
         self.edit_top(key.top(), |root| schema::write(root, key, &value).is_ok())
+    }
+
+    /// Choisit le statut `code` jusqu'à `expires_at_ms` (ms Unix, 0 : pour toujours), au moment `now_ms`.
+    pub fn set_status(&mut self, code: &str, expires_at_ms: u64, now_ms: i64) -> Result<(), Refusal> {
+        self.edit_top(schema::top::STATUS, |root| schema::write_status(root, code, expires_at_ms, Some(now_ms)).is_ok())
+    }
+
+    /// Échéance du statut choisi (ms Unix), 0 : aucune.
+    pub fn status_expires_at_ms(&self) -> u64 {
+        self.snapshot.status_expires_at_ms
+    }
+
+    /// L'échéance du statut choisi est passée.
+    pub fn status_expired(&self, now_ms: i64) -> bool {
+        let at = self.snapshot.status_expires_at_ms;
+        at != 0 && i64::try_from(at).unwrap_or(i64::MAX) <= now_ms
     }
 
     /// Remplace (ou retire, `None`) le statut personnalisé.

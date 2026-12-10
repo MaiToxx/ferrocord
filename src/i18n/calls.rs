@@ -59,12 +59,23 @@ pub mod t {
         LOAD_FAILED = "Impossible de charger les sons.", "Couldn't load sounds.";
         NO_SOUNDS = "Aucun son.", "No sounds.";
         SOUNDS_NEED_VOICE = "Rejoignez le salon, micro ouvert, pour jouer un son.", "Join the channel with your mic on to play sounds.";
+        SOUND_SEARCH = "Rechercher un son", "Search sounds";
+        FAVORITE_SOUNDS = "Favoris", "Favorites";
+        OTHER_SOUNDS = "Autres serveurs", "Other servers";
+        LOAD_OTHER_SOUNDS = "Charger les sons de mes autres serveurs", "Load sounds from my other servers";
+        NO_MATCH = "Aucun son ne correspond.", "No sound matches.";
+        LISTEN_ME = "Écouter pour moi", "Listen only for me";
+        ADD_FAVORITE = "Ajouter aux favoris", "Add to favorites";
+        REMOVE_FAVORITE = "Retirer des favoris", "Remove from favorites";
+        NEED_EXTERNAL = "Jouer un son d'un autre serveur demande le droit «\u{a0}Utiliser des sons externes\u{a0}».", "Playing a sound from another server needs the “Use External Sounds” permission.";
+        REACT = "Réagir", "React";
         TOPIC_INVALID = "Le sujet doit faire de 1 à 120 caractères.", "The topic must be 1 to 120 characters long.";
         STATUS_INVALID = "Le statut fait 500 caractères au plus.", "The status can be at most 500 characters long.";
         CAPTCHA = "Discord demande une vérification\u{a0}: faites-le dans l'application officielle.", "Discord asks for a verification: please do it in the official app.";
         A_RING = "Faire sonner", "Ringing";
         A_STOP_RINGING = "Arrêter la sonnerie", "Stopping the ring";
         A_SOUNDS = "Charger les sons", "Loading sounds";
+        A_REACT = "Envoyer la réaction", "Sending the reaction";
         A_PLAY = "Jouer le son", "Playing the sound";
         A_START = "Démarrer la conférence", "Starting the stage";
         A_TOPIC = "Changer le sujet", "Changing the topic";
@@ -89,6 +100,7 @@ pub mod f {
         leave_after(time) = "Raccrocher ({time})", "Disconnect ({time})";
         others(n) = "+{n}", "+{n}";
         failed(action, reason) = "{action}\u{a0}: échec ({reason})", "{action} failed ({reason})";
+        reacted(name, emoji) = "{name} a réagi {emoji}", "{name} reacted {emoji}";
         played(name, sound) = "{name} a joué «\u{a0}{sound}\u{a0}»", "{name} played “{sound}”";
     }
 }

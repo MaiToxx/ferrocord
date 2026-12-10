@@ -111,7 +111,7 @@ pub(in crate::ui) const GROUPS: &[(Option<Text>, &[Entry])] = &[
             entry(
                 Icon::Mic,
                 Page::Voice,
-                &[at(Page::Voice, au::SEC_VOICE), at(Page::Voice, au::SEC_TEST), at(Page::Voice, au::SEC_MODE), at(Page::Voice, au::SEC_PROCESSING), at(Page::Voice, au::SEC_VIDEO), at(Page::Voice, au::SEC_SHARE)],
+                &[at(Page::Voice, au::SEC_VOICE), at(Page::Voice, au::SEC_TEST), at(Page::Voice, au::SEC_MODE), at(Page::Voice, au::SEC_PROCESSING), at(Page::Voice, au::SEC_VIDEO), at(Page::Voice, au::SEC_SHARE), at(Page::Voice, au::SEC_DUCK)],
             ),
             entry(Icon::Palette, Page::Appearance, &[]),
             entry(Icon::Accessibility, Page::Accessibility, &[at(Page::Accessibility, s2::SEC_MOTION), at(Page::Accessibility, s2::SEC_SCROLL), at(Page::Accessibility, s2::SEC_COLORS), at(Page::Accessibility, s2::SEC_TEXT)]),

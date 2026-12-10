@@ -15,8 +15,14 @@ pub mod t {
         SET_CUSTOM_STATUS = "Définir un statut personnalisé", "Set Custom Status";
         EDIT_CUSTOM_STATUS = "Modifier le statut personnalisé", "Edit Custom Status";
         CLEAR_CUSTOM_STATUS = "Retirer le statut personnalisé", "Clear custom status";
-        STATUS_DND_HINT = "Vous ne recevrez aucune notification sur le bureau.", "You will not receive any desktop notifications.";
-        STATUS_INVISIBLE_HINT = "Vous n'apparaîtrez pas en ligne, mais garderez l'accès à tout Discord.", "You will not appear online, but will have full access to all of Discord.";
+        STATUS_DND_HINT = "Vous ne recevrez pas de notifications sur le bureau", "You will not receive desktop notifications";
+        STATUS_INVISIBLE_HINT = "Vous apparaîtrez hors ligne", "You will appear offline";
+        STATUS_FOR_15M = "Pendant 15\u{a0}minutes", "For 15 Minutes";
+        STATUS_FOR_1H = "Pendant 1\u{a0}heure", "For 1 Hour";
+        STATUS_FOR_8H = "Pendant 8\u{a0}heures", "For 8 Hours";
+        STATUS_FOR_24H = "Pendant 24\u{a0}heures", "For 24 Hours";
+        STATUS_FOR_3D = "Pendant 3\u{a0}jours", "For 3 Days";
+        STATUS_FOREVER = "Pour toujours", "Forever";
         MANAGE_ACCOUNTS = "Gérer les comptes", "Manage Accounts";
         SWITCH_ACCOUNT = "Changer de compte", "Switch Accounts";
         ID_COPIED = "Identifiant copié.", "User ID copied.";

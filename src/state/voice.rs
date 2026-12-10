@@ -20,7 +20,7 @@ use super::model::{Avatar, Guild, Overwrite};
 use super::notice::Problem;
 use super::perms::{apply_overwrites, base_permissions, Permissions};
 use super::{Cmd, Store};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Jeton du serveur vocal : même enveloppe que les adresses de webhooks
 /// (`Debug` masqué), partagée avec `net::voice`.
@@ -399,12 +399,29 @@ impl Default for UserVoice {
 /// identifiants (les comptes les plus anciens) sont oubliés.
 pub const MAX_USER_PREFS: usize = 2000;
 
+/// Sons favoris gardés au plus.
+pub const MAX_FAVORITE_SOUNDS: usize = 50;
+/// Personnes dont les sons sont coupés, au plus.
+pub const MAX_SOUNDS_MUTED: usize = 500;
+
 /// Réglages vocaux de cet ordinateur (section `[vocal]` de `local.toml`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoicePrefs {
     pub mute: bool,
     pub deaf: bool,
     pub users: BTreeMap<u64, UserVoice>,
+    /// Volume des sons du tableau reçus, en pour cent (0 à 100).
+    pub sound_volume: u8,
+    /// Sons favoris du tableau (gardés ici : aucun champ de Discord n'est relevé pour eux).
+    pub favorite_sounds: Vec<u64>,
+    /// Personnes dont on n'entend plus les sons du tableau.
+    pub sounds_muted: BTreeSet<u64>,
+}
+
+impl Default for VoicePrefs {
+    fn default() -> Self {
+        VoicePrefs { mute: false, deaf: false, users: BTreeMap::new(), sound_volume: 100, favorite_sounds: Vec::new(), sounds_muted: BTreeSet::new() }
+    }
 }
 
 impl VoicePrefs {
@@ -423,6 +440,41 @@ impl VoicePrefs {
         while self.users.len() > MAX_USER_PREFS {
             self.users.pop_first();
         }
+    }
+
+    pub fn is_favorite_sound(&self, id: u64) -> bool {
+        self.favorite_sounds.contains(&id)
+    }
+
+    /// Ajoute ou retire un son des favoris (les plus anciens partent au-delà de [`MAX_FAVORITE_SOUNDS`]).
+    pub fn set_favorite_sound(&mut self, id: u64, on: bool) {
+        self.favorite_sounds.retain(|s| *s != id);
+        if on {
+            self.favorite_sounds.push(id);
+            if self.favorite_sounds.len() > MAX_FAVORITE_SOUNDS {
+                self.favorite_sounds.remove(0);
+            }
+        }
+    }
+
+    /// Coupe (ou rend) les sons du tableau d'une personne.
+    pub fn set_sounds_muted(&mut self, id: u64, on: bool) {
+        if !on {
+            self.sounds_muted.remove(&id);
+        } else if self.sounds_muted.len() < MAX_SOUNDS_MUTED || self.sounds_muted.contains(&id) {
+            self.sounds_muted.insert(id);
+        }
+    }
+
+    /// Un son reçu de `user` s'entend-il ? Non quand ses sons sont coupés, ou
+    /// quand sa voix est muette pour moi : couper une personne la coupe tout entière.
+    pub fn hears_sounds_of(&self, user: u64) -> bool {
+        !self.sounds_muted.contains(&user) && !self.user(user).muted
+    }
+
+    /// Volume d'un son reçu : celui de l'émetteur (0 à 1) fois le volume du tableau.
+    pub fn sound_gain(&self, sent: f32) -> f32 {
+        (sent.clamp(0.0, 1.0) * f32::from(self.sound_volume.min(100)) / 100.0).clamp(0.0, 1.0)
     }
 }
 
@@ -1921,6 +1973,33 @@ mod tests {
             assert!(voice_cmds(&mut s).is_empty(), "{label} : Expired sans effet");
             assert_eq!(s.voice.me, None);
         }
+    }
+
+    /// Réglages du tableau de sons : favoris bornés et sans doublon, sons coupés par personne
+    /// (la voix coupée pour moi coupe aussi ses sons), volume du tableau appliqué à celui de l'émetteur.
+    #[test]
+    fn soundboard_prefs_filter_and_scale_received_sounds() {
+        let mut p = VoicePrefs::default();
+        assert!(p.hears_sounds_of(5));
+        assert_eq!(p.sound_gain(0.8), 0.8);
+        p.set_sounds_muted(5, true);
+        assert!(!p.hears_sounds_of(5) && p.hears_sounds_of(6));
+        p.set_sounds_muted(5, false);
+        p.set_user(6, UserVoice { volume: 100, muted: true });
+        assert!(!p.hears_sounds_of(6), "voix muette : sons coupés aussi");
+        p.sound_volume = 50;
+        assert_eq!(p.sound_gain(0.8), 0.4);
+        assert_eq!(p.sound_gain(3.0), 0.5, "le volume de l'émetteur est borné à 1");
+        p.sound_volume = 0;
+        assert_eq!(p.sound_gain(1.0), 0.0);
+        for i in 0..(MAX_FAVORITE_SOUNDS as u64 + 5) {
+            p.set_favorite_sound(i, true);
+        }
+        p.set_favorite_sound(MAX_FAVORITE_SOUNDS as u64 + 4, true);
+        assert_eq!(p.favorite_sounds.len(), MAX_FAVORITE_SOUNDS);
+        assert!(!p.is_favorite_sound(0) && p.is_favorite_sound(MAX_FAVORITE_SOUNDS as u64 + 4));
+        p.set_favorite_sound(MAX_FAVORITE_SOUNDS as u64 + 4, false);
+        assert!(!p.is_favorite_sound(MAX_FAVORITE_SOUNDS as u64 + 4));
     }
 
     /// Discord ferme d'abord la connexion vocale (4014), puis donne l'état de l'autre

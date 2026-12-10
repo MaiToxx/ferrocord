@@ -36,11 +36,14 @@
 //!   `comptes-lies`, `facturation`, `apparence`, `texte`, `notifications`,
 //!   `langue`, `dossiers`, `ferrocord`, `raccourcis`, `voix` : périphériques inventés et test du micro, `plugins`, `plugins-reglages` : fenêtre de réglages d'un plugin), réponses du compte fictives ;
 //! - `--bouton-envoi` : réglage local « Bouton d'envoi » posé (bouton à droite de la saisie) ;
+//! - `--decodage-coupe` : réglage « Décodage vidéo par la carte graphique » coupé (lot L42, `--settings avances`) ;
+//! - `--recherche-reglages <texte>` : texte tapé dans la recherche des réglages (lot L42) ;
 //! - `--hover-none` : la souris est ignorée (aucun survol sur la capture) ;
 //! - `--cadence ecran|120|60` : limite d'images par seconde (réglage « Avancés », lot « cadence ») ;
 //! - `--pointer x,y` : pointeur immobile à cette position (en points), pour un survol ;
 //! - `--right-click` : avec `--pointer`, un clic droit à cette position une fois
 //!   l'interface posée (menu contextuel d'une ligne, à capturer) ;
+//! - `--clic-apres <ms>` : avec `--left-click`, délai avant le clic (par défaut, le temps que l'interface se pose) ;
 //! - `--left-click` : avec `--pointer`, un clic gauche à cette position (appui puis relâchement)
 //!   une fois l'interface posée (carte d'un emoji, flèche du calendrier de la recherche) ;
 //! - `--middle-hold` : avec `--pointer`, appui du bouton du milieu à cette position, maintenu
@@ -77,6 +80,7 @@
 //!   changent aucun pixel de la vue choisie, puis quitte ; `--only` limite
 //!   l'audit à quelques jetons ;
 //! - `--ptt` : avec `--settings voix` ou `--settings raccourcis`, mode appui-pour-parler, bouton latéral 4 en premier raccourci et une touche sans code global en second (ligne d'avertissement) ;
+//! - `--attenuation <pourcentage>` : avec `--settings voix`, réglage « Atténuation » à ce pourcentage (lot L38 : les deux cases apparaissent au-dessus de 0) ;
 //! - `--globales` : avec `--settings voix`, le micro sur le bouton de souris 4 et le casque sur une touche sans code global : notes d'état sous la case « Raccourcis vocaux depuis toute application » (lot L35) ;
 //! - `--bureau-bloque` : avec `--settings notifications`, un bureau branché (`desk::Recorder`) auquel Windows a déjà répondu « notifications bloquées » : ligne rouge de la section Bureau ;
 //! - `--set section.clé=valeur` (répétable) : change un jeton du préréglage,
@@ -1320,13 +1324,26 @@ fn calls_store(s: &mut Store, scene: Option<Scene>) {
             }
             s.apply(me(CLUB_SCENE, true));
         }
-        Some(Scene::Sons | Scene::SonsSelecteur) => {
+        Some(Scene::Sons | Scene::SonsSelecteur | Scene::SonsComplet) => {
             for e in packet(&fixture("guild_create_stage")) {
                 s.apply(e);
+            }
+            if scene == Some(Scene::SonsComplet) {
+                // Mon membre est connu, sans rôle : @everyone n'a pas le droit « sons externes ».
+                if let Some(g) = s.guilds.iter_mut().find(|g| g.id == CLUB) {
+                    g.owner_id = Some(1);
+                    g.me = Some(ferrocord::state::model::Member { roles: Vec::new(), nick: None, timeout_until: None });
+                }
+                s.refresh_permissions();
             }
             s.apply(me(CLUB_VOCAL, false));
             for e in packet(&fixture("voice_channel_effect_send")) {
                 s.apply(e);
+            }
+            // Une réaction émoji de ma part : elle flotte 3 s à côté de mon nom dans la liste vocale (lot L37).
+            if matches!(scene, Some(Scene::Sons)) {
+                use ferrocord::state::calls::{CallEvent, EffectEmoji, EffectSend};
+                s.apply(Event::Calls(CallEvent::Effect(EffectSend { guild_id: Some(CLUB), channel_id: CLUB_VOCAL, user_id: ME, sound_id: None, sound_volume: None, emoji: Some(EffectEmoji::Unicode("🎉".into())) })));
             }
         }
         _ => {}
@@ -1403,6 +1420,33 @@ fn dm_call_store(s: &mut Store, scene: Scene) {
         s.video_watch(&key);
         s.apply(Event::Stream(StreamEvent::Create { key: key.clone(), rtc_server_id: None, rtc_channel_id: None, region: None, viewers: vec![ME], paused: false }));
         s.apply(Event::Stream(StreamEvent::Connected { key }));
+    }
+    s.take_commands();
+}
+
+/// Scène `sons-complet` (lot L37) : « Alpha » a déjà ses sons chargés (section « Autres serveurs »),
+/// et je n'ai pas le droit « sons externes » dans le salon : ses tuiles sont grisées.
+fn sons_complet_store(s: &mut Store) {
+    use ferrocord::state::admin::expressions::{ExprEvent, Sound};
+    let snd = |id: u64, name: &str| Sound { id, name: name.into(), volume: 100, emoji: None, available: true, author: None };
+    s.apply(Event::Expressions(ExprEvent::Sounds { guild_id: ALPHA, list: vec![snd(9_100, "Bravo"), snd(9_101, "Tonnerre"), snd(9_102, "Éclair")] }));
+    s.take_commands();
+}
+
+/// Scènes `vocal-reactions` et `appel-reactions` (lot L37) : je suis dans « Serveur Vocal » pour de bon,
+/// Alice et Ève viennent de réagir.
+fn reactions_store(s: &mut Store) {
+    use ferrocord::state::calls::{CallEvent, EffectEmoji, EffectSend};
+    use ferrocord::state::voice::VoiceEvent;
+    voice_store(s);
+    let _ = s.voice_join(VOICE_ROOM);
+    for e in packet(&fixture("voice_state_update")) {
+        s.apply(e);
+    }
+    s.apply(Event::Voice(VoiceEvent::Connected));
+    s.voice_set_mute(false);
+    for (user_id, emoji) in [(1_000_000_000_000_000_002, "🎉"), (EVE, "👍")] {
+        s.apply(Event::Calls(CallEvent::Effect(EffectSend { guild_id: Some(VOICE_GUILD), channel_id: VOICE_ROOM, user_id, sound_id: None, sound_volume: None, emoji: Some(EffectEmoji::Unicode(emoji.into())) })));
     }
     s.take_commands();
 }
@@ -2289,6 +2333,14 @@ enum Scene {
     Sons,
     /// Même salon vocal, sélecteur de la saisie ouvert sur l'onglet « Sons ».
     SonsSelecteur,
+    /// Tableau de sons complet (lot L37) : un favori, les sons d'un second serveur, une tuile grisée
+    /// faute du droit « sons externes » (avec `--pointer` sur une tuile : l'infobulle ; avec `--right-click` : son menu).
+    SonsComplet,
+    /// Connecté à « Serveur Vocal » (lot L37), des réactions émoji d'Alice et d'Ève flottent : panneau vocal et
+    /// bouton « Réagir » (avec `--pointer` et `--left-click` : sa popup), liste vocale, menu d'une personne (`--right-click`).
+    VocalReactions,
+    /// Même situation dans la vue d'appel (lot L37) : l'émoji flotte sur les tuiles d'Alice et d'Ève.
+    AppelReactions,
     /// Sélecteur de partage (lots M3 et « partage ») : barre d'onglets, grille de
     /// vignettes, préréglage de qualité. 0 : `partage` (Applications) ;
     /// 1 : `partage-ecrans` ; 2 : `partage-appareils` ; 3 : `partage-camera`
@@ -2996,8 +3048,14 @@ fn filled_store(view: View, scene: Option<Scene>) -> (Store, HashMap<u64, Vec<Me
     if let Some(sc @ (Scene::AppelMp | Scene::AppelSortant | Scene::AppelGroupe | Scene::AppelMpPartage)) = scene {
         dm_call_store(&mut s, sc);
     }
-    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons | Scene::SonsSelecteur)) {
+    if matches!(scene, Some(Scene::Sonnerie | Scene::Conference | Scene::Sons | Scene::SonsSelecteur | Scene::SonsComplet)) {
         calls_store(&mut s, scene);
+    }
+    if scene == Some(Scene::SonsComplet) {
+        sons_complet_store(&mut s);
+    }
+    if matches!(scene, Some(Scene::VocalReactions | Scene::AppelReactions)) {
+        reactions_store(&mut s);
     }
     // Scène `parametres-serveur-tag` : Alpha a déjà un tag (modifiable : le bouton n'est pas grisé à vide).
     if scene == Some(Scene::ParametresTag)
@@ -4577,6 +4635,7 @@ struct Args {
     right_click: bool,
     /// Clic gauche à la position du pointeur simulé (carte d'un emoji, flèche du calendrier).
     left_click: bool,
+    click_after: Option<Duration>,
     /// Bouton du milieu enfoncé à la position du pointeur simulé, maintenu (repère de défilement).
     middle_hold: bool,
     /// Notification (ou erreur de connexion sur l'écran de connexion) affichée au départ.
@@ -4626,6 +4685,10 @@ struct Args {
     /// `--bureau-bloque` : un bureau branché qui a déjà rendu « notifications bloquées par Windows ».
     desk_blocked: bool,
     send_button: bool,
+    decode_off: bool,
+    /// `--attenuation` : pourcentage d'atténuation des autres applications (lot L38).
+    duck: Option<u8>,
+    settings_search: Option<String>,
     /// Disposition mobile imposée, sur cet écran (`--mobile`, phase 7).
     mobile: Option<String>,
     /// Fichier JSON du relevé de l'image stable (`--releve`).
@@ -4650,6 +4713,7 @@ fn args() -> Result<Args, String> {
         pointer: None,
         right_click: false,
         left_click: false,
+        click_after: None,
         middle_hold: false,
         notice: false,
         brouillon: false,
@@ -4676,6 +4740,9 @@ fn args() -> Result<Args, String> {
         globales: false,
         desk_blocked: false,
         send_button: false,
+        decode_off: false,
+        duck: None,
+        settings_search: None,
         mobile: None,
         releve: None,
         zone: None,
@@ -4725,6 +4792,9 @@ fn args() -> Result<Args, String> {
             "--globales" => a.globales = true,
             "--bureau-bloque" => a.desk_blocked = true,
             "--bouton-envoi" => a.send_button = true,
+            "--decodage-coupe" => a.decode_off = true,
+            "--attenuation" => a.duck = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--attenuation attend un pourcentage de 0 à 100")?),
+            "--recherche-reglages" => a.settings_search = Some(it.next().ok_or("--recherche-reglages attend un texte")?),
             "--mobile" => a.mobile = Some(it.next().ok_or("--mobile attend salons, discussion, membres, messages, notifications, vous ou appui-long")?),
             "--hover-none" => a.hover_none = true,
             "--screenshot" => a.screenshot = Some(it.next().ok_or("--screenshot attend un fichier .png")?.into()),
@@ -4745,6 +4815,7 @@ fn args() -> Result<Args, String> {
             }
             "--right-click" => a.right_click = true,
             "--left-click" => a.left_click = true,
+            "--clic-apres" => a.click_after = Some(Duration::from_millis(num(it.next(), &arg)? as u64)),
             "--middle-hold" => a.middle_hold = true,
             "--notice" => a.notice = true,
             "--brouillon" => a.brouillon = true,
@@ -5006,6 +5077,9 @@ fn args() -> Result<Args, String> {
                     Some("conference") => Scene::Conference,
                     Some("sons") => Scene::Sons,
                     Some("sons-selecteur") => Scene::SonsSelecteur,
+                    Some("sons-complet") => Scene::SonsComplet,
+                    Some("vocal-reactions") => Scene::VocalReactions,
+                    Some("appel-reactions") => Scene::AppelReactions,
                     Some("partage") => Scene::Partage(0),
                     Some("partage-ecrans") => Scene::Partage(1),
                     Some("partage-appareils") => Scene::Partage(2),
@@ -5164,6 +5238,8 @@ struct Preview {
     right_click: Option<u8>,
     /// `--left-click` : même suite que `right_click`, avec le bouton principal.
     left_click: Option<u8>,
+    /// `--clic-apres` : délai du clic gauche simulé.
+    click_after: Option<Duration>,
     /// `--brouillon` : (fermeture refusée, perte d'accès), tant que le brouillon n'est pas posé sur la page ouverte.
     unsaved: Option<(bool, bool)>,
     /// Instant de l'appui du clic gauche simulé, et dernière passe d'interface vue en le donnant.
@@ -5431,7 +5507,7 @@ impl eframe::App for Preview {
             // 0 : appui à donner ; 1 : appui donné ; 2 : appui lu, relâchement à donner après 150 ms ;
             // 3 : relâchement donné ; 4 : lu, fini.
             if let (Some(at), Some(step @ 0..=3)) = (self.pointer, self.left_click)
-                && self.started.elapsed() > SETTLE / 2
+                && self.started.elapsed() > self.click_after.unwrap_or(SETTLE / 2)
             {
                 let pass = ctx.cumulative_pass_nr();
                 let read = self.left_pass.is_some_and(|p| pass > p);
@@ -5965,6 +6041,14 @@ fn main() -> eframe::Result {
                 app.set_local_prefs(p);
                 app.attach_install(Box::new(PreviewInstall { sent: false, history: args.scene == Some(Scene::MajCumulee) }), None, &Default::default());
             }
+            if args.decode_off {
+                let mut p = app.local_prefs();
+                p.video.hardware_decoding = false;
+                app.set_local_prefs(p);
+            }
+            if let Some(q) = &args.settings_search {
+                app.set_settings_search(q);
+            }
             if args.send_button {
                 let mut p = app.local_prefs();
                 p.send_button = true;
@@ -5985,6 +6069,9 @@ fn main() -> eframe::Result {
                 // Lot V5 : seuil réglé à la main (curseur et trait sur le vumètre).
                 let mut p = app.local_prefs();
                 (p.audio.auto_threshold, p.audio.threshold_db) = (false, -45);
+                if let Some(d) = args.duck {
+                    p.audio.duck_percent = d.min(100);
+                }
                 if args.ptt {
                     // Lot L03 : appui-pour-parler, bouton latéral et seconde touche sans code global (avertissement).
                     p.audio.mode = ferrocord::state::audio_prefs::InputMode::PushToTalk;
@@ -6416,6 +6503,15 @@ fn main() -> eframe::Result {
                     app.open_voice_room(CLUB, CLUB_VOCAL);
                     app.show_soundboard(CLUB_VOCAL);
                 }
+                Some(Scene::SonsComplet) => {
+                    app.open_voice_room(CLUB, CLUB_VOCAL);
+                    app.show_soundboard(CLUB_VOCAL);
+                    // Un favori : « Tonnerre », d'un autre serveur.
+                    let mut p = app.local_prefs();
+                    p.voice.set_favorite_sound(9_101, true);
+                    app.set_local_prefs(p);
+                }
+                Some(Scene::AppelReactions) => app.show_call(Some(VOICE_GUILD), VOICE_ROOM),
                 Some(Scene::SonsSelecteur) => {
                     app.open_voice_room(CLUB, CLUB_VOCAL);
                     app.open_sound_picker();
@@ -6688,6 +6784,7 @@ fn main() -> eframe::Result {
                 pointer_sent: false,
                 right_click: args.right_click.then_some(0),
                 left_click: args.left_click.then_some(0),
+                click_after: args.click_after,
                 unsaved: args.brouillon.then_some((args.refuse, args.perte_acces)),
                 left_pressed: None,
                 left_pass: None,

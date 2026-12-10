@@ -1840,9 +1840,11 @@ mod tests {
         let junk = mp4::tests::with_header(b"isom", &[0x55; 512]);
         let size = egui::vec2(80.0, 48.0);
         tenor_session(junk, size, |images, show, asked| {
-            until("animation échouée", || {
-                show(true);
-                matches!(images.inner.borrow().entries.get(&tenor_anim_key(images, size)), Some(Entry::Failed { .. }))
+            // L'échec du MP4 peut précéder la fin du chargement de la vignette
+            // (machine chargée) : on attend les deux.
+            until("animation échouée, vignette prête", || {
+                let still = matches!(show(true), Image::Ready(_));
+                still && matches!(images.inner.borrow().entries.get(&tenor_anim_key(images, size)), Some(Entry::Failed { .. }))
             });
             for _ in 0..40 {
                 assert!(matches!(show(true), Image::Ready(_)), "la vignette tient la place");

@@ -25,7 +25,13 @@ pub(crate) enum Mark {
     Radio(bool),
     /// Ouvre un sous-menu.
     Submenu,
+    /// Flèche de durée des lignes de statut (lot L44) : 20 de côté, à 8 après le texte, encre discrète (valeurs
+    /// relevées sur le client) ; la flèche de la carte reste [`Mark::Submenu`].
+    Duration,
 }
+
+/// Côté de la flèche de durée.
+const DURATION_MARK: f32 = 20.0;
 
 /// Ce qu'une ligne de carte porte à gauche de son texte.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,7 +137,8 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     let card16 = t.calque() && l.on_card;
     let lead_side = if status { t.menu_icon_side(MARK) } else if card16 { 16.0 } else { MARK };
     let lead_w = if l.lead == Lead::None { 0.0 } else { lead_side + pad };
-    let mark_w = if l.mark == Mark::None { 0.0 } else { MARK + pad };
+    let mark_side = if l.mark == Mark::Duration { DURATION_MARK } else { MARK };
+    let mark_w = if l.mark == Mark::None { 0.0 } else { mark_side + pad };
     let width = offered(ui).max(MIN_WIDTH);
     let room = (width - 2.0 * pad - lead_w - mark_w).max(1.0);
     let mut job = egui::text::LayoutJob::simple_singleline(l.text.to_owned(), fonts::medium_font(t.typography.button), Color32::PLACEHOLDER);
@@ -178,12 +185,42 @@ pub(crate) fn line(ui: &mut Ui, t: &Tokens, l: Line<'_>) -> Response {
     if let Some(g) = hint {
         p.galley(pos2(x, top + text_box + hint_gap), g, soft);
     }
-    let slot = Rect::from_center_size(pos2(rect.right() - pad - MARK / 2.0, mid), Vec2::splat(MARK));
+    let slot = Rect::from_center_size(pos2(rect.right() - pad - mark_side / 2.0, mid), Vec2::splat(mark_side));
     match l.mark {
         Mark::Icon(icon) => icons::paint(icon, p, slot, ink),
         Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), ink),
+        // Encre discrète au repos, celle de la ligne survolée ensuite.
+        Mark::Duration => icons::paint(Icon::ChevronRight, p, slot, if hot { ink } else { t.colors.muted.gamma_multiply(fade) }),
         _ => {}
     }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Ligne de texte seul, d'une hauteur imposée (`height`), pour un sous-menu de choix (durées d'un statut :
+/// 34 de haut dans les préréglages calqués, valeur relevée sur le client). Même fond de survol et même
+/// encre que [`line`] hors carte.
+pub(crate) fn plain_row(ui: &mut Ui, t: &Tokens, text: &str, height: f32) -> Response {
+    let pad = t.spacing.item_x;
+    let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
+    let width = offered(ui);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), fonts::medium_font(t.typography.button), Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - 2.0 * pad).max(1.0));
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = allocate_tight(ui, t, vec2(width, height.max(galley.size().y + 2.0 * t.spacing.item_y).ceil()), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    super::zones::enter_menu(ui, &resp);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus());
+    let (fill, ink, _) = line_colors(t, hot, false, false);
+    if hot {
+        let k = super::motion::hover(ui.ctx(), resp.id, true);
+        ui.painter().rect_filled(rect, t.menu_row_radius(), fill.gamma_multiply(k.max(0.35)));
+    } else {
+        super::motion::hover(ui.ctx(), resp.id, false);
+    }
+    ui.painter().galley(pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, ink.gamma_multiply(fade));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -371,7 +408,7 @@ fn row(ui: &mut Ui, t: &Tokens, text: &str, mark: Mark, danger: bool) -> Respons
     match mark {
         Mark::None => {}
         Mark::Icon(icon) => icons::paint(icon, p, slot, icon_ink),
-        Mark::Submenu => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), icon_ink),
+        Mark::Submenu | Mark::Duration => icons::paint(Icon::ChevronRight, p, slot.shrink(2.0), icon_ink),
         // Préréglages calqués : le dessin des cases et des radios des réglages, sur le fond du menu.
         Mark::Check(on) if t.calque() => super::choice::paint_check(p, t, slot, on, hot, t.colors.menu_bg),
         Mark::Radio(on) if t.calque() => super::choice::paint_radio(p, t, slot, on, hot, t.colors.menu_bg),

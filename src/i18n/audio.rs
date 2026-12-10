@@ -19,6 +19,8 @@ pub mod t {
         INPUT_VOLUME = "Volume d'entrée", "Input volume";
         INPUT_VOLUME_TIP = "Amplifie ou atténue le micro avant tout traitement.", "Boosts or lowers the microphone before any processing.";
         OUTPUT_VOLUME = "Volume de sortie", "Output volume";
+        SOUNDBOARD_VOLUME = "Volume du tableau de sons", "Soundboard volume";
+        SOUNDBOARD_VOLUME_TIP = "Volume des sons du tableau que vous entendez, en plus de celui de leur auteur.", "Volume of the soundboard sounds you hear, on top of the sender's own volume.";
         OUTPUT_VOLUME_TIP = "Volume de tout ce que vous entendez dans les appels.", "Volume of everything you hear in calls.";
         SEC_TEST = "Test du micro", "Mic test";
         TEST_TIP = "Parlez\u{a0}: vous vous entendez, avec le volume, la sensibilité et le traitement choisis. Le test s'arrête quand vous quittez cette page.", "Talk: you hear yourself, with the chosen volume, sensitivity and processing. The test stops when you leave this page.";
@@ -48,6 +50,13 @@ pub mod t {
         GLOBAL_KEYS_TIP = "Pendant un appel, les raccourcis du micro, du casque, du mode d'entrée, du mode streamer et du tableau de sons marchent aussi quand Ferrocord n'est pas au premier plan, ainsi que la voix prioritaire et l'appui-pour-couper. Ces touches restent transmises aux autres applications\u{a0}: Ferrocord ne les retire à personne. Pendant qu'un appel sonne, «\u{a0}Répondre\u{a0}» et «\u{a0}Refuser\u{a0}» marchent aussi\u{a0}; leurs combinaisons avec Ctrl, Alt ou une touche de fonction sont alors retirées aux autres applications.", "During a call, the shortcuts for mute, deafen, input mode, streamer mode and the soundboard also work when Ferrocord is in the background, as do priority speaker and push to mute. These keys are still passed on to other applications: Ferrocord takes them from nobody. While a call is ringing, Answer and Decline work too; their combinations with Ctrl, Alt or a function key are then taken away from other applications.";
         WARN_SILENT_MIC = "Avertir quand le micro n'envoie aucun son", "Warn when the microphone sends no sound";
         WARN_SILENT_MIC_TIP = "Pendant un appel, un bandeau apparaît si le micro, ouvert, ne capte que du silence numérique pendant 5\u{a0}secondes (micro coupé sur le casque ou dans Windows, mauvais périphérique). Une seule fois par appel\u{a0}; jamais micro coupé ni casque coupé.", "During a call, a banner appears if the open microphone only picks up digital silence for 5 seconds (microphone muted on the headset or in Windows, wrong device). Once per call; never while muted or deafened.";
+        SEC_DUCK = "Atténuation des autres applications", "Attenuating other applications";
+        DUCK = "Atténuation", "Attenuation";
+        DUCK_TIP = "Pendant un appel, baisse le volume des autres applications (musique, jeu…) de ce pourcentage pendant la parole (selon les cases ci-dessous), puis le rétablit environ une seconde après. 0\u{a0}%\u{a0}: aucune atténuation. Ferrocord n'est jamais baissé\u{a0}; les volumes sont rendus à la fin de l'appel, et au lancement suivant si Ferrocord s'est arrêté en route.", "During a call, lowers the volume of other applications (music, games…) by this percentage during speech (depending on the options below), then restores it about a second later. 0%: no attenuation. Ferrocord itself is never lowered; volumes are restored when the call ends, and at the next launch if Ferrocord stopped halfway.";
+        DUCK_ME = "Quand je parle", "When I speak";
+        DUCK_ME_TIP = "Baisse les autres applications dès que votre micro envoie votre voix.", "Lowers other applications as soon as your microphone sends your voice.";
+        DUCK_OTHERS = "Quand les autres parlent", "When others speak";
+        DUCK_OTHERS_TIP = "Baisse les autres applications dès que quelqu'un d'autre parle dans l'appel.", "Lowers other applications as soon as someone else speaks in the call.";
         EXTRA_CODECS = "Recevoir la vidéo en VP9 et AV1 (expérimental)", "Receive VP9 and AV1 video (experimental)";
         EXTRA_CODECS_TIP = "Annonce aux appels et aux directs que cet ordinateur décode aussi VP9 et AV1, avec les extensions vidéo de Windows. Les autres peuvent alors envoyer une image plus nette à débit égal. Vaut à partir du prochain appel. À couper si une vidéo reste noire.", "Tells calls and streams that this computer also decodes VP9 and AV1, using the Windows video extensions. Others can then send a sharper picture at the same bitrate. Applies from the next call. Turn it off if a video stays black.";
         EXTRA_CODECS_NONE = "Windows n'a ni les «\u{a0}Extensions vidéo VP9\u{a0}» ni l'«\u{a0}Extension vidéo AV1\u{a0}» (Microsoft Store)\u{a0}: seuls H.264 et VP8 seront reçus.", "Windows has neither the VP9 Video Extensions nor the AV1 Video Extension (Microsoft Store): only H.264 and VP8 will be received.";
@@ -67,6 +76,7 @@ pub mod t {
         VIDEO_TEST = "Tester la vidéo", "Test video";
         VIDEO_TEST_STOP = "Arrêter la vidéo", "Stop video";
         VIDEO_TEST_TIP = "La caméra ne s'allume que pendant le test\u{a0}: rien n'est envoyé, et elle s'éteint quand vous quittez cette page.", "The camera is only on during the test: nothing is sent, and it turns off when you leave this page.";
+        VIDEO_EFFECTS_NOTE = "Pas de flou ni d'image d'arrière-plan dans Ferrocord. Sur un PC dont la caméra propose les Effets Windows Studio, ils se règlent dans les paramètres de Windows (Bluetooth et appareils, Caméras).", "Ferrocord has no background blur or image. On a PC whose camera offers Windows Studio Effects, they are set in Windows settings (Bluetooth & devices, Cameras).";
         VIDEO_IDLE = "Lancez le test pour voir l'image de votre caméra.", "Start the test to see your camera's picture.";
         VIDEO_STARTING = "Allumage de la caméra…", "Turning the camera on…";
         CAMERA_PREVIEW = "Toujours afficher un aperçu avant d'allumer la caméra", "Always preview video before turning on the camera";

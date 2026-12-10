@@ -8,6 +8,7 @@
 //! retirent quand Windows le permet, pour ne pas faire clignoter chaque fenêtre.
 
 use super::cursor::{Pointer, Target as PointerTarget};
+use super::gpu;
 use super::pixels::scale_bgra;
 use super::{effective_quality, fit, source_id, CaptureError, E_ACCESSDENIED, CaptureHandle, Options, Quality, Source, SourceKind, WindowInfo};
 use crate::video::{Frame, FrameData};
@@ -178,6 +179,8 @@ struct Flags {
     source: Arc<AtomicU64>,
     /// Pointeur composé dans les images (le pointeur de Windows est alors coupé).
     pointer: Option<Pointer>,
+    /// Réduction et conversion par la carte graphique demandées (partage suivi, réglage actif).
+    gpu: bool,
 }
 
 /// Durée d'échecs de lecture de suite tolérée avant d'abandonner la capture.
@@ -212,6 +215,8 @@ struct Handler {
     /// Texture de lecture, gardée d'une image à l'autre.
     staging: Option<Staging>,
     pointer: Option<Pointer>,
+    /// Chemin par la carte graphique ; `None` : coupé, ou abandonné après des échecs (le processeur prend la suite).
+    gpu: Option<gpu::Path>,
 }
 
 /// Texture intermédiaire lisible par le processeur, à la taille de la source.
@@ -318,14 +323,44 @@ fn keep(due: Option<Instant>, now: Instant, period: Duration) -> Option<Instant>
     }
 }
 
+impl Handler {
+    /// L'image réduite et convertie en NV12 par la carte graphique, le pointeur composé dedans.
+    /// `None` : chemin coupé ou en échec pour cette image, le processeur la prend (après trop
+    /// d'échecs de suite, la carte n'est plus essayée pour cette capture).
+    fn gpu_image(&mut self, frame: &WgcFrame, src: (u32, u32), dst: (u32, u32), now: Instant) -> Option<Frame> {
+        let path = self.gpu.as_mut()?;
+        let (mut y, mut uv) = (super::spare(dst.0 as usize * dst.1 as usize), super::spare(dst.0 as usize * dst.1 as usize / 2));
+        match path.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), src, dst, (&mut y, &mut uv)) {
+            Ok(()) => {
+                // La carte a réussi : le compte d'échecs de lecture du processeur repart de zéro.
+                self.failures = 0;
+                if let Some(pointer) = &mut self.pointer {
+                    pointer.draw_nv12(&mut y, &mut uv, dst, src);
+                }
+                Some(Frame { width: dst.0, height: dst.1, pts_us: now.duration_since(self.start).as_micros() as u64, data: FrameData::Nv12 { y, uv } })
+            }
+            Err(e) => {
+                super::recycle(Frame { width: 0, height: 0, pts_us: 0, data: FrameData::Nv12 { y, uv } });
+                if path.exhausted() {
+                    crate::sharelog::line(format_args!("capture : carte graphique abandonnée après des échecs répétés ({e}), conversion par le processeur"));
+                    self.gpu = None;
+                } else if path.first_failure() {
+                    crate::sharelog::line(format_args!("capture : conversion par la carte graphique impossible ({e}), image prise par le processeur"));
+                }
+                None
+            }
+        }
+    }
+}
+
 impl GraphicsCaptureApiHandler for Handler {
     type Flags = Flags;
     type Error = String;
 
     fn new(ctx: Context<Flags>) -> Result<Self, String> {
-        let Flags { want, sink, ended, failed, target, source, pointer } = ctx.flags;
+        let Flags { want, sink, ended, failed, target, source, pointer, gpu } = ctx.flags;
         let period = Duration::from_micros(1_000_000 / u64::from(want.fps.max(1)));
-        Ok(Handler { want, sink, ended, failed, target, source, failures: 0, period, start: Instant::now(), due: None, staging: None, pointer })
+        Ok(Handler { want, sink, ended, failed, target, source, failures: 0, period, start: Instant::now(), due: None, staging: None, pointer, gpu: gpu.then(gpu::Path::new) })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WgcFrame, control: InternalCaptureControl) -> Result<(), String> {
@@ -338,6 +373,12 @@ impl GraphicsCaptureApiHandler for Handler {
         // Réduite une seule fois, à la taille que veut l'encodeur (son palier) :
         // le fil d'envoi n'a plus à la réduire de nouveau, ni à réallouer.
         let (dw, dh) = fit(w, h, effective_quality(self.want, self.target.load(Ordering::Relaxed)));
+        if let Some(image) = self.gpu_image(frame, (w, h), (dw, dh), now) {
+            if let Sink::Stream(on_frame) = &mut self.sink {
+                on_frame(image);
+            }
+            return Ok(());
+        }
         let mut out = super::spare(4 * dw as usize * dh as usize);
         let read = match Staging::read(&mut self.staging, frame, |src, stride| scale_bgra(src, w, h, stride, dw, dh, &mut out)) {
             Ok(r) => r,
@@ -419,6 +460,7 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
         let message = e.message();
         return Err(classify(e.code().0, if message.is_empty() { e.to_string() } else { message }));
     }
+    let gpu = shared.paced && super::gpu_conversion();
     let Shared { ended, failed, target, source, .. } = shared;
     let settings = Settings::new(
         item,
@@ -428,7 +470,7 @@ fn start(kind: SourceKind, raw: &str, want: Quality, cursor: bool, border: DrawB
         interval.map_or(MinimumUpdateIntervalSettings::Default, MinimumUpdateIntervalSettings::Custom),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags { want, sink, ended, failed, target, source, pointer },
+        Flags { want, sink, ended, failed, target, source, pointer, gpu },
     );
     Handler::start_free_threaded(settings).map_err(|e| match &e {
         windows_capture::capture::GraphicsCaptureApiError::GraphicsCaptureApiError(windows_capture::graphics_capture_api::Error::WindowsError(w)) => classify(w.code().0, e.to_string()),

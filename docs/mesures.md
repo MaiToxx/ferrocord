@@ -2428,16 +2428,18 @@ affichage puis au défilement.
 
 Le décodeur H.264 de Windows reçoit un gestionnaire de périphériques Direct3D 11 (`codec/dxva.rs`, créé une
 fois par processus et gardé, quelques Mio) ; une transformée qui le refuse, ou une machine sans carte,
-décode sur le processeur. `FERROCORD_DXVA=0` force le processeur (diagnostic). Les images sont relues
+décode sur le processeur. `FERROCORD_DXVA=0` force le processeur (diagnostic) ; le réglage « Décodage
+vidéo par la carte graphique » (ajouté par L42) des réglages avancés (`decodage_materiel` dans `[video]`, actif par défaut) fait
+de même, pour les vidéos ouvertes ensuite. Les images sont relues
 par une texture de relecture gardée par décodeur (`Readback`) : le `Lock` d'un tampon de la carte en
 refait une à chaque image. Le lecteur des vidéos jointes reçoit le même gestionnaire et se rouvre sans
 lui si l'ouverture échoue. Un décodeur de la carte qui échoue sur une image clé est remplacé par le
 décodeur logiciel pour ce participant, jusqu'à la fin de sa vidéo (une ligne dans `partage.log`).
-VP8, VP9 et AV1 restent sur le processeur. Relevé (essai `#[ignore]` `survey_hardware_decoders_and_memory`,
+VP8 reste sur le processeur (VP9 et AV1 : voir L123 plus bas). Relevé (essai `#[ignore]` `survey_hardware_decoders_and_memory`,
 `MFTEnumEx` avec `MFT_ENUM_FLAG_HARDWARE`, Radeon RX 5600M) : aucune transformée matérielle de décodage
 pour VP8, VP9 ni AV1, et aucune non plus pour H.264, qui passe pourtant par la carte : le décodeur H.264
 de Windows prend le périphérique Direct3D lui-même, il n'est pas inscrit comme transformée matérielle. Ce
-relevé ne dit donc rien d'un éventuel VP9 ou AV1 par la carte ; ils restent sur le processeur.
+relevé ne dit donc rien d'un éventuel VP9 ou AV1 par la carte.
 Les images des vidéos jointes passent par la même relecture que celle du décodeur (`hardware_or_lock_frame`).
 
 Mesure faite en version de débogage (aucune compilation de release dans ce lot), essai `#[ignore]`
@@ -2780,3 +2782,36 @@ Lecture, après la première session sur une version qui contient ce lot :
   la forme du READY avec l'enregistreur de formes, puis trancher par un relevé
   du client officiel ;
 - « mentions pour tout message oui » : ouvrir un constat à part.
+
+## Partage d'écran : réduction et conversion par la carte graphique
+
+Avant, chaque image du partage était copiée par la carte dans une texture de
+lecture, relue en entier par le processeur (BGRA, 33 Mo en 4K), réduite à la
+taille de l'encodeur (`scale_bgra`, 5,8 ms en 4K vers 1440p) puis convertie en
+NV12 par l'encodeur (`bgra_to_nv12`, 4,9 ms en 4K). Maintenant (`capture/gpu.rs`),
+le bloc vidéo de Direct3D 11 (`ID3D11VideoProcessor`) réduit et convertit
+l'image dans une texture NV12 à la taille de l'encodeur, et seule cette texture
+est relue (5,5 Mo en 1440p). L'image sort en NV12 : l'encodeur de la carte,
+l'encodeur logiciel et l'aperçu local la prennent tels quels, sans conversion.
+
+- Même conversion qu'avant : BT.601, plage réduite (16 à 235), RGB complet en
+  entrée. Sur une mire de barres de couleur et de dégradés à la même taille,
+  la carte de développement s'écarte du processeur d'un niveau au plus en
+  luminance et de zéro en chroma (essai `la_conversion_de_la_carte_suit_celle_du_processeur`) ;
+  la réduction, elle, suit le filtre du pilote et non la moyenne du processeur.
+- Le pointeur de la souris est mélangé dans le NV12 (`Pointer::draw_nv12`) : le
+  rectangle touché, aligné sur les blocs de chroma, est repassé en BGRA,
+  mélangé comme avant, reconverti, et seuls les échantillons modifiés sont réécrits.
+- Réglage de secours : « Partage vidéo par la carte graphique » dans les
+  réglages avancés (`partage_carte_graphique` dans `[video]`, actif par défaut),
+  pris à l'ouverture de chaque partage. Les vignettes du sélecteur restent sur
+  le processeur.
+- Repli : si le périphérique de la capture n'a pas de bloc vidéo, ou si le pilote
+  refuse le BGRA en entrée ou le NV12 en sortie, la capture garde son chemin par
+  le processeur (message dans `partage.log`). Une erreur en cours de route refait
+  le convertisseur ; trois échecs de suite l'abandonnent pour ce partage, et
+  l'image en échec passe par le processeur.
+- Reste sur le processeur : la relecture du NV12 réduit et son envoi à
+  l'encodeur en échantillon mémoire. Brancher l'encodeur directement sur les
+  textures (gestionnaire de périphériques DXGI partagé) demande le même
+  adaptateur que la capture ; ce n'est pas fait.

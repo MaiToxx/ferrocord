@@ -46,6 +46,8 @@ pub(super) struct Pointer {
     cache: ShapeCache,
     /// Forme remise à la taille des images réduites.
     fitted: Option<Fitted>,
+    /// Tampon de travail du mélange dans une image NV12, gardé d'une image à l'autre.
+    scratch: Vec<u8>,
 }
 
 /// Forme remise à l'échelle, avec ce qui la détermine.
@@ -89,34 +91,49 @@ struct Shape {
 
 impl Pointer {
     pub(super) fn new(target: Target) -> Self {
-        Self { target, cache: ShapeCache::default(), fitted: None }
+        Self { target, cache: ShapeCache::default(), fitted: None, scratch: Vec::new() }
     }
 
     /// Dessine le pointeur dans une image BGRA `width` × `height` de la cible
     /// (réduite depuis `src_w` × `src_h`), s'il se trouve au-dessus d'elle.
     pub(super) fn draw(&mut self, frame: &mut [u8], (width, height): (u32, u32), (src_w, _src_h): (u32, u32)) {
+        self.with_placed((width, height), src_w, |shape, origin| shape.blend(frame, (width as usize, height as usize), origin));
+    }
+
+    /// Comme [`Pointer::draw`], dans une image NV12 (plans `y` et `uv`, côtés pairs) :
+    /// le partage converti par la carte graphique n'a plus de BGRA à portée.
+    pub(super) fn draw_nv12(&mut self, y: &mut [u8], uv: &mut [u8], (width, height): (u32, u32), (src_w, _src_h): (u32, u32)) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        self.with_placed((width, height), src_w, |shape, origin| shape.blend_nv12(y, uv, (width as usize, height as usize), origin, &mut scratch));
+        self.scratch = scratch;
+    }
+
+    /// Appelle `draw` avec la forme du pointeur et la place de son coin haut gauche, s'il est au-dessus de la cible.
+    fn with_placed(&mut self, size: (u32, u32), src_w: u32, draw: impl FnOnce(&Shape, (i64, i64))) {
         // Positions du pointeur, de l'écran et de la fenêtre toutes en pixels physiques, comme la capture.
         // SAFETY: ne change que le mode de ce fil, rétabli plus bas.
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        self.draw_physical(frame, (width, height), src_w);
+        if let Some((shape, origin)) = self.placed(size, src_w) {
+            draw(shape, origin);
+        }
         if !previous.is_invalid() {
             // SAFETY: comme ci-dessus.
             unsafe { SetThreadDpiAwarenessContext(previous) };
         }
     }
 
-    fn draw_physical(&mut self, frame: &mut [u8], (width, height): (u32, u32), src_w: u32) {
+    fn placed(&mut self, (width, height): (u32, u32), src_w: u32) -> Option<(&Shape, (i64, i64))> {
         let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         // SAFETY: `info` est un CURSORINFO de la bonne taille.
         if unsafe { GetCursorInfo(&mut info) }.is_err() {
-            return;
+            return None;
         }
-        let Some((point, handle)) = shown(&info) else { return };
-        let Some(bounds) = self.bounds(point) else { return };
-        let Some(origin) = place((point.x, point.y), bounds, (width, height)) else { return };
+        let (point, handle) = shown(&info)?;
+        let bounds = self.bounds(point)?;
+        let origin = place((point.x, point.y), bounds, (width, height))?;
         let Some(native) = self.cache.get(handle, |c| Shape::read(HCURSOR(std::ptr::with_exposed_provenance_mut(c)))) else {
             self.fitted = None;
-            return;
+            return None;
         };
         let shape = if width == src_w || src_w == 0 {
             native
@@ -125,10 +142,9 @@ impl Pointer {
             if self.fitted.as_ref().is_none_or(|f| (f.cursor, f.width, f.src_w) != (handle, width, src_w)) {
                 self.fitted = native.resized(width, src_w).map(|shape| Fitted { cursor: handle, width, src_w, shape });
             }
-            let Some(f) = &self.fitted else { return };
-            &f.shape
+            &self.fitted.as_ref()?.shape
         };
-        shape.blend(frame, (width as usize, height as usize), (origin.0 - i64::from(shape.hotspot.0), origin.1 - i64::from(shape.hotspot.1)));
+        Some((shape, (origin.0 - i64::from(shape.hotspot.0), origin.1 - i64::from(shape.hotspot.1))))
     }
 
     /// Rectangle de la cible à l'écran, ou `None` quand le pointeur n'est pas au-dessus d'elle.
@@ -293,6 +309,66 @@ impl Shape {
             }
         }
     }
+
+    /// Mélange le pointeur dans une image NV12 `width` × `height` (côtés pairs),
+    /// son coin haut gauche en `origin`. Le rectangle touché (aligné sur les
+    /// blocs de chroma 2 × 2) est repassé en BGRA, mélangé comme [`Shape::blend`],
+    /// reconverti, et seuls les échantillons dont un pixel a changé sont
+    /// réécrits : le reste de l'image n'est pas retouché d'un bit.
+    fn blend_nv12(&self, y: &mut [u8], uv: &mut [u8], (width, height): (usize, usize), origin: (i64, i64), scratch: &mut Vec<u8>) {
+        use crate::video::convert::{bgra_to_nv12, nv12_to_rgba_into, Nv12};
+        if width % 2 != 0 || height % 2 != 0 || y.len() != width * height || uv.len() != width * height / 2 {
+            return;
+        }
+        let clip = |start: i64, len: usize, max: usize| (start.max(0).min(max as i64) as usize, (start + len as i64).max(0).min(max as i64) as usize);
+        let ((x0, x1), (y0, y1)) = (clip(origin.0, self.width, width), clip(origin.1, self.height, height));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        // Aligné sur les blocs de chroma (`width` et `height` sont pairs : reste dans l'image).
+        let (x0, x1, y0, y1) = (x0 & !1, (x1 + 1) & !1, y0 & !1, (y1 + 1) & !1);
+        let (pw, ph) = (x1 - x0, y1 - y0);
+        // Le tampon porte : le rectangle en BGRA, sa copie d'avant, puis le rectangle reconverti en NV12.
+        scratch.clear();
+        scratch.resize(pw * ph * 8 + pw * ph * 3 / 2, 0);
+        let (bgra, rest) = scratch.split_at_mut(pw * ph * 4);
+        let (before, nv12) = rest.split_at_mut(pw * ph * 4);
+        let (py, puv) = nv12.split_at_mut(pw * ph);
+        // Rectangle de l'image en entrée : luminance et chromas dans les plans temporaires `py` et `puv`.
+        for row in 0..ph {
+            py[row * pw..][..pw].copy_from_slice(&y[(y0 + row) * width + x0..][..pw]);
+        }
+        for row in 0..ph / 2 {
+            puv[row * pw..][..pw].copy_from_slice(&uv[(y0 / 2 + row) * width + x0..][..pw]);
+        }
+        if nv12_to_rgba_into(Nv12 { width: pw, height: ph, y: py, uv: puv }, pw, ph, bgra).is_err() {
+            return;
+        }
+        for p in bgra.as_chunks_mut::<4>().0.iter_mut() {
+            p.swap(0, 2);
+        }
+        before.copy_from_slice(bgra);
+        self.blend(bgra, (pw, ph), (origin.0 - x0 as i64, origin.1 - y0 as i64));
+        if bgra_to_nv12(pw, bgra, pw, ph, nv12).is_err() {
+            return;
+        }
+        let (py, puv) = nv12.split_at(pw * ph);
+        let changed = |px: usize, row: usize| bgra[(row * pw + px) * 4..][..3] != before[(row * pw + px) * 4..][..3];
+        for row in 0..ph {
+            for px in 0..pw {
+                if changed(px, row) {
+                    y[(y0 + row) * width + x0 + px] = py[row * pw + px];
+                }
+            }
+        }
+        for row in 0..ph / 2 {
+            for block in 0..pw / 2 {
+                if [(0, 0), (1, 0), (0, 1), (1, 1)].iter().any(|(dx, dy)| changed(2 * block + dx, 2 * row + dy)) {
+                    uv[(y0 / 2 + row) * width + x0 + 2 * block..][..2].copy_from_slice(&puv[row * pw + 2 * block..][..2]);
+                }
+            }
+        }
+    }
 }
 
 /// `icon` dessinée à sa taille sur un bitmap 32 bits rempli de `background`, en lignes BGRA.
@@ -364,6 +440,81 @@ mod tests {
         let mut frame = vec![7, 8, 9, 255];
         clear.blend(&mut frame, (1, 1), (0, 0));
         assert_eq!(frame, [7, 8, 9, 255]);
+    }
+
+    /// NV12 uni de `w` × `h` : luminance `y`, chromas `(u, v)`.
+    fn flat_nv12(w: usize, h: usize, y: u8, uv: (u8, u8)) -> (Vec<u8>, Vec<u8>) {
+        (vec![y; w * h], (0..w * h / 2).map(|i| if i % 2 == 0 { uv.0 } else { uv.1 }).collect())
+    }
+
+    #[test]
+    fn le_melange_nv12_ne_retouche_que_les_blocs_du_pointeur() {
+        let (mut y, mut uv) = flat_nv12(16, 16, 100, (110, 150));
+        let (y0, uv0) = (y.clone(), uv.clone());
+        // Carré rouge opaque de 4 × 4 posé en (6, 6) : blocs de chroma 3 à 4.
+        let red = shape(4, 4, [0, 0, 255, 255].repeat(16), vec![false; 16]);
+        let mut scratch = Vec::new();
+        red.blend_nv12(&mut y, &mut uv, (16, 16), (6, 6), &mut scratch);
+        for row in 0..16 {
+            for col in 0..16 {
+                let inside = (6..10).contains(&row) && (6..10).contains(&col);
+                // Rouge BT.601 en plage réduite : luminance 81, nettement plus haute en V qu'en U.
+                if inside {
+                    assert!(y[row * 16 + col].abs_diff(81) <= 2, "luminance du rouge en ({col}, {row}) : {}", y[row * 16 + col]);
+                } else {
+                    assert_eq!(y[row * 16 + col], y0[row * 16 + col], "hors du pointeur : intact ({col}, {row})");
+                }
+            }
+        }
+        for row in 0..8 {
+            for block in 0..8 {
+                let inside = (3..5).contains(&row) && (3..5).contains(&block);
+                let got = &uv[row * 16 + 2 * block..][..2];
+                if inside {
+                    assert!(got[0] < 110 && got[1] > 200, "chroma du rouge : {got:?}");
+                } else {
+                    assert_eq!(got, &uv0[row * 16 + 2 * block..][..2], "bloc ({block}, {row}) intact");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn le_melange_nv12_est_decoupe_aux_bords_et_ignore_ce_qui_est_dehors() {
+        let (mut y, mut uv) = flat_nv12(8, 8, 50, (128, 128));
+        let white = shape(4, 4, [255; 64].to_vec(), vec![false; 16]);
+        let mut scratch = Vec::new();
+        // Coin bas droit, en partie dehors : les 2 × 2 pixels du coin passent au blanc (235).
+        white.blend_nv12(&mut y, &mut uv, (8, 8), (6, 6), &mut scratch);
+        assert!(y[7 * 8 + 7].abs_diff(235) <= 2 && y[6 * 8 + 6].abs_diff(235) <= 2);
+        assert_eq!(y[5 * 8 + 5], 50);
+        // Entièrement dehors : rien ne bouge, et pas de panique.
+        let (before_y, before_uv) = (y.clone(), uv.clone());
+        white.blend_nv12(&mut y, &mut uv, (8, 8), (-10, -10), &mut scratch);
+        white.blend_nv12(&mut y, &mut uv, (8, 8), (8, 0), &mut scratch);
+        assert_eq!((y, uv), (before_y, before_uv));
+        // Plans de mauvaise taille : refusés sans panique.
+        let mut short = [0u8; 3];
+        white.blend_nv12(&mut short, &mut [0; 2], (8, 8), (0, 0), &mut scratch);
+    }
+
+    #[test]
+    fn le_melange_nv12_donne_la_meme_image_que_le_melange_bgra_converti() {
+        // Pointeur translucide de 6 × 6 sur un fond uni : même résultat, à l'arrondi près, que BGRA puis conversion.
+        let pointer = shape(6, 6, [40, 120, 200, 200].repeat(36), vec![false; 36]);
+        let bg = [30u8, 90, 160, 255];
+        let mut bgra = bg.repeat(16 * 16);
+        pointer.blend(&mut bgra, (16, 16), (5, 5));
+        let mut want = vec![0u8; 16 * 16 * 3 / 2];
+        crate::video::convert::bgra_to_nv12(16, &bgra, 16, 16, &mut want).unwrap_or_else(|_| panic!("conversion"));
+        let mut base = bg.repeat(16 * 16);
+        let mut start = vec![0u8; 16 * 16 * 3 / 2];
+        crate::video::convert::bgra_to_nv12(16, &base, 16, 16, &mut start).unwrap_or_else(|_| panic!("conversion"));
+        base.clear();
+        let (mut y, mut uv) = (start[..256].to_vec(), start[256..].to_vec());
+        pointer.blend_nv12(&mut y, &mut uv, (16, 16), (5, 5), &mut Vec::new());
+        assert!(y.iter().zip(&want[..256]).all(|(a, b)| a.abs_diff(*b) <= 3), "luminance");
+        assert!(uv.iter().zip(&want[256..]).all(|(a, b)| a.abs_diff(*b) <= 3), "chroma");
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod menu;
 pub(in crate::ui) use menu::volume_block;
 mod notes;
 mod panel;
+pub(in crate::ui) mod reactions;
 mod ping;
 mod overlay;
 mod record;
@@ -119,6 +120,8 @@ pub(super) enum VoiceAct {
     /// Volume (pour cent) ; `done` : curseur relâché, à enregistrer.
     Volume { user: u64, volume: u16, done: bool },
     LocalMute(u64, bool),
+    /// Couper (vrai) ou rendre les sons du tableau d'une personne.
+    SoundsMute(u64, bool),
     /// Ouvre la confirmation d'une modération.
     Moderate { user: u64, action: VoiceMod },
     /// « Regarder le stream » : rejoint le salon de `user` et regarde son direct.
@@ -293,6 +296,11 @@ impl App {
                     self.store.voice_user(user, u);
                     let mut p = self.local.prefs.clone();
                     p.voice.set_user(user, u);
+                    self.set_local_prefs(p);
+                }
+                VoiceAct::SoundsMute(user, on) => {
+                    let mut p = self.local.prefs.clone();
+                    p.voice.set_sounds_muted(user, on);
                     self.set_local_prefs(p);
                 }
                 VoiceAct::Moderate { user, action } => self.voice_ask(user, action),

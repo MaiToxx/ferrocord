@@ -242,6 +242,7 @@ impl App {
             Camera,
             Share,
             Sounds,
+            React(usize),
             Keys,
             VoiceSettings,
         }
@@ -288,6 +289,15 @@ impl App {
                         if crate::audio::dsp::noise_suppression_works() && tool(ui, &t, Icon::Signal, tip, noise.then_some(t.colors.online)).clicked() {
                             act = Some(Act::Noise);
                         }
+                        // Réagir : une réaction émoji que tout le salon voit 3 s.
+                        let react_tip = crate::i18n::table::calls::t::REACT.get(lang);
+                        let react = tool(ui, &t, Icon::Smile, react_tip, None);
+                        egui::Popup::menu(&react).id(react.id.with("reactions")).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+                            if let Some(i) = super::reactions::picker(ui, &t, lang, !self.store.calls.is_busy_any(crate::state::calls::CallAction::SendReaction)) {
+                                act = Some(Act::React(i));
+                                ui.close();
+                            }
+                        });
                         if rec_shown {
                             let tip = if recording { crate::i18n::table::e4::t::REC_STOP } else { crate::i18n::table::e4::t::REC_BUTTON }.get(lang);
                             if record_tool(ui, &t, tip, recording).clicked() {
@@ -374,6 +384,7 @@ impl App {
             }
             Some(Act::Share) if sharing => self.store.video_stop_share(),
             Some(Act::Share) => self.request_share_picker(),
+            Some(Act::React(i)) => self.voice_react(my.channel_id, i),
             Some(Act::Sounds) => {
                 if self.calls_ui.soundboard == Some(my.channel_id) {
                     self.calls_ui.soundboard = None;
