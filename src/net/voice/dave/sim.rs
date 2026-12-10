@@ -407,6 +407,9 @@ impl FrameCrypto for Partagee {
     fn decrypt_video(&mut self, user_id: u64, codec: crate::video::Codec, frame: &[u8]) -> Option<Vec<u8>> {
         self.session().decrypt_video(user_id, codec, frame)
     }
+    fn media_keys_ready(&self, user_id: u64) -> bool {
+        self.session().media_keys_ready(user_id)
+    }
     fn verification_code(&self, user_id: u64) -> Option<String> {
         self.session().verification_code(user_id)
     }

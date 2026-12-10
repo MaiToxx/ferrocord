@@ -24,11 +24,14 @@ const MAX_BUFFER: usize = super::send::HISTORY;
 const RESTART_AFTER: u8 = 8;
 /// Paquets manquants suivis à la fois (redemandés par NACK).
 const MAX_MISSING: usize = 512;
-/// Une image incomplète plus vieille que la plus récente de 500 ms est abandonnée.
-const GIVE_UP_90K: u32 = 45_000;
-/// Une image incomplète bloquée depuis 500 ms d'horloge est abandonnée, même
-/// si aucun paquet plus récent n'arrive (jugé par `tick`).
-const GIVE_UP_AGE: Duration = Duration::from_millis(500);
+/// Budget d'abandon d'une image incomplète : le délai de réparation appris
+/// plus cette marge, borné par `GIVE_UP_MIN` et `GIVE_UP_MAX` (sans mesure : le
+/// minimum). Une image plus vieille que la plus récente de ce budget est
+/// abandonnée ; bloquée depuis ce budget d'horloge, elle l'est aussi même si
+/// aucun paquet plus récent n'arrive (jugé par `tick`).
+const GIVE_UP_MARGIN: Duration = Duration::from_millis(40);
+const GIVE_UP_MIN: Duration = Duration::from_millis(120);
+const GIVE_UP_MAX: Duration = Duration::from_millis(400);
 const NACK_TRIES: u8 = 3;
 /// Intervalle de relance tant que le délai des réparations n'est pas appris.
 const NACK_RETRY: Duration = Duration::from_millis(100);
@@ -37,13 +40,34 @@ const REPAIR_SAMPLES: u8 = 3;
 /// Un RTX arrivé plus d'une seconde après le premier NACK n'est pas une mesure
 /// du lien (rattrapage tardif) : il est ignoré.
 const REPAIR_MAX: Duration = Duration::from_secs(1);
-/// Bornes de l'intervalle de relance appris : trois demandes à 160 ms
-/// (480 ms) partent toujours avant l'abandon de l'image (`GIVE_UP_AGE`).
+/// Bornes de l'intervalle de relance appris.
 const RETRY_MIN: Duration = Duration::from_millis(30);
 const RETRY_MAX: Duration = Duration::from_millis(160);
 /// Intervalle entre deux lignes du délai de réparation appris dans `partage.log`.
 const REPAIR_LOG_EVERY: Duration = Duration::from_secs(10);
-const PLI_EVERY: Duration = Duration::from_millis(500);
+/// Un PLI au plus par ce délai (récepteur, décodeur et chien de garde confondus).
+pub const PLI_EVERY: Duration = Duration::from_millis(500);
+
+/// Bilan de réception depuis la dernière lecture ([`Receiver::take_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxStats {
+    /// Paquets reçus (médias, RTX et bourrage).
+    pub packets: u32,
+    /// Paquets manquants constatés (trous).
+    pub gaps: u32,
+    /// Numéros redemandés par NACK.
+    pub nacks: u32,
+    /// Trous comblés par un RTX.
+    pub repaired: u32,
+    /// Images abandonnées (trou trop ancien, NACK épuisés, tampon plein).
+    pub abandoned: u32,
+    /// Plus long délai de réparation mesuré, en millisecondes.
+    pub repair_max_ms: u32,
+    /// Images assemblées et rendues.
+    pub frames: u32,
+    /// Images assemblées mais jetées en attendant une image clé.
+    pub dropped_for_key: u32,
+}
 
 /// Paquet reçu (RTX déjà déballé).
 #[derive(Clone, Debug)]
@@ -86,6 +110,16 @@ pub struct Receiver {
     highest: Option<u64>,
     missing: BTreeMap<u64, Missing>,
     need_key: bool,
+    /// Instant où l'attente d'une image clé a commencé (pour le journal).
+    key_since: Option<Instant>,
+    /// Dernier instant vu (paquet ou minuterie) : sert aux transitions faites loin d'un `now`.
+    clock: Option<Instant>,
+    /// SSRC du flux (journal seulement ; 0 : inconnue).
+    ssrc: u32,
+    /// Clés de bout en bout pas encore installées : l'image clé voulue n'est
+    /// pas redemandée tant que `release` n'a pas été appelé.
+    held: bool,
+    stats: RxStats,
     last_pli: Option<Instant>,
     /// Image en tête (premier paquet `next`) incomplète depuis cet instant.
     block: Option<(u64, Instant)>,
@@ -112,23 +146,100 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(codec: Codec) -> Self {
-        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, last_pli: None, block: None, skip: BTreeSet::new(), scan: 0, behind: 0, repair_delay: None, samples: 0, repair_logged: None, #[cfg(test)] lookups: 0 }
+        Receiver { codec, buf: BTreeMap::new(), next: None, highest: None, missing: BTreeMap::new(), need_key: true, key_since: None, clock: None, ssrc: 0, held: false, stats: RxStats::default(), last_pli: None, block: None, skip: BTreeSet::new(), scan: 0, behind: 0, repair_delay: None, samples: 0, repair_logged: None, #[cfg(test)] lookups: 0 }
+    }
+
+    /// Essais : un récepteur qui a déjà appris ce délai de réparation.
+    #[cfg(test)]
+    pub fn with_learned_delay(mut self, d: Duration) -> Self {
+        self.repair_delay = Some(d);
+        self.samples = REPAIR_SAMPLES;
+        self
     }
 
     pub fn codec(&self) -> Codec {
         self.codec
     }
 
-    /// Le décodeur a perdu le fil : on jette jusqu'à la prochaine image clé.
-    pub fn want_keyframe(&mut self) {
-        self.need_key = true;
+    /// SSRC du flux, pour les lignes du journal.
+    pub fn with_ssrc(mut self, ssrc: u32) -> Self {
+        self.ssrc = ssrc;
+        self
     }
 
-    /// L'appelant vient d'envoyer lui-même une demande d'image clé : on la
-    /// garde attendue sans en redemander une avant `PLI_EVERY`.
-    pub fn keyframe_sent(&mut self, now: Instant) {
-        self.need_key = true;
+    /// Le décodeur a perdu le fil : on jette jusqu'à la prochaine image clé.
+    pub fn want_keyframe(&mut self) {
+        self.need_key();
+    }
+
+    /// Image clé voulue, mais pas redemandée avant `release` : les clés de
+    /// bout en bout ne sont pas encore là, un PLI ne servirait à rien.
+    pub fn hold(&mut self) {
+        self.need_key();
+        self.held = true;
+    }
+
+    /// Les clés sont installées : le PLI voulu peut partir.
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Le décodeur demande une image clé : le récepteur jette jusqu'à elle, et
+    /// rend vrai si un PLI doit partir maintenant (pas s'il en est parti un il
+    /// y a moins de `PLI_EVERY` : le suivant partira de `repair`).
+    pub fn request_pli(&mut self, now: Instant) -> bool {
+        self.need_key();
+        self.take_pli(now)
+    }
+
+    /// Un PLI part de l'extérieur (chien de garde) : il vaut celui du récepteur,
+    /// sans rien jeter (l'image clé n'est pas pour autant attendue).
+    pub fn note_pli(&mut self, now: Instant) {
         self.last_pli = Some(now);
+    }
+
+    fn take_pli(&mut self, now: Instant) -> bool {
+        if self.held || self.last_pli.is_some_and(|t| now.saturating_duration_since(t) < PLI_EVERY) {
+            return false;
+        }
+        self.last_pli = Some(now);
+        true
+    }
+
+    /// Une image clé est attendue (le décodage ne peut plus suivre les images P).
+    fn need_key(&mut self) {
+        if !self.need_key {
+            self.need_key = true;
+            self.key_since = self.clock;
+        }
+    }
+
+    /// Bilan depuis la dernière lecture.
+    pub fn take_stats(&mut self) -> RxStats {
+        std::mem::take(&mut self.stats)
+    }
+
+    /// Budget d'abandon d'une image incomplète : délai de réparation appris
+    /// plus `GIVE_UP_MARGIN`, entre `GIVE_UP_MIN` et `GIVE_UP_MAX`.
+    fn give_up_age(&self) -> Duration {
+        (self.repair_delay.unwrap_or_default() + GIVE_UP_MARGIN).clamp(GIVE_UP_MIN, GIVE_UP_MAX)
+    }
+
+    /// Le même budget en ticks de l'horloge RTP à 90 kHz.
+    fn give_up_90k(&self) -> i32 {
+        (self.give_up_age().as_millis() as i32).saturating_mul(90)
+    }
+
+    /// Note l'instant courant (et le début de l'attente de la première image clé).
+    fn see(&mut self, now: Instant) {
+        self.clock = Some(now);
+        if self.need_key && self.key_since.is_none() {
+            self.key_since = Some(now);
+        }
     }
 
     fn extend(&self, seq: u16) -> u64 {
@@ -148,7 +259,7 @@ impl Receiver {
         self.skip.clear();
         self.next = None;
         self.block = None;
-        self.need_key = true;
+        self.need_key();
     }
 
     fn set_next(&mut self, n: u64) {
@@ -183,6 +294,8 @@ impl Receiver {
 
     /// `p` : `None` pour un paquet de bourrage ; `rtx` : arrivé par retransmission.
     fn accept(&mut self, seq: u16, p: Option<Incoming>, rtx: bool, now: Instant, out: &mut Output) {
+        self.see(now);
+        self.stats.packets += 1;
         let ext = self.extend(seq);
         if rtx {
             // Un RTX ne dit rien du flux : ni recul, ni redémarrage. Jeté s'il
@@ -220,6 +333,7 @@ impl Receiver {
                 for s in h + 1..ext {
                     self.missing.insert(s, Missing { tries: 0, last: None, first: None });
                 }
+                self.stats.gaps = self.stats.gaps.saturating_add((ext - h - 1) as u32);
                 self.highest = Some(ext);
                 // Les plus anciens d'abord : un flux dont les numéros sautent sans
                 // cesse faisait grossir la table, parcourue à chaque paquet (audit 0.1.33).
@@ -236,6 +350,7 @@ impl Receiver {
         {
             // Seule une réparation (RTX) mesure le lien : un original arrivé en
             // retard n'en est pas une.
+            self.stats.repaired += 1;
             self.observe_repair(now.saturating_duration_since(t));
         }
         let marker = p.as_ref().is_some_and(|p| p.marker);
@@ -285,13 +400,14 @@ impl Receiver {
     }
 
     /// Minuterie : à appeler à intervalle court (de l'ordre de 40 ms) sans
-    /// attendre de paquet. Abandonne l'image bloquée sans progrès depuis 500 ms,
+    /// attendre de paquet. Abandonne l'image bloquée sans progrès depuis le budget (`give_up_age`),
     /// relance les NACK dus et redemande une image clé au rythme borné.
     /// L'idée d'une minuterie de réception vient de Serein (© 2026 Serein
     /// contributors) ; la structure ici est propre à Ferrocord.
     pub fn tick(&mut self, now: Instant, out: &mut Output) {
+        self.see(now);
         self.watch_block(now);
-        while self.block.is_some_and(|(_, t)| now.saturating_duration_since(t) >= GIVE_UP_AGE) {
+        while self.block.is_some_and(|(_, t)| now.saturating_duration_since(t) >= self.give_up_age()) {
             let before = self.next;
             self.abandon_oldest(out);
             self.watch_block(now);
@@ -327,6 +443,7 @@ impl Receiver {
             Some(old) => (old * 7 + d) / 8,
         });
         self.samples = (self.samples + 1).min(REPAIR_SAMPLES);
+        self.stats.repair_max_ms = self.stats.repair_max_ms.max(d.as_millis() as u32);
     }
 
     /// Intervalle entre deux NACK d'un même trou : le délai appris plus une
@@ -349,10 +466,10 @@ impl Receiver {
                 m.last = Some(now);
                 m.first.get_or_insert(now);
                 out.nack.push(*s as u16);
+                self.stats.nacks += 1;
             }
         }
-        if self.need_key && self.last_pli.is_none_or(|t| now.saturating_duration_since(t) >= PLI_EVERY) {
-            self.last_pli = Some(now);
+        if self.need_key && self.take_pli(now) {
             out.pli = true;
         }
     }
@@ -400,14 +517,19 @@ impl Receiver {
             let data = if parts.iter().all(|p| p.ts == ts) { self.depacketize(&parts) } else { None };
             match data {
                 Some((data, keyframe)) => {
-                    if keyframe {
+                    if keyframe && self.need_key {
                         self.need_key = false;
+                        let waited = self.key_since.take().zip(self.clock).map_or(0, |(a, b)| b.saturating_duration_since(a).as_millis());
+                        crate::sharelog::line(format_args!("vidéo reçue (ssrc {}) : image clé reçue après {waited} ms d'attente", self.ssrc));
                     }
                     if !self.need_key {
+                        self.stats.frames += 1;
                         out.frames.push(Assembled { ts, keyframe, data });
+                    } else {
+                        self.stats.dropped_for_key += 1;
                     }
                 }
-                None => self.need_key = true,
+                None => self.need_key(),
             }
         }
     }
@@ -436,7 +558,7 @@ impl Receiver {
             let Some(n) = self.next else { return };
             let Some((_, first)) = self.buf.range(n..).next() else { return };
             let newest = self.highest.and_then(|h| self.buf.get(&h)).map_or(first.ts, |p| p.ts);
-            let stale = newest.wrapping_sub(first.ts) as i32 > GIVE_UP_90K as i32;
+            let stale = newest.wrapping_sub(first.ts) as i32 > self.give_up_90k();
 
             if !stale {
                 return;
@@ -452,7 +574,8 @@ impl Receiver {
         // `assemble` a déjà avancé `scan` jusqu'au premier trou.
         let gap = self.scan.max(n);
         let marker = self.buf.range(gap..).find(|(_, p)| p.marker).map(|(k, _)| *k);
-        self.need_key = true;
+        self.stats.abandoned += 1;
+        self.need_key();
         match marker {
             Some(m) => {
                 self.drop_through(m);
@@ -786,10 +909,12 @@ mod tests {
     /// prévu puis abandon et PLI, sans qu'aucun paquet n'arrive (horloge simulée).
     #[test]
     fn minuterie_relance_puis_abandonne_sans_paquet() {
-        let t0 = Instant::now();
+        // Le PLI du départ du flux est parti à `t00` : celui de l'abandon peut repartir à `t0`.
+        let t00 = Instant::now();
+        let t0 = t00 + Duration::from_secs(1);
         let mut r = Receiver::new(Codec::Vp8);
-        primed(&mut r, 0, t0);
-        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t0).frames.len(), 1);
+        primed(&mut r, 0, t00);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t00).frames.len(), 1);
         // Image P de 5 paquets (2 à 6) : le paquet 4 est perdu, le marqueur aussi.
         let out = feed(&mut r, big_frame(2, 5, 3000, false).into_iter().filter(|p| p.seq != 4 && p.seq != 6), t0);
         assert_eq!(out.nack, vec![4]);
@@ -801,35 +926,33 @@ mod tests {
         }
         assert!(tick_at(&mut r, t0, 40).nack.is_empty(), "pas avant 100 ms");
         assert_eq!(tick_at(&mut r, t0, 100).nack, vec![4], "deuxième essai");
-        assert!(tick_at(&mut r, t0, 150).nack.is_empty());
-        assert_eq!(tick_at(&mut r, t0, 200).nack, vec![4], "troisième essai");
-        assert!(tick_at(&mut r, t0, 300).nack.is_empty(), "trois essais seulement");
-        let o = tick_at(&mut r, t0, 499);
-        assert!(!o.pli, "l'image n'a pas encore 500 ms");
-        // 500 ms d'âge réel, sans nouveau paquet : abandon et PLI.
-        let o = tick_at(&mut r, t0, 500);
+        let o = tick_at(&mut r, t0, 119);
+        assert!(!o.pli && o.nack.is_empty(), "l'image n'a pas encore 120 ms");
+        // 120 ms d'âge réel (sans mesure du lien), sans nouveau paquet : abandon et PLI.
+        let o = tick_at(&mut r, t0, 120);
         assert!(o.pli, "PLI à l'abandon");
         assert!(o.frames.is_empty());
         assert!(r.missing.is_empty() && r.next.is_none(), "image abandonnée");
         // Le PLI se répète au plus toutes les 500 ms tant qu'aucune image clé.
-        assert!(!tick_at(&mut r, t0, 700).pli);
-        assert!(tick_at(&mut r, t0, 1000).pli);
+        assert!(!tick_at(&mut r, t0, 500).pli);
+        assert!(tick_at(&mut r, t0, 700).pli);
     }
 
     /// Image sans trou mais sans marqueur (dernier paquet perdu sur un écran
     /// immobile) : abandonnée sur son âge, pas sur un horodatage plus récent.
     #[test]
     fn minuterie_abandonne_l_image_dont_le_marqueur_manque() {
-        let t0 = Instant::now();
+        let t00 = Instant::now();
+        let t0 = t00 + Duration::from_secs(1);
         let mut r = Receiver::new(Codec::Vp8);
-        primed(&mut r, 0, t0);
-        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t0).frames.len(), 1);
+        primed(&mut r, 0, t00);
+        assert_eq!(feed(&mut r, big_frame(0, 2, 0, true), t00).frames.len(), 1);
         let out = feed(&mut r, big_frame(2, 4, 3000, false).into_iter().take(3), t0);
         assert!(out.nack.is_empty() && out.frames.is_empty());
         let mut o = Output::default();
-        r.tick(t0 + Duration::from_millis(400), &mut o);
+        r.tick(t0 + Duration::from_millis(119), &mut o);
         assert!(!o.pli && r.next.is_some());
-        r.tick(t0 + Duration::from_millis(500), &mut o);
+        r.tick(t0 + Duration::from_millis(120), &mut o);
         assert!(o.pli, "image abandonnée");
         assert!(r.buf.is_empty());
         // Sans marqueur en attente, le flux se recale sur la fin d'une image :
@@ -840,8 +963,40 @@ mod tests {
         assert!(o.frames.last().is_some_and(|f| f.keyframe));
     }
 
-    /// Grosse image clé étalée par l'émetteur sur près d'une seconde : tant que
-    /// ses paquets arrivent, elle n'est pas abandonnée à 500 ms.
+    /// Image dont le marqueur manque, sur un récepteur qui a appris `delay_ms` :
+    /// le tic (en ms après la dernière arrivée) où elle est abandonnée.
+    fn abandoned_at(delay_ms: u64) -> Option<u64> {
+        let (mut r, t, seq) = if delay_ms == 0 {
+            let t00 = Instant::now();
+            let t = t00 + Duration::from_secs(1);
+            let mut r = Receiver::new(Codec::Vp8);
+            primed(&mut r, 0, t00);
+            feed(&mut r, big_frame(0, 2, 0, true), t00);
+            (r, t, 2)
+        } else {
+            learned(delay_ms, 3)
+        };
+        let out = feed(&mut r, big_frame(seq, 4, 90_000, false).into_iter().take(3), t);
+        assert!(!out.pli && out.frames.is_empty());
+        (1..800).find(|&ms| {
+            let mut o = Output::default();
+            r.tick(t + Duration::from_millis(ms), &mut o);
+            o.pli
+        })
+    }
+
+    /// Budget d'abandon : délai appris plus 40 ms, entre 120 et 400 ms.
+    #[test]
+    fn budget_d_abandon_adaptatif() {
+        assert_eq!(abandoned_at(0), Some(120), "sans mesure : le minimum");
+        assert_eq!(abandoned_at(20), Some(120), "20 + 40 reste sous le minimum");
+        assert_eq!(abandoned_at(100), Some(140), "délai appris + 40 ms");
+        assert_eq!(abandoned_at(250), Some(290));
+        assert_eq!(abandoned_at(900), Some(400), "borné à 400 ms");
+    }
+
+    /// Grosse image clé étalée par l'émetteur : tant que ses paquets arrivent,
+    /// elle n'est pas abandonnée (l'âge repart à chaque progrès).
     #[test]
     fn minuterie_n_abandonne_pas_une_image_qui_progresse() {
         let t0 = Instant::now();
@@ -924,8 +1079,7 @@ mod tests {
     fn relance_apprise_bornee_sur_un_lien_lent() {
         let (mut r, t, seq) = learned(200, 3);
         let times = retry_times(&mut r, t, seq);
-        assert_eq!(&times[..3], &[0, 160, 320], "borne haute de 160 ms");
-        assert!(times[2] < 500, "les trois demandes partent avant l'abandon de l'image");
+        assert_eq!(&times[..2], &[0, 160], "borne haute de 160 ms");
     }
 
     #[test]

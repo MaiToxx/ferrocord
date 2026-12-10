@@ -148,6 +148,9 @@ impl FrameCrypto for SharedDave {
     fn decrypt_video(&mut self, user_id: u64, codec: crate::video::Codec, frame: &[u8]) -> Option<Vec<u8>> {
         locked(&self.0).decrypt_video(user_id, codec, frame)
     }
+    fn media_keys_ready(&self, user_id: u64) -> bool {
+        locked(&self.0).media_keys_ready(user_id)
+    }
     fn verification_code(&self, user_id: u64) -> Option<String> {
         locked(&self.0).verification_code(user_id)
     }

@@ -168,6 +168,63 @@ struct Remote {
     since: Option<Instant>,
     /// Dernière relance du chien de garde (au plus une par seconde).
     kicked: Option<Instant>,
+    /// Numéro FIR de la demande en cours : inchangé tant que la même demande
+    /// tient (jusqu'à l'image clé qui y répond), RFC 5104 §4.3.1.
+    fir: Option<u8>,
+    /// Compteurs du bilan de dix secondes.
+    bilan: Bilan,
+}
+
+/// Compteurs d'un flux regardé entre deux lignes du bilan de `partage.log`.
+#[derive(Default)]
+struct Bilan {
+    /// Début de la période ; `None` avant le premier tic.
+    since: Option<Instant>,
+    pli_rx: u32,
+    pli_dec: u32,
+    pli_dog: u32,
+    fir: u32,
+    dave_wait: u32,
+    dave_fail: u32,
+}
+
+/// Intervalle entre deux bilans d'un flux regardé dans `partage.log`.
+const BILAN_EVERY: Duration = Duration::from_secs(10);
+
+impl Remote {
+    fn new(user: u64) -> Self {
+        Remote { user, rx: None, since: None, kicked: None, fir: None, bilan: Bilan::default() }
+    }
+
+    /// Ligne du bilan, si dix secondes se sont écoulées ; la SSRC suffit à
+    /// identifier le flux, ni nom ni identifiant n'y entrent.
+    fn log_bilan(&mut self, ssrc: u32, now: Instant) {
+        let since = *self.bilan.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < BILAN_EVERY {
+            return;
+        }
+        let b = std::mem::take(&mut self.bilan);
+        self.bilan.since = Some(now);
+        let s = self.rx.as_mut().map(Receiver::take_stats).unwrap_or_default();
+        crate::sharelog::line(format_args!(
+            "vidéo reçue (ssrc {ssrc}) : bilan de {} s : {} paquets, {} trous, {} NACK, {} réparés par RTX, {} abandonnés, réparation max {} ms ; {} images assemblées, {} jetées en attente d'image clé ; PLI {} récepteur / {} décodeur / {} chien de garde, FIR {} ; DAVE {} pas prêt, {} échec",
+            now.saturating_duration_since(since).as_secs(),
+            s.packets,
+            s.gaps,
+            s.nacks,
+            s.repaired,
+            s.abandoned,
+            s.repair_max_ms,
+            s.frames,
+            s.dropped_for_key,
+            b.pli_rx,
+            b.pli_dec,
+            b.pli_dog,
+            b.fir,
+            b.dave_wait,
+            b.dave_fail,
+        ));
+    }
 }
 
 /// Sans image depuis une seconde alors que le flux est annoncé et regardé :
@@ -366,7 +423,7 @@ impl Link {
         // (un neuf jetterait l'image clé qui suit) et on ne refait que la table RTX.
         let kept = self.remotes.remove(&video).filter(|r| r.user == user);
         self.user_left(user);
-        self.remotes.insert(video, kept.unwrap_or(Remote { user, rx: None, since: None, kicked: None }));
+        self.remotes.insert(video, kept.unwrap_or(Remote::new(user)));
         let rtx = streams.iter().find(|s| ssrc32(&s["ssrc"]) == Some(video)).and_then(|s| ssrc32(&s["rtx_ssrc"]));
         self.rtx.insert(rtx.unwrap_or(video.wrapping_add(1)), video);
         Some((user, true))
@@ -430,7 +487,7 @@ impl Link {
             if is_rtx {
                 return None;
             }
-            remote.rx = Some(Receiver::new(codec));
+            remote.rx = Some(Receiver::new(codec).with_ssrc(media));
         }
         let rx = remote.rx.as_mut()?;
         let mut out = recv::Output::default();
@@ -441,7 +498,11 @@ impl Link {
         }
         if !out.frames.is_empty() {
             remote.since = Some(now);
+            if out.frames.iter().any(|f| f.keyframe) {
+                remote.fir = None;
+            }
         }
+        remote.bilan.pli_rx += u32::from(out.pli);
         Some(Self::received(sender, media, remote.user, codec, out))
     }
 
@@ -478,24 +539,37 @@ impl Link {
         let sender = self.feedback_ssrc();
         let mut watched = false;
         let mut stalled = false;
-        let mut dogs = Vec::new();
+        let mut dogs: Vec<(u32, u8)> = Vec::new();
         for (&media, r) in self.remotes.iter_mut() {
             let keep = self.wants.get(&r.user).is_some_and(|q| *q > 0);
             if !keep {
                 r.since = None;
                 r.kicked = None;
+                r.fir = None;
+                r.bilan.since = None;
             } else {
                 watched = true;
                 let since = *r.since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= STALL && r.kicked.is_none_or(|k| now.saturating_duration_since(k) >= STALL) {
+                // Clés de bout en bout pas encore là : une demande n'y changerait rien.
+                let held = r.rx.as_ref().is_some_and(Receiver::held);
+                if !held && now.saturating_duration_since(since) >= STALL && r.kicked.is_none_or(|k| now.saturating_duration_since(k) >= STALL) {
                     r.kicked = Some(now);
                     stalled = true;
-                    // Le PLI du chien de garde vaut celui du récepteur.
+                    // Le PLI du chien de garde vaut celui du récepteur, sans rien
+                    // jeter : un écran immobile ne rend pas les images P illisibles.
                     if let Some(rx) = r.rx.as_mut() {
-                        rx.keyframe_sent(now);
+                        rx.note_pli(now);
                     }
-                    dogs.push(media);
+                    let fir = *r.fir.get_or_insert_with(|| {
+                        self.fir_seq = self.fir_seq.wrapping_add(1);
+                        self.fir_seq
+                    });
+                    r.bilan.pli_dog += 1;
+                    r.bilan.fir += 1;
+                    crate::sharelog::line(format_args!("vidéo reçue (ssrc {media}) : chien de garde, aucune image depuis {} ms, PLI et FIR n° {fir}", now.saturating_duration_since(since).as_millis()));
+                    dogs.push((media, fir));
                 }
+                r.log_bilan(media, now);
             }
             // Qualité voulue explicitement à 0 : flux non regardé, ni PLI ni NACK
             // (pas de préchargement). Une entrée absente reste traitée comme avant.
@@ -505,16 +579,19 @@ impl Link {
                 rx.tick(now, &mut out);
                 if !out.frames.is_empty() {
                     r.since = Some(now);
+                    if out.frames.iter().any(|f| f.keyframe) {
+                        r.fir = None;
+                    }
                 }
+                r.bilan.pli_rx += u32::from(out.pli);
                 if !out.frames.is_empty() || !out.nack.is_empty() || out.pli {
                     tick.received.push(Self::received(sender, media, r.user, rx.codec(), out));
                 }
             }
         }
-        for media in dogs {
-            self.fir_seq = self.fir_seq.wrapping_add(1);
+        for (media, fir) in dogs {
             let mut p = rtcp::pli(sender, media);
-            p.extend(rtcp::fir(sender, media, self.fir_seq));
+            p.extend(rtcp::fir(sender, media, fir));
             tick.rtcp.push(p);
         }
         // Retours du spectateur : seulement ce qui est arrivé depuis le dernier,
@@ -551,18 +628,55 @@ impl Link {
         }
     }
 
-    /// Image clé demandée au flux de `user` : le récepteur jette jusqu'à
-    /// elle, et un PLI et un FIR partent (FIR pour les SFU qui ignorent le PLI).
-    pub fn request_keyframe(&mut self, user: u64) -> Option<Vec<u8>> {
+    /// Image clé demandée par le décodeur au flux de `user` : le récepteur jette
+    /// jusqu'à elle. Une seule file de demandes avec celles du récepteur et du
+    /// chien de garde : un PLI part s'il n'en est pas parti un il y a moins de
+    /// 500 ms (sinon `None`, et le récepteur redemandera à son tour). Pas de FIR :
+    /// seul le chien de garde en envoie.
+    pub fn request_keyframe(&mut self, user: u64, now: Instant) -> Option<Vec<u8>> {
         let sender = self.feedback_ssrc();
         let (&media, remote) = self.remotes.iter_mut().find(|(_, r)| r.user == user)?;
-        if let Some(rx) = remote.rx.as_mut() {
-            rx.want_keyframe();
+        let send = match remote.rx.as_mut() {
+            Some(rx) => rx.request_pli(now),
+            None => true,
+        };
+        if !send {
+            return None;
         }
-        self.fir_seq = self.fir_seq.wrapping_add(1);
-        let mut p = rtcp::pli(sender, media);
-        p.extend(rtcp::fir(sender, media, self.fir_seq));
-        Some(p)
+        remote.bilan.pli_dec += 1;
+        Some(rtcp::pli(sender, media))
+    }
+
+    /// Image perdue faute de clés de bout en bout (pas encore installées, ou
+    /// pas dans le groupe) : une image clé reste voulue, mais n'est pas
+    /// redemandée avant [`Link::keys_ready`].
+    pub fn lost_frame_waiting_keys(&mut self, user: u64) {
+        for r in self.remotes.values_mut().filter(|r| r.user == user) {
+            r.bilan.dave_wait += 1;
+            if let Some(rx) = r.rx.as_mut() {
+                rx.hold();
+            }
+        }
+    }
+
+    /// Une image n'a pas pu être déchiffrée alors que les clés sont là (compté).
+    pub fn note_decrypt_failure(&mut self, user: u64) {
+        for r in self.remotes.values_mut().filter(|r| r.user == user) {
+            r.bilan.dave_fail += 1;
+        }
+    }
+
+    /// Les clés de bout en bout de ceux dont `ready` dit oui sont installées :
+    /// leur image clé voulue est enfin redemandée (une demande, au rythme borné).
+    pub fn keys_ready(&mut self, ready: impl Fn(u64) -> bool) {
+        for r in self.remotes.values_mut() {
+            if let Some(rx) = r.rx.as_mut()
+                && rx.held()
+                && ready(r.user)
+            {
+                rx.release();
+            }
+        }
     }
 
     /// RTCP reçu (en clair) : retransmissions et demande d'image clé.

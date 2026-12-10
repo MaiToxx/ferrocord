@@ -392,6 +392,11 @@ impl Decryptor {
         self.epochs.retain(|e| e.expiry.is_none_or(|x| x >= now));
     }
 
+    /// Une époque encore valable compte `user_id` parmi ses membres.
+    pub fn has_keys_for(&self, user_id: u64, now: Instant) -> bool {
+        self.epochs.iter().any(|e| e.members.contains(&user_id) && e.expiry.is_none_or(|x| x >= now))
+    }
+
     pub fn decrypt(&mut self, user_id: u64, p: &Parsed, now: Instant) -> Option<Vec<u8>> {
         self.cleanup(now);
         for e in self.epochs.iter_mut().rev() {
