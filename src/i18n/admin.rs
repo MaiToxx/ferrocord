@@ -73,8 +73,6 @@ pub mod t {
         SERVER_TAG_TIP = "De deux à quatre caractères, affichés à côté du nom des membres qui portent ce tag. Discord le réserve aux serveurs qui y ont droit\u{a0}; vide\u{a0}: le tag est retiré.", "Two to four characters, shown next to the name of members who wear this tag. Discord keeps it for servers that qualify; empty: the tag is removed.";
         SERVER_TAG_SAVE = "Enregistrer le tag", "Save the tag";
         SERVER_TAG_INVALID = "Le tag compte de 2 à 4 caractères, sans caractère de contrôle.", "The tag has 2 to 4 characters, without control characters.";
-        UNSAVED = "Attention, des modifications ne sont pas enregistrées.", "Careful, you have unsaved changes.";
-        RESET = "Réinitialiser", "Reset";
         SAVE = "Enregistrer les modifications", "Save Changes";
         SAVING = "Enregistrement…", "Saving…";
         SAVED = "Paramètres du serveur enregistrés.", "Server settings saved.";

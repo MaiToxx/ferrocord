@@ -413,7 +413,7 @@ pub(super) fn forward_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: 
             _ => {}
         }
         super::attachments::attachments_list(ui, t, lang, images, &fw.attachments, hot);
-        super::embeds::embeds_list(ui, t, lang, images, m.id, &fw.embeds, inner.unwrap_or(&empty), zones, hot);
+        super::embeds::embeds_list(ui, t, lang, images, m.id, &fw.embeds, !fw.attachments.is_empty(), inner.unwrap_or(&empty), zones, hot);
         super::stickers::stickers_list(ui, t, lang, &fw.stickers);
         forward_footer(ui, t, lang, images, fw, acts);
     });
@@ -738,7 +738,8 @@ fn menu(ui: &mut egui::Ui, t: &Tokens, lang: Lang, m: &Message, acts: &mut Acts)
     }
     // Le signalement est un formulaire de Discord : il s'ouvre sur le message, dans le navigateur.
     if item(ui, m.author_id != acts.rights.me && m.system.is_none(), mx::REPORT, Icon::Flag) {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(message_link(m)));
+        // Dans le navigateur : ouvert comme un lien ordinaire, ce lien de Discord reviendrait dans Ferrocord.
+        super::links::open_in_browser(ui.ctx(), &message_link(m));
     }
     if a.delete {
         crate::ui::menu::separator(ui, t);

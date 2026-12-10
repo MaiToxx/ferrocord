@@ -81,10 +81,11 @@ pub fn wake_after(delay: Duration) -> Duration {
 }
 
 /// Écart minimal entre deux déplacements du pointeur transmis à l'interface, sans bouton
-/// enfoncé : 60 par seconde. Chaque déplacement redessine toute la fenêtre ; une souris à
-/// 1 000 Hz la ferait redessiner à la cadence maximale pour rien, car rien ne change sous
-/// le pointeur entre deux images de 8 ms (mesures du lot « cadence », `docs/mesures.md`).
-pub const POINTER_PERIOD: Duration = Duration::from_nanos(16_666_667);
+/// enfoncé : 30 par seconde. Chaque déplacement redessine toute la fenêtre, et egui redemande
+/// aussitôt une image de relance : deux images par déplacement transmis, soit 60 par seconde
+/// en tout (à 1/60 s, 120, autant que sans brideur). Une souris à 1 000 Hz ferait sinon
+/// redessiner à la cadence maximale pour rien (mesures du lot « cadence », `docs/mesures.md`).
+pub const POINTER_PERIOD: Duration = Duration::from_nanos(33_333_333);
 
 /// Bridage des déplacements du pointeur en service (limite de 120 images par seconde ou de l'écran).
 static POINTER_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -432,10 +433,10 @@ mod tests {
         assert!(wakes(true) <= 50, "avec la grille : {}", wakes(true));
     }
 
-    /// Une rafale de déplacements (1 000 par seconde) ne donne qu'un événement par 16,7 ms ; le
+    /// Une rafale de déplacements (1 000 par seconde) ne donne qu'un événement par 33,3 ms ; le
     /// dernier n'est jamais perdu.
     #[test]
-    fn le_brideur_laisse_passer_soixante_deplacements_par_seconde_sans_perdre_le_dernier() {
+    fn le_brideur_laisse_passer_trente_deplacements_par_seconde_sans_perdre_le_dernier() {
         let t0 = Instant::now();
         let mut b = Throttle::default();
         let mut sent = Vec::new();
@@ -447,8 +448,8 @@ mod tests {
             }
             sent.extend(b.offer(now, n));
         }
-        assert!(sent.len() <= 61, "{} événements en 1 s", sent.len());
-        assert!(sent.len() >= 55, "{} : assez pour suivre la main", sent.len());
+        assert!(sent.len() <= 31, "{} événements en 1 s", sent.len());
+        assert!(sent.len() >= 28, "{} : assez pour suivre la main", sent.len());
         assert!(sent.windows(2).all(|w| w[0] < w[1]), "dans l'ordre");
         // Rafale finie : le dernier retenu part à l'échéance, ou avant un autre événement.
         match b.due() {

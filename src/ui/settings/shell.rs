@@ -69,6 +69,11 @@ pub(in crate::ui) struct Guard {
 }
 
 impl Guard {
+    /// Garde sans tremblement, pour qui gère le sien (l'éditeur de profil) : `warned` rougit la barre.
+    pub fn flagged(warned: bool) -> Guard {
+        Guard { warned, ..Guard::default() }
+    }
+
     /// Un brouillon a retenu la fenêtre : la barre tremble.
     pub fn refuse(&mut self, ctx: &egui::Context) {
         self.warned = true;
@@ -102,31 +107,17 @@ impl Guard {
     }
 }
 
-/// Hauteur de la barre flottante des modifications non enregistrées (non relevée sur le client : choisie).
+/// Hauteur de la barre flottante des modifications non enregistrées : le plancher, que le texte sur
+/// plusieurs lignes (avertissement de perte d'accès, fenêtre étroite) fait grandir.
 const NOTICE_H: f32 = 52.0;
 /// Marge de la barre : à gauche, à droite et en bas de la zone visible de la page (valeur relevée sur le client).
 const NOTICE_GAP: f32 = 20.0;
 /// Largeur de la zone qui porte la barre, marges comprises (valeur relevée sur le client).
 const NOTICE_MAX: f32 = 740.0;
 
-/// Texte commun de la barre des modifications non enregistrées (salon, rôle, serveur, profil, préréglages calqués).
-pub(in crate::ui) fn notice_text(lang: Lang) -> &'static str {
-    crate::i18n::table::chadmin::t::UNSAVED.get(lang)
-}
-
-/// Libellé commun de « Réinitialiser » de la barre.
-pub(in crate::ui) fn notice_reset(lang: Lang) -> &'static str {
-    crate::i18n::table::chadmin::t::RESET.get(lang)
-}
-
-/// Libellé commun d'« Enregistrer les modifications » de la barre (« Enregistrement… » pendant l'envoi).
-pub(in crate::ui) fn notice_save(lang: Lang, busy: bool) -> &'static str {
-    if busy { st::SAVING.get(lang) } else { crate::i18n::table::chadmin::t::SAVE.get(lang) }
-}
-
-/// Place que la page réserve sous son dernier réglage tant que la barre est montrée : sa hauteur et sa marge.
-pub(in crate::ui) fn notice_reserve() -> f32 {
-    NOTICE_H + NOTICE_GAP
+/// Place que la page réserve sous son dernier réglage tant que la barre de hauteur `h` est montrée : sa hauteur et sa marge.
+pub(in crate::ui) fn notice_reserve(h: f32) -> f32 {
+    h + NOTICE_GAP
 }
 
 /// Zone visible de la page, vue du contenu d'une zone de défilement : la largeur de la page (celle du
@@ -136,74 +127,136 @@ pub(in crate::ui) fn notice_view(ui: &egui::Ui) -> Rect {
     Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.clip_rect().y_range())
 }
 
-/// Rectangle de la barre dans la zone visible `view` de la page : posé en bas, 740 de large au plus
-/// (la zone), 20 de marge de chaque côté et sous elle.
-pub(in crate::ui) fn notice_rect(view: Rect) -> Rect {
-    let w = (view.width().min(NOTICE_MAX) - 2.0 * NOTICE_GAP).max(1.0).min(view.width());
-    let h = NOTICE_H.min(view.height());
+/// Largeur de la barre dans la zone visible `view` : 740 au plus (la zone), 20 de marge de chaque côté.
+fn notice_width(view: Rect) -> f32 {
+    (view.width().min(NOTICE_MAX) - 2.0 * NOTICE_GAP).max(1.0).min(view.width())
+}
+
+/// Rectangle de la barre, de hauteur `h` (au moins `NOTICE_H`, au plus la zone), dans la zone visible
+/// `view` de la page : posé en bas, 20 de marge de chaque côté et sous elle.
+pub(in crate::ui) fn notice_rect(view: Rect, h: f32) -> Rect {
+    let w = notice_width(view);
+    let h = h.max(NOTICE_H).min(view.height());
     let gap = NOTICE_GAP.min(view.height() - h);
     Rect::from_min_size(egui::pos2(view.center().x - w / 2.0, view.bottom() - gap - h), egui::vec2(w, h))
 }
 
-/// Contenu de la barre « modifications non enregistrées ».
+/// Contenu de la barre « modifications non enregistrées » : le texte et les deux boutons sont
+/// communs à toutes les pages ; l'appelant ne donne que ce qui change.
 pub(in crate::ui) struct Notice<'a> {
-    pub text: &'a str,
-    /// Encre du texte ; `None` : celle de l'avertissement de `guard`.
-    pub ink: Option<Color32>,
-    pub reset: &'a str,
-    pub save: &'a str,
+    pub lang: Lang,
+    /// Texte et encre à la place de l'avertissement commun (perte d'accès, refus, envoi en cours) ;
+    /// `None` : l'avertissement commun, rouge après une fermeture refusée.
+    pub message: Option<(&'a str, Color32)>,
+    /// Libellé de « Enregistrer » à la place du commun (« Enregistrement… », « Enregistrer quand même »).
+    pub save: Option<&'a str>,
     /// Envoi en cours : boutons éteints, roue d'attente.
     pub busy: bool,
     /// « Enregistrer » est permis (nom valide, brouillon complet).
     pub can_save: bool,
+    /// « Réinitialiser » est permis.
+    pub can_reset: bool,
     pub guard: Guard,
 }
 
-/// Barre commune des modifications non enregistrées (salon, serveur, rôle, profil) : un bandeau
-/// flottant au bas de la zone visible `view` de la page, dessiné après le contenu, par-dessus, qui
-/// prend les clics. Rouge et tremblant après une fermeture refusée. Réserve sous le contenu de quoi
-/// ne pas masquer le dernier réglage. Renvoie (réinitialiser, enregistrer).
-pub(in crate::ui) fn unsaved_notice(ui: &mut egui::Ui, t: &Tokens, view: Rect, n: &Notice) -> (bool, bool) {
+impl Notice<'_> {
+    fn text(&self, t: &Tokens) -> (&str, Color32) {
+        self.message.unwrap_or_else(|| (st::NOTICE_TEXT.get(self.lang), self.guard.ink(t)))
+    }
+    fn save_label(&self) -> &str {
+        self.save.unwrap_or_else(|| st::NOTICE_SAVE.get(self.lang))
+    }
+}
+
+/// Texte de la barre : demi-gras.
+fn notice_text(text: &str, ink: Color32) -> RichText {
+    RichText::new(text).family(crate::ui::fonts::demi()).color(ink)
+}
+
+/// Place du texte à côté des boutons en dessous de laquelle ils passent sous lui.
+const NOTICE_TEXT_MIN: f32 = 200.0;
+
+/// Largeur des boutons de la barre (et de la roue), écarts compris.
+fn notice_taken(ui: &egui::Ui, t: &Tokens, n: &Notice) -> f32 {
+    use crate::ui::widgets::{button_width, Kind};
+    let gap = t.spacing.item_x;
+    let mut taken = button_width(ui, t, Kind::Success, n.save_label()) + gap + button_width(ui, t, Kind::Link, st::NOTICE_RESET.get(n.lang)) + gap;
+    if n.busy {
+        taken += ui.spacing().interact_size.y + gap;
+    }
+    taken
+}
+
+/// Plus petite largeur de barre qui contient ses boutons sur une rangée (marges comprises) : en deçà,
+/// ils sortiraient de la barre même passés sous le texte. Pour qui place lui-même la barre.
+pub(in crate::ui) fn notice_min_width(ui: &egui::Ui, t: &Tokens, n: &Notice) -> f32 {
+    notice_taken(ui, t, n) + 4.0 * t.spacing.item_x + 2.0
+}
+
+/// Mise en page de la barre de largeur `width` : sa hauteur (52 au moins) et si les boutons passent sous
+/// le texte. Le texte est mesuré dans ce qui reste après les boutons (et la roue) ; trop étroit
+/// (`NOTICE_TEXT_MIN`), il prend toute la largeur et les boutons font une rangée dessous.
+pub(in crate::ui) fn notice_layout(ui: &egui::Ui, t: &Tokens, n: &Notice, width: f32) -> (f32, bool) {
+    use crate::ui::widgets::button_height;
+    let gap = t.spacing.item_x;
+    let taken = notice_taken(ui, t, n);
+    let inner = width - 4.0 * gap - 2.0;
+    let stacked = inner - taken < NOTICE_TEXT_MIN;
+    let avail = if stacked { inner } else { inner - taken }.max(60.0);
+    let (text, ink) = n.text(t);
+    let galley = egui::WidgetText::from(notice_text(text, ink)).into_galley(ui, Some(egui::TextWrapMode::Wrap), avail, egui::TextStyle::Body);
+    let rows = if stacked { galley.size().y + t.spacing.item_y + button_height(t).max(ui.spacing().interact_size.y) } else { galley.size().y };
+    ((rows + 2.0 * t.spacing.item_y).ceil().max(NOTICE_H), stacked)
+}
+
+/// Dessine la barre dans `rect` : fond, ombre, filet (rouge sur refus), « Enregistrer », « Réinitialiser »,
+/// roue d'attente et texte (`stacked` : les boutons sous le texte, à droite). Elle prend les clics et les
+/// glissements : rien ne passe au réglage qu'elle recouvre. Renvoie (réinitialiser, enregistrer).
+pub(in crate::ui) fn paint_notice(ui: &mut egui::Ui, t: &Tokens, rect: Rect, n: &Notice, stacked: bool) -> (bool, bool) {
     use crate::ui::widgets::{button, Kind};
     let c = &t.colors;
-    let shift = n.guard.offset(ui.ctx());
-    let rect = notice_rect(view).translate(egui::vec2(shift, 0.0));
-    // La barre prend les clics : rien ne passe au réglage qu'elle recouvre.
-    ui.interact(rect, ui.scope_id().with("barre_non_enregistre"), Sense::click());
-    let calque = t.calque();
+    ui.interact(rect, ui.scope_id().with("barre_non_enregistre"), Sense::click_and_drag());
+    let edge = if n.guard.warned { c.danger } else { t.hairline(true) };
     let p = ui.painter();
-    if calque {
-        let edge = if n.guard.warned { c.danger } else { t.hairline(true) };
-        p.add(t.shadow(crate::theme::Elevation::Window).as_shape(rect, t.r_embed()));
-        p.rect(rect, t.r_embed(), c.bg0, Stroke::new(t.shapes.border.max(1.0), edge), egui::StrokeKind::Inside);
-    } else {
-        // Hors calqués : le dessin d'avant (fond uni, coins des rangées, sans ombre ni filet), seule la position change.
-        p.rect_filled(rect, t.r_row(), c.bg0);
-    }
+    p.add(t.shadow(crate::theme::Elevation::Window).as_shape(rect, t.r_embed()));
+    p.rect(rect, t.r_embed(), c.bg0, Stroke::new(t.shapes.border.max(1.0), edge), egui::StrokeKind::Inside);
     let inner = rect.shrink2(egui::vec2(t.spacing.item_x * 2.0, t.spacing.item_y));
-    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
-    bar.spacing_mut().item_spacing.x = t.spacing.item_x;
-    let (save, reset);
-    if calque {
-        save = bar.add_enabled_ui(n.can_save && !n.busy, |ui| button(ui, t, Kind::Success, n.save)).inner.clicked();
-        reset = bar.add_enabled_ui(!n.busy, |ui| button(ui, t, Kind::Link, n.reset)).inner.clicked();
-    } else {
-        save = bar.add_enabled(n.can_save && !n.busy, crate::ui::form::primary(t, n.save)).clicked();
-        reset = bar.add_enabled(!n.busy, crate::ui::form::btn(t, n.reset)).clicked();
-    }
-    if n.busy {
-        crate::ui::spinner::spinner(&mut bar);
-    }
-    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        let ink = n.ink.unwrap_or_else(|| n.guard.ink(t));
-        let mut text = RichText::new(n.text).color(ink);
-        if calque {
-            text = text.family(crate::ui::fonts::demi());
+    let (text, ink) = n.text(t);
+    // Les boutons de droite à gauche : « Enregistrer », « Réinitialiser », la roue.
+    let buttons = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.x = t.spacing.item_x;
+        let save = ui.add_enabled_ui(n.can_save && !n.busy, |ui| button(ui, t, Kind::Success, n.save_label())).inner.clicked();
+        let reset = ui.add_enabled_ui(n.can_reset && !n.busy, |ui| button(ui, t, Kind::Link, st::NOTICE_RESET.get(n.lang))).inner.clicked();
+        if n.busy {
+            crate::ui::spinner::spinner(ui);
         }
-        ui.add(egui::Label::new(text).wrap());
+        (reset, save)
+    };
+    if stacked {
+        let mut col = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+        col.add(egui::Label::new(notice_text(text, ink)).wrap());
+        col.add_space(t.spacing.item_y);
+        return col.with_layout(Layout::right_to_left(Align::Center), buttons).inner;
+    }
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+    let out = buttons(&mut bar);
+    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(egui::Label::new(notice_text(text, ink)).wrap());
     });
-    ui.add_space(notice_reserve());
-    (reset, save)
+    out
+}
+
+/// Barre commune des modifications non enregistrées (salon, serveur, rôle, profil) : un bandeau
+/// flottant au bas de la zone visible `view` de la page, dessiné après le contenu, par-dessus. Sa hauteur
+/// suit le texte (52 au moins). Rouge et tremblante après une fermeture refusée. Réserve sous le contenu
+/// de quoi ne pas masquer le dernier réglage. Renvoie (réinitialiser, enregistrer).
+pub(in crate::ui) fn unsaved_notice(ui: &mut egui::Ui, t: &Tokens, view: Rect, n: &Notice) -> (bool, bool) {
+    let shift = n.guard.offset(ui.ctx());
+    let (h, stacked) = notice_layout(ui, t, n, notice_width(view));
+    let rect = notice_rect(view, h).translate(egui::vec2(shift, 0.0));
+    let out = paint_notice(ui, t, rect, n, stacked);
+    ui.add_space(notice_reserve(h));
+    out
 }
 
 /// Zones du gabarit, dans la fenêtre.
@@ -863,15 +916,18 @@ mod tests {
     #[test]
     fn notice_sits_at_the_bottom_of_the_view_with_20_margins() {
         let view = Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(1000.0, 600.0));
-        let r = notice_rect(view);
+        let r = notice_rect(view, NOTICE_H);
         assert_eq!((r.bottom(), r.width(), r.center().x), (view.bottom() - 20.0, 700.0, view.center().x));
+        // Un texte sur trois lignes fait grandir la barre vers le haut, le bas reste à 20.
+        let tall = notice_rect(view, 96.0);
+        assert_eq!((tall.height(), tall.bottom()), (96.0, view.bottom() - 20.0));
         let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 600.0));
-        let r = notice_rect(narrow);
+        let r = notice_rect(narrow, NOTICE_H);
         assert_eq!((r.left(), r.right()), (20.0, 380.0));
         // Zone très basse : la barre reste dedans.
         let low = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 30.0));
-        assert!(low.contains_rect(notice_rect(low)));
-        assert_eq!(notice_reserve(), NOTICE_H + 20.0);
+        assert!(low.contains_rect(notice_rect(low, NOTICE_H)));
+        assert_eq!(notice_reserve(NOTICE_H), NOTICE_H + 20.0);
     }
 
     /// `client_window` dans un écran de `size`, vu d'une passe d'interface de cette taille.
@@ -1082,6 +1138,64 @@ mod tests {
     const LONG: &str = "Un texte de description très long, qui doit passer à la ligne plusieurs fois avant de finir, \
         afin de remplir toute la place que la rangée laisse au texte, quelle que soit la largeur de la page, \
         et de montrer jusqu'où la colonne de texte s'étend vers le contrôle de droite, sans le toucher jamais.";
+
+    /// Avec l'avertissement de perte d'accès (long, à côté de « Enregistrer quand même »), la barre
+    /// grandit : le texte mis en page, les deux boutons et la roue restent dans son fond, dans une page
+    /// large comme dans une fenêtre étroite ; le texte ordinaire tient dans les 52 du plancher quand il
+    /// y a la place, et le bas de la barre reste à 20 du bas de la zone.
+    #[test]
+    fn notice_grows_with_a_long_warning_and_keeps_its_text_inside() {
+        use crate::theme::Preset;
+        let warning = crate::i18n::table::chadmin::t::LOSE_ACCESS.get(Lang::Fr);
+        let anyway = crate::i18n::table::chadmin::t::SAVE_ANYWAY.get(Lang::Fr);
+        for preset in [Preset::Sombre, Preset::Clair, Preset::Rouille] {
+            let t = preset.tokens();
+            for width in [695.0_f32, 420.0] {
+                let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+                let notice = Notice {
+                    lang: Lang::Fr,
+                    message: Some((warning, t.colors.danger)),
+                    save: Some(anyway),
+                    busy: false,
+                    can_save: true,
+                    can_reset: true,
+                    guard: Guard::default(),
+                };
+                let shapes = page(&t, width, |ui| {
+                    unsaved_notice(ui, &t, view, &notice);
+                });
+                let bar = shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Rect(r) if r.fill == t.colors.bg0 && r.stroke.width > 0.0 => Some(r.rect),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{} {width} : fond de la barre introuvable", preset.key()));
+                if width < 500.0 {
+                    assert!(bar.height() > NOTICE_H, "{} {width} : l'avertissement fait grandir la barre ({bar:?})", preset.key());
+                }
+                assert_eq!(bar.bottom(), view.bottom() - NOTICE_GAP, "{} {width} : le bas reste à 20", preset.key());
+                assert!(view.contains_rect(bar), "{} {width} : la barre reste dans la zone ({bar:?})", preset.key());
+                let texts: Vec<Rect> = shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(x) => Some(x.galley.rect.translate(x.pos.to_vec2())),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(texts.len() >= 3, "{} {width} : texte et deux boutons dessinés ({texts:?})", preset.key());
+                for r in &texts {
+                    assert!(bar.contains_rect(*r), "{} {width} : texte hors de la barre ({r:?} dans {bar:?})", preset.key());
+                }
+            }
+            // Le texte ordinaire, dans une page large, tient dans le plancher de 52.
+            let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(695.0, 600.0));
+            let notice = Notice { lang: Lang::Fr, message: None, save: None, busy: false, can_save: true, can_reset: true, guard: Guard::default() };
+            let mut height = 0.0;
+            page(&t, 695.0, |ui| height = notice_layout(ui, &t, &notice, notice_width(view)).0);
+            assert!(height <= NOTICE_H + 22.0, "{} : le texte ordinaire ne fait pas grandir la barre au-delà de deux lignes ({height})", preset.key());
+        }
+    }
 
     /// Rangée à interrupteur dans les calqués : 48 de haut sur une ligne, interrupteur centré ; avec une
     /// description, le haut de l'interrupteur est au haut du libellé (8 sous le haut de la rangée).

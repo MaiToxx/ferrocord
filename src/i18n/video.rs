@@ -8,6 +8,8 @@ pub mod t {
     texts! {
         SHOW_CHAT = "Discussion", "Chat";
         SHOW_CHAT_TIP = "Afficher la discussion du salon", "Show the channel chat";
+        HIDE_CHAT = "Masquer la discussion", "Hide chat";
+        HIDE_CHAT_TIP = "Refermer la discussion à côté de l'appel", "Close the chat beside the call";
         SHOW_CALL = "Revenir à l'appel", "Back to the call";
         SHRINK = "Réduire l'appel", "Minimize call";
         SHRINK_TIP = "Revenir à la conversation, l'appel en bandeau au-dessus", "Back to the conversation, with the call in a strip above";
@@ -30,6 +32,7 @@ pub mod t {
         NO_PICTURE = "Aucune image n'est arrivée.", "No picture arrived.";
         NO_PICTURE_NOTICE = "Aucune image n'est arrivée de ce direct.", "This stream sent no video.";
         STOP_WATCHING = "Arrêter de regarder", "Stop watching";
+        PIP_CLOSE = "Fermer la vidéo incrustée", "Close the floating video";
         POP_OUT = "Détacher dans une fenêtre", "Pop out";
         FULLSCREEN = "Plein écran (F11)", "Full screen (F11)";
         STREAM_VOLUME = "Volume du direct", "Stream volume";
@@ -79,6 +82,7 @@ pub mod f {
         share_network_loss(n) = "{n}\u{a0}% de paquets perdus chez ceux qui regardent", "{n}% of packets lost on the viewers' side";
         share_lost(n) = "{n} images perdues (envoi en retard)", "{n} frames dropped (sending is behind)";
         share_sound_failed(why) = "Le son du partage ne passe pas\u{a0}: {why}", "Shared audio isn't working: {why}";
+        viewers_more(n) = "… et {n} de plus", "… and {n} more";
         screen_of(name) = "Écran de {name}", "{name}'s screen";
         ended(reason) = "Le direct s'est arrêté ({reason}).", "The stream ended ({reason}).";
         stream_failed(why) = "Échec du direct\u{a0}: {why}", "Stream failed: {why}";

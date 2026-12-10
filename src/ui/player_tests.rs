@@ -325,3 +325,46 @@ fn a_playback_in_a_closed_detached_window_is_no_longer_watched_and_gets_paused()
     idle_ticks(&ctx, &mut link, 1);
     assert!(h.sent().contains(&"pause"), "figée hors de vue : mise en pause");
 }
+
+/// Calqués : carte audio de 108 de haut hors contour (16 + feuille de 40 + 4 + barre de 32 + 16), sur le
+/// fond de la discussion, commandes de 32 ; même hauteur mesurée, au repos et en lecture.
+#[test]
+fn the_audio_card_follows_the_client_in_the_client_presets() {
+    use crate::theme::Preset;
+    let a = file(8, "air.mp3", Some("audio/mpeg"), 3 << 20, (0, 0));
+    let draw = |preset: Preset, ctx: &egui::Context, live: bool| {
+        let t = preset.tokens();
+        let (mut rect, mut zones) = (Rect::NOTHING, Vec::new());
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut hot = Hot::default();
+                let images = Images::disabled(ui.ctx().clone());
+                rect = ui.scope(|ui| card(ui, &t, Lang::Fr, live.then_some(&images), &a, &mut hot)).response.rect;
+                zones = hot.rects();
+            });
+            out.textures_delta.clear();
+        }
+        (rect, zones)
+    };
+    for p in [Preset::Sombre, Preset::Onyx, Preset::Clair] {
+        let ctx = egui::Context::default();
+        let t = p.tokens();
+        let (measured, _) = draw(p, &ctx, false);
+        let (rect, zones) = draw(p, &ctx, true);
+        assert_eq!(measured.size(), rect.size(), "{} : mesure = dessin", p.key());
+        assert_eq!(rect.width(), 432.0);
+        let border = t.shapes.border;
+        assert_eq!(rect.height(), 108.0 + 2.0 * border, "{}", p.key());
+        assert!(zones.iter().any(|z| z.size() == Vec2::splat(32.0)), "{} : bouton de lecture de 32 : {zones:?}", p.key());
+        // Texte lisible sur la barre : le blanc, ou le texte fort quand la barre reste trop claire.
+        let bar = Color32::from_rgb(blend(t.colors.bg2.r(), AUDIO_VEIL_ALPHA), blend(t.colors.bg2.g(), AUDIO_VEIL_ALPHA), blend(t.colors.bg2.b(), AUDIO_VEIL_ALPHA));
+        let ink = audio_bar_ink(&t, t.colors.bg2);
+        assert!(crate::theme::contrast_ratio(ink.fore, bar) >= crate::theme::MIN_MUTED, "{}", p.key());
+        // La piste des glissières se distingue de la barre (Clair : le gris pâle des médias s'y fondait).
+        assert!(crate::theme::contrast_ratio(ink.track, bar) >= 1.5, "{} : piste invisible", p.key());
+    }
+    // Hors calque : la carte d'avant (cadre ordinaire, barre de 26).
+    let (old, _) = draw(Preset::Rouille, &egui::Context::default(), true);
+    assert!(old.height() < 100.0, "{old:?}");
+}

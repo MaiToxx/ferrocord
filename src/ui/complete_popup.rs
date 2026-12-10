@@ -119,9 +119,7 @@ pub(super) fn show(ui: &mut Ui, id: Id, t: &Tokens, images: &Images, text_edit: 
     let word_range = word_before(text.as_str(), cursor);
     let char_range = CharIndex(word_range.start)..CharIndex(word_range.end);
     let word = text.char_range(char_range.clone()).to_owned();
-    if keys.dismiss {
-        state.dismissed_word = Some(word.clone());
-    }
+    state.dismissed_word = dismissal(state.dismissed_word.take(), &word, keys.dismiss);
     let rows = if state.dismissed_word.as_deref() == Some(word.as_str()) { Vec::new() } else { suggest(&Query { text: text.as_str(), word_range: word_range.clone() }) };
     if state.selected_word != word {
         state.selected = 0;
@@ -185,6 +183,16 @@ pub(super) fn show(ui: &mut Ui, id: Id, t: &Tokens, images: &Images, text_edit: 
     state.open = is_open;
     ui.data_mut(|d| d.insert_temp(id, state));
     Out { text_edit: output, accepted, is_open }
+}
+
+/// Mot dont la liste reste fermée : Échap retient le mot en cours ; dès que le mot diffère, le rejet est
+/// oublié (le même mot retapé plus tard rouvre donc la liste).
+fn dismissal(prev: Option<String>, word: &str, escape: bool) -> Option<String> {
+    if escape {
+        Some(word.to_owned())
+    } else {
+        prev.filter(|w| w == word)
+    }
 }
 
 /// Hauteur d'une ligne : 16 d'interligne et 8 de marge de chaque côté dans le client.
@@ -298,6 +306,19 @@ mod tests {
         // Hors calque : le menu du thème.
         let old = crate::theme::Preset::Rouille.tokens();
         assert_eq!(popup_frame(&old).fill, old.colors.menu_bg);
+    }
+
+    /// Échap ferme la liste pour le mot en cours ; un autre mot l'oublie, et le même mot retapé la rouvre.
+    #[test]
+    fn escape_is_forgotten_when_the_word_changes() {
+        let mut state = dismissal(None, ":smi", true);
+        assert_eq!(state.as_deref(), Some(":smi"));
+        state = dismissal(state, ":smi", false);
+        assert_eq!(state.as_deref(), Some(":smi"), "même mot : reste fermée");
+        state = dismissal(state, "", false);
+        assert_eq!(state, None, "autre mot : rejet oublié");
+        state = dismissal(state, ":smi", false);
+        assert_ne!(state.as_deref(), Some(":smi"), "même mot retapé : la liste se rouvre");
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod boosts;
 mod channels;
 mod emojis;
 mod expr_common;
+pub(super) mod home;
 // Widget, modèle de serveur, élagage (groupe 2, lot V).
 mod extras;
 pub(super) mod community;
@@ -74,6 +75,8 @@ pub enum Page {
     Community,
     Welcome,
     Onboarding,
+    /// Guide du serveur (lot L45).
+    Home,
     Events,
     Boosts,
     /// Modération (lots A4 + A5) : réglages de sécurité, AutoMod, journal d'audit, bannissements.
@@ -98,7 +101,7 @@ const GROUPS: [(Option<Text>, &[Page]); 7] = [
     (Some(crate::i18n::table::expressions::t::EXPRESSIONS), &[Page::Emojis, Page::Stickers, Page::Sounds]),
     (Some(tx::GROUP_APPS), &[Page::Integrations, Page::Webhooks]),
     (Some(crate::i18n::table::moderation::t::GROUP_MODERATION), &[Page::Safety, Page::AutoMod, Page::AuditLog, Page::Bans]),
-    (Some(tx::GROUP_COMMUNITY), &[Page::Community, Page::Welcome, Page::Onboarding, Page::Events, Page::Insights]),
+    (Some(tx::GROUP_COMMUNITY), &[Page::Community, Page::Welcome, Page::Onboarding, Page::Home, Page::Events, Page::Insights]),
     (Some(tx::GROUP_MONETIZATION), &[Page::Boosts]),
     (Some(crate::i18n::table::roles::t::GROUP_USER_MANAGEMENT), &[Page::Members, Page::Prune]),
 ];
@@ -126,6 +129,7 @@ impl Page {
             Page::Community => crate::i18n::table::events::t::PAGE_COMMUNITY,
             Page::Welcome => crate::i18n::table::events::t::PAGE_WELCOME,
             Page::Onboarding => crate::i18n::table::events::t::PAGE_ONBOARDING,
+            Page::Home => crate::i18n::table::nd::t::PAGE_HOME,
             Page::Events => crate::i18n::table::events::t::PAGE_EVENTS,
             Page::Boosts => tx::PAGE_BOOSTS,
             Page::Ownership => tx::PAGE_OWNERSHIP,
@@ -155,6 +159,7 @@ impl Page {
             Page::Community => Icon::Compass,
             Page::Welcome => Icon::Wave,
             Page::Onboarding => Icon::Check,
+            Page::Home => Icon::Info,
             Page::Events => Icon::Calendar,
             Page::Boosts => Icon::Boost,
             Page::Ownership => Icon::Crown,
@@ -184,6 +189,7 @@ impl Page {
             Page::Insights => has(Permissions::VIEW_GUILD_INSIGHTS),
             Page::Community | Page::Welcome => store.can_manage_guild(guild),
             Page::Onboarding => store.can_edit_onboarding(guild),
+            Page::Home => store.can_manage_guild(guild) || store.can_edit_onboarding(guild),
             Page::Events => store.can_create_events(guild),
             Page::Boosts => true,
             Page::Ownership => store.owns_guild(guild),
@@ -215,6 +221,8 @@ pub(super) struct GuildSettingsUi {
     /// Fermeture refusée à cause d'un brouillon : la barre rougit et tremble.
     guard: shell::Guard,
     overview: overview::Draft,
+    /// Guide du serveur : brouillon de la page (serveur, contenu).
+    home: Option<(u64, crate::state::home::Guide)>,
     hooks: webhooks::HooksUi,
     integrations: integrations::IntegrationsUi,
     extras: extras::ExtrasUi,
@@ -400,6 +408,7 @@ impl App {
                     app.events_ui.welcome_draft = None;
                     app.store.load_welcome(g);
                 }),
+                Page::Home => Some(home::open),
                 Page::Onboarding => Some(|app: &mut App, g: u64| {
                     app.events_ui.onboarding_draft = None;
                     app.store.load_onboarding(g);
@@ -666,6 +675,7 @@ impl App {
                 Page::Community => community::show(self, ui, t, g),
                 Page::Welcome => welcome::show(self, ui, t, g),
                 Page::Onboarding => onboarding::show(self, ui, t, g),
+                Page::Home => home::show(self, ui, t, g),
                 Page::Events => events::show(self, ui, t, g),
                 Page::Boosts => self.page_guild_boosts(ui, t, g),
                 Page::Ownership => self.page_guild_ownership(ui, t, g),
@@ -698,7 +708,7 @@ mod tests {
     #[test]
     fn every_page_is_listed_once() {
         let all: Vec<Page> = Page::all().collect();
-        for p in [Page::Overview, Page::Emojis, Page::Stickers, Page::Sounds, Page::Roles, Page::Channels, Page::Integrations, Page::Webhooks, Page::Safety, Page::AutoMod, Page::AuditLog, Page::Bans, Page::Community, Page::Welcome, Page::Onboarding, Page::Events, Page::Insights, Page::Boosts, Page::Members, Page::Ownership, Page::Widget, Page::Template, Page::Prune] {
+        for p in [Page::Overview, Page::Emojis, Page::Stickers, Page::Sounds, Page::Roles, Page::Channels, Page::Integrations, Page::Webhooks, Page::Safety, Page::AutoMod, Page::AuditLog, Page::Bans, Page::Community, Page::Welcome, Page::Onboarding, Page::Home, Page::Events, Page::Insights, Page::Boosts, Page::Members, Page::Ownership, Page::Widget, Page::Template, Page::Prune] {
             assert_eq!(all.iter().filter(|x| **x == p).count(), 1, "{p:?}");
         }
     }

@@ -152,6 +152,8 @@ pub(super) struct Pending {
     alert: Option<notify::Alert>,
     /// Son d'un message du salon ouvert, sans notification (lot L115).
     cue: Option<Kind>,
+    /// Texte à lire à voix haute (« Notifications lues à voix haute »).
+    speech: Option<String>,
 }
 
 impl Pending {
@@ -272,7 +274,9 @@ impl App {
         // notification, mais le son discret du client officiel.
         let latest = self.store.chans.get(&m.channel_id).is_some_and(|cs| cs.at_latest());
         let cue = notify::open_channel_cue(&self.store.account.notifs, &facts, latest);
-        Pending { channel: m.channel_id, message: m.id, alert, cue }
+        // Lecture à voix haute : seulement fenêtre au premier plan, et sans rien calculer si le réglage est coupé.
+        let speech = (crate::platform::speech::AVAILABLE && self.window_focused()).then(|| notify::spoken(&self.store, m, self.local.prefs.tts_notifs, self.lang, self.h24())).flatten();
+        Pending { channel: m.channel_id, message: m.id, alert, cue, speech }
     }
 
     /// Après : notification, son, clignotement.
@@ -281,6 +285,9 @@ impl App {
             && self.desk.throttle.allow(p.channel, Instant::now())
         {
             self.voice_sound(kind);
+        }
+        if let Some(text) = &p.speech {
+            crate::platform::speech::speak(text);
         }
         let Some(a) = p.alert else { return };
         self.desk.note_toast(p.channel, p.message);
@@ -686,6 +693,7 @@ impl App {
         if test {
             self.desk.backend.sound(Kind::Mention, volume);
         }
+        self.tts_notifs_row(ui);
         // Un interrupteur par son, comme la page « Sons » de Discord (lot FF).
         self.sounds_settings(ui, t);
     }

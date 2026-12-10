@@ -1,0 +1,16 @@
+{
+  "guild_id": "2000000000000000001",
+  "enabled": true,
+  "welcome_message": {
+    "author_ids": ["1000000000000000001"],
+    "message": "Bienvenue dans l'atelier imaginaire !\nCommence par les tâches ci-dessous."
+  },
+  "new_member_actions": [
+    { "channel_id": "3000000000000000011", "action_type": 1, "title": "Dis bonjour", "description": "Présente-toi en une phrase.", "emoji_id": null, "emoji_name": "👋", "icon": null },
+    { "channel_id": "3000000000000000013", "action_type": 0, "title": "Lis les annonces", "description": "Les nouveautés de l'atelier.", "emoji_id": null, "emoji_name": "📣", "icon": null }
+  ],
+  "resource_channels": [
+    { "channel_id": "3000000000000000013", "title": "Règles du serveur", "emoji_id": null, "emoji_name": "📜", "icon": null },
+    { "channel_id": "3000000000000000012", "title": "Idées et projets", "emoji_id": null, "emoji_name": "💡", "icon": null }
+  ]
+}

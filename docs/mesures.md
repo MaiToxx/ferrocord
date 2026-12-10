@@ -1523,13 +1523,18 @@ données ci-dessous.
 
 - Déplacements du pointeur : sans bouton enfoncé, et seulement avec la limite
   de 120 images par seconde ou de l'écran, `WithMonitors` (`lib.rs`) n'en
-  transmet qu'un par 1/60 s et par fenêtre. Le dernier retenu part avant tout
-  autre événement de la fenêtre (clic, molette, touche, sortie du pointeur,
-  demande de dessin) et à son échéance (le réveil de la boucle d'événements est
-  avancé au besoin). Un glisser n'est jamais bridé. Cible : 1 000 `WM_MOUSEMOVE`
-  par seconde pendant 8 s donnent au plus 61 images par seconde et des cycles du
-  fil proches de la ligne « 60 » du tableau ci-dessus ; les animations, elles,
-  restent à 120.
+  transmet qu'un par 1/30 s et par fenêtre. egui redemande une image tout de
+  suite après toute image qui a reçu un déplacement (on ne peut pas la
+  supprimer) : chaque déplacement transmis coûte donc deux images, la sienne et
+  la relance, soit environ 60 images par seconde en tout. À 1/60 s on obtenait
+  120 images, autant que sans brideur. Le dernier retenu part avant tout autre
+  événement de la fenêtre (clic, molette, touche, sortie du pointeur) et à son
+  échéance (le réveil de la boucle d'événements est avancé au besoin) ; la
+  demande de dessin ne le libère pas. Un glisser n'est jamais bridé. Cible à
+  vérifier au banc : 1 000 `WM_MOUSEMOVE` par seconde pendant 8 s donnent au
+  plus 61 images par seconde en tout et des cycles du fil proches de la ligne
+  « 60 » du tableau ci-dessus ; les animations, elles, restent à 120. Le banc
+  n'a pas encore été lancé sur cette période.
 - Horloge commune : les réveils des animations décoratives (GIF et emojis
   animés, effets de profil, points d'écriture, squelettes, indicateur de
   chargement) sont arrondis au multiple suivant de 20 ms d'une origine propre au

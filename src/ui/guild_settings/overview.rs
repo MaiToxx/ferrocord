@@ -266,7 +266,7 @@ impl App {
         let d = &mut self.guild_settings.overview;
         section(ui, t, tx::DESCRIPTION.get(lang));
         note(ui, t, tx::DESCRIPTION_TIP.get(lang));
-        ui.add(egui::TextEdit::multiline(&mut d.description).desired_rows(3).desired_width(f32::INFINITY));
+        ui.add(crate::ui::widgets::field_area(t, egui::TextEdit::multiline(&mut d.description).desired_rows(3).desired_width(f32::INFINITY)));
 
         // Salon système et ses options (un bit levé coupe le message).
         section(ui, t, tx::SYSTEM_CHANNEL.get(lang));
@@ -331,6 +331,16 @@ impl App {
         if t.calque() {
             self.save_bar(ui, t, guild);
         }
+    }
+
+    /// Aperçu : la barre de la vue d'ensemble est montrée (nom donné par `preview_guild_overview_draft`) ;
+    /// `refuse` : la fermeture est refusée. `false` tant qu'elle n'est pas là.
+    pub(in crate::ui) fn preview_guild_unsaved(&mut self, refuse: bool) -> bool {
+        let done = self.guild_settings.win.is_some() && self.overview_bar_shown();
+        if done && refuse {
+            self.guild_settings.guard.refuse(&self.ctx);
+        }
+        done
     }
 
     /// Remet le brouillon sur le profil chargé (et prend le nom d'aperçu) avant que la page, ou le
@@ -531,10 +541,9 @@ impl App {
     /// flottante au bas de la zone visible de la page ; ailleurs, le bandeau d'avant, dans le panneau du bas.
     pub(super) fn save_bar(&mut self, ui: &mut egui::Ui, t: &Tokens, guild: u64) {
         let lang = self.lang;
-        let Some(Load::Ready(p)) = self.store.guild_admin.profile.clone() else { return };
+        let Some(Load::Ready(p)) = &self.store.guild_admin.profile else { return };
         let saving = self.store.guild_admin.saving;
         let name_ok = (crate::state::servers::NAME_MIN..=crate::state::servers::NAME_MAX).contains(&self.guild_settings.overview.name.trim().chars().count());
-        let p = &p;
         let edit = self.guild_settings.overview.edit(p);
         // Une image en recadrage ou en encodage retient aussi la fenêtre : la barre (et son « Réinitialiser ») s'affiche.
         if edit.is_empty() && !saving && !self.guild_settings.overview.dirty(p, saving) {
@@ -544,12 +553,12 @@ impl App {
         let guard = self.guild_settings.guard;
         if t.calque() {
             let notice = shell::Notice {
-                text: shell::notice_text(lang),
-                ink: None,
-                reset: shell::notice_reset(lang),
-                save: shell::notice_save(lang, saving),
+                lang,
+                message: None,
+                save: saving.then(|| tx::SAVING.get(lang)),
                 busy: saving,
                 can_save: name_ok && !edit.is_empty(),
+                can_reset: true,
                 guard,
             };
             (reset, save) = shell::unsaved_notice(ui, t, shell::notice_view(ui), &notice);
@@ -560,9 +569,9 @@ impl App {
             let shift = guard.offset(ui.ctx());
             egui::Frame::new().fill(t.colors.bg0).corner_radius(t.r_card()).inner_margin(t.card_margin()).outer_margin(shell::Guard::margin(shift)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tx::UNSAVED.get(lang)).color(guard.ink(t)));
-                    reset = ui.add_enabled(!saving, crate::ui::form::btn(t, tx::RESET.get(lang))).clicked();
-                    let b = crate::ui::form::primary(t, if saving { tx::SAVING } else { tx::SAVE }.get(lang));
+                    ui.label(RichText::new(crate::i18n::table::s::t::NOTICE_TEXT.get(lang)).color(guard.ink(t)));
+                    reset = ui.add_enabled(!saving, crate::ui::form::btn(t, crate::i18n::table::s::t::NOTICE_RESET.get(lang))).clicked();
+                    let b = crate::ui::form::primary(t, if saving { tx::SAVING.get(lang) } else { crate::i18n::table::s::t::NOTICE_SAVE.get(lang) });
                     save = ui.add_enabled(!saving && name_ok && !edit.is_empty(), b).clicked();
                 });
             });

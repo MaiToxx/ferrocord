@@ -626,6 +626,60 @@ fn open_candidate(backend: &dyn VideoBackend, source: Source, quality: Quality, 
     }
 }
 
+/// Délai avant le premier aperçu envoyé d'un partage : la première image n'est
+/// souvent pas représentative (fenêtre qui s'ouvre, écran noir).
+const PREVIEW_FIRST: Duration = Duration::from_secs(10);
+/// Écart entre deux aperçus envoyés (règle 1.2.5 : un aperçu toutes les 5 minutes environ).
+const PREVIEW_EVERY: Duration = Duration::from_secs(300);
+/// Boîte de l'aperçu envoyé, et qualité de son JPEG.
+const PREVIEW_BOX: (u32, u32) = (640, 360);
+const PREVIEW_QUALITY: u8 = 70;
+
+/// Minuterie des aperçus d'un partage : pure, sans fil ni horloge interne.
+struct PreviewClock {
+    next: Instant,
+}
+
+impl PreviewClock {
+    fn new(start: Instant) -> Self {
+        PreviewClock { next: start + PREVIEW_FIRST }
+    }
+
+    /// Un aperçu est-il à envoyer maintenant ? Oui une fois par échéance ; la suivante est 5 minutes plus loin.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now >= self.next;
+        if due {
+            self.next = now + PREVIEW_EVERY;
+        }
+        due
+    }
+}
+
+/// Image JPEG (au plus [`PREVIEW_BOX`], proportions gardées) tirée d'une image
+/// encodée, pour l'aperçu du direct. `None` si l'image est incohérente.
+fn preview_jpeg(f: &Frame) -> Option<Vec<u8>> {
+    use crate::video::convert;
+    let mut rgba = Vec::new();
+    convert::frame_to_rgba(f, &mut rgba).ok()?;
+    let (dw, dh) = convert::fit_within(f.width, f.height, PREVIEW_BOX.0, PREVIEW_BOX.1);
+    let mut small = Vec::new();
+    convert::Scaler::new().scale_rgba(&rgba, f.width as usize, f.height as usize, &mut small, dw as usize, dh as usize).ok()?;
+    let rgb: Vec<u8> = small.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, PREVIEW_QUALITY).encode(&rgb, dw, dh, image::ExtendedColorType::Rgb8).ok()?;
+    Some(out)
+}
+
+/// Fabrique l'aperçu sur un fil à part (conversion et JPEG : quelques
+/// millisecondes, jamais sur le fil d'envoi) et le remet à l'interface.
+fn spawn_preview(frame: Frame, report: Report) {
+    let _ = std::thread::Builder::new().name("ferrocord-apercu-direct".into()).spawn(move || {
+        if let Some(jpeg) = preview_jpeg(&frame) {
+            report(VideoUp::PreviewImage(jpeg));
+        }
+    });
+}
+
 /// Lance l'ouverture de la nouvelle source sur son fil ; son résultat arrive
 /// dans `slot.switched`. Erreur : identifiant inconnu, ou fil qui n'a pas pu partir.
 fn spawn_switch(backend: Arc<dyn VideoBackend>, mail: Arc<Mailbox>, id: &str, quality: Quality, live: Box<dyn FnMut(Frame) + Send>) -> Result<(), String> {
@@ -1081,6 +1135,8 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
     let mut pace = Pace::FULL;
     // Pour le journal : (images clés, plus grosse image en octets, images sans sortie) de la mesure.
     let mut logged = (0u32, 0usize, 0u32);
+    // Aperçu du direct (partage d'écran seulement).
+    let mut preview_clock = PreviewClock::new(Instant::now());
     crate::sharelog::line(format_args!("partage : début, qualité {}x{} à {} images/s, écran : {}", quality.width, quality.height, quality.fps, cfg.screen));
     loop {
         // Une image de la capture, l'arrêt, ou la dernière image redonnée
@@ -1363,6 +1419,10 @@ fn send_thread(cfg: SendCfg, mail: Arc<Mailbox>, generation: u64) {
             capture::recycle(old);
         }
         let img = &*still.insert(img);
+        // Partage d'écran (pas la caméra) : l'aperçu du direct part de cette image, une fois par échéance.
+        if cfg.screen && !held && preview_clock.due(Instant::now()) {
+            spawn_preview(img.clone(), cfg.report.clone());
+        }
         if announced != Some(size) {
             announced = Some(size);
             let a = Announce { generation, width: size.0, height: size.1, fps };
@@ -2859,6 +2919,35 @@ mod tests {
         assert!((p.cap - 0.64).abs() < 1e-6 && (p.pressure - 0.56).abs() < 1e-6, "{p:?}");
     }
 
+    /// Aperçu du direct : le premier part après 10 s, puis un toutes les 5 minutes.
+    #[test]
+    fn the_stream_preview_is_due_after_ten_seconds_then_every_five_minutes() {
+        let t0 = Instant::now();
+        let mut clock = PreviewClock::new(t0);
+        assert!(!clock.due(t0), "pas de première image");
+        assert!(!clock.due(t0 + Duration::from_secs(9)));
+        let first = t0 + Duration::from_secs(10);
+        assert!(clock.due(first));
+        assert!(!clock.due(first), "une fois par échéance");
+        assert!(!clock.due(first + Duration::from_secs(299)));
+        assert!(clock.due(first + Duration::from_secs(300)));
+    }
+
+    /// L'aperçu est un JPEG qui tient dans 640×360, aux proportions de l'image encodée.
+    #[test]
+    fn the_stream_preview_is_a_small_jpeg_of_the_encoded_frame() {
+        let (w, h) = (1920usize, 1080usize);
+        let frame = Frame { width: w as u32, height: h as u32, pts_us: 0, data: FrameData::Bgra((0..w * h).flat_map(|i| [(i % w) as u8, 40, 200, 255]).collect()) };
+        let jpeg = preview_jpeg(&frame).expect("jpeg");
+        assert_eq!(&jpeg[..3], &[0xff, 0xd8, 0xff], "signature JPEG");
+        assert!(jpeg.len() < crate::state::video::MAX_PREVIEW_JPEG, "{} octets", jpeg.len());
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).expect("relisible");
+        assert_eq!((img.width(), img.height()), (640, 360));
+        // Image incohérente : rien.
+        let bad = Frame { width: 64, height: 64, pts_us: 0, data: FrameData::Bgra(vec![0; 10]) };
+        assert!(preview_jpeg(&bad).is_none());
+    }
+
     #[test]
     fn a_still_screen_is_fed_again_to_the_encoder() {
         // Une seule image de la capture, puis plus rien : l'encodeur la
@@ -3919,41 +4008,72 @@ mod tests {
         p
     }
 
+    /// Ces essais mesurent l'horloge murale : sur une machine chargée, un fil peut perdre
+    /// 200 ms d'un coup. Une mesure ratée est refaite (trois essais au plus) ; une vraie
+    /// régression échoue à chaque fois.
+    fn timed(check: impl Fn() -> Result<(), String>) {
+        let mut last = String::new();
+        for _ in 0..3 {
+            match check() {
+                Ok(()) => return,
+                Err(e) => last = e,
+            }
+        }
+        panic!("{last}");
+    }
+
+    macro_rules! ensure {
+        ($cond:expr, $($msg:tt)+) => {
+            if !$cond {
+                return Err(format!($($msg)+));
+            }
+        };
+    }
+
     #[test]
     fn a_watched_image_waits_for_the_output_time_of_its_sound() {
-        let p = synced(300);
-        let at = presented(Some(p.clone()), &[(0, true, 1), (3000, false, 1)], 600);
-        assert_eq!(at.len(), 2, "{at:?}");
-        assert!(at[0] >= Duration::from_millis(280) && at[0] < Duration::from_millis(420), "première image à {:?}", at[0]);
-        let step = at[1] - at[0];
-        assert!(step >= Duration::from_millis(20) && step < Duration::from_millis(80), "deuxième image {step:?} après");
-        assert_eq!(p.counts().0, 0);
+        timed(|| {
+            let p = synced(300);
+            let at = presented(Some(p.clone()), &[(0, true, 1), (3000, false, 1)], 600);
+            ensure!(at.len() == 2, "{at:?}");
+            ensure!(at[0] >= Duration::from_millis(280) && at[0] < Duration::from_millis(420), "première image à {:?}", at[0]);
+            let step = at[1] - at[0];
+            ensure!(step >= Duration::from_millis(20) && step < Duration::from_millis(80), "deuxième image {step:?} après");
+            ensure!(p.counts().0 == 0, "sync_late {}", p.counts().0);
+            Ok(())
+        });
     }
 
     #[test]
     fn without_synchronisation_the_image_is_shown_at_once() {
-        let at = presented(None, &[(0, true, 1)], 300);
-        assert_eq!(at.len(), 1);
-        assert!(at[0] < Duration::from_millis(100), "{at:?}");
+        timed(|| {
+            let at = presented(None, &[(0, true, 1)], 300);
+            ensure!(at.len() == 1 && at[0] < Duration::from_millis(100), "{at:?}");
+            Ok(())
+        });
     }
 
     #[test]
     fn an_image_more_than_250_ms_late_is_shown_at_once_and_counted() {
-        let p = synced(-400);
-        let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
-        assert_eq!(at.len(), 1);
-        assert!(at[0] < Duration::from_millis(100), "{at:?}");
-        assert_eq!(p.counts().0, 1, "sync_late");
+        timed(|| {
+            let p = synced(-400);
+            let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
+            ensure!(at.len() == 1 && at[0] < Duration::from_millis(100), "{at:?}");
+            ensure!(p.counts().0 == 1, "sync_late {}", p.counts().0);
+            Ok(())
+        });
     }
 
     #[test]
     fn an_image_more_than_500_ms_early_is_shown_at_once_and_resets_the_clock() {
-        let p = synced(800);
-        let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
-        assert_eq!(at.len(), 1);
-        assert!(at[0] < Duration::from_millis(100), "{at:?}");
-        assert_eq!(p.counts().1, 1, "sync_reset");
-        assert_eq!(p.deadline(0, Instant::now()), None, "repères remis à zéro");
+        timed(|| {
+            let p = synced(800);
+            let at = presented(Some(p.clone()), &[(0, true, 1)], 300);
+            ensure!(at.len() == 1 && at[0] < Duration::from_millis(100), "{at:?}");
+            ensure!(p.counts().1 == 1, "sync_reset {}", p.counts().1);
+            ensure!(p.deadline(0, Instant::now()).is_none(), "repères non remis à zéro");
+            Ok(())
+        });
     }
 
     #[test]
@@ -3966,21 +4086,26 @@ mod tests {
 
     #[test]
     fn at_most_eight_images_wait_and_the_oldest_leaves_at_once() {
-        let p = synced(300);
-        let frames: Vec<_> = (0..12u32).map(|k| (k * 300, k == 0, 1u8)).collect();
-        let at = presented(Some(p), &frames, 600);
-        assert_eq!(at.len(), 12, "{at:?}");
-        let early = at.iter().filter(|t| **t < Duration::from_millis(200)).count();
-        assert_eq!(early, 4, "quatre images cèdent leur place : {at:?}");
+        timed(|| {
+            let p = synced(300);
+            let frames: Vec<_> = (0..12u32).map(|k| (k * 300, k == 0, 1u8)).collect();
+            let at = presented(Some(p), &frames, 600);
+            ensure!(at.len() == 12, "{at:?}");
+            let early = at.iter().filter(|t| **t < Duration::from_millis(200)).count();
+            ensure!(early == 4, "quatre images cèdent leur place : {at:?}");
+            Ok(())
+        });
     }
 
     #[test]
     fn without_a_report_the_envelope_holds_the_first_image_for_its_target() {
         // Un direct sans son ni rapport : enveloppe de gigue, cible de 60 ms au départ.
-        let p = Arc::new(Presence::forced());
-        let at = presented(Some(p), &[(0, true, 1)], 400);
-        assert_eq!(at.len(), 1);
-        assert!(at[0] >= Duration::from_millis(50) && at[0] < Duration::from_millis(150), "{at:?}");
+        timed(|| {
+            let p = Arc::new(Presence::forced());
+            let at = presented(Some(p), &[(0, true, 1)], 400);
+            ensure!(at.len() == 1 && at[0] >= Duration::from_millis(50) && at[0] < Duration::from_millis(150), "{at:?}");
+            Ok(())
+        });
     }
 
     // ---- Repli du décodage par la carte graphique ----

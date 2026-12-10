@@ -406,7 +406,6 @@ impl App {
                 match state {
                     GlobalState::Active => {}
                     GlobalState::Unsuitable => note(ui, t, &af::global_unsuitable(lang, name)),
-                    GlobalState::Passive => note(ui, t, &af::global_passive(lang, name)),
                     GlobalState::Mouse => note(ui, t, &af::global_mouse(lang, name)),
                     GlobalState::Refused => note(ui, t, &af::global_refused(lang, name)),
                 }
@@ -1000,7 +999,7 @@ mod video_tests {
         let ctx = app.ctx.clone();
         ctx.enable_accesskit();
         app.logic_pass();
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 2600.0))), events, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 2800.0))), events, ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| app.ui_pass(ui));
         out.textures_delta.clear();
         out

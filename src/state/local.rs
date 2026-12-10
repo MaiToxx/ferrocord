@@ -92,6 +92,30 @@ impl FrameRate {
     }
 }
 
+/// Notifications lues à voix haute : quels messages reçus la voix de Windows lit. Réglage de
+/// cet ordinateur ; les `/tts` du salon affiché ont leur propre réglage, celui du compte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TtsNotifs {
+    /// Les messages qui produisent une notification, tous salons confondus.
+    All,
+    /// Les nouveaux messages du salon affiché.
+    Current,
+    #[default]
+    Never,
+}
+
+impl TtsNotifs {
+    const KEYS: [(TtsNotifs, &'static str); 3] = [(TtsNotifs::All, "tous"), (TtsNotifs::Current, "salon_affiche"), (TtsNotifs::Never, "jamais")];
+
+    fn key(self) -> &'static str {
+        Self::KEYS.iter().find(|(m, _)| *m == self).map_or("jamais", |(_, k)| k)
+    }
+
+    fn of(key: &str) -> Option<TtsNotifs> {
+        Self::KEYS.iter().find(|(_, k)| *k == key).map(|(m, _)| *m)
+    }
+}
+
 /// Mode streamer : ce qu'il masque ou coupe quand il est actif.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Streamer {
@@ -100,12 +124,14 @@ pub struct Streamer {
     pub hide_personal: bool,
     pub hide_invites: bool,
     pub mute_sounds: bool,
+    /// Activé à l'apparition d'OBS, XSplit ou Streamlabs, coupé à leur départ s'il l'a été ainsi.
+    pub auto: bool,
     pub mute_toasts: bool,
 }
 
 impl Default for Streamer {
     fn default() -> Self {
-        Streamer { on: false, hide_personal: true, hide_invites: true, mute_sounds: true, mute_toasts: true }
+        Streamer { on: false, hide_personal: true, hide_invites: true, mute_sounds: true, mute_toasts: true, auto: false }
     }
 }
 
@@ -131,6 +157,10 @@ pub struct LocalPrefs {
     /// Déclarer à Discord la progression réelle des quêtes (jeu détecté,
     /// vidéo lue) : coupé par défaut, voir `state::quests`.
     pub quest_progress: bool,
+    /// Bouton d'envoi à droite de la saisie (absent par défaut, comme dans le client).
+    pub send_button: bool,
+    /// Quels messages reçus sont lus à voix haute.
+    pub tts_notifs: TtsNotifs,
     pub streamer: Streamer,
     /// Journal local de débogage (`ferrocord.log`).
     pub debug_log: bool,
@@ -171,7 +201,7 @@ pub struct LocalPrefs {
 
 impl Default for LocalPrefs {
     fn default() -> Self {
-        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, frame_rate: FrameRate::Max120, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default(), spelling: Default::default() }
+        LocalPrefs { motion: Motion::System, intensity: Intensity::Full, frame_rate: FrameRate::Max120, saturation: 100, scroll_speed: 100, underline_links: false, role_colors: true, instant_tooltips: false, sticker_hints: true, quest_progress: false, send_button: false, tts_notifs: TtsNotifs::default(), streamer: Streamer::default(), debug_log: false, voice: Default::default(), audio: Default::default(), video: Default::default(), update_manifest: String::new(), games: Vec::new(), recent_games: Vec::new(), mobile: Default::default(), plugins: Default::default(), identity: Default::default(), look: Default::default(), keywords: Default::default(), friend_groups: Default::default(), windows: Default::default(), spelling: Default::default() }
     }
 }
 
@@ -216,6 +246,8 @@ const K_ROLES: &str = "couleur_roles";
 const K_TOOLTIPS: &str = "infobulles_immediates";
 const K_STICKER_HINTS: &str = "suggestions_autocollants";
 const K_QUEST_PROGRESS: &str = "progression_quetes";
+const K_SEND_BUTTON: &str = "bouton_envoi";
+const K_TTS_NOTIFS: &str = "notifications_vocales";
 const K_DEBUG: &str = "journal";
 const K_OFFLINE: &str = "historique_hors_ligne";
 const S_STREAMER: &str = "streamer";
@@ -224,6 +256,7 @@ const K_PERSONAL: &str = "masquer_infos_personnelles";
 const K_INVITES: &str = "masquer_invitations";
 const K_SOUNDS: &str = "couper_sons";
 const K_TOASTS: &str = "couper_notifications";
+const K_AUTO: &str = "automatique";
 const S_VOICE: &str = "vocal";
 const S_PEOPLE: &str = "personnes";
 const K_MUTE: &str = "muet";
@@ -239,8 +272,8 @@ impl LocalPrefs {
         format!(
             "# Réglages de cet ordinateur (Ferrocord) : ils ne partent pas chez Discord.\n\
              {K_MOTION} = \"{}\"\n{K_INTENSITY} = \"{}\"\n{K_FRAME_RATE} = \"{}\"
-{K_SATURATION} = {}\n{K_SCROLL} = {}\n{K_UNDERLINE} = {}\n{K_ROLES} = {}\n{K_TOOLTIPS} = {}\n{K_STICKER_HINTS} = {}\n{K_QUEST_PROGRESS} = {}\n{K_DEBUG} = {}\n\n\
-             [{S_STREAMER}]\n{K_ON} = {}\n{K_PERSONAL} = {}\n{K_INVITES} = {}\n{K_SOUNDS} = {}\n{K_TOASTS} = {}\n",
+{K_SATURATION} = {}\n{K_SCROLL} = {}\n{K_UNDERLINE} = {}\n{K_ROLES} = {}\n{K_TOOLTIPS} = {}\n{K_STICKER_HINTS} = {}\n{K_QUEST_PROGRESS} = {}\n{K_SEND_BUTTON} = {}\n{K_TTS_NOTIFS} = \"{}\"\n{K_DEBUG} = {}\n\n\
+             [{S_STREAMER}]\n{K_ON} = {}\n{K_PERSONAL} = {}\n{K_INVITES} = {}\n{K_SOUNDS} = {}\n{K_TOASTS} = {}\n{K_AUTO} = {}\n",
             self.motion.key(),
             self.intensity.key(),
             self.frame_rate.key(),
@@ -251,12 +284,15 @@ impl LocalPrefs {
             self.instant_tooltips,
             self.sticker_hints,
             self.quest_progress,
+            self.send_button,
+            self.tts_notifs.key(),
             self.debug_log,
             s.on,
             s.hide_personal,
             s.hide_invites,
             s.mute_sounds,
-            s.mute_toasts
+            s.mute_toasts,
+            s.auto
         ) + &self.voice_toml()
             + "\n"
             + &self.audio.to_toml()
@@ -350,6 +386,12 @@ impl LocalPrefs {
                 K_TOOLTIPS => flag(v, &mut p.instant_tooltips),
                 K_STICKER_HINTS => flag(v, &mut p.sticker_hints),
                 K_QUEST_PROGRESS => flag(v, &mut p.quest_progress),
+                K_SEND_BUTTON => flag(v, &mut p.send_button),
+                K_TTS_NOTIFS => {
+                    if let Some(m) = v.as_str().and_then(TtsNotifs::of) {
+                        p.tts_notifs = m;
+                    }
+                }
                 K_DEBUG => flag(v, &mut p.debug_log),
                 K_OFFLINE => {
                     if let Some(on) = v.as_bool() {
@@ -367,6 +409,7 @@ impl LocalPrefs {
                             K_INVITES => flag(v, &mut s.hide_invites),
                             K_SOUNDS => flag(v, &mut s.mute_sounds),
                             K_TOASTS => flag(v, &mut s.mute_toasts),
+                            K_AUTO => flag(v, &mut s.auto),
                             _ => {}
                         }
                     }
@@ -517,7 +560,7 @@ mod tests {
 
     #[test]
     fn file_round_trip_and_damaged_values() {
-        let mut p = LocalPrefs { motion: Motion::On, intensity: Intensity::Subtle, frame_rate: FrameRate::Max60, saturation: 40, scroll_speed: 250, underline_links: true, role_colors: false, instant_tooltips: true, sticker_hints: false, quest_progress: true, debug_log: true, update_manifest: "https://exemple.invalid/m\"a\\j.json".into(), ..Default::default() };
+        let mut p = LocalPrefs { motion: Motion::On, intensity: Intensity::Subtle, frame_rate: FrameRate::Max60, saturation: 40, scroll_speed: 250, underline_links: true, role_colors: false, instant_tooltips: true, sticker_hints: false, quest_progress: true, send_button: true, tts_notifs: TtsNotifs::Current, debug_log: true, update_manifest: "https://exemple.invalid/m\"a\\j.json".into(), ..Default::default() };
         p.streamer.on = true;
         p.streamer.mute_sounds = false;
         assert_eq!(LocalPrefs::parse(&p.to_toml()), Ok(p));
@@ -532,6 +575,17 @@ mod tests {
             assert_eq!(LocalPrefs::parse(&format!("images_par_seconde = {text}\n")).unwrap().frame_rate, want, "{text}");
         }
         assert_eq!((FrameRate::Screen.limit(), FrameRate::Max120.limit(), FrameRate::Max60.limit()), (None, Some(120), Some(60)));
+    }
+
+    /// Bouton d'envoi et notifications lues : absents du fichier, les valeurs d'avant ; valeur
+    /// illisible ignorée ; et qui lit quoi.
+    #[test]
+    fn send_button_and_spoken_notifications_defaults_and_scope() {
+        let d = LocalPrefs::parse("").unwrap();
+        assert!(!d.send_button && d.tts_notifs == TtsNotifs::Never);
+        let got = LocalPrefs::parse("bouton_envoi = true\nnotifications_vocales = \"tous\"\n").unwrap();
+        assert!(got.send_button && got.tts_notifs == TtsNotifs::All);
+        assert_eq!(LocalPrefs::parse("notifications_vocales = \"peut-etre\"\nbouton_envoi = 3\n").unwrap().tts_notifs, TtsNotifs::Never);
     }
 
     /// Plugins (lot P0) : la section `[plugins]` fait l'aller-retour ; les

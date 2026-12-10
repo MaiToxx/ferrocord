@@ -24,6 +24,9 @@ use std::sync::Arc;
 /// Proportions d'une tuile.
 pub(super) const RATIO: f32 = 16.0 / 9.0;
 
+/// Spectateurs nommés au plus dans la bulle du badge.
+pub(super) const VIEWER_NAMES: usize = 12;
+
 /// Ce qu'une tuile montre, lu du magasin avant le dessin.
 #[derive(Clone, Debug)]
 pub(super) struct TileView {
@@ -37,6 +40,9 @@ pub(super) struct TileView {
     pub muted: bool,
     pub deafened: bool,
     pub viewers: usize,
+    /// Noms des spectateurs (au plus [`VIEWER_NAMES`], puis « et N autres »), montrés
+    /// dans une bulle au survol du badge : tirés des données déjà reçues, sans requête.
+    pub viewer_names: Vec<String>,
     pub paused: bool,
     /// Direct regardé dont la connexion n'est pas encore établie.
     pub connecting: bool,
@@ -306,6 +312,13 @@ impl Screens {
         }
     }
 
+    /// Une tuile a déjà été dessinée dans la fenêtre principale à cette image
+    /// (la vue d'appel est donc là), ou la fenêtre n'est pas vue, ou une page opaque ou un voile la
+    /// recouvre : pas d'incrustation.
+    pub(super) fn main_busy(&self) -> bool {
+        self.hidden || self.keep || self.frozen || self.in_root.iter().any(|r| *r)
+    }
+
     /// Une tuile est montrée dans une fenêtre détachée.
     pub(super) fn detached_shown(&self) -> bool {
         !self.detached.is_empty()
@@ -344,6 +357,17 @@ pub(super) struct Cx<'a> {
     pub avoid: &'a [Rect],
     /// Petites tuiles de la bande des autres : marges réduites des surimpressions (calqués).
     pub compact: bool,
+}
+
+/// Texte de la bulle des spectateurs : un nom par ligne, puis « … et N autres »
+/// quand `total` dépasse les noms donnés.
+pub(super) fn viewers_tip(names: &[String], total: usize, lang: Lang) -> String {
+    let mut text = names.join("\n");
+    if total > names.len() {
+        text.push('\n');
+        text.push_str(&crate::i18n::table::video::f::viewers_more(lang, (total - names.len()) as u64));
+    }
+    text
 }
 
 /// Rectangle de proportions `size` centré dans `area`, aussi grand que possible.
@@ -514,6 +538,69 @@ fn overlay_button(ui: &mut egui::Ui, t: &Tokens, rect: Rect, id: egui::Id, tip: 
     r.on_hover_text(tip).clicked()
 }
 
+/// Geste fait sur la tuile incrustée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PipAct {
+    /// Clic sur la tuile : retour à l'appel.
+    Back,
+    /// Croix : arrêter de regarder le direct, ou fermer la caméra incrustée.
+    Close,
+}
+
+/// Dessine la tuile incrustée dans `rect` : l'image (ou l'avatar en attendant),
+/// le nom en bas à gauche, la croix en haut à droite. La taille de `rect` est
+/// celle que `VideoSink` retient : une petite tuile demande une basse définition.
+pub(super) fn pip_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, cx: &mut Cx<'_>) -> Option<PipAct> {
+    let t = cx.t;
+    let lang = cx.lang;
+    let id = ui.scope_id().with(("incrustee", &v.tile));
+    let resp = ui.interact(rect, id, Sense::click());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, t.r_media(), t.call_tile_fill());
+    let small = FontId::proportional(t.typography.small);
+    let pad = t.spacing.media_gap.max(2.0);
+    match cx.screens.texture(ui.ctx(), cx.sink, &v.tile, rect, &painter) {
+        Some((tid, size)) => {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.add(egui::epaint::RectShape::filled(contain(rect, size), t.r_media(), Color32::WHITE).with_texture(tid, uv));
+            if let Some(n) = v.state_note() {
+                painter.rect_filled(rect, t.r_media(), t.media_veil());
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, n.get(lang), small.clone(), t.on_media());
+            }
+        }
+        None => {
+            let side = (rect.height() * 0.38).min(rect.width() * 0.3);
+            let a = Rect::from_center_size(rect.center() - vec2(0.0, side * 0.15), Vec2::splat(side));
+            paint_avatar(ui, cx.images, t, a, &v.avatar, &v.who);
+            let note = v.state_note().unwrap_or(vt::WAITING);
+            painter.text(pos2(rect.center().x, a.bottom() + pad), egui::Align2::CENTER_TOP, note.get(lang), small.clone(), if t.calque() { t.on_media_dim() } else { t.colors.muted });
+        }
+    }
+    // Nom, en bas à gauche, qui s'arrête avant le bord.
+    let cross_side = t.typography.body + pad;
+    let mut job = egui::text::LayoutJob::simple_singleline(v.name.clone(), small, t.on_media());
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - pad * 4.0).max(0.0));
+    let name = painter.layout_job(job);
+    let pill = Rect::from_min_size(pos2(rect.left() + pad, rect.bottom() - pad - name.size().y - pad), name.size() + vec2(pad * 2.0, pad));
+    painter.rect_filled(pill, t.r_row(), t.media_veil());
+    painter.galley(pill.min + vec2(pad, pad / 2.0), name, t.on_media());
+    // Croix : pour un direct, arrêter de le regarder.
+    let stream = matches!(v.tile, Tile::Stream(_));
+    let tip = if stream { vt::STOP_WATCHING } else { vt::PIP_CLOSE }.get(lang);
+    let cross = Rect::from_min_size(pos2(rect.right() - cross_side - pad, rect.top() + pad), Vec2::splat(cross_side));
+    let closed = overlay_button(ui, t, cross, id.with("fermer"), tip, |p, r, c| crate::theme::icons::paint(crate::theme::icons::Icon::Close, p, r, c));
+    let back = vt::SHOW_CALL.get(lang);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, back));
+    let back_clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(back).clicked();
+    if closed {
+        Some(PipAct::Close)
+    } else if back_clicked {
+        Some(PipAct::Back)
+    } else {
+        None
+    }
+}
+
 /// Dessine une tuile dans `rect` ; rend le geste fait dessus.
 pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool, cx: &mut Cx<'_>) -> Option<TileAct> {
     if !ui.is_rect_visible(rect) {
@@ -682,6 +769,11 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
         painter.rect_filled(r, t.r_row(), t.media_veil());
         icons::paint(Glyph::Eye, &painter, Rect::from_center_size(pos2(r.left() + pad / 2.0 + icon / 2.0, r.center().y), Vec2::splat(icon)), t.on_media());
         painter.galley(pos2(r.left() + pad + icon, r.center().y - text.size().y / 2.0), text, t.on_media());
+        // Bulle des spectateurs au survol du badge.
+        if !v.viewer_names.is_empty() {
+            let tip = ui.interact(r, id.with("spectateurs"), Sense::hover());
+            tip.on_hover_text(viewers_tip(&v.viewer_names, v.viewers, lang));
+        }
     }
     let mut act = None;
     if let Some(b) = watch
@@ -817,6 +909,14 @@ pub(super) fn tile_ui(ui: &mut egui::Ui, rect: Rect, v: &TileView, focused: bool
 mod tests {
     use super::*;
 
+    /// Page opaque ou voile sur la fenêtre principale : l'incrustation est refusée.
+    #[test]
+    fn a_page_or_a_veil_blocks_the_floating_tile() {
+        assert!(!Screens::default().main_busy());
+        assert!(Screens { keep: true, ..Default::default() }.main_busy());
+        assert!(Screens { frozen: true, ..Default::default() }.main_busy());
+    }
+
     /// Fenêtre principale réduite avec une fenêtre détachée ouverte : la tuile
     /// détachée garde sa définition, celle de la fenêtre principale passe à (0, 0).
     #[test]
@@ -848,6 +948,7 @@ mod tests {
             muted: false,
             deafened: false,
             viewers: 0,
+            viewer_names: Vec::new(),
             paused,
             connecting,
             gave_up: false,
@@ -1011,6 +1112,7 @@ mod paint_tests {
             muted,
             deafened: false,
             viewers: 0,
+            viewer_names: Vec::new(),
             paused: false,
             connecting: false,
             gave_up: false,

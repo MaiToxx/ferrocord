@@ -98,8 +98,6 @@ pub(in crate::ui) struct RolesUi {
     add_query: String,
     picker: Option<IconPicker>,
     icon_failed: bool,
-    /// Aperçu : le brouillon du rôle ouvert prend un nom modifié dès qu'il existe (la barre s'affiche).
-    preview_dirty: bool,
     pub(super) members: super::members::MembersPage,
     pub(super) dialog: Option<super::member_roles::MemberDialog>,
 }
@@ -258,13 +256,6 @@ impl App {
         self.roles_admin.open = Some(role_id);
         self.roles_admin.tab = tab;
         true
-    }
-}
-
-impl App {
-    /// Aperçu : le rôle ouvert dans l'éditeur reçoit un nom modifié (la barre des modifications s'affiche).
-    pub fn preview_role_draft(&mut self) {
-        self.roles_admin.preview_dirty = true;
     }
 }
 
@@ -439,11 +430,6 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
     if stale {
         app.roles_admin.draft = Some(Draft { role: role_id, base: base.clone(), cur: base, icon: IconChange::Keep });
     }
-    if std::mem::take(&mut app.roles_admin.preview_dirty)
-        && let Some(d) = app.roles_admin.draft.as_mut()
-    {
-        d.cur.name.push_str(" (modifié)");
-    }
     if everyone && app.roles_admin.tab != Tab::Permissions {
         app.roles_admin.tab = Tab::Permissions;
     }
@@ -521,16 +507,13 @@ fn editor(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64, role_id: 
             }
         }
         if app.roles_admin.draft.as_ref().is_some_and(Draft::dirty) {
-            use super::super::settings::shell::{notice_reset, notice_save, notice_text};
-            // Préréglages calqués : texte et boutons communs à toutes les barres ; ailleurs, ceux d'avant.
-            let calque = t.calque();
             let notice = super::super::settings::shell::Notice {
-                text: if calque { notice_text(lang) } else { rt::UNSAVED.get(lang) },
-                ink: None,
-                reset: if calque { notice_reset(lang) } else { rt::RESET.get(lang) },
-                save: if calque { notice_save(lang, busy) } else { rt::SAVE.get(lang) },
+                lang,
+                message: None,
+                save: None,
                 busy,
                 can_save: true,
+                can_reset: true,
                 guard: app.guild_settings.guard,
             };
             (reset, save) = super::super::settings::shell::unsaved_notice(ui, t, super::super::settings::shell::notice_view(ui), &notice);
@@ -800,6 +783,18 @@ fn remove_dialog(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild_id: u64) {
 #[cfg(test)]
 pub(super) fn open_role_of_test(app: &App) -> Option<u64> {
     app.roles_admin.open
+}
+
+impl App {
+    /// Aperçu : le nom du rôle ouvert est changé (brouillon modifié) ; `false` si l'éditeur n'a pas encore de brouillon.
+    pub(in crate::ui) fn preview_role_draft(&mut self, refuse: bool) -> bool {
+        let Some(d) = self.roles_admin.draft.as_mut() else { return false };
+        d.cur.name.push_str(" (modifié)");
+        if refuse {
+            self.guild_settings.guard.refuse(&self.ctx);
+        }
+        true
+    }
 }
 
 #[cfg(test)]

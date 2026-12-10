@@ -383,6 +383,7 @@ impl App {
             (corners.nw, corners.ne) = (0, 0);
         }
         // La rangée des fichiers à envoyer est dans la carte, au-dessus du champ, séparée de lui par un filet.
+        let mut send_clicked = false;
         egui::Frame::new().fill(t.colors.bg3).stroke(t.border()).corner_radius(corners).inner_margin(egui::Margin::ZERO).show(ui, |ui| {
             // Pas d'écart d'éléments sous la rangée : ses 10 de marge basse sont les seuls.
             let spacing = ui.spacing().item_spacing.y;
@@ -408,6 +409,11 @@ impl App {
                         }
                         // « + » (joindre) à gauche du champ, le reste à droite.
                         // De gauche à droite, comme le client : GIF, autocollants, emojis, applications.
+                        // Bouton d'envoi (réglage local), tout à droite.
+                        if self.local.prefs.send_button {
+                            let ready = !self.input.draft.text.trim().is_empty() || self.has_attachments(cid);
+                            send_clicked = self.send_button(ui, &t, ready);
+                        }
                         self.apps_button(ui, &t);
                         let b = self.emoji_button(ui, &t);
                         // Autocollants et GIF à gauche de l'emoji, comme Discord (lot G).
@@ -464,7 +470,7 @@ impl App {
             });
             crate::sonde!(ui, "saisie.carte", crate::ui::releve::sonde::cadre(ui));
         });
-        if enter {
+        if enter || send_clicked {
             self.submit();
             ui.memory_mut(|m| m.request_focus(id));
         }
@@ -1100,6 +1106,31 @@ mod tests {
         h.key(Key::Enter, false);
         let sent = h.sent();
         assert_eq!(sent.iter().filter_map(content).collect::<Vec<_>>(), vec!["bonjour\nà tous"]);
+        assert_eq!(h.app.composer_text(), "");
+    }
+
+    /// Bouton d'envoi : absent par défaut ; une fois le réglage local posé, un clic envoie le
+    /// message comme la touche Entrée et vide la saisie.
+    #[test]
+    fn the_send_button_is_absent_by_default_and_sends_on_click() {
+        use crate::ui::tests::find;
+        let label = crate::i18n::table::s::t::SEND_MESSAGE.get(Lang::Fr);
+        let mut h = Harness::new();
+        h.app.ctx.enable_accesskit();
+        h.app.set_composer_text("bonjour");
+        h.frame(Vec::new());
+        let out = h.frame(Vec::new());
+        assert!(find(&out, label).is_none(), "pas de bouton d'envoi par défaut");
+        h.app.local.prefs.send_button = true;
+        h.frame(Vec::new());
+        let out = h.frame(Vec::new());
+        let at = find(&out, label).expect("bouton d'envoi").center();
+        h.sent();
+        h.frame(vec![egui::Event::PointerMoved(at), press(at, true)]);
+        h.frame(vec![press(at, false)]);
+        h.frame(Vec::new());
+        let sent = h.sent();
+        assert_eq!(sent.iter().filter_map(content).collect::<Vec<_>>(), vec!["bonjour"], "{sent:?}");
         assert_eq!(h.app.composer_text(), "");
     }
 

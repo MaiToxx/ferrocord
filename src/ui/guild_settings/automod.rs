@@ -306,11 +306,11 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
         match &mut d.rule.trigger {
             Trigger::Keyword { .. } | Trigger::Profile { .. } => {
                 ui.label(RichText::new(tx::KEYWORDS.get(lang)).small().color(t.colors.muted));
-                ui.add(egui::TextEdit::multiline(&mut d.keywords).desired_rows(3).desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.keywords).desired_rows(3).desired_width(f32::INFINITY)));
                 ui.label(RichText::new(tx::REGEX.get(lang)).small().color(t.colors.muted));
-                ui.add(egui::TextEdit::multiline(&mut d.regex).desired_rows(2).code_editor().desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.regex).desired_rows(2).desired_width(f32::INFINITY)).code_editor());
                 ui.label(RichText::new(tx::ALLOW.get(lang)).small().color(t.colors.muted));
-                ui.add(egui::TextEdit::multiline(&mut d.allow).desired_rows(2).desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.allow).desired_rows(2).desired_width(f32::INFINITY)));
             }
             Trigger::Preset { presets, .. } => {
                 for (code, label) in [(PRESET_PROFANITY, tx::PRESET_PROFANITY), (PRESET_SEXUAL, tx::PRESET_SEXUAL), (PRESET_SLURS, tx::PRESET_SLURS)] {
@@ -325,7 +325,7 @@ fn editor(ui: &mut egui::Ui, app: &mut App, guild: u64) {
                     }
                 }
                 ui.label(RichText::new(tx::ALLOW.get(lang)).small().color(t.colors.muted));
-                ui.add(egui::TextEdit::multiline(&mut d.allow).desired_rows(2).desired_width(f32::INFINITY));
+                ui.add(crate::ui::widgets::field_area(&t, egui::TextEdit::multiline(&mut d.allow).desired_rows(2).desired_width(f32::INFINITY)));
             }
             Trigger::MentionSpam { limit, raid } => {
                 ui.horizontal(|ui| {

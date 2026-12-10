@@ -128,6 +128,42 @@ async fn voice_handshake_and_audio_aes_gcm() {
     audio_both_ways(&[XCHACHA, AES, "xsalsa20_poly1305"], AES).await;
 }
 
+/// Voix prioritaire : mon op 5 porte le drapeau 4 (5 avec le micro) tant que la touche est tenue,
+/// redite quand elle change pendant que je parle ; celle d'un autre avec le drapeau 4 donne un
+/// événement `Priority`, une fois, et rien tant qu'aucune ne l'est.
+#[tokio::test]
+async fn voice_priority_flag_is_sent_and_read() {
+    let mut server = FakeVoice::start().await;
+    let (tx, mut rx) = start(&server, Box::new(Passthrough));
+    let mut c = server.accept().await;
+    let h = joined(&server, &mut c, &mut rx, &[AES]).await;
+    // Touche tenue avant de parler : le premier op 5 porte déjà le drapeau.
+    ctl(&tx, VoiceCtl::Priority(true)).await;
+    ctl(&tx, VoiceCtl::Opus(b"un".to_vec())).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 5);
+    assert_eq!(server.recv_audio(&h.cipher).await.3, b"un".to_vec());
+    // Relâchée pendant que je parle : l'op 5 est redite sans le drapeau.
+    ctl(&tx, VoiceCtl::Priority(false)).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 1);
+    ctl(&tx, VoiceCtl::Priority(true)).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 5);
+    ctl(&tx, VoiceCtl::Speaking(false)).await;
+    assert_eq!(c.recv_op(5).await["d"]["speaking"], 0);
+
+    // Réception : parole ordinaire (1), puis prioritaire (5), puis plus rien (0).
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": OTHER_SSRC, "speaking": 5}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Speaking { user_id: OTHER, speaking: true });
+    assert_eq!(next(&mut rx).await, VoiceEvent::Priority { user_id: OTHER, on: true });
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": OTHER_SSRC, "speaking": 5}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Speaking { user_id: OTHER, speaking: true }, "même drapeau : pas de second événement");
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": OTHER_SSRC, "speaking": 1}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Speaking { user_id: OTHER, speaking: true });
+    assert_eq!(next(&mut rx).await, VoiceEvent::Priority { user_id: OTHER, on: false });
+    c.send(json!({"op": 5, "d": {"user_id": OTHER.to_string(), "ssrc": OTHER_SSRC, "speaking": 0}})).await;
+    assert_eq!(next(&mut rx).await, VoiceEvent::Speaking { user_id: OTHER, speaking: false });
+    ctl(&tx, VoiceCtl::Disconnect).await;
+}
+
 /// Après un silence, l'horodatage saute le temps écoulé (horloge du micro) :
 /// la reprise ne paraît pas en retard à ceux qui écoutent.
 #[tokio::test]

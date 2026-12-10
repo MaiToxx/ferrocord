@@ -55,7 +55,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
     crate::ui::settings::shell::switch_label(ui, &mut d.enabled, tx::WELCOME_ENABLED.get(lang));
     ui.add_space(t.spacing.item_y);
     ui.label(RichText::new(tx::WELCOME_DESCRIPTION.get(lang)).family(crate::ui::fonts::demi()).strong());
-    ui.add(egui::TextEdit::multiline(&mut d.screen.description).char_limit(WELCOME_DESCRIPTION_MAX).desired_rows(2).desired_width(f32::INFINITY));
+    ui.add(crate::ui::widgets::field_area(t, egui::TextEdit::multiline(&mut d.screen.description).char_limit(WELCOME_DESCRIPTION_MAX).desired_rows(2).desired_width(f32::INFINITY)));
     ui.label(RichText::new(f::options_of(lang, d.screen.description.chars().count(), WELCOME_DESCRIPTION_MAX)).small().color(t.colors.muted));
     ui.add_space(t.spacing.category_gap);
     ui.label(RichText::new(tx::WELCOME_CHANNELS.get(lang)).family(crate::ui::fonts::demi()).strong());
@@ -76,7 +76,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
                 ui.horizontal(|ui| {
                     crate::ui::welcome::emoji_icon(ui, c.emoji_id, c.emoji_name.as_deref(), t.typography.body * 1.3);
                     let mut name = crate::state::emoji::field_text(c.emoji_name.as_deref().unwrap_or_default());
-                    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(t.layout.card_width * 0.3)).changed() {
+                    if ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(&mut name).desired_width(t.layout.card_width * 0.3))).changed() {
                         // Emoji retapé : un emoji Unicode, plus le personnalisé d'avant.
                         c.emoji_id = None;
                         c.emoji_name = crate::state::emoji::from_field(&name);

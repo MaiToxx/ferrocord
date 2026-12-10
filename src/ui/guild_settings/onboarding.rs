@@ -104,7 +104,7 @@ pub(in crate::ui) fn show(app: &mut App, ui: &mut egui::Ui, t: &Tokens, guild: u
                     ui.horizontal(|ui| {
                         crate::ui::welcome::emoji_icon(ui, opt.emoji_id, opt.emoji_name.as_deref(), t.typography.body * 1.3);
                         let mut name = crate::state::emoji::field_text(opt.emoji_name.as_deref().unwrap_or_default());
-                        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(t.layout.card_width * 0.3)).changed() {
+                        if ui.add(crate::ui::widgets::field_edit(t, egui::TextEdit::singleline(&mut name).desired_width(t.layout.card_width * 0.3))).changed() {
                             opt.emoji_id = None;
                             opt.emoji_animated = false;
                             opt.emoji_name = crate::state::emoji::from_field(&name);

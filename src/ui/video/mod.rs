@@ -3,7 +3,8 @@
 //! est un bandeau au-dessus de la conversation, `call_band.rs`, qui reprend
 //! les tuiles d'ici dès qu'une vidéo est là). Grille de tuiles
 //! (caméra ou avatar), directs avec « Regarder », tuile mise en avant avec
-//! une bande des autres, plein écran (F11, double-clic), fenêtres détachées
+//! une bande des autres, discussion du salon à côté de l'appel (volet
+//! redimensionnable), plein écran (F11, double-clic), fenêtres détachées
 //! (viewports immédiats, « toujours au-dessus »), barre de contrôle (micro,
 //! sourdine, caméra, partage, quitter), bandeau du partage en cours, et
 //! indicateur dans le panneau vocal tant que caméra ou partage sont actifs.
@@ -29,11 +30,11 @@ use crate::video::Quality;
 use eframe::egui::{self, pos2, vec2, Color32, Id, Rect, RichText, Sense, Vec2};
 use icons::Glyph;
 use std::collections::HashSet;
-use tiles::{grid, tile_ui, Cx, Screens, TileAct, TileView, RATIO};
+use tiles::{grid, pip_ui, tile_ui, Cx, PipAct, Screens, TileAct, TileView, RATIO};
 
 #[derive(Default)]
 pub(super) struct VideoUi {
-    /// Salons dont la discussion est affichée à la place de l'appel.
+    /// Salons dont la discussion est ouverte : à côté de l'appel, ou à sa place si la zone est étroite.
     pub(super) chat_open: HashSet<u64>,
     screens: Screens,
     /// Tuile en plein écran.
@@ -56,6 +57,35 @@ pub(super) struct VideoUi {
     /// Instant (temps d'egui) du dernier geste dans la vue d'appel : l'en-tête et les commandes
     /// des préréglages calqués s'effacent après [`IDLE_HIDE`] sans geste.
     last_activity: Option<f64>,
+    /// Tuiles dont j'ai fermé l'incrustation (croix), pour la durée de l'appel.
+    pip_dismissed: HashSet<Tile>,
+    /// La tuile incrustée est montrée à cette image (essais).
+    pip_open: bool,
+    /// Écart de la tuile incrustée au coin bas-droit de la fenêtre (`None` : la marge par défaut),
+    /// mis à jour quand on la fait glisser ; elle suit ainsi le coin quand la fenêtre change de taille.
+    pip_offset: Option<Vec2>,
+}
+
+/// Largeur de la tuile incrustée, en points : assez petite pour ne demander qu'une basse définition.
+const PIP_WIDTH: f32 = 320.0;
+/// Marge de la tuile incrustée au coin bas-droit de la fenêtre.
+const PIP_MARGIN: f32 = 16.0;
+/// Largeur minimale de la tuile incrustée dans une fenêtre étroite.
+const PIP_MIN: f32 = 160.0;
+
+/// Tuile à incruster hors de la vue d'appel : celle mise en avant si elle a de la vidéo, sinon le
+/// premier direct regardé (pas le mien), sinon la première caméra d'une autre personne. Rien pour
+/// les tuiles que `skip` écarte (détachées, croix, vidéo non reçue).
+fn pip_pick(infos: &[TileInfo], me: Option<u64>, focus: Option<&Tile>, skip: impl Fn(&TileInfo) -> bool) -> Option<TileInfo> {
+    let live = |i: &&TileInfo| {
+        !skip(i)
+            && match i.kind {
+                TileKind::Stream { watching, mine } => watching && !mine,
+                TileKind::Person { camera } => camera && Some(i.user_id) != me,
+            }
+    };
+    let rank = |i: &&TileInfo| (Some(&i.tile) != focus, !matches!(i.kind, TileKind::Stream { .. }));
+    infos.iter().filter(live).min_by_key(rank).cloned()
 }
 
 /// Secondes sans geste après lesquelles l'en-tête et les commandes de la vue d'appel s'effacent
@@ -185,6 +215,25 @@ fn fade_band(ui: &egui::Ui, rect: Rect, dark_at_top: bool, alpha: f32) {
 /// Hauteur du dégradé de la scène d'appel (valeur relevée sur le client).
 const FADE_HEIGHT: f32 = 160.0;
 
+/// Largeur minimale de la vue d'appel à côté de la discussion.
+const SPLIT_CALL_MIN: f32 = 360.0;
+/// Largeur minimale de la discussion à côté de l'appel.
+const SPLIT_CHAT_MIN: f32 = 340.0;
+/// Part de la zone donnée à l'appel à l'ouverture de la discussion.
+const SPLIT_SHARE: f32 = 0.6;
+/// Rayon des coins droits de la scène d'appel quand la discussion est à côté (valeur relevée sur le client).
+const SPLIT_RADIUS: u8 = 8;
+
+/// La zone est assez large pour l'appel et la discussion côte à côte (jamais en disposition mobile).
+pub(in crate::ui) fn split_fits(avail: f32, mobile: bool) -> bool {
+    !mobile && avail >= SPLIT_CALL_MIN + SPLIT_CHAT_MIN
+}
+
+/// Largeurs extrêmes du volet de l'appel pour une zone de `avail`.
+pub(in crate::ui) fn split_range(avail: f32) -> (f32, f32) {
+    (SPLIT_CALL_MIN, (avail - SPLIT_CHAT_MIN).max(SPLIT_CALL_MIN))
+}
+
 impl App {
     /// Salon ouvert = salon vocal (pas une conférence), ou appel de MP où je
     /// suis, mis en plein cadre : sinon l'appel d'un MP est un bandeau
@@ -195,13 +244,26 @@ impl App {
     }
 
     /// Appelé au début de la zone du salon : dessine la vue d'appel et rend
-    /// `true`, ou, discussion ouverte, une bande « Revenir à l'appel ».
+    /// `true`, ou, discussion ouverte, rend `false` pour que la discussion
+    /// vienne dans la place restante. Zone assez large : l'appel reste à
+    /// gauche dans un volet redimensionnable (ses tuiles restent affichées,
+    /// donc leurs vidéos continuent d'arriver) ; sinon (mobile, fenêtre
+    /// étroite) une bande « Revenir à l'appel » remplace l'appel.
     pub(super) fn call_view_hook(&mut self, ui: &mut egui::Ui, cid: u64) -> bool {
         if !self.is_call_place(cid) {
             return false;
         }
         if self.video_ui.chat_open.contains(&cid) {
             let t = self.theme.clone();
+            let avail = ui.available_width();
+            if split_fits(avail, crate::ui::mobile::is_active(ui.ctx())) {
+                let (min, max) = split_range(avail);
+                let default = (avail * SPLIT_SHARE).clamp(min, max);
+                egui::Panel::left("call_split").frame(egui::Frame::new()).show_separator_line(false).default_size(default).size_range(min..=max).show(ui, |ui| {
+                    self.call_view(ui, cid, true);
+                });
+                return false;
+            }
             let mut back = false;
             egui::Panel::top("call_back").frame(egui::Frame::new().fill(t.colors.bg1).inner_margin(crate::ui::chat_head::head_margin(&t, t.spacing.chat_head_x))).show(ui, |ui| {
                 back = ui.button(vt::SHOW_CALL.get(self.lang)).clicked();
@@ -211,7 +273,7 @@ impl App {
             }
             return false;
         }
-        self.call_view(ui, cid);
+        self.call_view(ui, cid, false);
         true
     }
 
@@ -264,6 +326,16 @@ impl App {
             muted: person && st.is_some_and(|s| s.muted()),
             deafened: person && st.is_some_and(|s| s.deafened()),
             viewers: conn.map_or(0, |c| c.viewers.len()),
+            viewer_names: conn.map_or_else(Vec::new, |c| {
+                c.viewers
+                    .iter()
+                    .take(tiles::VIEWER_NAMES)
+                    .map(|id| match v.state(*id) {
+                        Some(s) => self.voice_who(s).0,
+                        None => crate::i18n::table::voice::t::UNKNOWN_USER.get(self.lang).to_string(),
+                    })
+                    .collect()
+            }),
             paused: conn.is_some_and(|c| c.paused),
             connecting: conn.is_some_and(|c| matches!(c.state, StreamConnState::Requested | StreamConnState::Connecting { .. })),
             gave_up: matches!(&i.tile, Tile::Stream(k) if self.store.video.gave_up(k)),
@@ -299,7 +371,7 @@ impl App {
         crate::ui::motion::hover(ctx, Id::unique("ferrocord.appel.commandes"), shown)
     }
 
-    fn call_view(&mut self, ui: &mut egui::Ui, cid: u64) {
+    fn call_view(&mut self, ui: &mut egui::Ui, cid: u64, split: bool) {
         let t = self.theme.clone();
         let lang = self.lang;
         let joined = self.store.voice.me.is_some_and(|m| m.channel_id == cid);
@@ -307,15 +379,29 @@ impl App {
         let count = self.store.voice.count(cid) as u64;
         // Appel d'un MP en plein cadre : la discussion est sous le bandeau, on y revient en réduisant l'appel.
         let dm = self.store.voice.channel(cid).is_none();
-        let (back, back_tip) = if dm { (vt::SHRINK, vt::SHRINK_TIP) } else { (vt::SHOW_CHAT, vt::SHOW_CHAT_TIP) };
-        let (back_icon, back_name) = if dm { (Icon::ChevronDown, vt::SHRINK) } else { (Icon::Chat, vt::SHOW_CHAT) };
+        // Discussion à côté de l'appel : le même bouton la referme.
+        let (back, back_tip) = if dm {
+            (vt::SHRINK, vt::SHRINK_TIP)
+        } else if split {
+            (vt::HIDE_CHAT, vt::HIDE_CHAT_TIP)
+        } else {
+            (vt::SHOW_CHAT, vt::SHOW_CHAT_TIP)
+        };
+        let (back_icon, back_name) = if dm {
+            (Icon::ChevronDown, vt::SHRINK)
+        } else if split {
+            (Icon::Chat, vt::HIDE_CHAT)
+        } else {
+            (Icon::Chat, vt::SHOW_CHAT)
+        };
         let calque = t.calque();
         let stage = ui.available_rect_before_wrap();
         // Préréglages calqués : scène noire sous tout, tuiles sur toute la scène, en-tête et commandes
         // en surimpression (dégradé derrière) qui s'effacent au repos.
         let k = if calque { self.call_overlay_opacity(ui, joined, stage) } else { 1.0 };
         if calque {
-            ui.painter().rect_filled(stage, 0.0, t.call_stage_bg());
+            let corners = if split { egui::CornerRadius { nw: 0, sw: 0, ne: SPLIT_RADIUS, se: SPLIT_RADIUS } } else { egui::CornerRadius::ZERO };
+            ui.painter().rect_filled(stage, corners, t.call_stage_bg());
             // Dans un `Ui` à part : la bande des autres tuiles ne doit pas avancer le curseur des panneaux.
             let mut scene = ui.new_child(egui::UiBuilder::new().max_rect(stage));
             self.call_tiles_ui(&mut scene, cid, stage.shrink(t.spacing.chat_pad), false);
@@ -362,6 +448,8 @@ impl App {
         });
         if open_chat && dm {
             self.calls_ui.band.wide = None;
+        } else if open_chat && split {
+            self.video_ui.chat_open.remove(&cid);
         } else if open_chat {
             self.video_ui.chat_open.insert(cid);
         }
@@ -625,9 +713,63 @@ impl App {
         if let Some(d) = self.store.stream_deadline(now) {
             ui.ctx().request_repaint_after(d);
         }
+        self.video_pip(ui);
         self.video_popouts(ui);
         self.video_fullscreen(ui);
         self.video_ui.screens.end_frame(&self.store.video.sink);
+    }
+
+    /// Tuile incrustée : hors de la vue d'appel (aucune tuile dessinée dans la fenêtre principale,
+    /// ni plein écran), un direct regardé ou une caméra flotte au coin bas-droit, déplaçable.
+    /// Elle est dessinée à sa petite taille, donc `VideoSink` n'en demande qu'une basse définition ;
+    /// un clic ramène à l'appel, la croix arrête de regarder. Aucun redessin de sa part : seules les
+    /// images reçues réveillent l'interface.
+    fn video_pip(&mut self, ui: &mut egui::Ui) {
+        self.video_ui.pip_open = false;
+        let Some(call) = self.store.voice.me else {
+            self.video_ui.pip_dismissed.clear();
+            return;
+        };
+        if self.video_ui.fullscreen.is_some() || self.video_ui.screens.main_busy() {
+            return;
+        }
+        let me = self.store.me.as_ref().map(|m| m.id);
+        let infos = self.store.call_tiles(call.channel_id);
+        let skip = |i: &TileInfo| self.store.video.popped.contains(&i.tile) || self.video_ui.pip_dismissed.contains(&i.tile) || (matches!(i.kind, TileKind::Person { .. }) && self.video_ui.no_video.contains(&i.user_id));
+        let Some(info) = pip_pick(&infos, me, self.store.video.focus.as_ref(), skip) else { return };
+        let view = self.tile_view(info);
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let t = self.theme.clone();
+        let lang = self.lang;
+        let w = PIP_WIDTH.min((screen.width() - 2.0 * PIP_MARGIN).max(PIP_MIN));
+        let size = vec2(w, w / RATIO);
+        // Placée à chaque image d'après son écart au coin bas-droit : agrandir la fenêtre l'y suit.
+        let offset = self.video_ui.pip_offset.unwrap_or(Vec2::splat(PIP_MARGIN));
+        let at = screen.right_bottom() - offset - size;
+        let mut act = None;
+        let area = egui::Area::new(Id::unique("ferrocord.video-incrustee")).order(egui::Order::Foreground).current_pos(at).movable(true).constrain(true).show(&ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let mut cx = Cx { t: &t, lang, images: &self.images, sink: &self.store.video.sink, screens: &mut self.video_ui.screens, avoid: &[], compact: true };
+            act = pip_ui(ui, rect, &view, &mut cx);
+        });
+        if area.response.dragged() {
+            self.video_ui.pip_offset = Some(screen.right_bottom() - area.response.rect.right_bottom());
+        }
+        self.video_ui.pip_open = true;
+        match act {
+            Some(PipAct::Back) => {
+                self.show_call(call.guild_id, call.channel_id);
+                self.store.video_focus(Some(view.tile.clone()));
+            }
+            Some(PipAct::Close) => match &view.tile {
+                Tile::Stream(key) => self.store.video_stop_watching(key),
+                tile => {
+                    self.video_ui.pip_dismissed.insert(tile.clone());
+                }
+            },
+            None => {}
+        }
     }
 
     /// Vue d'une seule tuile (plein écran, fenêtre détachée).
@@ -776,6 +918,12 @@ impl App {
         }
     }
 
+    /// Ouvre un salon vocal avec sa discussion à côté de l'appel (aperçu, tests).
+    pub fn show_call_chat(&mut self, guild: Option<u64>, channel: u64) {
+        self.show_call(guild, channel);
+        self.video_ui.chat_open.insert(channel);
+    }
+
     /// Met une tuile en plein écran (tests).
     #[cfg(test)]
     pub(super) fn set_fullscreen(&mut self, tile: Option<Tile>) {
@@ -901,6 +1049,147 @@ mod render_tests {
         // Échec rangé : ce n'est plus une connexion en cours.
         app.store.apply(Event::Stream(StreamEvent::Failed { key, why: "refusé".into() }));
         assert!(!painted(&mut app, connecting));
+    }
+
+    /// Deux images reçues pour le direct, sans passer par la vue d'appel.
+    fn feed(app: &mut App, key: &str) {
+        let sink = app.video_sink();
+        for step in 1..=2 {
+            frame(app, Vec::new());
+            sink.push(Tile::Stream(key.to_string()), &crate::state::video::test_pattern(64, 36, step, 7));
+        }
+        frame(app, Vec::new());
+        frame(app, Vec::new());
+    }
+
+    /// Hors de la vue d'appel, le direct regardé flotte à sa petite taille : une basse définition
+    /// est demandée, plus petite que celle de la vue d'appel, où la tuile incrustée disparaît.
+    #[test]
+    fn a_watched_stream_floats_small_outside_the_call_view() {
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        let tile = Tile::Stream(key.clone());
+        assert!(app.video_ui.pip_open, "tuile incrustée");
+        assert_eq!(app.video_textures(), 1, "image téléversée");
+        let small = app.store.video.sink.wanted_quality(&tile);
+        assert_eq!(small, (320, 180), "tuile de 320 × 180 points : la plus basse définition");
+        app.show_call(None, DM);
+        feed(&mut app, &key);
+        assert!(!app.video_ui.pip_open, "la vue d'appel reprend la tuile");
+        let big = app.store.video.sink.wanted_quality(&tile);
+        assert!(big.0 * big.1 > small.0 * small.1, "{big:?} contre {small:?}");
+    }
+
+    /// La croix arrête de regarder ; sans direct regardé ni caméra, aucune tuile ne flotte.
+    #[test]
+    fn the_floating_tile_cross_stops_watching() {
+        let lang = crate::i18n::language();
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        assert!(app.video_ui.pip_open);
+        crate::ui::tests::click(&mut app, vt::STOP_WATCHING.get(lang));
+        assert!(!app.store.video.watching(&key), "plus regardé");
+        frame(&mut app, Vec::new());
+        assert!(!app.video_ui.pip_open, "plus de tuile");
+        assert_eq!(app.store.video.sink.wanted_quality(&Tile::Stream(key)), (0, 0));
+    }
+
+    /// Un clic sur la tuile flottante ramène à l'appel, direct en avant.
+    #[test]
+    fn clicking_the_floating_tile_goes_back_to_the_call() {
+        let lang = crate::i18n::language();
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        assert!(app.video_ui.pip_open);
+        crate::ui::tests::click(&mut app, vt::SHOW_CALL.get(lang));
+        frame(&mut app, Vec::new());
+        assert!(!app.video_ui.pip_open, "retour à l'appel");
+        assert_eq!(app.store.video.focus, Some(Tile::Stream(key)));
+    }
+
+    /// Le retour à l'appel ferme la discussion de l'appel (zone étroite : elle remplaçait la vue).
+    #[test]
+    fn going_back_to_the_call_closes_its_chat() {
+        let lang = crate::i18n::language();
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        app.video_ui.chat_open.insert(DM);
+        crate::ui::tests::click(&mut app, vt::SHOW_CALL.get(lang));
+        assert!(!app.video_ui.chat_open.contains(&DM));
+    }
+
+    /// Rectangle de la tuile flottante après une image dans une fenêtre de `size`.
+    fn pip_rect(app: &mut App, size: egui::Vec2) -> Rect {
+        crate::ui::tests::frame_with(app, |raw| raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, size)));
+        app.ctx.memory(|m| m.area_rect(Id::unique("ferrocord.video-incrustee"))).expect("tuile flottante")
+    }
+
+    /// La tuile reste à `PIP_MARGIN` du coin bas-droit quand la fenêtre change de taille.
+    #[test]
+    fn the_floating_tile_follows_the_corner_when_the_window_resizes() {
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        for size in [vec2(1100.0, 720.0), vec2(1400.0, 900.0), vec2(900.0, 600.0)] {
+            // Deux images : la position est celle de la dernière taille.
+            pip_rect(&mut app, size);
+            let r = pip_rect(&mut app, size);
+            assert!((size.x - r.right() - PIP_MARGIN).abs() < 0.5 && (size.y - r.bottom() - PIP_MARGIN).abs() < 0.5, "{size:?} : {r:?}");
+        }
+    }
+
+    /// Sous une page opaque, aucune tuile ne flotte (et la vidéo n'est plus demandée).
+    #[test]
+    fn no_floating_tile_under_an_opaque_page() {
+        let (mut app, key) = watching();
+        create(&mut app, &key, false);
+        feed(&mut app, &key);
+        assert!(app.video_ui.pip_open);
+        assert!(app.open_settings("compte"));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.video_ui.pip_open && std::time::Instant::now() < end {
+            frame(&mut app, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.video_ui.pip_open, "page opaque : pas de tuile");
+        assert_eq!(app.store.video.sink.wanted_quality(&Tile::Stream(key)), (0, 0));
+    }
+
+    /// La bulle du badge liste les spectateurs déjà connus (voix du salon), sans requête.
+    #[test]
+    fn the_viewers_badge_lists_the_known_viewers_without_a_request() {
+        let (mut app, key) = watching();
+        app.store.apply(Event::Stream(StreamEvent::Create { key: key.clone(), rtc_server_id: None, rtc_channel_id: None, region: None, viewers: vec![ME, ALICE, 4040], paused: false }));
+        app.store.take_commands();
+        let views = app.tile_views(DM);
+        let v = views.iter().find(|v| v.tile == Tile::Stream(key.clone())).expect("tuile du direct");
+        assert_eq!((v.viewers, v.viewer_names.len()), (3, 3));
+        assert!(v.viewer_names.iter().all(|n| !n.is_empty()));
+        assert!(app.store.take_commands().is_empty(), "aucune requête");
+        let many: Vec<String> = (1..=12).map(|i| format!("n{i}")).collect();
+        let lang = crate::i18n::language();
+        assert_eq!(tiles::viewers_tip(&many[..2], 2, lang), "n1\nn2");
+        assert_eq!(tiles::viewers_tip(&many, 15, lang), format!("{}\n{}", many.join("\n"), vf::viewers_more(lang, 3)));
+    }
+
+    #[test]
+    fn the_floating_tile_prefers_the_focus_then_a_stream_then_a_camera_of_someone_else() {
+        let info = |tile: Tile, user_id, kind| TileInfo { tile, user_id, kind };
+        let cam = |u| info(Tile::Camera(u), u, TileKind::Person { camera: true });
+        let stream = info(Tile::Stream("call:1:9".into()), 9, TileKind::Stream { watching: true, mine: false });
+        let infos = vec![info(Tile::Camera(1), 1, TileKind::Person { camera: true }), cam(2), info(Tile::Camera(3), 3, TileKind::Person { camera: false }), stream.clone()];
+        let none = |_: &TileInfo| false;
+        assert_eq!(pip_pick(&infos, Some(1), None, none).map(|i| i.tile), Some(stream.tile.clone()), "un direct d'abord, jamais ma caméra");
+        assert_eq!(pip_pick(&infos, Some(1), Some(&Tile::Camera(2)), none).map(|i| i.tile), Some(Tile::Camera(2)), "la tuile en avant");
+        assert_eq!(pip_pick(&infos, Some(1), Some(&Tile::Camera(3)), none).map(|i| i.tile), Some(stream.tile.clone()), "la tuile en avant sans vidéo ne compte pas");
+        assert_eq!(pip_pick(&infos, Some(1), None, |i| i.tile == stream.tile).map(|i| i.tile), Some(Tile::Camera(2)), "direct écarté : la caméra");
+        assert_eq!(pip_pick(&infos, Some(1), None, |i| i.user_id != 3), None, "rien à montrer");
+        let mine = info(Tile::Stream("call:1:1".into()), 1, TileKind::Stream { watching: true, mine: true });
+        assert_eq!(pip_pick(&[mine], Some(1), None, none), None, "mon propre direct n'est pas incrusté");
     }
 
     /// Position des surimpressions d'une tuile mise en avant, au survol.

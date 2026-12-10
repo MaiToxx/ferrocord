@@ -11,6 +11,13 @@ pub mod t {
         ACT_PTT = "Appui pour parler (touche tenue)", "Push to talk (hold)";
         ACT_PTT2 = "Appui pour parler (second raccourci)", "Push to talk (second shortcut)";
         ACT_PTM = "Appui pour couper le micro (touche tenue)", "Push to mute (hold)";
+        ACT_PTP = "Voix prioritaire (touche tenue)", "Priority speaker (hold)";
+        ACT_INPUT_MODE = "Basculer entre appui-pour-parler et détection de la voix", "Toggle push to talk and voice activity";
+        ACT_STREAMER = "Activer ou couper le mode streamer", "Toggle streamer mode";
+        ACT_SOUNDBOARD = "Ouvrir ou fermer le tableau de sons", "Open or close the soundboard";
+        ACT_RETURN_VOICE = "Revenir au salon audio connecté", "Return to the connected voice channel";
+        ACT_PREV_MENTION = "Non lu avec mention précédent", "Previous unread mention";
+        ACT_NEXT_MENTION = "Non lu avec mention suivant", "Next unread mention";
         PTT_REQUIRED = "Ce salon demande l'appui-pour-parler", "This channel requires push to talk";
         PTT_SET_KEY = "Régler une touche", "Set a key";
         MUTE = "Couper le micro", "Mute";

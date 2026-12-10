@@ -202,7 +202,7 @@ fn one<'a>(ui: &mut egui::Ui, cx: &mut Cx, m: &'a Message, c: &'a Component, lin
         Component::Thumbnail(a) => gallery(ui, cx, std::slice::from_ref(&**a), hot),
         Component::Gallery(items) => gallery(ui, cx, items, hot),
         Component::File(a) => {
-            ui.add_space(t.spacing.media_gap);
+            ui.add_space(attachments::card_gap(ui, t));
             attachments::file_card(ui, t, cx.lang, cx.images.is_some(), a, hot);
         }
         Component::Separator { divider, large } => {

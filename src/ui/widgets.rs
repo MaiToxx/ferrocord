@@ -185,6 +185,12 @@ pub(crate) fn button(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str) -> Respons
     button_wide(ui, t, kind, text, 0.0)
 }
 
+/// Largeur qu'aura [`button`] pour ce texte (hors pied de fenêtre modale).
+pub(crate) fn button_width(ui: &Ui, t: &Tokens, kind: Kind, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), fonts::medium_font(t.typography.button), Color32::WHITE);
+    galley.size().x + 2.0 * if kind == Kind::Link { t.spacing.item_x } else { t.spacing.control_x }
+}
+
 /// Comme [`button`], large de `min_width` au moins (bouton pleine largeur d'un formulaire).
 pub(crate) fn button_wide(ui: &mut Ui, t: &Tokens, kind: Kind, text: &str, min_width: f32) -> Response {
     let (mut fill, mut hover, mut ink) = colors(t, kind);
@@ -1185,22 +1191,36 @@ mod tests {
         assert_eq!(galley.y - rect.top(), 10.0);
     }
 
-    /// Les pages de paramètres n'emploient plus les boutons d'egui : tout passe par `form`.
+    /// Les pages de paramètres (utilisateur, salon, serveur, apparence) n'emploient plus les
+    /// boutons d'egui : tout passe par `form`. Les champs de texte y passent par `field_edit` ou
+    /// `field_area` (la recherche de la colonne et le champ hexadécimal gardent leur taille).
+    /// Garde de source, ligne par ligne : un `TextEdit` construit sur une ligne puis enveloppé par
+    /// `field_edit` sur la suivante serait refusé à tort, et une construction écrite sur plusieurs
+    /// lignes peut passer à travers. C'est acceptable pour ce type de garde.
     #[test]
     fn settings_pages_use_the_form_buttons() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/settings");
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut files = vec![root.join("appearance.rs"), root.join("look.rs")];
+        for dir in ["settings", "channel_settings", "guild_settings"] {
+            files.extend(std::fs::read_dir(root.join(dir)).unwrap().flatten().map(|e| e.path()));
+        }
+        for path in files.into_iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
             let text = std::fs::read_to_string(&path).unwrap();
-            for (n, line) in text.lines().enumerate() {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // Les essais du fichier (après `mod tests`) ne comptent pas.
+            let code_part = text.split("#[cfg(test)]").next().unwrap_or(&text);
+            for (n, line) in code_part.lines().enumerate() {
                 let code = line.trim_start();
                 if code.starts_with("//") {
                     continue;
                 }
                 assert!(!code.contains("ui.button(") && !code.contains("egui::Button::new("), "{}:{} : bouton d'egui dans une page de paramètres", path.display(), n + 1);
+                let raw_edit = code.contains("egui::TextEdit::") && !code.contains("field_edit(") && !code.contains("field_area(");
+                // Deux champs gardent leur taille : la recherche de la colonne (nav.rs) et le champ
+                // hexadécimal en police monospace (look.rs). Seule leur ligne est exemptée : un
+                // nouveau champ brut dans ces fichiers est refusé.
+                let own_size = (name == "nav.rs" && code.starts_with("let edit = egui::TextEdit::singleline(text)")) || (name == "look.rs" && code.contains("TextStyle::Monospace"));
+                assert!(!raw_edit || own_size, "{}:{} : champ de texte brut dans une page de paramètres", path.display(), n + 1);
             }
         }
     }

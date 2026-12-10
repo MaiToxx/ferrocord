@@ -62,7 +62,7 @@ impl Want {
             OPEN => CallWant::Open(target),
             _ => CallWant::Keep,
         };
-        v.sync(&VoiceWant { call, muted: self.muted, deafened: self.deafened, audio: &self.prefs, force_ptt: false, listen_only: self.listen_only, bitrate: 64_000 });
+        v.sync(&VoiceWant { call, muted: self.muted, deafened: self.deafened, audio: &self.prefs, force_ptt: false, listen_only: self.listen_only, priority_ok: false, bitrate: 64_000 });
     }
 }
 

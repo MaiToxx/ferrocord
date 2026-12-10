@@ -42,8 +42,8 @@ pub(crate) fn set_toggles(want: ptt_keys::Toggles) {
     ptt_hook::sync_toggles(want);
 }
 
-/// Fronts des deux bascules globales depuis le dernier appel (micro, casque).
-pub(crate) fn take_toggles() -> [u32; 2] {
+/// Fronts des bascules globales depuis le dernier appel (micro, casque, mode d'entrée, mode streamer, tableau de sons).
+pub(crate) fn take_toggles() -> [u32; ptt_keys::TOGGLE_SLOTS] {
     ptt_hook::take_toggles()
 }
 
@@ -163,6 +163,8 @@ pub(crate) struct Settings {
     pub force_ptt: bool,
     /// Aucun droit de parler : seule la sortie est ouverte (le micro reste fermé).
     pub listen_only: bool,
+    /// La permission « Voix prioritaire » est là : la touche de voix prioritaire annonce le drapeau 4.
+    pub priority_ok: bool,
     /// Débit de l'encodeur voulu, en bits par seconde (0 : celui par défaut).
     pub bitrate: u32,
     /// Capture du son partagé d'un direct : ni touche d'appui-pour-couper ni
@@ -351,7 +353,7 @@ impl Voice {
             video_out: Vec::new(),
             clips: clips::Clips::new(),
             files: player::Files::default(),
-            ptt_targets: [None; 3],
+            ptt_targets: [None; ptt_keys::VOICE_SLOTS],
             rec: None,
             rec_out: Vec::new(),
         }
@@ -608,7 +610,8 @@ impl Voice {
         let mute_on = self.running.is_some();
         let mut want = self.ptt_targets;
         for (i, t) in want.iter_mut().enumerate() {
-            let live = if i == 2 { mute_on } else { on };
+            // L'appui-pour-couper et la voix prioritaire valent dans tous les modes, pendant un appel.
+            let live = if i >= 2 { mute_on } else { on };
             *t = t.filter(|_| live);
         }
         ptt_hook::sync_voice(want);
@@ -619,7 +622,7 @@ impl Drop for Voice {
     fn drop(&mut self) {
         self.stop();
         // Le vocal n'a plus besoin du crochet (les bascules de l'interface peuvent le garder).
-        ptt_hook::sync_voice([None; 3]);
+        ptt_hook::sync_voice([None; ptt_keys::VOICE_SLOTS]);
         for (_, r) in self.streams.drain() {
             let _ = r.tx.send(StreamMsg::Stop);
         }
@@ -629,9 +632,9 @@ impl Drop for Voice {
 impl VoiceLink for Voice {
     fn sync(&mut self, want: &VoiceWant<'_>) {
         let extras = crate::audio::dsp::Extras::current();
-        let same = self.settings.as_ref().is_some_and(|s| s.muted == want.muted && s.deafened == want.deafened && s.extras == extras && s.prefs == *want.audio && s.force_ptt == want.force_ptt && s.listen_only == want.listen_only && s.bitrate == want.bitrate);
+        let same = self.settings.as_ref().is_some_and(|s| s.muted == want.muted && s.deafened == want.deafened && s.extras == extras && s.prefs == *want.audio && s.force_ptt == want.force_ptt && s.listen_only == want.listen_only && s.priority_ok == want.priority_ok && s.bitrate == want.bitrate);
         if !same {
-            let s = Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, bitrate: want.bitrate, share: false };
+            let s = Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, priority_ok: want.priority_ok, bitrate: want.bitrate, share: false };
             self.send(Msg::Settings(s.clone()));
             self.clips.settings(&s);
             self.settings = Some(s);
@@ -652,7 +655,7 @@ impl VoiceLink for Voice {
             CallWant::Open(t) => {
                 let held = self.running.as_ref().is_some_and(|r| r.key.is(&t)) || self.expiring.as_ref().is_some_and(|(_, k)| k.is(&t));
                 if !held {
-                    let s = self.settings.clone().unwrap_or(Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, bitrate: want.bitrate, share: false });
+                    let s = self.settings.clone().unwrap_or(Settings { muted: want.muted, deafened: want.deafened, prefs: want.audio.clone(), extras, force_ptt: want.force_ptt, listen_only: want.listen_only, priority_ok: want.priority_ok, bitrate: want.bitrate, share: false });
                     self.start(&t, s);
                 }
             }
@@ -756,7 +759,7 @@ impl VoiceLink for Voice {
         Voice::record(self, c);
     }
 
-    fn set_ptt_keys(&mut self, k: [Option<PttKey<'_>>; 3]) {
+    fn set_ptt_keys(&mut self, k: [Option<PttKey<'_>>; ptt_keys::VOICE_SLOTS]) {
         let t = k.map(|k| k.and_then(|k| ptt_keys::target(&k)));
         if t != self.ptt_targets {
             self.ptt_targets = t;

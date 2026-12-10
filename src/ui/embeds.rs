@@ -10,7 +10,7 @@
 //! chargée (dimensions reçues, ou boîte fixe), et seules les copies servies
 //! par le proxy de Discord sont téléchargées : jamais le site d'origine.
 
-use super::attachments::{fit_box, tile_ui, Action, Hot, Tile};
+use super::attachments::{fit_box, lead_gap, tile_ui, tile_ui_round, Action, Hot, Tile};
 use super::player::{Clip, Hit};
 use super::viewer::ViewSrc;
 use crate::images::Images;
@@ -44,7 +44,51 @@ fn embed_text(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize,
 /// Embeds du message `m` ; `images` absent : mesure seule.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn embeds_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, m: &'a Message, doc: &Doc, zones: &mut Zones, hot: &mut Hot<'a>) {
-    embeds_list(ui, t, lang, images, m.id, &m.embeds, doc, zones, hot);
+    embeds_list(ui, t, lang, images, m.id, &m.embeds, !m.attachments.is_empty(), doc, zones, hot);
+}
+
+/// Images d'un embed (la sienne et celles des embeds de même adresse qui ne portent qu'une image),
+/// à montrer ensemble en mosaïque, comme le client. Quatre au plus : un tableau fixe, rien n'est alloué.
+#[derive(Clone, Copy)]
+struct Gallery<'a> {
+    /// Pour chaque image : l'index de son embed dans le message, l'embed et le média. L'index et
+    /// l'embed servent aux clés d'image et aux clics, comme si chaque image avait sa carte.
+    cells: [Option<(usize, &'a Embed, &'a EmbedMedia)>; MAX_GALLERY],
+    /// Nombre d'images rangées dans `cells`.
+    n: usize,
+    /// Embeds suivants absorbés par la carte (leurs images sont dans `cells`).
+    absorbed: usize,
+}
+
+/// Images d'une galerie d'embeds, au plus (comme le client).
+const MAX_GALLERY: usize = 4;
+
+impl<'a> Gallery<'a> {
+    const NONE: Gallery<'a> = Gallery { cells: [None; MAX_GALLERY], n: 0, absorbed: 0 };
+
+    /// Galerie de l'embed `list[i]` : rien (`n` à 0, aucun embed absorbé) sans embed suivant de même
+    /// adresse réduit à une image. Le regroupement ne dépend que du message : la mesure et le dessin
+    /// le recalculent à l'identique.
+    fn of(list: &'a [Embed], i: usize) -> Gallery<'a> {
+        let head = &list[i];
+        let Some(url) = head.url.as_deref().filter(|_| head.video.is_none() && !head.is_bare_media() && head.safety_notice().is_none()) else { return Gallery::NONE };
+        let mut g = Gallery::NONE;
+        if let Some(img) = &head.image {
+            g.cells[0] = Some((i, head, img));
+            g.n = 1;
+        }
+        for (j, e) in list.iter().enumerate().skip(i + 1) {
+            let Some(img) = e.image.as_ref().filter(|m| m.proxy_url.is_some()) else { break };
+            let alone = e.url.as_deref() == Some(url) && e.title.is_none() && e.description.is_none() && e.author.is_none() && e.provider.is_none() && e.fields.is_empty() && e.thumbnail.is_none() && e.video.is_none() && e.footer.is_none() && e.timestamp.is_none();
+            if g.n == MAX_GALLERY || !alone {
+                break;
+            }
+            g.cells[g.n] = Some((j, e, img));
+            g.n += 1;
+            g.absorbed += 1;
+        }
+        if g.absorbed == 0 { Gallery::NONE } else { g }
+    }
 }
 
 /// Embeds `list` du message `msg` : les siens, ou ceux de l'instantané d'un
@@ -52,14 +96,19 @@ pub(super) fn embeds_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: O
 /// d'une image porte l'empreinte de son adresse : les deux listes ne se
 /// confondent pas.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn embeds_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, list: &'a [Embed], doc: &Doc, zones: &mut Zones, hot: &mut Hot<'a>) {
+pub(super) fn embeds_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, list: &'a [Embed], above: bool, doc: &Doc, zones: &mut Zones, hot: &mut Hot<'a>) {
     // Réglages « Texte et images » : aperçus des liens, puis images et vidéos des liens.
     let shown = super::attachments::shown(ui.ctx());
     if !shown.embeds {
         return;
     }
     let mut et = EmbedText { doc, zones };
-    for (i, e) in list.iter().enumerate() {
+    // `first` : rien n'est encore posé sous le texte (ni pièce jointe, ni embed précédent).
+    let mut first = !above;
+    let mut i = 0;
+    while i < list.len() {
+        let e = &list[i];
+        i += 1;
         if e.is_bare_media() && !shown.link_media {
             continue;
         }
@@ -68,10 +117,14 @@ pub(super) fn embeds_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images:
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
             super::safety_card::card(ui, t, lang, images.is_some(), &n, now_ms, hot);
         } else if e.is_bare_media() {
-            bare_media(ui, t, lang, images, msg, i, e, hot);
+            bare_media(ui, t, lang, images, msg, i - 1, e, first, hot);
         } else {
-            card(ui, t, lang, images, msg, i, e, &mut et, hot);
+            // Embeds de même adresse réduits à une image : une seule carte, les images en mosaïque.
+            let gallery = if shown.link_media { Gallery::of(list, i - 1) } else { Gallery::NONE };
+            card(ui, t, lang, images, msg, i - 1, e, gallery, first, &mut et, hot);
+            i += gallery.absorbed;
         }
+        first = false;
     }
 }
 
@@ -156,7 +209,7 @@ fn media_tile<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>
 
 /// Aperçu fait d'un seul média : l'image, sans cadre.
 #[allow(clippy::too_many_arguments)]
-fn bare_media<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, hot: &mut Hot<'a>) {
+fn bare_media<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, first: bool, hot: &mut Hot<'a>) {
     let playable = clip(msg, index, e).is_some();
     let (slot, media, still) = match (&e.thumbnail, &e.image, &e.video) {
         (Some(m), _, _) => (EmbedSlot::Thumbnail, m, true),
@@ -169,7 +222,7 @@ fn bare_media<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Ima
     if media.proxy_url.is_none() && !playable {
         return;
     }
-    ui.add_space(t.spacing.media_gap);
+    ui.add_space(lead_gap(ui, t, first));
     let max = Vec2::new(ui.available_width().min(t.layout.media_width), t.layout.media_height);
     let size = fit_box(media.width, media.height, max, Tokens::icon_side(t.typography.body) * 2.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -201,24 +254,28 @@ fn bar_color(t: &Tokens, e: &Embed) -> Color32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, et: &mut EmbedText, hot: &mut Hot<'a>) {
-    ui.add_space(t.spacing.media_gap);
+fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, msg: u64, index: usize, e: &'a Embed, gallery: Gallery<'a>, first: bool, et: &mut EmbedText, hot: &mut Hot<'a>) {
+    ui.add_space(lead_gap(ui, t, first));
     let foot = footer_text(t, lang, e);
     // Vignette à droite (articles, liens, embeds riches) ; une vidéo la montre en grand.
     let side_thumb = e.thumbnail.as_ref().filter(|_| e.kind != EmbedKind::Video);
     let big = match (e.kind, &e.image, &e.thumbnail, &e.video) {
-        (_, Some(img), _, _) => Some((EmbedSlot::Image, img, true)),
-        (EmbedKind::Video, None, Some(th), _) => Some((EmbedSlot::Thumbnail, th, true)),
-        (EmbedKind::Video, None, None, Some(v)) if clip(msg, index, e).is_some() => Some((EmbedSlot::Image, v, false)),
+        _ if gallery.n >= 2 => None,
+        // Une seule image à montrer, celle d'un embed absorbé : sous sa propre clé.
+        _ if gallery.n == 1 => gallery.cells[0].map(|(k, owner, img)| (k, owner, EmbedSlot::Image, img, true)),
+        (_, Some(img), _, _) => Some((index, e, EmbedSlot::Image, img, true)),
+        (EmbedKind::Video, None, Some(th), _) => Some((index, e, EmbedSlot::Thumbnail, th, true)),
+        (EmbedKind::Video, None, None, Some(v)) if clip(msg, index, e).is_some() => Some((index, e, EmbedSlot::Image, v, false)),
         _ => None,
     };
+    let has_media = big.is_some() || gallery.n >= 2;
     let bar = t.shapes.embed_bar;
     let mut margin = t.embed_card_margin();
     margin.left = margin.left.saturating_add(bar.round().clamp(0.0, f32::from(i8::MAX)) as i8);
     let gap = t.embed_thumb_gap();
     // Boîte au plus aussi large que l'embed à image ; sans grand média (préréglages calqués), la
     // carte épouse son contenu jusqu'à `embed_fit_max`.
-    let fit_max = t.embed_fit_max(big.is_some());
+    let fit_max = t.embed_fit_max(has_media);
     let bound = ui.available_width().min(fit_max.unwrap_or(t.layout.embed_width));
     let bound_inner = t.embed_inner_width(bound, margin);
     // Vignette : bornée à la moitié de la largeur disponible, jamais à celle de la carte ajustée.
@@ -259,11 +316,20 @@ fn card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
                 tile_ui(ui, t, lang, images, rect, false, tile(e, msg, index, EmbedSlot::Thumbnail, th, true), hot);
             }
         });
-        if let Some((slot, media, still)) = big {
+        if let Some((k, owner, slot, media, still)) = big {
             let max = Vec2::new(inner_w, t.layout.media_height);
             let size = fit_box(media.width, media.height, max, Tokens::icon_side(t.typography.body) * 2.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            media_tile(ui, t, lang, images, rect, msg, index, slot, e, media, still, hot);
+            media_tile(ui, t, lang, images, rect, msg, k, slot, owner, media, still, hot);
+        } else if gallery.n >= 2 {
+            // Mosaïque du client, sur la largeur de la carte : les cases suivent le même gabarit que les pièces jointes.
+            let (size, cells) = super::mosaic::layout(gallery.n, inner_w, t.spacing.media_gap, t.r_media().nw);
+            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+            for (entry, cell) in gallery.cells.iter().flatten().zip(&cells) {
+                let (k, owner, media) = *entry;
+                let rect = Rect::from_min_size(area.min + cell.rect.min.to_vec2(), cell.rect.size());
+                tile_ui_round(ui, t, lang, images, rect, true, cell.radius, tile(owner, msg, k, EmbedSlot::Image, media, true), hot);
+            }
         }
         if let Some(text) = &foot {
             footer(ui, t, lang, images, msg, index, e, hot, text);
@@ -303,12 +369,23 @@ fn head<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, 
     }
 }
 
-/// Rangées de champs : ceux « en ligne » côte à côte (trois au plus par rangée), les autres seuls.
-fn field_rows(e: &Embed) -> Vec<std::ops::Range<usize>> {
+/// Champs « en ligne » par rangée, au plus : trois, deux quand une vignette occupe la colonne de
+/// droite (préréglages calqués, comme le client) ; trois ailleurs.
+fn fields_per_row(t: &Tokens, e: &Embed) -> usize {
+    if t.calque() && e.thumbnail.is_some() && e.kind != EmbedKind::Video { 2 } else { 3 }
+}
+
+/// Écart vertical total entre les rangées de champs et au-dessus du bloc : 8 dans les calqués ;
+/// sous le nom d'un champ : 2 (valeurs relevées sur le client).
+const FIELD_GAP: f32 = 8.0;
+const FIELD_NAME_GAP: f32 = 2.0;
+
+/// Rangées de champs : ceux « en ligne » côte à côte (`per_row` au plus par rangée), les autres seuls.
+fn field_rows(e: &Embed, per_row: usize) -> Vec<std::ops::Range<usize>> {
     let mut rows = Vec::new();
     let mut i = 0;
     while i < e.fields.len() {
-        let run = if e.fields[i].inline { e.fields[i..].iter().take(3).take_while(|f| f.inline).count() } else { 1 };
+        let run = if e.fields[i].inline { e.fields[i..].iter().take(per_row).take_while(|f| f.inline).count() } else { 1 };
         rows.push(i..i + run);
         i += run;
     }
@@ -319,15 +396,25 @@ fn field_rows(e: &Embed) -> Vec<std::ops::Range<usize>> {
 #[allow(clippy::too_many_arguments)]
 fn field_cell(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, n: usize, e: &Embed, et: &mut EmbedText, fit: bool) {
     let f = &e.fields[n];
+    // Calqué : 2 sous le nom (l'écart d'egui s'applique après l'élément posé).
+    let gap = ui.spacing().item_spacing.y;
+    if t.calque() {
+        ui.spacing_mut().item_spacing.y = FIELD_NAME_GAP;
+    }
     ui.add(egui::Label::new(RichText::new(&f.name).size(t.typography.button).family(crate::ui::fonts::demi()).strong().color(t.colors.text_strong)).wrap());
+    ui.spacing_mut().item_spacing.y = gap;
     embed_text(ui, t, lang, msg, index, n + 1, &f.value, et, fit);
 }
 
-/// Champs : ceux « en ligne » côte à côte (trois au plus par rangée), les
-/// autres sur toute la largeur.
+/// Champs : ceux « en ligne » côte à côte (trois au plus par rangée, deux avec une vignette dans
+/// les calqués), les autres sur toute la largeur.
 #[allow(clippy::too_many_arguments)]
 fn fields(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, e: &Embed, et: &mut EmbedText) {
-    for row in field_rows(e) {
+    for row in field_rows(e, fields_per_row(t, e)) {
+        // Calqué : 8 au-dessus du bloc et entre les rangées.
+        if t.calque() {
+            ui.add_space(FIELD_GAP - ui.spacing().item_spacing.y);
+        }
         ui.columns(row.len(), |cols| {
             for (col, n) in cols.iter_mut().zip(row.clone()) {
                 // Colonnes d'egui en mise en page justifiée : le texte y serait étiré.
@@ -387,7 +474,7 @@ fn natural(ui: &mut egui::Ui, t: &Tokens, lang: Lang, msg: u64, index: usize, e:
     };
     let mut column = probe(ui, next(), |ui| head(ui, t, lang, None, msg, index, e, &mut et, true, &mut hot));
     let spacing = ui.spacing().item_spacing.x;
-    for row in field_rows(e) {
+    for row in field_rows(e, fields_per_row(t, e)) {
         let cells = row.len();
         let widest = row.fold(0.0_f32, |w, k| w.max(probe(ui, next(), |ui| field_cell(ui, t, lang, msg, index, k, e, &mut et, true))));
         column = column.max(cells as f32 * widest + (cells - 1) as f32 * spacing);
@@ -501,6 +588,11 @@ mod tests {
     /// Passages sans fenêtre (écran de 1 200 × 4 000) d'une carte de largeur disponible `avail` :
     /// rectangle de la carte et zones déclarées au dernier passage.
     fn laid(preset: Preset, avail: f32, e: &Embed, doc: &Doc, images: Option<&Images>) -> (Rect, Vec<Rect>) {
+        laid_many(preset, avail, std::slice::from_ref(e), doc, images)
+    }
+
+    /// Comme [`laid`], pour plusieurs embeds d'un même message.
+    fn laid_many(preset: Preset, avail: f32, list: &[Embed], doc: &Doc, images: Option<&Images>) -> (Rect, Vec<Rect>) {
         let t = preset.tokens();
         let ctx = egui::Context::default();
         let mut out = (Rect::NOTHING, Vec::new());
@@ -513,7 +605,7 @@ mod tests {
                 let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail, 4000.0));
                 let mut hot = Hot::default();
                 let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                    embeds_list(ui, &t, Lang::Fr, images, 7, std::slice::from_ref(e), doc, &mut Zones::new(), &mut hot);
+                    embeds_list(ui, &t, Lang::Fr, images, 7, list, false, doc, &mut Zones::new(), &mut hot);
                 });
                 out = (r.response.rect, hot.rects());
             });
@@ -576,6 +668,85 @@ mod tests {
         let (rect, zones) = laid(Preset::Onyx, 800.0, &e, &Doc::default(), Some(&images));
         assert!(rect.width() < 300.0, "{}", rect.width());
         assert!(zones.iter().any(|z| z.width() == 80.0 && z.height() == 80.0), "{zones:?}");
+    }
+
+    /// Embeds de même adresse (un riche et trois images seules) : une seule carte, les quatre images en
+    /// mosaïque 2 × 2 plafonnée à 350, chacune gardant sa clé ; la hauteur mesurée est celle du dessin.
+    #[test]
+    fn same_url_embeds_become_one_gallery() {
+        let url = "https://exemple.invalid/article";
+        let one = |n: u32| Embed { url: Some(url.into()), image: Some(served(400 + n, 300)), ..Embed::default() };
+        let head = Embed { title: Some("Titre".into()), ..one(0) };
+        let list = vec![head.clone(), one(1), one(2), one(3)];
+        let images = Images::disabled(egui::Context::default());
+        let (card, zones) = laid_many(Preset::Onyx, 800.0, &list, &Doc::default(), Some(&images));
+        let cells: Vec<&Rect> = zones.iter().filter(|z| z.height() > 100.0).collect();
+        assert_eq!(cells.len(), 4, "quatre cases : {zones:?}");
+        let mut rows: Vec<f32> = cells.iter().map(|c| c.min.y).collect();
+        rows.dedup();
+        assert_eq!(rows.len(), 2, "en 2 × 2 : {cells:?}");
+        assert!(cells.iter().all(|c| c.height() == 173.0), "rangées de 173 : {cells:?}");
+        let mosaic_h = cells.iter().map(|c| c.max.y).fold(0.0, f32::max) - cells.iter().map(|c| c.min.y).fold(f32::MAX, f32::min);
+        assert_eq!(mosaic_h, 350.0, "plafond de 350");
+        assert!(cells.iter().all(|c| card.contains_rect(**c)), "toutes dans la même carte");
+        // Une seule carte : bien moins haute que quatre cartes séparées.
+        let (alone, _) = laid_many(Preset::Onyx, 800.0, std::slice::from_ref(&head), &Doc::default(), Some(&images));
+        assert!(card.height() > alone.height() && card.height() < alone.height() + 3.0 * 173.0, "{} / {}", card.height(), alone.height());
+        // Mesure (sans images) = dessin.
+        let (measured, no_zone) = laid_many(Preset::Onyx, 800.0, &list, &Doc::default(), None);
+        assert_eq!(measured.height(), card.height());
+        assert!(no_zone.is_empty());
+        // Chaque case garde la clé d'image de son embed.
+        let keys: Vec<_> = (0..4).map(|k| Embed::image_ref(7, k, EmbedSlot::Image, list[k].image.as_ref().unwrap_or_else(|| panic!("image")))).collect();
+        assert!(keys.windows(2).all(|w| w[0] != w[1]));
+        // Une adresse différente, ou un embed qui porte du texte : pas de regroupement.
+        let other = Embed { url: Some("https://exemple.invalid/autre".into()), ..one(1) };
+        assert_eq!(Gallery::of(&[head.clone(), other], 0).absorbed, 0);
+        let texty = Embed { description: Some("autre".into()), ..one(1) };
+        assert_eq!(Gallery::of(&[head.clone(), texty], 0).absorbed, 0);
+        assert_eq!(Gallery::of(&list, 0).absorbed, 3);
+        // Cinq images : la cinquième reste seule, comme avant.
+        let five = [list.clone(), vec![one(4)]].concat();
+        assert_eq!(Gallery::of(&five, 0).absorbed, 3);
+    }
+
+    /// Deux champs en ligne par rangée avec une vignette (trois sinon) dans les calqués ; trois partout ailleurs.
+    #[test]
+    fn inline_fields_leave_room_for_the_thumbnail() {
+        let field = |n: &str| EmbedField { name: n.into(), value: "1".into(), inline: true };
+        let fields: Vec<EmbedField> = ["A", "B", "C", "D", "E", "F"].into_iter().map(field).collect();
+        let plain = Embed { fields: fields.clone(), ..Embed::default() };
+        let with_thumb = Embed { fields, thumbnail: Some(served(80, 80)), ..Embed::default() };
+        let (onyx, rouille) = (Preset::Onyx.tokens(), Preset::Rouille.tokens());
+        assert_eq!(field_rows(&plain, fields_per_row(&onyx, &plain)).len(), 2);
+        assert_eq!(field_rows(&with_thumb, fields_per_row(&onyx, &with_thumb)).len(), 3);
+        assert_eq!(field_rows(&with_thumb, fields_per_row(&rouille, &with_thumb)).len(), 2, "hors calque : inchangé");
+        let video = Embed { kind: EmbedKind::Video, ..with_thumb };
+        assert_eq!(fields_per_row(&onyx, &video), 3, "une vidéo montre sa vignette en grand");
+    }
+
+    /// Calqués : 8 entre deux rangées de champs ; ailleurs, l'écart d'egui (4).
+    #[test]
+    fn field_rows_are_8_apart_in_the_client_presets() {
+        let one = |name: &str| EmbedField { name: name.into(), value: "v".into(), inline: false };
+        let (e1, e2) = (Embed { fields: vec![one("A")], ..Embed::default() }, Embed { fields: vec![one("A"), one("B")], ..Embed::default() });
+        let cell = |p: Preset| {
+            let (t, ctx) = (p.tokens(), egui::Context::default());
+            let mut row = 0.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 4000.0))), ..Default::default() };
+            let mut run = ctx.run_ui(input, |ui| {
+                let mut et = EmbedText { doc: &Doc::default(), zones: &mut Zones::new() };
+                row = ui.scope(|ui| field_cell(ui, &t, Lang::Fr, 7, 0, 0, &e2, &mut et, false)).response.rect.height();
+            });
+            run.textures_delta.clear();
+            row
+        };
+        let h = |p: Preset, e: &Embed| laid(p, 800.0, e, &Doc::default(), None).0.height();
+        // Le contexte de l'essai garde le style d'egui : 3 entre deux éléments, que les calqués portent à 8 au total.
+        let spacing = egui::Style::default().spacing.item_spacing.y;
+        for (p, gap) in [(Preset::Onyx, 8.0), (Preset::Rouille, spacing)] {
+            assert_eq!(h(p, &e2) - h(p, &e1), cell(p) + gap, "{} : écart entre rangées", p.key());
+        }
     }
 
     /// Mesure et dessin d'un même message : même hauteur, avec la largeur sondée gardée dans le document.

@@ -262,7 +262,7 @@ Images jointes : tant qu'une image charge, la case montre un aperçu flou fait d
 | Niveau | Ce qui s'y trouve | Rendu |
 |---|---|---|
 | 0 | zones de l'application, paramètres en plein écran | aplats `bg0` à `bg2`, filets |
-| 1 | cartes dans le flux (embeds, fichiers, sondages, zone de saisie) | fond `bg1` ou `bg3`, contour `border`, pas d'ombre (`Tokens::card_frame`) |
+| 1 | cartes dans le flux (embeds, fichiers, sondages, zone de saisie) | fond `bg1` ou `bg3`, contour `border`, pas d'ombre (`Tokens::card_frame`) ; exceptions des calqués : fichier, sondage et invitation sur la surface des embeds (`content_card_frame`), carte de fichier avec l'ombre basse du client (`shadow_low`), carte audio sur `bg2` |
 | 2 | ce qui flotte (menus, infobulles, barre d'actions, carte de profil, sélecteurs, modales) | contour `border`, ombre `shadow` (`window_frame`, `float_frame`) |
 
 Ombres : menus et infobulles, décalage 0 × 6, flou 18 ; fenêtres, 0 × 12,
@@ -555,10 +555,13 @@ Dans les messages :
   barre de couleur de 4 à gauche ;
 - image : rayon 6, jamais de contour ;
 - plusieurs images d'un message : mosaïque de `media_width` au plus, écart de
-  4, rangées de 280 au plus, images recadrées sans déformation ; 2 côte à
+  4, rangées de 280 au plus (3 et 4 images : 350 de haut au plus, soit deux
+  rangées de 173 pour 4), images recadrées sans déformation ; 2 côte à
   côte, 3 avec une grande à gauche (deux tiers) et deux empilées, 4 en 2 × 2,
   puis des rangées de trois (5 = 2 + 3, 7 = 1 + 3 + 3, 8 = 2 + 3 + 3, 10 =
-  1 + 3 × 3). Les quatre coins extérieurs ont le rayon 8, les coins
+  1 + 3 × 3). Des embeds de même adresse dont les suivants ne portent qu'une
+  image (quatre au plus) forment une seule carte, leurs images en mosaïque, chacune
+  gardant la clé de son embed. Les quatre coins extérieurs ont le rayon 8, les coins
   intérieurs 2. Géométrie pure (`ui/mosaic.rs`), testée de 1 à 12 images ;
   les vidéos gardent leur lecteur et restent hors de la mosaïque.
 
@@ -845,6 +848,12 @@ sont en haut à droite, à 8 des bords, les spectateurs à gauche de la pastille
 survol sont en bas à droite, alignés sur l'étiquette du nom, et la barre de son du direct est à
 leur gauche, ou au-dessus d'eux quand la place manque. La croix du plein écran et l'épingle de
 la fenêtre détachée sont évitées. Les autres préréglages gardent les positions d'origine.
+Discussion d'un salon vocal : le bouton « Discussion » de l'en-tête l'ouvre à côté de l'appel quand la
+zone mesure au moins 700 (360 pour l'appel, 340 pour la discussion) hors disposition mobile : l'appel reste
+à gauche dans un volet redimensionnable (60 % au départ), coins droits de la scène arrondis à 8 dans les
+calqués, et ses tuiles restent affichées, donc leurs vidéos continuent d'arriver ; le même bouton
+(« Masquer la discussion ») la referme. Zone plus étroite ou mobile : la bande « Revenir à l'appel »
+remplace l'appel.
 
 ### Notifications
 Niveau 2 : fond `bg3`, contour, rayon 8, ombre de menu ; en bas de la
@@ -1075,7 +1084,7 @@ de durée ni de courbe.
   son retour dans les sources.
 - **Fenêtre inactive.** Quand la fenêtre n'est pas au premier plan, emojis,
   autocollants et GIF ne jouent plus d'eux-mêmes ; ce que le pointeur survole
-  joue encore (`Motion::in_window`) ; points d'écriture et squelettes battent à 12 images par seconde et la cadence est bornée à 60. Recouverte par un jeu plein écran, la fenêtre coupe ses animations (`platform::couverture`). C'est ce que dit le réglage des GIF
+  joue encore (`Motion::in_window`) ; points d'écriture et squelettes battent à 12 images par seconde et la cadence est bornée à 60. Recouverte par un jeu plein écran, la fenêtre coupe ses animations (`platform::couverture`). Cela vaut aussi pour l'incrustation « qui parle » affichée par-dessus le jeu : ses changements sont instantanés, sans fondu. C'est ce que dit le réglage des GIF
   (« quand la fenêtre est active »).
 - **Réglages.** Accessibilité > « Intensité des animations » (`local.toml`,
   `intensite_animations`) : `aucune` (tout est immédiat), `discrete` (fondus
@@ -1102,7 +1111,36 @@ de durée ni de courbe.
 - **Cartes de contenu.** Embeds, invitations, sondages, composants, pièces
   jointes et messages système sur `Tokens::card_fill()` (un cran plus clair
   que le fond dans les thèmes sombres calqués) ; marges d’embed par
-  `embed_card_margin()`.
+  `embed_card_margin()`. Dans Sombre, Onyx et Clair, la carte de fichier, le
+  sondage et l'invitation prennent la surface des embeds
+  (`content_card_frame()`) ; Cendre et les autres gardent `card_fill()`.
+- **Carte de fichier (calqués).** Feuille de 30 × 40, bouton icône de 32 à
+  droite (même action et même infobulle que l'ancien bouton texte, nom
+  accessible de l'infobulle), taille en `faint`, ombre basse du client : seule
+  exception à « pas d'ombre » du niveau 1, la règle de la référence la posant
+  sur cette carte.
+- **Sondage (calqués).** Carte de 472 au plus, marge 16 ; réponses de 50 au
+  moins, marges 16, 8 entre elles, 8 au-dessus de la liste et 16 dessous ; fond
+  de réponse gris à 8 %, aucun contour au repos, barre grise à 20 % ; ma
+  réponse : barre d'accent et contour clair de marque (accent en Clair), elle
+  l'emporte sur la gagnante d'un sondage terminé, barre et contour `online` ;
+  choix multiple : cases carrées de rayon 3.
+- **Invitation (calqués).** Carte de 432 au plus, marge 16 ; en-tête en gras
+  `muted` avec 12 dessous ; icône de 48 ; en ligne et membres précédés de
+  pastilles de 8 (`online`, gris), à 12 l'un de l'autre.
+- **Carte audio (calqués).** Fond `bg2` (base basse du client, exception à la
+  règle des cartes), marge 16, feuille de 30 × 40 devant le nom et la taille,
+  barre de commandes de 32 sur noir à 40 %, rayon 8, 4 au-dessus ; l'encre des
+  commandes passe du blanc au texte fort quand la barre reste trop claire (3:1).
+- **Message vocal (calqués).** Pastille de rayon 24 au gris du client à 12 %
+  (`tint_subtle()`), marge et écart de 12, bouton de 32 rempli de l'accent,
+  blanc à l'icône d'accent en lecture (l'accent reste en thème clair).
+- **Écarts des accessoires (calqués).** Au total, 2 avant le premier
+  accessoire (image, embed, sondage, invitation), 4 entre deux, 8 avant et
+  entre les cartes de fichier, d'audio et de message vocal ; l'écart d'egui
+  est compté (`lead_gap`, `card_gap`). Champs d'embed : deux par rangée avec
+  une vignette (trois sinon), 8 au-dessus du bloc et entre les rangées, 2 sous
+  le nom.
 - **Réactions.** Pastilles de `reaction_height()` (24) avec émoji de
   `reaction_emoji()` (16), compteur en demi-gras, sans contour hors « la
   mienne » ; le « + » n’apparaît qu’au survol du message.

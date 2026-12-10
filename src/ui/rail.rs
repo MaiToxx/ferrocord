@@ -490,6 +490,10 @@ impl App {
         if self.store.can_manage_guild(id) && crate::ui::menu::item(ui, &self.theme, gx::MANAGE_INVITES.get(lang), Some(crate::theme::icons::Icon::Link), false).clicked() {
             pick = Some(Pick::Invites(id));
         }
+        // Signaler le serveur (lot L47) : page du serveur dans Discord, dans le navigateur ; pas le sien.
+        if !self.store.owns_guild(id) && crate::ui::menu::item(ui, &self.theme, crate::i18n::table::messages::t::REPORT_SERVER.get(lang), Some(crate::theme::icons::Icon::Flag), false).clicked() {
+            super::links::open_in_browser(ui.ctx(), &super::links::guild_report_url(id));
+        }
         if !self.store.owns_guild(id) && crate::ui::menu::item(ui, &self.theme, gx::LEAVE_SERVER.get(lang), Some(crate::theme::icons::Icon::Logout), true).clicked() {
             pick = Some(Pick::Leave(id));
         }

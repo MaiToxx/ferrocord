@@ -165,12 +165,15 @@ struct WithMonitors<'a> {
     bridle: Bridle,
 }
 
-/// Bridage des déplacements du pointeur à 60 par seconde (audit 2, lot L12) : chaque
+/// Bridage des déplacements du pointeur à 30 par seconde (audit 2, lot L12) : chaque
 /// déplacement redessine toute la fenêtre, et une souris à 1 000 Hz la ferait redessiner à la
 /// cadence maximale alors que rien ne change sous elle entre deux images. Par fenêtre :
 /// seulement sans bouton enfoncé (glisser, sélection : jamais bridés) ; le dernier déplacement
 /// retenu part avant tout autre événement de la fenêtre (clic, molette, touche, sortie du
-/// pointeur, demande de dessin) et à son échéance, jamais perdu.
+/// pointeur) et à son échéance, jamais perdu. La demande de dessin ne le libère pas : une image
+/// qui reçoit un déplacement fait redemander une image à egui tout de suite ; si cette image de
+/// relance en recevait un autre, la chaîne tournerait à la limite d'images ; et comme cette
+/// relance existe toujours, 30 déplacements par seconde font 60 images en tout.
 #[derive(Default)]
 struct Bridle {
     held: std::collections::HashMap<winit::window::WindowId, rendu::cadence::Throttle<winit::event::WindowEvent>>,
@@ -209,7 +212,7 @@ impl Bridle {
             }
             return out;
         }
-        if held {
+        if held && !matches!(event, WindowEvent::RedrawRequested) {
             out.extend(self.release(now, id));
         }
         if forget {
@@ -568,9 +571,9 @@ mod bridle_tests {
         if let WindowEvent::CursorMoved { position, .. } = e { Some(position.x) } else { None }
     }
 
-    /// 1 000 déplacements par seconde : environ 60 transmis ; le dernier retenu part à son échéance.
+    /// 1 000 déplacements par seconde : environ 30 transmis ; le dernier retenu part à son échéance.
     #[test]
-    fn a_burst_of_moves_is_sent_at_sixty_per_second_and_the_last_is_delivered() {
+    fn a_burst_of_moves_is_sent_at_thirty_per_second_and_the_last_is_delivered() {
         let (id, t0) = (WindowId::dummy(), Instant::now());
         let mut b = Bridle::default();
         let mut sent = Vec::new();
@@ -581,11 +584,43 @@ mod bridle_tests {
             }
             sent.extend(b.route(now, id, moved(n as f64), true).iter().filter_map(x));
         }
-        assert!((55..=61).contains(&sent.len()), "{} déplacements transmis", sent.len());
+        assert!((28..=31).contains(&sent.len()), "{} déplacements transmis", sent.len());
         let due = b.next_due().expect("le dernier est retenu");
         sent.extend(b.due(due).iter().filter_map(|(_, e)| x(e)));
         assert_eq!(sent.last(), Some(&999.0), "dernier déplacement livré");
         assert!(b.next_due().is_none());
+    }
+
+    /// Cadence réelle d'une fenêtre à 120 images par seconde sous une souris à 1 000 Hz, avec le
+    /// comportement d'egui : une image n'a lieu qu'à la vsync suivante (pas de 8,3 ms) et
+    /// seulement si elle est demandée ; une demande naît d'un déplacement transmis ou de la
+    /// relance qu'egui pose après toute image qui a reçu un déplacement. On compte TOUTES les
+    /// images : sans le brideur à la bonne période, la chaîne déplacement + relance fait 120 images.
+    #[test]
+    fn redraw_requests_do_not_chain_into_a_full_rate_loop() {
+        let (id, t0) = (WindowId::dummy(), Instant::now());
+        let mut b = Bridle::default();
+        let (mut frames, mut requested, mut moved_since_frame, mut next_vsync) = (0u32, false, false, 0.0f64);
+        for n in 0..1000u64 {
+            let now = t0 + Duration::from_millis(n);
+            let mut events: Vec<WindowEvent> = b.due(now).into_iter().map(|(_, e)| e).collect();
+            events.extend(b.route(now, id, moved(n as f64), true));
+            if events.iter().any(|e| matches!(e, WindowEvent::CursorMoved { .. })) {
+                requested = true;
+                moved_since_frame = true;
+            }
+            if n as f64 >= next_vsync {
+                next_vsync += 1000.0 / 120.0;
+                if requested {
+                    frames += 1;
+                    // Relance d'egui : image redemandée tout de suite après une image avec déplacement.
+                    requested = moved_since_frame;
+                    moved_since_frame = false;
+                }
+            }
+        }
+        assert!(frames <= 61, "{frames} images en 1 s");
+        assert!(frames >= 50, "{frames} : assez pour suivre la main");
     }
 
     /// Un clic, une molette ou la sortie du pointeur reçoivent d'abord le dernier déplacement retenu.

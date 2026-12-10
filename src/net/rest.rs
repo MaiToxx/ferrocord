@@ -1061,6 +1061,9 @@ pub(super) async fn command_task(
             Cmd::Verification(c) => {
                 tasks.spawn(super::verification::run(ctx.clone(), c));
             }
+            Cmd::Home(c) => {
+                tasks.spawn(super::home::run(ctx.clone(), c));
+            }
             Cmd::AppDir(c) => {
                 tasks.spawn(super::appdir::run(ctx.clone(), c));
             }
@@ -1072,6 +1075,9 @@ pub(super) async fn command_task(
             }
             Cmd::Suggestions(c) => {
                 tasks.spawn(super::suggestions::run(ctx.clone(), c));
+            }
+            Cmd::Gift(c) => {
+                tasks.spawn(super::gifts::run(ctx.clone(), c));
             }
             Cmd::Inventory(c) => {
                 tasks.spawn(super::inventory::run(ctx.clone(), c));

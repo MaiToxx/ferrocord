@@ -14,6 +14,7 @@
 //!    « mentions » (moi, @everyone/@here, un de mes rôles, sauf si le
 //!    serveur les ignore) ou « rien ». Un MP notifie toujours.
 
+use super::local::TtsNotifs;
 use super::model::{Guild, Message};
 use super::relations::RelKind;
 use super::store::Store;
@@ -444,6 +445,32 @@ pub fn truncate(s: &str, max: usize) -> String {
 pub fn alert(store: &Store, m: &Message, focused: bool, lang: Lang, h24: bool) -> Option<Alert> {
     let kind = decide(&store.account.notifs, &facts(store, m, focused))?;
     Some(alert_of(store, m, kind, lang, h24))
+}
+
+/// Texte à lire à voix haute pour le message ordinaire `m`, selon « Notifications lues à voix
+/// haute » : « Salon affiché » lit tout nouveau message du salon ouvert (ni les miens, ni ceux
+/// d'un bloqué) ; « Tous les salons » lit ceux qui produisent une notification, salons muets et
+/// niveaux respectés, sans tenir compte de la fenêtre ouverte sur le salon ; « Jamais » ne lit rien.
+/// Un `/tts` du salon affiché, déjà lu par la commande du compte, n'est pas lu deux fois.
+pub fn spoken(store: &Store, m: &Message, mode: TtsNotifs, lang: Lang, h24: bool) -> Option<String> {
+    if mode == TtsNotifs::Never {
+        return None;
+    }
+    let f = facts(store, m, false);
+    if f.author == f.me || f.blocked {
+        return None;
+    }
+    let open = store.channel == Some(m.channel_id);
+    if m.meta.tts && open && store.account.bool(Key::TtsCommand).unwrap_or(false) {
+        return None;
+    }
+    let reads = match mode {
+        TtsNotifs::Current => open,
+        TtsNotifs::All => decide(&store.account.notifs, &f).is_some(),
+        TtsNotifs::Never => false,
+    };
+    let text = body(store, m, lang, h24);
+    (reads && !text.is_empty()).then(|| format!("{} : {text}", m.author))
 }
 
 /// Contenu de la notification de `m`, sans décider s'il en faut une (mots-clés
@@ -956,6 +983,31 @@ mod tests {
         assert_eq!((dm.kind, dm.place.clone(), dm.body.as_str()), (Kind::Message, None, "coucou"));
         assert_eq!(dm.header.as_deref(), Some("Direct Messages"));
         assert_eq!(dm.without_preview(Lang::En).body, "New message");
+    }
+
+    /// Notifications lues à voix haute : « Salon affiché » lit un message ordinaire du salon
+    /// ouvert, pas les miens ni ceux d'un autre salon ; « Tous les salons » suit la décision de
+    /// notification ; « Jamais » ne lit rien.
+    #[test]
+    fn spoken_messages_follow_the_setting() {
+        let mut s = store();
+        s.channel = Some(CHAN);
+        let here = msg(CHAN, Some(G), "salut **toi**");
+        let dm = msg(300, None, "coucou");
+        let say = |s: &Store, m: &Message, mode| spoken(s, m, mode, Lang::Fr, true);
+        assert_eq!(say(&s, &here, TtsNotifs::Current).as_deref(), Some("Bob : salut toi"));
+        assert_eq!(say(&s, &here, TtsNotifs::Never), None);
+        assert_eq!(say(&s, &dm, TtsNotifs::Current), None, "autre salon");
+        let mine = Message { author_id: ME, ..msg(CHAN, Some(G), "moi") };
+        assert_eq!(say(&s, &mine, TtsNotifs::Current), None);
+        assert_eq!(say(&s, &mine, TtsNotifs::All), None);
+        // Tous les salons : la décision de notification (mentions seulement par défaut dans le serveur).
+        assert_eq!(say(&s, &here, TtsNotifs::All), None, "niveau « mentions », sans mention");
+        assert_eq!(say(&s, &dm, TtsNotifs::All).as_deref(), Some("Bob : coucou"), "un MP notifie toujours");
+        s.account.notifs = notifs(Level::All);
+        assert!(say(&s, &here, TtsNotifs::All).is_some());
+        s.account.notifs.by_guild.get_mut(&Some(G)).unwrap().level = Level::Nothing;
+        assert_eq!(say(&s, &here, TtsNotifs::All), None, "niveau « rien »");
     }
 
     #[test]

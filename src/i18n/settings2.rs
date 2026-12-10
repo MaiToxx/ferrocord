@@ -54,8 +54,7 @@ pub mod t {
         STREAMER_ON = "Activer le mode streamer", "Enable streamer mode";
         STREAMER_ON_TIP = "Masque ce qui ne doit pas apparaître à l'écran pendant une diffusion.", "Hides what shouldn't appear on screen while streaming.";
         STREAMER_AUTO = "Activation automatique", "Automatic activation";
-        STREAMER_AUTO_TIP = "Ferrocord ne détecte pas OBS ni les autres logiciels de diffusion (il faudrait lister les processus de l'ordinateur)\u{a0}: activez le mode à la main.", "Ferrocord doesn't detect OBS or other streaming software (that would mean listing the computer's processes): turn the mode on by hand.";
-        STREAMER_AUTO_VALUE = "À la main seulement", "Manual only";
+        STREAMER_AUTO_TIP = "Active le mode à l'apparition d'OBS, XSplit ou Streamlabs, et le coupe à leur départ s'il a été activé ainsi. Ferrocord regarde la liste des programmes toutes les 10 secondes (Windows seulement).", "Turns the mode on when OBS, XSplit or Streamlabs starts, and off when it closes if it was turned on that way. Ferrocord checks the list of running programs every 10 seconds (Windows only).";
         HIDE_PERSONAL = "Masquer les informations personnelles", "Hide personal information";
         HIDE_PERSONAL_TIP = "Adresse e-mail et téléphone (Mon compte), notes, identifiants («\u{a0}Copier l'identifiant\u{a0}»).", "Email and phone (My account), notes, IDs (“Copy ID”).";
         HIDE_INVITES = "Masquer les liens d'invitation", "Hide invite links";

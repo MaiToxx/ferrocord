@@ -132,7 +132,7 @@ impl App {
                                 crate::ui::spinner::spinner(ui);
                             }
                             let room = ui.available_width();
-                            ui.add_sized([room, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut d.nick).hint_text(rt::NICK_HINT.get(lang)).char_limit(NICK_MAX));
+                            ui.add_sized([room, if t.calque() { t.field_height() } else { ui.spacing().interact_size.y }], crate::ui::widgets::field_edit(&t, egui::TextEdit::singleline(&mut d.nick).hint_text(rt::NICK_HINT.get(lang)).char_limit(NICK_MAX)));
                         });
                     });
                     if !current_nick.is_empty() && ui.add_enabled(!nick_busy, crate::ui::form::btn(&t, rt::NICK_RESET.get(lang))).clicked() {

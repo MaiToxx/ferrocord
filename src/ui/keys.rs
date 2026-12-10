@@ -68,6 +68,13 @@ pub(super) fn action_label(a: Action) -> Text {
         Action::PushToTalk => crate::i18n::table::voice::t::ACT_PTT,
         Action::PushToTalk2 => crate::i18n::table::voice::t::ACT_PTT2,
         Action::PushToMute => crate::i18n::table::voice::t::ACT_PTM,
+        Action::PushToTalkPriority => crate::i18n::table::voice::t::ACT_PTP,
+        Action::ToggleInputMode => crate::i18n::table::voice::t::ACT_INPUT_MODE,
+        Action::ToggleStreamer => crate::i18n::table::voice::t::ACT_STREAMER,
+        Action::Soundboard => crate::i18n::table::voice::t::ACT_SOUNDBOARD,
+        Action::ReturnToVoice => crate::i18n::table::voice::t::ACT_RETURN_VOICE,
+        Action::PrevMentionUnread => crate::i18n::table::voice::t::ACT_PREV_MENTION,
+        Action::NextMentionUnread => crate::i18n::table::voice::t::ACT_NEXT_MENTION,
         Action::MsgReply => crate::i18n::table::a11y::t::ACT_MSG_REPLY,
         Action::MsgEdit => crate::i18n::table::a11y::t::ACT_MSG_EDIT,
         Action::MsgReact => crate::i18n::table::a11y::t::ACT_MSG_REACT,
@@ -306,12 +313,12 @@ const NAV_REPEAT_GAP: std::time::Duration = std::time::Duration::from_millis(250
 
 /// Action qui ouvre un autre salon (donc charge son historique).
 fn opens_a_channel(a: Action) -> bool {
-    matches!(a, Action::PrevChannel | Action::NextChannel | Action::PrevUnread | Action::NextUnread | Action::PrevGuild | Action::NextGuild)
+    matches!(a, Action::PrevChannel | Action::NextChannel | Action::PrevUnread | Action::NextUnread | Action::PrevMentionUnread | Action::NextMentionUnread | Action::ReturnToVoice | Action::PrevGuild | Action::NextGuild)
 }
 
 /// Actions qui se répètent quand la touche reste enfoncée.
 fn repeats(a: Action) -> bool {
-    matches!(a, Action::PrevChannel | Action::NextChannel | Action::PrevUnread | Action::NextUnread | Action::PrevGuild | Action::NextGuild | Action::PageUp | Action::PageDown)
+    matches!(a, Action::PrevChannel | Action::NextChannel | Action::PrevUnread | Action::NextUnread | Action::PrevMentionUnread | Action::NextMentionUnread | Action::PrevGuild | Action::NextGuild | Action::PageUp | Action::PageDown)
 }
 
 impl App {
@@ -538,8 +545,8 @@ impl App {
         // Un bouton latéral choisi pour l'appui-pour-parler ne navigue plus (en
         // mode appui-pour-parler ou dans un salon qui l'exige), ni pendant qu'on le choisit.
         let ptt = self.local.prefs.audio.mode == crate::state::audio_prefs::InputMode::PushToTalk || self.voice_force_ptt();
-        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute));
-        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4") || self.nav.bindings.mute_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5") || self.nav.bindings.mute_uses("Mouse5"));
+        let choosing = self.voice_cfg.capturing_key() || matches!(self.nav.capturing, Some(Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute | Action::PushToTalkPriority));
+        let (ptt_back, ptt_forward) = (choosing || ptt && self.nav.bindings.ptt_uses("Mouse4") || self.nav.bindings.mute_uses("Mouse4") || self.nav.bindings.priority_uses("Mouse4"), choosing || ptt && self.nav.bindings.ptt_uses("Mouse5") || self.nav.bindings.mute_uses("Mouse5") || self.nav.bindings.priority_uses("Mouse5"));
         let (back, forward) = ui.input(|i| (!ptt_back && i.pointer.button_pressed(egui::PointerButton::Extra1), !ptt_forward && i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back {
             self.step_history(false);
@@ -678,7 +685,40 @@ impl App {
             // Vocal (phase 4) ; l'appui-pour-parler se lit touche tenue (`ui::voice`).
             Action::ToggleMute => self.voice_toggle_mute(),
             Action::ToggleDeafen => self.voice_toggle_deaf(),
-            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute => {}
+            Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute | Action::PushToTalkPriority => {}
+            // Bascule entre appui-pour-parler et détection de la voix.
+            Action::ToggleInputMode => {
+                use crate::state::audio_prefs::InputMode;
+                let mut v = self.local.prefs.audio.clone();
+                v.mode = if v.mode == InputMode::PushToTalk { InputMode::Voice } else { InputMode::PushToTalk };
+                self.audio_prefs_set(v);
+            }
+            Action::ToggleStreamer => {
+                let mut p = self.local.prefs.clone();
+                p.streamer.on = !p.streamer.on;
+                self.set_local_prefs(p);
+            }
+            // Tableau de sons du salon où je suis (rien hors d'un appel).
+            Action::Soundboard => {
+                if let Some(cid) = s.voice.me.map(|m| m.channel_id) {
+                    if self.calls_ui.soundboard == Some(cid) {
+                        self.calls_ui.soundboard = None;
+                    } else {
+                        self.open_soundboard(cid);
+                    }
+                }
+            }
+            // Revenir au salon audio connecté : sa vue d'appel (ou le salon vocal de son serveur).
+            Action::ReturnToVoice => {
+                if let Some(my) = s.voice.me {
+                    self.voice_open_place(my);
+                }
+            }
+            Action::PrevMentionUnread | Action::NextMentionUnread => {
+                if let Some(p) = nav::mention_step(s, a == Action::NextMentionUnread) {
+                    self.go(p);
+                }
+            }
             // Message sélectionné (`msg_select`).
             Action::MsgReply | Action::MsgEdit | Action::MsgReact | Action::MsgPin | Action::MsgCopy | Action::MsgDelete => {}
             Action::Search => {
@@ -823,7 +863,7 @@ impl App {
         settings::note(ui, t, nt::MOUSE_NOTE.get(lang));
         // Combinaison attendue : la première touche pressée (hors
         // modificateurs seuls) la donne ; Échap seul annule.
-        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute)) = self.nav.capturing {
+        if let Some(a @ (Action::PushToTalk | Action::PushToTalk2 | Action::PushToMute | Action::PushToTalkPriority)) = self.nav.capturing {
             // Appui-pour-parler : même choix que la page « Voix et vidéo »
             // (ponctuation et pavé par leur code réel, boutons de souris,
             // modificateur seul), pour que le crochet global lise la bonne touche.
@@ -1100,6 +1140,58 @@ pub(super) mod tests {
         app.nav.bindings.set(Action::PushToMute, Chord::parse("Mouse4"));
         frame(&mut app, vec![side()]);
         assert_eq!(app.store.channel, Some(20));
+    }
+
+    /// Ctrl+Alt+A : revient au salon audio connecté (son serveur et son salon), même depuis un autre ;
+    /// sans appel en cours, rien ne bouge. Le raccourci, lui, se déclenche bien depuis le clavier.
+    #[test]
+    fn return_to_voice_opens_the_call_view() {
+        let mut app = app();
+        frame(&mut app, Vec::new());
+        app.run_action(Action::ReturnToVoice);
+        assert_eq!((app.store.guild, app.store.channel), (Some(9), Some(10)), "pas d'appel : rien ne bouge");
+        app.store.voice.me = Some(crate::state::voice::MyVoice { guild_id: Some(8), channel_id: 20 });
+        assert_eq!(app.take_shortcuts_for_test(Key::A, egui::Modifiers { ctrl: true, alt: true, ..Default::default() }), vec![Action::ReturnToVoice]);
+        app.run_action(Action::ReturnToVoice);
+        assert_eq!((app.store.guild, app.store.channel), (Some(8), Some(20)));
+        // Appel privé : le salon de la conversation, sans serveur.
+        app.store.voice.me = Some(crate::state::voice::MyVoice { guild_id: None, channel_id: 50 });
+        app.run_action(Action::ReturnToVoice);
+        assert_eq!((app.store.guild, app.store.channel), (None, Some(50)));
+    }
+
+    /// Ctrl+Alt+Maj+↑ et ↓ : les non-lus avec mention seulement.
+    #[test]
+    fn mention_shortcuts_have_their_chords_and_skip_plain_unreads() {
+        let mut app = app();
+        let chord = |down| Chord { ctrl: true, alt: true, shift: true, key: if down { "Down" } else { "Up" }.into() };
+        assert_eq!(app.nav.bindings.action_of(&chord(true)), Some(Action::NextMentionUnread));
+        assert_eq!(app.nav.bindings.action_of(&chord(false)), Some(Action::PrevMentionUnread));
+        // Aucun salon mentionné : l'action ne change rien.
+        frame(&mut app, Vec::new());
+        app.run_action(Action::NextMentionUnread);
+        assert_eq!(app.store.channel, Some(10));
+    }
+
+    /// Bascule du mode d'entrée et du mode streamer au clavier de la fenêtre.
+    #[test]
+    fn input_mode_and_streamer_actions_toggle_their_settings() {
+        use crate::state::audio_prefs::InputMode;
+        let mut app = app();
+        frame(&mut app, Vec::new());
+        let was = app.local.prefs.audio.mode;
+        app.run_action(Action::ToggleInputMode);
+        assert_ne!(app.local.prefs.audio.mode, was);
+        app.run_action(Action::ToggleInputMode);
+        assert_eq!(app.local.prefs.audio.mode, was);
+        app.local.prefs.audio.mode = InputMode::PushToTalk;
+        app.run_action(Action::ToggleInputMode);
+        assert_eq!(app.local.prefs.audio.mode, InputMode::Voice);
+        assert!(!app.local.prefs.streamer.on);
+        app.run_action(Action::ToggleStreamer);
+        assert!(app.local.prefs.streamer.on);
+        app.run_action(Action::ToggleStreamer);
+        assert!(!app.local.prefs.streamer.on);
     }
 
     #[test]

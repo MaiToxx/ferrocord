@@ -489,3 +489,85 @@ fn ringing_pulses_a_ring_in_traced_presets_and_dots_elsewhere() {
         assert!(idle(&out) < std::time::Duration::from_secs(1), "{} : la sonnerie bat", preset.key());
     }
 }
+
+/// Salon vocal d'un serveur, Alice y a sa caméra ; discussion du salon ouverte.
+fn app_in_voice_room() -> App {
+    use crate::state::voice::{VoiceChannel, VoiceEvent};
+    const G: u64 = 9;
+    const VC: u64 = 60;
+    let ctx = egui::Context::default();
+    let mut store = Store::new();
+    store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![crate::state::model::Guild::new(G, "Alpha".into(), Vec::new())], dms: vec![] });
+    store.select_guild(G);
+    store.apply(Event::Voice(VoiceEvent::ChannelUpsert(VoiceChannel { id: VC, guild_id: G, name: "salon".into(), stage: false, position: 0, parent: None, overwrites: Some(Vec::new()), user_limit: 0, bitrate: 0 })));
+    for (user_id, self_video) in [(1, false), (ALICE, true)] {
+        let st = VoiceState { user_id, channel_id: VC, guild_id: Some(G), self_video, ..Default::default() };
+        store.apply(Event::Voice(VoiceEvent::StateUpdate { guild_id: Some(G), user_id, state: Some(st), session_id: None }));
+    }
+    store.select_channel(VC);
+    store.apply(Event::History { channel_id: VC, before: None, messages: Vec::new() });
+    let images = crate::images::Images::disabled(ctx.clone());
+    let mut app = App::with_context(ctx, offline_boot(Box::new(Quiet), store, images));
+    app.lang = Lang::Fr;
+    app.show_call_chat(Some(G), VC);
+    app
+}
+
+/// Une image dans une fenêtre de `width` points de large.
+fn frame_wide(app: &mut App, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
+    let mut events = Some(events);
+    crate::ui::tests::frame_with(app, |raw| {
+        raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 720.0)));
+        raw.events = events.take().unwrap_or_default();
+    })
+}
+
+fn settle_wide(app: &mut App, width: f32) -> egui::FullOutput {
+    for _ in 0..4 {
+        frame_wide(app, width, Vec::new());
+    }
+    frame_wide(app, width, Vec::new())
+}
+
+/// Discussion du salon vocal ouverte, fenêtre large : l'appel reste à gauche (ses tuiles restent
+/// affichées, la caméra d'Alice reste demandée) et la saisie du salon est à droite ; fenêtre
+/// étroite : la bande « Revenir à l'appel » remplace l'appel ; le bouton de l'en-tête referme la discussion.
+#[test]
+fn the_room_chat_opens_beside_the_call() {
+    use crate::i18n::table::video::t as vt;
+    use crate::state::video::Tile;
+    let fr = Lang::Fr;
+    let mut app = app_in_voice_room();
+    let out = settle_wide(&mut app, 2000.0);
+    let hint = crate::i18n::f::message_channel(fr, "salon");
+    let composer = must(&out, &hint);
+    let hide = must(&out, vt::HIDE_CHAT.get(fr));
+    assert!(hide.right() < composer.left(), "l'appel à gauche, la saisie à droite : {hide:?} {composer:?}");
+    assert!(find(&out, vt::SHOW_CALL.get(fr)).is_none(), "pas de bande : l'appel est là");
+    let sink = app.video_sink();
+    assert!(sink.is_visible(&Tile::Camera(ALICE)), "la tuile de la caméra reste affichée");
+    assert_ne!(sink.wanted_quality(&Tile::Camera(ALICE)), (0, 0), "la vidéo continue d'être demandée");
+    // Fenêtre étroite : la bande remplace l'appel.
+    let out = settle_wide(&mut app, 700.0);
+    assert!(find(&out, vt::SHOW_CALL.get(fr)).is_some() && find(&out, vt::HIDE_CHAT.get(fr)).is_none());
+    assert!(find(&out, &hint).is_some());
+    // Large de nouveau, puis « Masquer la discussion » : l'appel seul.
+    let out = settle_wide(&mut app, 2000.0);
+    let at = must(&out, vt::HIDE_CHAT.get(fr)).center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame_wide(&mut app, 2000.0, vec![egui::Event::PointerMoved(at), button(true)]);
+    frame_wide(&mut app, 2000.0, vec![button(false)]);
+    let out = settle_wide(&mut app, 2000.0);
+    assert!(app.video_ui.chat_open.is_empty(), "discussion refermée");
+    assert!(find(&out, &hint).is_none() && find(&out, vt::SHOW_CHAT.get(fr)).is_some());
+}
+
+/// Largeurs du partage de la zone : jamais en disposition mobile, jamais sous les minimales.
+#[test]
+fn the_split_needs_room_for_both_sides() {
+    use crate::ui::video::{split_fits, split_range};
+    assert!(!split_fits(2000.0, true), "mobile : bande");
+    assert!(!split_fits(600.0, false) && split_fits(900.0, false));
+    let (min, max) = split_range(900.0);
+    assert!(min >= 360.0 && max >= min && 900.0 - max >= 340.0, "{min} {max}");
+}

@@ -99,6 +99,14 @@ impl<'a> Hot<'a> {
             // Clic droit sur un fichier joint : enregistrer, copier le lien, l'ouvrir.
             if let Action::Download { url, name } = &action {
                 resp.context_menu(|ui| super::image_ops::file_menu(ui, t, url, name));
+                // Le bouton icône de la carte n'a pas de texte : l'infobulle est aussi son nom.
+                if let Some(tip) = tip {
+                    super::a11y::button(&resp, tip);
+                }
+            }
+            // Idem pour le bouton icône « Ouvrir » de la carte hors Windows.
+            if let (Action::Open(_), Some(tip)) = (&action, tip) {
+                super::a11y::button(&resp, tip);
             }
             if !resp.clicked() {
                 continue;
@@ -266,6 +274,36 @@ fn min_side(t: &Tokens) -> f32 {
     Tokens::icon_side(t.typography.body) * 2.0
 }
 
+/// Espace total au-dessus d'un accessoire (image, embed, sondage, invitation) dans les préréglages
+/// calqués : 2 avant le premier, 4 entre deux accessoires (valeurs relevées sur le client).
+const LEAD_FIRST: f32 = 2.0;
+const LEAD_NEXT: f32 = 4.0;
+/// Espace total avant et entre les cartes de fichier, d'audio et de message vocal (calqués).
+const CARD_GAP: f32 = 8.0;
+
+/// Espace à ajouter (`add_space`) avant un accessoire : l'écart d'egui entre deux éléments est déjà
+/// compté, on ne complète que jusqu'au total voulu. `first` : rien d'autre n'est posé au-dessus.
+/// Hors calque : `media_gap`, comme avant. Même suite de valeurs à la mesure et au dessin.
+pub(super) fn lead_gap(ui: &egui::Ui, t: &Tokens, first: bool) -> f32 {
+    if !t.calque() {
+        return t.spacing.media_gap;
+    }
+    (if first { LEAD_FIRST } else { LEAD_NEXT }) - ui.spacing().item_spacing.y
+}
+
+/// Espace à ajouter avant une carte de fichier, d'audio ou de message vocal : 8 au total (calqués),
+/// `media_gap` ailleurs.
+pub(super) fn card_gap(ui: &egui::Ui, t: &Tokens) -> f32 {
+    if t.calque() { CARD_GAP - ui.spacing().item_spacing.y } else { t.spacing.media_gap }
+}
+
+/// Feuille de fichier dans `rect` (30 × 40 dans le client) : la forme du dessin occupe 15 sur 20 d'un
+/// carré de 24, d'où un carré de côté `rect.height() × 1,2` centré sur `rect`.
+pub(super) fn file_glyph(p: &egui::Painter, rect: Rect, color: egui::Color32) {
+    let side = rect.height() * 1.2;
+    icons::paint(Icon::File, p, Rect::from_center_size(rect.center(), Vec2::splat(side)), color);
+}
+
 /// Pièces jointes du message `m`. `images` absent : mesure seule (même
 /// place prise, rien demandé ni rendu cliquable).
 pub(super) fn attachments_ui<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, images: Option<&Images>, m: &'a Message, hot: &mut Hot<'a>) {
@@ -283,7 +321,7 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
     let inline = shown(ui.ctx()).attachments;
     let pics: Vec<&Attachment> = list.iter().filter(|a| inline && a.kind == MediaKind::Image).collect();
     if !pics.is_empty() {
-        ui.add_space(gap);
+        ui.add_space(lead_gap(ui, t, true));
     }
     if let [one] = pics[..] {
         let max = Vec2::new(ui.available_width().min(t.layout.media_width), t.layout.media_height);
@@ -304,7 +342,7 @@ pub(super) fn attachments_list<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, im
         }
     }
     for a in list.iter().filter(|a| !inline || a.kind != MediaKind::Image) {
-        ui.add_space(gap);
+        ui.add_space(card_gap(ui, t));
         match &a.voice {
             Some(note) => super::voice_note::voice_card(ui, t, lang, images.is_some(), a, note, hot),
             None if inline && super::player::playable(a) => super::player::card(ui, t, lang, images, a, hot),
@@ -373,7 +411,9 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
     let p = ui.painter();
     let key = reveal_key(tile.image);
     let sens = if tile.sensitive { sensitive(ui.ctx()) } else { Sensitive::Show };
-    let open = sens != Sensitive::Block && ((t.media_auto() && !tile.spoiler && sens == Sensitive::Show) || is_revealed(ui.ctx(), key));
+    // Spoiler : montré d'emblée si le réglage du compte l'ouvre (et que les médias se chargent seuls).
+    let auto = t.media_auto() && sens == Sensitive::Show && (!tile.spoiler || super::settings::local::spoilers_open(ui.ctx()));
+    let open = sens != Sensitive::Block && (auto || is_revealed(ui.ctx(), key));
     if !open {
         flat(p, t, rect, r, t.colors.bg3);
         let label = match sens {
@@ -396,8 +436,8 @@ pub(super) fn tile_ui_round<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, images: O
             let play = super::motion::get_in(ui.ctx(), ui.layer_id()).gifs.now(super::motion::hovered(ui, rect));
             let size = request_size(rect.size(), cover, tile.width, tile.height);
             match tile.clip {
-                Some(clip) => images.get_clip_moving(tile.image, url, clip, size, play),
-                None => images.get_media_moving(tile.image, url, size, play),
+                Some(clip) => images.get_clip_moving(tile.image, url, clip, size, play, crate::images::anim::BUDGET_THREAD),
+                None => images.get_media_moving(tile.image, url, size, play, crate::images::anim::BUDGET_THREAD),
             }
         }
         Some(url) => images.get_media(tile.image, url, request_size(rect.size(), cover, tile.width, tile.height)),
@@ -527,8 +567,14 @@ pub(super) fn file_size(lang: Lang, bytes: u64) -> String {
     }
 }
 
+/// Feuille de la carte de fichier, dans les préréglages calqués (valeur relevée sur le client).
+const FILE_ICON: (f32, f32) = (30.0, 40.0);
+/// Bouton icône de la carte de fichier (cible) et son icône.
+const FILE_BUTTON: f32 = 32.0;
+const FILE_BUTTON_ICON: f32 = 20.0;
+
 /// Carte d'un fichier qui n'est pas une image : icône, nom (lien), taille,
-/// bouton « Ouvrir ». Une seule hauteur, quelle que soit la longueur du nom.
+/// bouton « Ouvrir » (une icône dans les calqués). Une seule hauteur, quelle que soit la longueur du nom.
 pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: bool, a: &'a Attachment, hot: &mut Hot<'a>) {
     let icon = match a.kind {
         MediaKind::Video => Icon::Play,
@@ -540,20 +586,29 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
         MediaKind::Audio => Some(tx::AUDIO.get(lang)),
         MediaKind::Image | MediaKind::File => None,
     };
-    // Client calqué : carte de 432 de large et 16 de marge intérieure.
+    // Client calqué : carte de 432 de large et 16 de marge intérieure, sur la surface des embeds,
+    // avec l'ombre basse du client (exception nommée de `docs/design.md`).
     let card = t.file_card();
     let width = ui.available_width().min(card.map_or(t.layout.embed_width, |c| c.0));
-    let mut frame = t.card_frame();
+    let mut frame = t.content_card_frame().shadow(t.shadow_low());
     let margin = card.map_or_else(|| t.embed_margin(), |c| egui::Margin::same(c.1.round() as i8));
     if card.is_some() {
         frame = frame.inner_margin(margin);
     }
     let shown = frame.show(ui, |ui| {
-        ui.set_width((width - margin.sum().x).max(1.0));
+        // Calqué : 432 contour compris, comme le client.
+        let edge = if card.is_some() { 2.0 * t.shapes.border } else { 0.0 };
+        ui.set_width((width - margin.sum().x - edge).max(1.0));
         ui.horizontal(|ui| {
+            // Calqué : feuille de 30 × 40 ; sinon un carré du double de l'icône de texte.
             let side = Tokens::icon_side(t.typography.body) * 2.0;
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-            icons::paint(icon, ui.painter(), icon_rect, t.colors.muted);
+            let icon_size = if card.is_some() { Vec2::new(FILE_ICON.0, FILE_ICON.1) } else { Vec2::splat(side) };
+            let (icon_rect, _) = ui.allocate_exact_size(icon_size, Sense::hover());
+            if card.is_some() && icon == Icon::File {
+                file_glyph(ui.painter(), icon_rect, t.colors.muted);
+            } else {
+                icons::paint(icon, ui.painter(), Rect::from_center_size(icon_rect.center(), Vec2::splat(icon_rect.width().min(icon_rect.height()))), t.colors.muted);
+            }
             // Bouton à droite, mesuré d'abord pour laisser le reste au nom.
             let font = egui::TextStyle::Button.resolve(ui.style());
             // « Télécharger » quand Ferrocord sait enregistrer (Windows), sinon « Ouvrir » comme avant.
@@ -561,7 +616,14 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             let label = ui.painter().layout_no_wrap(if save { mt::FILE_DOWNLOAD } else { tx::OPEN }.get(lang).to_string(), font, t.colors.button_text);
             // Fichier pas encore envoyé (sans adresse, voir `pending.rs`) : son nom seul, rien à ouvrir.
             let openable = !a.url.is_empty();
-            let button = if openable { label.size() + 2.0 * ui.spacing().button_padding } else { Vec2::ZERO };
+            // Calqué : un bouton icône (le client n'a que le téléchargement), cible de 32 ; sinon le bouton texte.
+            let button = if !openable {
+                Vec2::ZERO
+            } else if card.is_some() {
+                Vec2::splat(FILE_BUTTON)
+            } else {
+                label.size() + 2.0 * ui.spacing().button_padding
+            };
             let text_w = (ui.available_width() - button.x - if openable { t.spacing.item_x } else { 0.0 }).max(1.0);
             let names = ui.vertical(|ui| {
                 ui.set_width(text_w);
@@ -579,8 +641,13 @@ pub(super) fn file_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: boo
             }
             let (brect, _) = ui.allocate_exact_size(button, Sense::hover());
             let brect = Rect::from_center_size(egui::pos2(brect.center().x, icon_rect.center().y), button).round_to_pixels(ui.pixels_per_point());
-            ui.painter().rect_filled(brect, t.r_row(), t.colors.button_bg);
-            ui.painter().galley(brect.center() - label.size() / 2.0, label, t.colors.button_text);
+            if card.is_some() {
+                let glyph = if save { Icon::Download } else { Icon::Link };
+                icons::paint(glyph, ui.painter(), Rect::from_center_size(brect.center(), Vec2::splat(FILE_BUTTON_ICON)), t.colors.muted);
+            } else {
+                ui.painter().rect_filled(brect, t.r_row(), t.colors.button_bg);
+                ui.painter().galley(brect.center() - label.size() / 2.0, label, t.colors.button_text);
+            }
             if live {
                 let action = || if save { Action::Download { url: &a.url, name: a.display_name() } } else { Action::Open(&a.url) };
                 let tip = Some(if save { mt::FILE_SAVE_TIP } else { tx::OPEN_EXTERNAL_TIP }.get(lang));
@@ -660,6 +727,61 @@ mod tests {
         } else {
             assert!(kinds.iter().all(|k| k.1), "hors Windows : l'ouverture d'avant");
         }
+    }
+
+    /// Calqués : feuille de 30 × 40, bouton icône de 32, carte de 432 ; une seule hauteur, nom court ou long.
+    #[test]
+    fn file_card_follows_the_client() {
+        let card = |preset: crate::theme::Preset, name: &str| {
+            let (ctx, t) = (egui::Context::default(), preset.tokens());
+            let a = Attachment { id: 1, name: name.into(), url: "https://cdn.discordapp.com/attachments/1/2/f.pdf".into(), size: 5000, ..Attachment::default() };
+            let (mut rect, mut zones) = (Rect::NOTHING, Vec::new());
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 400.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut hot = Hot::default();
+                    rect = ui.scope(|ui| file_card(ui, &t, Lang::Fr, true, &a, &mut hot)).response.rect;
+                    zones = hot.rects();
+                });
+                out.textures_delta.clear();
+            }
+            (rect, zones)
+        };
+        let long = "n".repeat(300);
+        let (short, zones) = card(crate::theme::Preset::Onyx, "a.pdf");
+        let (tall, _) = card(crate::theme::Preset::Onyx, &long);
+        assert_eq!(short.size(), tall.size(), "une seule taille");
+        assert_eq!(short.width(), 432.0);
+        // 16 de marge, 40 de feuille : 72 de haut contour compris au moins.
+        assert!(short.height() >= 72.0, "{short:?}");
+        assert_eq!(zones.len(), 2, "le nom et le bouton");
+        assert_eq!(zones[1].size(), Vec2::splat(32.0), "bouton icône de 32 : {zones:?}");
+        assert!(short.right() - zones[1].right() >= 16.0 - 0.01, "bouton dans la marge : {short:?} {zones:?}");
+        // Hors calque : le bouton texte d'avant, plus large qu'un carré.
+        let (_, old) = card(crate::theme::Preset::Rouille, "a.pdf");
+        assert!(old[1].width() > 40.0, "{old:?}");
+    }
+
+    /// Écarts d'accessoires : 2 avant le premier, 4 entre deux, 8 avant une carte de fichier (calqués,
+    /// écart d'egui compris) ; `media_gap` ailleurs.
+    #[test]
+    fn accessory_gaps_follow_the_client() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 400.0))), ..Default::default() };
+        let mut got = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let y = ui.spacing().item_spacing.y;
+            for p in [crate::theme::Preset::Onyx, crate::theme::Preset::Clair, crate::theme::Preset::Rouille] {
+                let t = p.tokens();
+                got.push((p.key(), y + lead_gap(ui, &t, true), y + lead_gap(ui, &t, false), y + card_gap(ui, &t)));
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!((got[0].1, got[0].2, got[0].3), (2.0, 4.0, 8.0), "{got:?}");
+        assert_eq!((got[1].1, got[1].2, got[1].3), (2.0, 4.0, 8.0), "{got:?}");
+        let y = egui::Style::default().spacing.item_spacing.y;
+        let rouille = crate::theme::Preset::Rouille.tokens();
+        assert_eq!((got[2].1, got[2].2, got[2].3), (y + rouille.spacing.media_gap, y + rouille.spacing.media_gap, y + rouille.spacing.media_gap), "hors calque : inchangé");
     }
 
     #[test]

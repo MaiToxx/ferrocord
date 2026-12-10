@@ -364,6 +364,14 @@ impl AccountState {
         self.snapshot.values.get(&key)
     }
 
+    /// Affichage du contenu masqué (au clic tant que le réglage est inconnu ou illisible).
+    pub fn spoilers(&self) -> schema::SpoilerMode {
+        match self.value(Key::RenderSpoilers) {
+            Some(SValue::Str(s)) => schema::SpoilerMode::of(s),
+            _ => schema::SpoilerMode::OnClick,
+        }
+    }
+
     pub fn bool(&self, key: Key) -> Option<bool> {
         match self.value(key)? {
             SValue::Bool(b) => Some(*b),
@@ -379,7 +387,7 @@ impl AccountState {
     fn refresh(&mut self) {
         self.snapshot = match &self.proto {
             ProtoState::Ready(root) => {
-                const ALL: [Key; 32] = [
+                const ALL: [Key; 33] = [
                     Key::GuildDmsRestricted,
                     Key::MessageRequestsRestricted,
                     Key::FriendSources,
@@ -399,6 +407,7 @@ impl AccountState {
                     Key::ImageDescriptions,
                     Key::CommandSuggestions,
                     Key::TtsCommand,
+                    Key::RenderSpoilers,
                     Key::MessageCompact,
                     Key::InAppNotifications,
                     Key::GoLiveNotify,

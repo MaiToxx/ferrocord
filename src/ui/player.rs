@@ -617,31 +617,83 @@ pub(super) fn live_tile<'a>(ui: &egui::Ui, t: &Tokens, lang: Lang, rect: Rect, c
     true
 }
 
+/// Carte audio des préréglages calqués (valeurs relevées sur le client) : marge, en-tête (feuille de
+/// 30 × 40 et nom), barre de commandes de 32 sur noir à 40 %, rayon de la barre, espace au-dessus d'elle.
+const AUDIO_PAD: f32 = 16.0;
+const AUDIO_HEAD: f32 = 40.0;
+const AUDIO_BAR: f32 = 32.0;
+const AUDIO_BAR_GAP: f32 = 4.0;
+const AUDIO_BAR_RADIUS: u8 = 8;
+const AUDIO_VEIL_ALPHA: u8 = 102;
+
+/// Encre des commandes posées sur la barre sombre de la carte audio : le blanc des médias, ou le texte
+/// quand la barre, sur un fond clair, reste trop claire pour lui (3:1 au moins). La piste (le fond des
+/// glissières) reste le gris pâle des médias sur le blanc ; avec le texte, elle est le texte éclairci
+/// vers la barre, pour ne pas se fondre dans une barre claire.
+fn audio_bar_ink(t: &Tokens, card: Color32) -> Ink {
+    let bar = Color32::from_rgba_unmultiplied(0, 0, 0, AUDIO_VEIL_ALPHA);
+    let ground = Color32::from_rgb(blend(card.r(), bar.a()), blend(card.g(), bar.a()), blend(card.b(), bar.a()));
+    let white = t.on_media();
+    if crate::theme::contrast_ratio(white, ground) >= crate::theme::MIN_MUTED {
+        Ink { fore: white, track: t.on_media_dim() }
+    } else {
+        Ink { fore: t.colors.text_strong, track: ground.lerp_to_gamma(t.colors.text_strong, 0.45) }
+    }
+}
+
+/// Un canal de `base` sous un noir de transparence `alpha`.
+fn blend(base: u8, alpha: u8) -> u8 {
+    (u16::from(base) * u16::from(255 - alpha) / 255) as u8
+}
+
 fn audio_card<'a>(ui: &mut egui::Ui, t: &Tokens, lang: Lang, live: bool, a: &'a Attachment, hot: &mut Hot<'a>) {
     let width = ui.available_width().min(t.layout.embed_width);
-    let frame = t.card_frame();
+    let calque = t.calque();
+    // Calqué : le fond de la discussion (`bg2`, la base basse du client), 16 de marge, rayon 8 ; exception
+    // nommée à la règle des cartes de `docs/design.md`.
+    let frame = if calque { t.card_frame().fill(t.colors.bg2).inner_margin(egui::Margin::same(AUDIO_PAD as i8)) } else { t.card_frame() };
+    let pad = if calque { AUDIO_PAD } else { t.embed_margin().sum().x / 2.0 };
     frame.show(ui, |ui| {
-        let inner = (width - t.embed_margin().sum().x).max(1.0);
-        let bh = bar_height(t);
+        let inner = (width - 2.0 * pad - if calque { 2.0 * t.shapes.border } else { 0.0 }).max(1.0);
+        let bh = if calque { AUDIO_BAR } else { bar_height(t) };
         let small = egui::FontId::proportional(t.typography.small);
-        let name_h = ui.fonts_mut(|f| f.row_height(&egui::TextStyle::Body.resolve(ui.style())));
-        let (block, _) = ui.allocate_exact_size(Vec2::new(inner, name_h + t.spacing.item_y + bh), Sense::hover());
+        let name_h = if calque { AUDIO_HEAD } else { ui.fonts_mut(|f| f.row_height(&egui::TextStyle::Body.resolve(ui.style()))) };
+        let between = if calque { AUDIO_BAR_GAP } else { t.spacing.item_y };
+        let (block, _) = ui.allocate_exact_size(Vec2::new(inner, name_h + between + bh), Sense::hover());
         if !live || !ui.is_rect_visible(block) {
             return;
         }
         let p = ui.painter();
-        // Première ligne : nom du fichier (lien), taille à droite.
+        // Première ligne : nom du fichier (lien), taille à droite ; calqué : la feuille à gauche, la taille sous le nom.
         let size = p.layout_no_wrap(super::attachments::file_size(lang, a.size), small, t.colors.faint);
-        let mut job = egui::text::LayoutJob::simple_singleline(a.display_name().to_string(), egui::TextStyle::Body.resolve(ui.style()), t.colors.link);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((inner - size.size().x - t.spacing.item_x).max(1.0));
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let mut name_left = block.left();
+        if calque {
+            let icon = Rect::from_min_size(block.min, Vec2::new(30.0, AUDIO_HEAD));
+            super::attachments::file_glyph(p, icon, t.colors.muted);
+            name_left = icon.right() + t.spacing.item_x;
+        }
+        let name_w = if calque { block.right() - name_left } else { inner - size.size().x - t.spacing.item_x };
+        let mut job = egui::text::LayoutJob::simple_singleline(a.display_name().to_string(), body, t.colors.link);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(name_w.max(1.0));
         let name = p.layout_job(job);
-        let name_rect = Rect::from_min_size(block.min, name.size());
-        p.galley(block.min, name, t.colors.link);
-        p.galley(pos2(block.right() - size.size().x, block.top() + (name_h - size.size().y) / 2.0), size, t.colors.faint);
+        let name_pos = if calque { pos2(name_left, block.top() + (AUDIO_HEAD - name.size().y - size.size().y) / 2.0) } else { block.min };
+        let name_rect = Rect::from_min_size(name_pos, name.size());
+        p.galley(name_pos, name.clone(), t.colors.link);
+        if calque {
+            p.galley(pos2(name_left, name_pos.y + name.size().y), size, t.colors.faint);
+        } else {
+            p.galley(pos2(block.right() - size.size().x, block.top() + (name_h - size.size().y) / 2.0), size, t.colors.faint);
+        }
         hot.add(name_rect, Action::Open(&a.url), Some(tx::OPEN_EXTERNAL_TIP.get(lang)));
-        // Seconde ligne : les commandes.
+        // Seconde ligne : les commandes (calqué : sur une barre noire à 40 %).
         let bar = Rect::from_min_max(pos2(block.left(), block.bottom() - bh), block.max);
-        let ink = Ink { fore: t.colors.text, track: t.colors.bg3 };
+        let ink = if calque {
+            p.rect_filled(bar, egui::CornerRadius::same(AUDIO_BAR_RADIUS), Color32::from_rgba_unmultiplied(0, 0, 0, AUDIO_VEIL_ALPHA));
+            audio_bar_ink(t, t.colors.bg2)
+        } else {
+            Ink { fore: t.colors.text, track: t.colors.bg3 }
+        };
         let act = active(ui.ctx()).filter(|x| x.id == a.id);
         let state = act.as_ref().and_then(|x| x.handle.as_ref().map(|h| (x, h.snapshot())));
         match (&act, state) {

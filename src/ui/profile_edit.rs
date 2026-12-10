@@ -24,6 +24,7 @@ use super::settings::account::{rgb_bytes, rgb_code, ProfileDraft};
 use super::settings::avatar::Picked;
 use super::settings::Page;
 use super::App;
+use super::settings::shell::{notice_layout, notice_min_width, paint_notice, Guard, Notice};
 use crate::avatar::{Avatar as Worker, Done};
 use crate::i18n::table::quick::t as qt;
 use crate::i18n::table::s2::f as sf2;
@@ -926,7 +927,19 @@ impl App {
         let shown_modal = egui::Modal::new(Id::unique("ferrocord.profil.edition")).frame(frame).backdrop_color(super::widgets::modal_veil(&t)).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let (win, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            let lay = Layout::of(&t, win, e, dirty || e.busy());
+            let mut lay = Layout::of(&t, win, e, dirty || e.busy());
+            // La barre suit son texte : mesuré à la largeur de la barre, il la fait grandir (message du captcha, refus, fenêtre étroite).
+            let message = self.editor_message(&t, e);
+            let notice = self.editor_notice(e, dirty, message.as_ref());
+            let mut stacked = false;
+            if let Some(bar) = lay.bar {
+                // Colonne de gauche ouverte, la barre peut manquer de place pour ses deux boutons : elle s'élargit (sur la colonne au besoin).
+                let wide = notice_min_width(ui, &t, &notice).min(win.right() - lay.left.right() - 8.0);
+                lay.widen_bar(wide);
+                let (h, st) = notice_layout(ui, &t, &notice, lay.bar.map_or(bar.width(), |b| b.width()));
+                lay.grow_bar(h);
+                stacked = st;
+            }
             let child = |ui: &mut egui::Ui, rect: egui::Rect, add: &mut dyn FnMut(&mut egui::Ui)| {
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -975,7 +988,7 @@ impl App {
                 asked.close |= if t.calque() { small_close(ui, &t, tip).clicked() } else { super::widgets::close_button(ui, &t, tip).clicked() };
             });
             if let Some(bar) = lay.bar {
-                self.editor_bar(ui, &t, e, bar.translate(egui::vec2(shift, 0.0)), dirty, asked);
+                (asked.reset, asked.save) = paint_notice(ui, &t, bar.translate(egui::vec2(shift, 0.0)), &notice, stacked);
             }
         });
         // Un sélecteur ouvert par-dessus : c'est lui qu'Échap ou un clic à côté ferme.
@@ -984,34 +997,30 @@ impl App {
         }
     }
 
-    /// Barre d'enregistrement : le rappel (en rouge après une fermeture
-    /// refusée), le refus de Discord s'il y en a un, « Réinitialiser » et
-    /// « Enregistrer ».
-    fn editor_bar(&self, ui: &mut egui::Ui, t: &crate::theme::Tokens, e: &Editor, rect: egui::Rect, dirty: bool, asked: &mut Asked) {
-        use super::widgets::{button, Kind};
+    /// Texte de la barre à la place du rappel (rouge après une fermeture refusée) : l'envoi en cours, ou
+    /// le refus de Discord s'il y en a un.
+    fn editor_message(&self, t: &crate::theme::Tokens, e: &Editor) -> Option<(String, egui::Color32)> {
         let lang = self.lang;
         let c = &t.colors;
-        let busy = e.busy();
-        // La barre prend les clics : rien ne passe à la carte qu'elle recouvre.
-        ui.interact(rect, Id::unique("ferrocord.profil.edition.barre"), egui::Sense::click());
-        let edge = if e.warned { c.danger } else { t.hairline(true) };
-        let p = ui.painter();
-        p.add(t.shadow(crate::theme::Elevation::Window).as_shape(rect, t.r_embed()));
-        p.rect(rect, t.r_embed(), c.bg0, egui::Stroke::new(t.shapes.border.max(1.0), edge), egui::StrokeKind::Inside);
-        let inner = rect.shrink2(egui::vec2(t.spacing.item_x * 2.0, t.spacing.item_y));
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        ui.spacing_mut().item_spacing.x = t.spacing.item_x;
-        asked.save = ui.add_enabled_ui(dirty && !busy, |ui| button(ui, t, Kind::Success, crate::i18n::table::s::t::SAVE.get(lang))).inner.clicked();
-        asked.reset = ui.add_enabled_ui(dirty && !busy, |ui| button(ui, t, Kind::Link, qt::ED_RESET.get(lang))).inner.clicked();
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let (text, color) = match &e.error {
-                _ if busy => (crate::i18n::table::s::t::SAVING.get(lang).to_string(), c.muted),
-                Some(Fail::Captcha) => (qt::ED_CAPTCHA.get(lang).to_string(), c.danger),
-                Some(Fail::Problem(p)) => (crate::i18n::table::quick::f::not_saved(lang, super::words::problem(lang, p, self.h24())), c.danger),
-                None => (qt::ED_UNSAVED.get(lang).to_string(), if e.warned { c.danger } else { c.text_strong }),
-            };
-            ui.add(egui::Label::new(egui::RichText::new(text).family(super::fonts::demi()).color(color)).wrap());
-        });
+        match &e.error {
+            _ if e.busy() => Some((crate::i18n::table::s::t::SAVING.get(lang).to_string(), c.muted)),
+            Some(Fail::Captcha) => Some((qt::ED_CAPTCHA.get(lang).to_string(), c.danger)),
+            Some(Fail::Problem(p)) => Some((crate::i18n::table::quick::f::not_saved(lang, super::words::problem(lang, p, self.h24())), c.danger)),
+            None => None,
+        }
+    }
+
+    /// Contenu de la barre d'enregistrement : la barre commune des paramètres.
+    fn editor_notice<'a>(&self, e: &Editor, dirty: bool, message: Option<&'a (String, egui::Color32)>) -> Notice<'a> {
+        Notice {
+            lang: self.lang,
+            message: message.map(|(s, ink)| (s.as_str(), *ink)),
+            save: None,
+            busy: e.busy(),
+            can_save: dirty,
+            can_reset: dirty,
+            guard: Guard::flagged(e.warned),
+        }
     }
 }
 
@@ -1100,6 +1109,23 @@ const BOARD_MIN: f32 = 340.0;
 const BOARD_MAX: f32 = 560.0;
 
 impl Layout {
+    /// La barre grandit à la hauteur `h` de son texte (52 au moins), le bas restant où il est ; le
+    /// contenu qui défile réserve sa nouvelle hauteur.
+    fn grow_bar(&mut self, h: f32) {
+        if let Some(b) = self.bar.as_mut() {
+            let gap = self.bottom - b.height();
+            *b = egui::Rect::from_min_max(egui::pos2(b.left(), b.bottom() - h), b.max);
+            self.bottom = h + gap;
+        }
+    }
+
+    /// La barre prend au moins la largeur `w`, restant centrée.
+    fn widen_bar(&mut self, w: f32) {
+        if let Some(b) = self.bar.as_mut() && b.width() < w {
+            *b = egui::Rect::from_center_size(b.center(), egui::vec2(w, b.height()));
+        }
+    }
+
     fn of(t: &crate::theme::Tokens, win: egui::Rect, e: &Editor, bar: bool) -> Layout {
         let gap = (t.spacing.card_pad * 1.5).round();
         let (left_open_w, card) = (left_open_width(t), card_width(t));

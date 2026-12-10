@@ -69,6 +69,8 @@ pub enum VoiceCtl {
     /// Une trame Opus de 20 ms.
     Opus(Vec<u8>),
     Speaking(bool),
+    /// Voix prioritaire tenue (ou relâchée) : le drapeau 4 de l'op 5 que j'annonce.
+    Priority(bool),
     Disconnect,
     /// Une image compressée à envoyer (ignorée tant que `VideoState` n'est pas actif).
     Video(EncodedFrame),
@@ -98,6 +100,8 @@ pub enum VoiceEvent {
     /// Connexion prête à envoyer (clé de session reçue) ; mon SSRC.
     Ready { ssrc: u32 },
     Speaking { user_id: u64, speaking: bool },
+    /// Cette personne parle en voix prioritaire (drapeau 4 de son op 5), ou plus.
+    Priority { user_id: u64, on: bool },
     Audio { user_id: u64, seq: u16, timestamp: u32, opus: Vec<u8> },
     UserJoined(u64),
     UserLeft(u64),

@@ -167,9 +167,19 @@ pub fn muted_dm(s: &Store, c: u64) -> bool {
 
 /// Non-lu suivant (ou précédent) après le salon affiché, tous serveurs confondus.
 pub fn unread_step(s: &Store, forward: bool) -> Option<Place> {
+    step_in(s, forward, s.unread())
+}
+
+/// Non-lu avec mention suivant (ou précédent) : comme [`unread_step`], mais
+/// seulement parmi les salons où l'on m'a mentionné.
+pub fn mention_step(s: &Store, forward: bool) -> Option<Place> {
+    step_in(s, forward, s.mentioned())
+}
+
+/// Salon suivant (ou précédent), parmi ceux de `unread`, après le salon affiché, tous serveurs confondus.
+pub fn step_in(s: &Store, forward: bool, unread: &std::collections::HashSet<u64>) -> Option<Place> {
     let here = s.channel;
     let all = all_channels(s);
-    let unread = s.unread();
     let n = all.len();
     let start = here.and_then(|c| all.iter().position(|p| p.channel == Some(c)));
     (1..=n).find_map(|k| {

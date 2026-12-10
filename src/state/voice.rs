@@ -602,6 +602,13 @@ impl VoiceStates {
         my.guild_id.is_none() || self.perms(my.channel_id).is_none_or(|p| p.contains(Permissions::USE_VAD))
     }
 
+    /// La permission « Voix prioritaire » est connue et présente dans mon salon de serveur
+    /// (jamais en appel privé) : seule la voix prioritaire peut alors annoncer le drapeau 4.
+    pub fn priority_allowed(&self) -> bool {
+        let Some(my) = self.me else { return false };
+        my.guild_id.is_some() && self.perms(my.channel_id).is_some_and(|p| p.contains(Permissions::PRIORITY_SPEAKER))
+    }
+
     /// Écoute seule : permission SPEAK connue et absente, ou auditeur de
     /// conférence (`suppress`). Le muet du serveur n'en fait pas partie : il
     /// change souvent et doit rester instantané (le micro reste ouvert).
@@ -2116,10 +2123,10 @@ mod tests {
         assert_eq!(s.voice.audio_loss, None);
     }
 
-    /// Aperçu d'un direct : une seule requête en vol, gardée 60 s par clé ;
+    /// Aperçu d'un direct : une seule requête en vol, gardée 5 min par clé ;
     /// rien pour un appel privé, un salon sans CONNECT, ni hors ligne.
     #[test]
-    fn a_stream_preview_is_asked_once_per_minute() {
+    fn a_stream_preview_is_asked_once_per_five_minutes() {
         use crate::state::stream::{stream_key, StreamEvent, PREVIEW_KEEP_MS};
         let asked = |s: &mut Store| s.take_commands().into_iter().filter(|c| matches!(c, Cmd::Stream(_))).count();
         let mut s = store(vec![]);
@@ -2132,9 +2139,9 @@ mod tests {
         let url = format!("https://cdn.discordapp.com/streams/{key}/0123456789abcdef0123456789abcdef");
         s.apply(Event::Stream(StreamEvent::Preview { key: key.clone(), url: Some(url.clone()) }));
         assert_eq!((s.stream.preview(&key), s.stream.preview_waiting(&key)), (Some(url.as_str()), false));
-        assert!(!s.stream_preview_ask(&key), "gardée 60 s");
+        assert!(!s.stream_preview_ask(&key), "gardée 5 min");
         assert_eq!(asked(&mut s), 0);
-        // Une minute plus tard, la demande repart (l'image d'avant reste montrée en attendant).
+        // Cinq minutes plus tard, la demande repart (l'image d'avant reste montrée en attendant).
         let later = s.now() + PREVIEW_KEEP_MS + 1;
         assert!(s.stream.want_preview(&key, later));
         assert_eq!(s.stream.preview(&key), Some(url.as_str()));

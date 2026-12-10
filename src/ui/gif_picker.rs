@@ -65,7 +65,7 @@ fn masonry(sizes: impl Iterator<Item = (u32, u32)>, colw: f32, gap: f32) -> (Vec
 /// animée si `play`. `false` : pas encore là (le fond reste).
 fn paint_cover(ui: &egui::Ui, radius: egui::CornerRadius, images: &Images, rect: Rect, url: &str, play: bool) -> bool {
     let image = image_ref(url);
-    let got = if play { images.get_media_moving(image, url, rect.size(), true) } else { images.get_media(image, url, rect.size()) };
+    let got = if play { images.get_media_moving(image, url, rect.size(), true, crate::images::anim::BUDGET_PICKER) } else { images.get_media(image, url, rect.size()) };
     let Image::Ready(tex) = got else { return false };
     let size = ui.ctx().tex_manager().read().meta(tex).map(|m| m.size).filter(|[w, h]| *w > 0 && *h > 0);
     let mut uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));

@@ -160,6 +160,35 @@ pub(super) fn open_direct(ctx: &egui::Context, url: &str) {
     ctx.request_repaint();
 }
 
+fn browser_id() -> Id {
+    Id::unique("liens-navigateur")
+}
+
+/// Ouvre `url` dans le navigateur à la fin de l'image, sans passer par les
+/// liens que Ferrocord comprend : un lien de Discord (message, personne,
+/// serveur à signaler, Centre familial) s'y ouvrirait sinon dans Ferrocord
+/// même. Seule une adresse https d'un domaine de Discord part ainsi.
+pub(super) fn open_in_browser(ctx: &egui::Context, url: &str) {
+    if !own_https(url) {
+        return;
+    }
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<String>>(browser_id()).push(url.to_string()));
+    ctx.request_repaint();
+}
+
+/// Page de Discord où l'on signale la personne `id` (son profil : le menu de la page propose « Signaler »).
+pub(super) fn user_report_url(id: u64) -> String {
+    format!("https://discord.com/users/{id}")
+}
+
+/// Page de Discord où l'on signale le serveur `id` (le menu du serveur propose « Signaler le serveur »).
+pub(super) fn guild_report_url(id: u64) -> String {
+    format!("https://discord.com/channels/{id}")
+}
+
+/// Centre familial de Discord (parents et adolescents liés) : se gère sur le site, pas dans Ferrocord.
+pub(super) const FAMILY_CENTER_URL: &str = "https://discord.com/family-center";
+
 pub(super) struct InstallUi {
     pub(super) backend: Box<dyn Installer>,
     /// `None` : registre pas encore lu.
@@ -339,7 +368,14 @@ impl App {
         for u in ctx.data_mut(|d| d.remove_temp::<Vec<String>>(direct_id())).unwrap_or_default() {
             self.open_link_with(&u, !video_site(&u));
         }
+        // Boutons « dans Discord » (signaler, Centre familial, cadeau) : le navigateur, jamais Ferrocord.
+        for u in ctx.data_mut(|d| d.remove_temp::<Vec<String>>(browser_id())).unwrap_or_default() {
+            if own_https(&u) {
+                self.install.backend.open_external(&u);
+            }
+        }
         self.leaving_ui(ctx);
+        self.gift_ui(ctx);
         // Images à copier ou à enregistrer, demandées pendant l'image (lot VID).
         self.image_ops_tick(ctx);
         // Première image dessinée : la version à l'essai a démarré.
@@ -461,6 +497,11 @@ impl App {
                 self.open_full_profile(id, None);
                 true
             }
+            Target::Gift(code) => {
+                self.store.gift_open(&code);
+                self.ctx.request_repaint();
+                true
+            }
         };
         if !found {
             self.notify(it::LINK_NOT_FOUND);
@@ -475,7 +516,8 @@ mod tests {
     use crate::state::{Cmd, Event, Store};
     use std::sync::Mutex;
 
-    struct Online;
+    /// Connecté ; garde les commandes envoyées, pour les relire.
+    struct Online(Arc<Mutex<Vec<Cmd>>>);
     impl crate::ui::Backend for Online {
         fn set_wake(&mut self, _: crate::ui::Wake) {}
         fn connect(&mut self, _: crate::account::Token) {}
@@ -486,7 +528,9 @@ mod tests {
         fn poll(&mut self) -> Vec<Event> {
             Vec::new()
         }
-        fn send(&mut self, _: Vec<Cmd>) {}
+        fn send(&mut self, cmds: Vec<Cmd>) {
+            self.0.lock().unwrap().extend(cmds);
+        }
     }
 
     /// Système factice : retient les liens externes et les confirmations.
@@ -495,6 +539,8 @@ mod tests {
         opened: Arc<Mutex<Vec<String>>>,
         configured: Arc<Mutex<Vec<String>>>,
         confirmed: Arc<Mutex<u32>>,
+        /// Commandes parties vers la passerelle.
+        sent: Arc<Mutex<Vec<Cmd>>>,
     }
 
     impl Installer for Fake {
@@ -527,8 +573,8 @@ mod tests {
         store.apply(Event::Ready { me: User::new(1, "Moi".into()), guilds: vec![Guild::new(G, "Alpha".into(), vec![chan])], dms: Vec::new() });
         store.take_commands();
         let images = crate::images::Images::disabled(ctx.clone());
-        let mut app = App::with_context(ctx, crate::ui::tests::offline_boot(Box::new(Online), store, images));
         let fake = Fake::default();
+        let mut app = App::with_context(ctx, crate::ui::tests::offline_boot(Box::new(Online(fake.sent.clone())), store, images));
         let args = Args { link: link.map(str::to_string), ..Default::default() };
         app.attach_install(Box::new(fake.clone()), None, &args);
         (app, fake)
@@ -677,6 +723,84 @@ mod tests {
         app.open_link("https://discord.com/channels/9/9");
         assert!(app.toast.is_some());
         assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// Signaler, Centre familial, « Accepter » (lot L47) : une page de Discord part dans le navigateur,
+    /// alors que le même lien collé dans un message s'ouvrirait dans Ferrocord.
+    #[test]
+    fn report_and_family_links_go_to_the_browser_not_to_ferrocord() {
+        let (mut app, fake) = app(None);
+        let opened = |fake: &Fake| fake.opened.lock().unwrap().clone();
+        app.store.select_dms();
+        frame(&mut app, |ctx| {
+            open_in_browser(ctx, &user_report_url(42));
+            open_in_browser(ctx, &guild_report_url(G));
+            open_in_browser(ctx, FAMILY_CENTER_URL);
+            open_in_browser(ctx, "https://discord.com/channels/1/2/3");
+        });
+        frame(&mut app, |_| {});
+        let urls = opened(&fake);
+        assert_eq!(urls.len(), 4, "{urls:?}");
+        assert!(urls.contains(&"https://discord.com/users/42".to_string()) && urls.contains(&FAMILY_CENTER_URL.to_string()));
+        assert!(app.install.leaving.is_none() && app.store.guild.is_none(), "aucune fenêtre, rien ouvert dans Ferrocord");
+        // Une adresse qui n'est pas de Discord n'est pas confiée à ce chemin sans confirmation.
+        frame(&mut app, |ctx| open_in_browser(ctx, "https://exemple.invalid/signaler"));
+        frame(&mut app, |_| {});
+        assert_eq!(opened(&fake).len(), 4);
+    }
+
+    /// Menu du serveur dans le rail : « Signaler le serveur » mène au navigateur, sur la page du serveur.
+    #[test]
+    fn the_server_menu_reports_through_the_browser() {
+        use crate::ui::tests::{click, find};
+        let (mut app, fake) = app(None);
+        app.store.select_dms();
+        let out = crate::ui::tests::frame(&mut app, Vec::new());
+        let at = find(&out, "Alpha").expect("serveur Alpha dans le rail").center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        crate::ui::tests::frame(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        crate::ui::tests::frame(&mut app, vec![button(false)]);
+        let out = crate::ui::tests::frame(&mut app, Vec::new());
+        assert!(find(&out, "Signaler le serveur").is_some(), "entrée du menu");
+        click(&mut app, "Signaler le serveur");
+        assert_eq!(fake.opened.lock().unwrap().as_slice(), [guild_report_url(G)]);
+        assert_eq!(app.store.guild, None, "la page du serveur ne s'ouvre pas dans Ferrocord");
+    }
+
+    /// Menu d'une personne : « Signaler » mène au navigateur, sur la page de la personne.
+    #[test]
+    fn the_user_menu_reports_through_the_browser() {
+        use crate::ui::tests::{click, find};
+        let (mut app, fake) = app(None);
+        app.show_user_menu(42, "Alice", egui::pos2(300.0, 200.0));
+        // Le menu s'ouvre après deux images (le temps que le popup prenne sa place).
+        let mut out = crate::ui::tests::frame(&mut app, Vec::new());
+        for _ in 0..3 {
+            out = crate::ui::tests::frame(&mut app, Vec::new());
+        }
+        assert!(find(&out, "Signaler dans Discord").is_some(), "entrée du menu");
+        click(&mut app, "Signaler dans Discord");
+        assert_eq!(fake.opened.lock().unwrap().as_slice(), [user_report_url(42)]);
+    }
+
+    /// Lien cadeau : la carte s'ouvre, une lecture part ; « Accepter » mène au navigateur, rien n'est utilisé.
+    #[test]
+    fn a_gift_link_opens_its_card_and_accept_goes_to_the_browser() {
+        use crate::state::gifts::{Gift, GiftCmd, GiftEvent};
+        let (mut app, fake) = app(None);
+        app.open_link("https://discord.gift/AbC123xyz");
+        assert_eq!(app.store.gift.card.as_ref().map(|c| c.code.as_str()), Some("AbC123xyz"));
+        let lookups = |fake: &Fake| fake.sent.lock().unwrap().iter().filter(|c| matches!(c, Cmd::Gift(_))).count();
+        assert!(fake.sent.lock().unwrap().contains(&Cmd::Gift(GiftCmd::Lookup("AbC123xyz".into()))) && lookups(&fake) == 1);
+        assert!(fake.opened.lock().unwrap().is_empty() && app.install.leaving.is_none(), "ni navigateur ni fenêtre de sortie");
+        app.store.apply(Event::Gift(GiftEvent::Looked { code: "AbC123xyz".into(), result: Ok(Gift { name: "Offre".into(), max_uses: 1, ..Gift::default() }) }));
+        frame(&mut app, |_| {});
+        assert!(app.store.gift.card.is_some(), "la carte reste ouverte");
+        crate::ui::tests::click(&mut app, "Accepter dans Discord");
+        frame(&mut app, |_| {});
+        assert_eq!(fake.opened.lock().unwrap().as_slice(), ["https://discord.com/gifts/AbC123xyz"]);
+        assert!(app.store.gift.card.is_none(), "carte fermée après « Accepter »");
+        assert_eq!(lookups(&fake), 1, "aucune seconde requête sur le code : seule la lecture est partie");
     }
 }
 

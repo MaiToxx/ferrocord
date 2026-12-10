@@ -76,8 +76,6 @@ pub mod t {
         DEFAULT_REACTION = "Réaction par défaut", "Default Reaction";
         DEFAULT_REACTION_TIP = "Emoji proposé sous chaque publication (un emoji Unicode\u{a0}; vide\u{a0}: aucun).", "Emoji shown under each post (a Unicode emoji; empty: none).";
         CUSTOM_EMOJI = "Emoji personnalisé du serveur", "Server custom emoji";
-        UNSAVED = "Attention, il reste des modifications non enregistrées\u{a0}!", "Careful — you have unsaved changes!";
-        RESET = "Réinitialiser", "Reset";
         SAVE = "Enregistrer les modifications", "Save Changes";
         SAVED = "Modifications enregistrées.", "Changes saved.";
         LOADING = "Chargement…", "Loading…";

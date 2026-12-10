@@ -213,7 +213,19 @@ fn start_sending(s: &StreamStart, source_id: &str, quality: Quality, codec: crat
     })
 }
 
-pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamMsg>) {
+pub(super) async fn run(s: StreamStart, rx: tmpsc::UnboundedReceiver<StreamMsg>) {
+    let dave = DaveSession::new(s.params.user_id, s.params.dave_group_id()).ok().map(|d| Arc::new(Mutex::new(d)));
+    let crypto: Box<dyn FrameCrypto> = match &dave {
+        Some(d) => Box::new(SharedDave(d.clone())),
+        None => Box::new(Passthrough),
+    };
+    let (net, net_rx) = voice::spawn_with(&tokio::runtime::Handle::current(), s.params.clone(), crypto, voice_config(&s.opts));
+    run_with(s, rx, net, net_rx).await;
+}
+
+/// Boucle du direct, une fois la connexion lancée : les essais lui donnent
+/// leurs propres files à la place de la connexion.
+async fn run_with(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamMsg>, net: tmpsc::Sender<VoiceCtl>, mut net_rx: tmpsc::Receiver<NetEvent>) {
     let key = s.out.key.clone();
     let tile = Tile::Stream(key.clone());
     // Ce que je partage, si c'est mon direct ; change sans couper la connexion.
@@ -222,12 +234,6 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
         Role::Watch { .. } => None,
     };
     let mut ready = false;
-    let dave = DaveSession::new(s.params.user_id, s.params.dave_group_id()).ok().map(|d| Arc::new(Mutex::new(d)));
-    let crypto: Box<dyn FrameCrypto> = match &dave {
-        Some(d) => Box::new(SharedDave(d.clone())),
-        None => Box::new(Passthrough),
-    };
-    let (net, mut net_rx) = voice::spawn_with(&tokio::runtime::Handle::current(), s.params.clone(), crypto, voice_config(&s.opts));
     let mut send_codec = crate::video::Codec::H264;
     let mut sending: Option<Sending> = None;
     let mut sound: Option<Media> = None;
@@ -405,7 +411,7 @@ pub(super) async fn run(s: StreamStart, mut rx: tmpsc::UnboundedReceiver<StreamM
                     }
                 }
                 // Le chiffrement du direct n'est pas affiché : seul celui de l'appel l'est.
-                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Ping(_) | NetEvent::AudioLoss(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
+                Some(NetEvent::VideoState { .. } | NetEvent::Speaking { .. } | NetEvent::Priority { .. } | NetEvent::Ping(_) | NetEvent::AudioLoss(_) | NetEvent::Step(_) | NetEvent::EndToEnd(_)) => {}
                 // Le direct garde son état « connecté » pendant une reprise ; le journal seul le dit.
                 Some(NetEvent::Reconnecting) => {
                     crate::sharelog::line(format_args!("direct : coupure, reprise en cours"));
@@ -600,5 +606,146 @@ mod tests {
             Opening::Keep(_) => panic!("un son mort ne doit pas être gardé"),
         }
         assert_eq!(w.due, Some(t2 + Duration::from_secs(4)));
+    }
+
+    // ---- Essais par la vraie boucle du direct (minuteries tokio en pause) ----
+
+    /// Fond audio d'essai : les premières ouvertures échouent selon `script`
+    /// (vrai : échec), les suivantes réussissent ; avec `dies`, la première
+    /// ouverture réussie tombe en panne à son premier relevé. Chaque ouverture est notée.
+    struct Scripted {
+        script: Mutex<Vec<bool>>,
+        dies: std::sync::atomic::AtomicBool,
+        opened: Mutex<Vec<Instant>>,
+    }
+
+    /// Flux sain, ou en panne une seule fois à son premier relevé.
+    struct Stream(std::sync::atomic::AtomicBool);
+
+    impl crate::voice::AudioStreams for Stream {
+        fn take_error(&self) -> Option<AudioError> {
+            self.0.swap(false, std::sync::atomic::Ordering::SeqCst).then(|| AudioError::Backend("service audio arrêté".into()))
+        }
+    }
+
+    impl AudioBackend for Scripted {
+        fn open(&self, _: Option<&str>, _: Option<&str>, _: CaptureFn, _: PlaybackFn) -> Result<Box<dyn crate::voice::AudioStreams>, AudioError> {
+            self.opened.lock().unwrap().push(Instant::now());
+            let fail = {
+                let mut script = self.script.lock().unwrap();
+                !script.is_empty() && script.remove(0)
+            };
+            if fail {
+                return Err(AudioError::Backend("service audio arrêté".into()));
+            }
+            Ok(Box::new(Stream(std::sync::atomic::AtomicBool::new(self.dies.swap(false, std::sync::atomic::Ordering::SeqCst)))))
+        }
+    }
+
+    struct Screen(Arc<Scripted>);
+
+    struct Alive;
+
+    impl crate::voice::Capturing for Alive {
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    impl crate::voice::VideoBackend for Screen {
+        fn cameras(&self) -> Vec<crate::video::capture::Source> {
+            Vec::new()
+        }
+        fn open(&self, _: &crate::video::capture::Source, _: Quality, _: Box<dyn FnMut(crate::video::Frame) + Send>) -> Result<Box<dyn crate::voice::Capturing>, crate::video::capture::CaptureError> {
+            Ok(Box::new(Alive))
+        }
+        fn encoder(&self, _: crate::video::Codec, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn crate::video::codec::Encoder>> {
+            None
+        }
+        fn decoder(&self, _: crate::video::Codec) -> Option<Box<dyn crate::video::codec::Decoder>> {
+            None
+        }
+        fn share_sound(&self, _: &crate::video::capture::Source) -> Option<Arc<dyn AudioBackend>> {
+            Some(self.0.clone())
+        }
+    }
+
+    struct Running {
+        audio: Arc<Scripted>,
+        told: Arc<Mutex<Vec<VideoUp>>>,
+        msg_tx: tmpsc::UnboundedSender<StreamMsg>,
+        task: tokio::task::JoinHandle<()>,
+        // Gardés ouverts : fermés, la boucle s'arrêterait.
+        _ev_tx: tmpsc::Sender<NetEvent>,
+        _net_rx: tmpsc::Receiver<VoiceCtl>,
+    }
+
+    /// Lance la boucle d'un partage avec son et lui dit « connexion prête ».
+    async fn start_share(script: Vec<bool>, dies: bool) -> Running {
+        let audio = Arc::new(Scripted { script: Mutex::new(script), dies: dies.into(), opened: Mutex::new(Vec::new()) });
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let told2 = told.clone();
+        let opts = Options { voice: Default::default(), backend: Arc::new(crate::voice::Devices), video: Arc::new(Screen(audio.clone())), join_timeout: Duration::from_secs(10), device_check: Duration::from_secs(1) };
+        let (tx, _events) = mpsc::channel();
+        let s = StreamStart {
+            params: VoiceParams { guild_id: Some(1), channel_id: 2, user_id: 3, session_id: "s".into(), endpoint: "x".into(), token: voice::Secret::new("t".into()), kind: Default::default() },
+            role: Role::Share { source_id: "screen:1".into(), quality: Quality::HD_30, audio: true },
+            opts,
+            sink: VideoSink::default(),
+            report: Arc::new(move |u| told2.lock().unwrap().push(u)),
+            player: Default::default(),
+            out: StreamOut { generation: 1, key: "guild:1:2:3".into(), tx, wake: Arc::new(|| {}) },
+        };
+        let (net, net_rx) = tmpsc::channel(64);
+        let (ev_tx, ev_rx) = tmpsc::channel(8);
+        let (msg_tx, msg_rx) = tmpsc::unbounded_channel();
+        let task = tokio::spawn(run_with(s, msg_rx, net, ev_rx));
+        ev_tx.send(NetEvent::Ready { ssrc: 1 }).await.unwrap();
+        Running { audio, told, msg_tx, task, _ev_tx: ev_tx, _net_rx: net_rx }
+    }
+
+    impl Running {
+        fn problems(&self) -> usize {
+            self.told.lock().unwrap().iter().filter(|u| matches!(u, VideoUp::Problem(_))).count()
+        }
+        fn opened(&self) -> Vec<Instant> {
+            self.audio.opened.lock().unwrap().clone()
+        }
+        async fn stop(self) {
+            self.msg_tx.send(StreamMsg::Stop).unwrap();
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Ouverture ratée deux fois de suite (service audio arrêté) : le problème
+    /// est dit une seule fois, le son est rouvert à 2 s puis 4 s plus tard, et
+    /// la troisième ouverture le rend.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_opening_is_told_once_and_retried_after_2_then_4_seconds() {
+        let run = start_share(vec![true, true], false).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let opened = run.opened();
+        assert_eq!(opened.len(), 3, "trois ouvertures : deux ratées, une réussie");
+        let (g1, g2) = (opened[1] - opened[0], opened[2] - opened[1]);
+        assert!(g1 >= Duration::from_secs(2) && g1 < Duration::from_secs(3), "premier écart {g1:?}");
+        assert!(g2 >= Duration::from_secs(4) && g2 < Duration::from_secs(5), "second écart {g2:?}");
+        assert_eq!(run.problems(), 1, "le problème n'est dit qu'une fois");
+        // Le son rouvert est gardé : plus aucune ouverture ensuite.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(run.opened().len(), 3);
+        run.stop().await;
+    }
+
+    /// Flux qui tombe en panne après l'ouverture : le relevé périodique le dit
+    /// une fois, ferme le son et le rouvre 2 s plus tard.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_failing_after_opening_is_told_once_and_reopened() {
+        let run = start_share(Vec::new(), true).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let opened = run.opened();
+        assert_eq!(opened.len(), 2, "ouvert, tombé en panne, rouvert");
+        assert!(opened[1] - opened[0] >= Duration::from_secs(2), "recul de 2 s");
+        assert_eq!(run.problems(), 1);
+        run.stop().await;
     }
 }

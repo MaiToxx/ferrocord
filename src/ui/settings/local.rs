@@ -8,7 +8,7 @@ use super::{choice, note, section, toggle, value_row, App, Page};
 use crate::i18n::table::s2::{f as sf2, t as s2};
 use crate::machine::{Machine, MachineEvent, Quiet};
 use crate::state::local::{self, Display, FrameRate, Intensity, LocalPrefs, Motion};
-use crate::state::usersettings::schema::Key;
+use crate::state::usersettings::schema::{Key, SpoilerMode};
 use crate::state::Store;
 use crate::theme::{FieldMut, Preset, Tokens};
 use eframe::egui::{self, Color32, Id};
@@ -65,6 +65,25 @@ fn display_id() -> Id {
 /// Ce que le rendu doit masquer ou changer (réglages de cet ordinateur).
 pub(in crate::ui) fn display(ctx: &egui::Context) -> Display {
     ctx.data(|d| d.get_temp::<Display>(display_id())).unwrap_or_default()
+}
+
+/// Le contenu masqué (spoilers) du salon affiché s'ouvre-t-il d'emblée (réglage « Afficher le
+/// contenu masqué » du compte) ? Posé une fois par changement, lu par le rendu des messages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpoilersOpen(bool);
+
+fn spoilers_id() -> Id {
+    Id::unique("ferrocord.spoilers.open")
+}
+
+/// Pose le résultat (essais : le réglage du compte passe par `spoilers_tick`).
+#[cfg(test)]
+pub(in crate::ui) fn set_spoilers_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(spoilers_id(), SpoilersOpen(open)));
+}
+
+pub(in crate::ui) fn spoilers_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<SpoilersOpen>(spoilers_id())).is_some_and(|s| s.0)
 }
 
 /// « Copier l'identifiant » proposé : mode développeur (synchronisé), et
@@ -129,6 +148,20 @@ impl App {
         self.plugins_sync();
     }
 
+    /// Publie si le contenu masqué du salon affiché s'ouvre sans clic : réglage du compte, et
+    /// pour « sur les serveurs que je modère », mes droits dans ce salon. Rien n'est écrit tant que
+    /// la valeur ne change pas ; les droits ne sont relus (à chaque passage) que pour ce choix.
+    pub(in crate::ui) fn spoilers_tick(&mut self) {
+        let mode = self.store.account.spoilers();
+        let moderator = mode == SpoilerMode::IfModerator && self.store.channel.is_some_and(|c| self.store.can_bulk_delete(c));
+        let open = mode.open(moderator);
+        let id = spoilers_id();
+        if self.ctx.data(|d| d.get_temp::<SpoilersOpen>(id)) != Some(SpoilersOpen(open)) {
+            self.ctx.data_mut(|d| d.insert_temp(id, SpoilersOpen(open)));
+            self.ctx.request_repaint();
+        }
+    }
+
     /// Réponses du fil des fichiers, puis effets des réglages sur egui (une
     /// fois par changement, rien à chaque image).
     pub(in crate::ui) fn local_tick(&mut self) {
@@ -151,6 +184,7 @@ impl App {
             }
         }
         self.plugins_sync();
+        self.spoilers_tick();
         // Programmes ajoutés et boutons d'activité (lot C3).
         self.activity_tick();
         // Valeurs `Copy` lues par référence : aucune copie des préférences à chaque image.
@@ -268,6 +302,9 @@ impl App {
         if let Some(v) = toggle(ui, s2::UNDERLINE.get(lang), s2::UNDERLINE_TIP.get(lang), Some(p.underline_links), true) {
             p.underline_links = v;
         }
+        if let Some(v) = toggle(ui, crate::i18n::table::s::t::SEND_BUTTON.get(lang), crate::i18n::table::s::t::SEND_BUTTON_TIP.get(lang), Some(p.send_button), true) {
+            p.send_button = v;
+        }
         if let Some(v) = toggle(ui, s2::INSTANT_TIPS.get(lang), s2::INSTANT_TIPS_TIP.get(lang), Some(p.instant_tooltips), true) {
             p.instant_tooltips = v;
         }
@@ -290,7 +327,9 @@ impl App {
         if let Some(v) = toggle(ui, s2::STREAMER_ON.get(lang), s2::STREAMER_ON_TIP.get(lang), Some(s.on), true) {
             s.on = v;
         }
-        value_row(ui, s2::STREAMER_AUTO.get(lang), s2::STREAMER_AUTO_TIP.get(lang), s2::STREAMER_AUTO_VALUE.get(lang));
+        if let Some(v) = toggle(ui, s2::STREAMER_AUTO.get(lang), s2::STREAMER_AUTO_TIP.get(lang), Some(s.auto), crate::state::activity::DETECTION) {
+            s.auto = v;
+        }
         section(ui, t, s2::SEC_STREAMING.get(lang));
         for (slot, label, tip) in [
             (&mut s.hide_personal, s2::HIDE_PERSONAL, s2::HIDE_PERSONAL_TIP),
@@ -576,6 +615,25 @@ mod app_tests {
         disk.pending.lock().unwrap().push(MachineEvent::Loaded { prefs: LocalPrefs::default(), windows_reduced: None, wheel_lines: None });
         app.local_tick();
         assert_eq!(app.local_prefs(), p);
+    }
+
+    /// « Afficher le contenu masqué » : au clic tant que le réglage est absent ; « toujours »
+    /// l'ouvre d'emblée ; « sur les serveurs que je modère » reste fermé sans salon affiché.
+    #[test]
+    fn spoilers_open_follows_the_account_setting() {
+        use crate::state::usersettings::proto::Msg;
+        use crate::state::usersettings::schema::{self, SValue, SPOILERS_ALWAYS, SPOILERS_IF_MODERATOR, SPOILERS_ON_CLICK};
+        use crate::state::usersettings::AccountEvent;
+        let mut app = app();
+        app.local_tick();
+        assert!(!spoilers_open(&app.ctx), "réglages inconnus : au clic");
+        for (value, want) in [(SPOILERS_ALWAYS, true), (SPOILERS_IF_MODERATOR, false), (SPOILERS_ON_CLICK, false), (SPOILERS_ALWAYS, true)] {
+            let mut root = Msg::default();
+            schema::write(&mut root, Key::RenderSpoilers, &SValue::Str(value.into())).unwrap();
+            app.store.account.apply(AccountEvent::Proto { bytes: Some(root.encode()), partial: false });
+            app.local_tick();
+            assert_eq!(spoilers_open(&app.ctx), want, "{value}");
+        }
     }
 
     /// Chaque nouvelle page se dessine sans session ni panique, avec ses réglages.

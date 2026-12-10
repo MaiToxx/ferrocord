@@ -189,18 +189,18 @@ fn layer_outside_its_time_range_and_hold_keys() {
 #[test]
 fn budget_lowers_rate_then_size() {
     // Court et petit : tout tient, à 30 images par seconde au plus.
-    assert_eq!(plan(2.0, 60.0, (160, 160), anim::MAX_FRAMES), (60, (160, 160)));
-    assert_eq!(plan(1.0, 24.0, (160, 160), anim::MAX_FRAMES), (24, (160, 160)));
+    assert_eq!(plan(2.0, 60.0, (160, 160), anim::MAX_FRAMES, anim::MAX_ANIM_BYTES), (60, (160, 160)));
+    assert_eq!(plan(1.0, 24.0, (160, 160), anim::MAX_FRAMES, anim::MAX_ANIM_BYTES), (24, (160, 160)));
     // Grand : moins d'images, même taille (12 Mio / (320 × 320 × 4) = 30 images).
-    assert_eq!(plan(2.0, 60.0, (320, 320), anim::MAX_FRAMES), (30, (320, 320)));
+    assert_eq!(plan(2.0, 60.0, (320, 320), anim::MAX_FRAMES, anim::MAX_ANIM_BYTES), (30, (320, 320)));
     // Trop long même à 12 images par seconde : l'image rapetisse.
-    let (n, (w, h)) = plan(5.0, 60.0, (640, 640), anim::MAX_FRAMES);
+    let (n, (w, h)) = plan(5.0, 60.0, (640, 640), anim::MAX_FRAMES, anim::MAX_ANIM_BYTES);
     assert_eq!(n, 60);
     assert!(w == h && (200..640).contains(&w), "{w}");
     assert!(n * (w * h * 4) as usize <= anim::MAX_ANIM_BYTES);
     // Plafond du nombre d'images, et demande d'une seule.
-    assert_eq!(plan(60.0, 30.0, (16, 16), anim::MAX_FRAMES).0, anim::MAX_FRAMES);
-    assert_eq!(plan(3.0, 30.0, (100, 100), 1), (1, (100, 100)));
+    assert_eq!(plan(60.0, 30.0, (16, 16), anim::MAX_FRAMES, anim::MAX_ANIM_BYTES).0, anim::MAX_FRAMES);
+    assert_eq!(plan(3.0, 30.0, (100, 100), 1, anim::MAX_ANIM_BYTES), (1, (100, 100)));
     assert_eq!(target(320.0, 160.0, Fit::Contain(100, 100)), (100, 50));
     assert_eq!(target(10.0, 10.0, Fit::Cover(64)), (64, 64));
 }
@@ -271,7 +271,7 @@ fn a_fan_of_precomps_is_refused() {
     let fan: Vec<Value> = (0..100).map(layer).collect();
     let bytes = comp(json!([layer(0)]), json!([{"id": "soi", "layers": fan}]));
     let t = std::time::Instant::now();
-    match frames_within(&bytes, Fit::Contain(100, 100), 4, 2_000_000) {
+    match frames_within(&bytes, Fit::Contain(100, 100), 4, 2_000_000, anim::MAX_ANIM_BYTES) {
         Err(DecodeError::Corrupt(m)) => assert!(m.contains("trop lourde"), "{m}"),
         Err(e) => panic!("autre erreur : {e}"),
         Ok(_) => panic!("l'éventail est passé"),
@@ -341,7 +341,7 @@ fn a_single_absurd_shape_costs_nothing() {
 /// prend qu'une part infime : le même fichier coûte toujours autant.
 #[test]
 fn ordinary_animations_stay_far_below_the_budget() {
-    let work = |bytes: &[u8], count: usize, budget: u64| frames_within(bytes, Fit::Contain(100, 100), count, budget).ok().map(|(f, w)| (f.len(), w));
+    let work = |bytes: &[u8], count: usize, budget: u64| frames_within(bytes, Fit::Contain(100, 100), count, budget, anim::MAX_ANIM_BYTES).ok().map(|(f, w)| (f.len(), w));
     let disc = moving_disc();
     let (n, all) = work(&disc, 30, draw::MAX_WORK).expect("le disque");
     assert_eq!(n, 30);
@@ -403,7 +403,7 @@ fn lottie_work_units() {
     for (name, layers, assets) in cases {
         let bytes = comp(layers, assets);
         let t = std::time::Instant::now();
-        match frames_within(&bytes, Fit::Contain(100, 100), 4, 20_000_000) {
+        match frames_within(&bytes, Fit::Contain(100, 100), 4, 20_000_000, anim::MAX_ANIM_BYTES) {
             Ok((f, w)) => eprintln!("{name:28} : {w:>10} unités en {:>9.1?} pour {} images, {:6.0} ns par unité", t.elapsed(), f.len(), t.elapsed().as_nanos() as f64 / w as f64),
             Err(e) => eprintln!("{name:28} : refusé en {:>9.1?} ({e}), {:6.0} ns par unité", t.elapsed(), t.elapsed().as_nanos() as f64 / 20e6),
         }
